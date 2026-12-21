@@ -1,0 +1,3951 @@
+// Qwen4Exp (Qwen4-35B-A3B / Qwen3.8-Flash-Next) native RDNA2 kernels.
+#include "rdna2/ops/qwen4_kernels.h"
+#include "rdna2/ops/device_math.cuh"
+#include "rdna2/ops/ggml_quant.cuh"
+#include "rdna2/core/hip_check.h"
+#include "rdna2/core/trace_device.cuh"
+#include "rdna2/core/trace_slot.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <type_traits>
+
+namespace ninfer::rdna2::ops::qwen4 {
+namespace {
+using namespace dev;
+
+// Per-row device state pointers passed by value for batched decode (up to 32 rows per launch).
+struct BatchStatePtrs32 {
+    float* p[32];
+};
+
+__device__ __forceinline__ float block_sum(float v, float* warp_sums) {
+    const int lane = int(threadIdx.x) & 31;
+    const int warp = int(threadIdx.x) >> 5;
+    const int nwarps = int(blockDim.x) >> 5;
+    v = warp_sum_32(v);
+    if (lane == 0) warp_sums[warp] = v;
+    __syncthreads();
+    float total = 0.0f;
+    if (warp == 0) {
+        total = lane < nwarps ? warp_sums[lane] : 0.0f;
+        total = warp_sum_32(total);
+        if (lane == 0) warp_sums[0] = total;
+    }
+    __syncthreads();
+    return warp_sums[0];
+}
+
+__launch_bounds__(256) __global__ void group_rmsnorm_kernel(
+    const float* __restrict__ in, const float* __restrict__ weight, float eps, int tokens,
+    int groups, int width, float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    __shared__ float warp_sums[8];
+    const int block = int(blockIdx.x);
+    const int t = block / groups;
+    const int g = block % groups;
+    if (t >= tokens) return;
+    const float* src = in + (std::uint64_t(t) * groups + g) * width;
+    float* dst = out + (std::uint64_t(t) * groups + g) * width;
+    const float* w = weight + std::size_t(g) * width;
+    float sum = 0.0f;
+    for (int d = int(threadIdx.x); d < width; d += 256) {
+        const float v = src[d];
+        sum = fmaf(v, v, sum);
+    }
+    sum = block_sum(sum, warp_sums);
+    const float inv = rsqrtf(sum / float(width) + eps);
+    for (int d = int(threadIdx.x); d < width; d += 256)
+        dst[d] = src[d] * inv * w[d];
+}
+
+__launch_bounds__(256) __global__ void hc_lo_kernel(const float* __restrict__ down, int tokens,
+                                                    int lowrank, int streams, float* __restrict__ lo,
+                                                    TraceSlot* __restrict__ trace_slot,
+                                                    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t total = std::int64_t(tokens) * lowrank;
+    const std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i >= total) return;
+    const int t = int(i / lowrank);
+    const int c = int(i % lowrank);
+    const float v = down[std::size_t(t) * (lowrank + streams) + c] / float(streams);
+    lo[i] = silu_f32(v);
+}
+
+__launch_bounds__(256) __global__ void hc_read_combine_kernel(
+    const float* __restrict__ xn, const float* __restrict__ gate, const float* __restrict__ down,
+    int tokens, int streams, int hidden, int lowrank, float* __restrict__ mixed,
+    float* __restrict__ w_inj, bool has_inject, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int t = int(blockIdx.x);
+    if (t >= tokens) return;
+    const int tid = int(threadIdx.x);
+    if (has_inject && tid < streams) {
+        const float v = down[std::size_t(t) * (lowrank + streams) + lowrank + tid] / float(streams);
+        w_inj[std::size_t(t) * streams + tid] = 2.0f * sigmoid_f32(v);
+    }
+    const float inv_s = 1.0f / float(streams);
+    for (int d = tid; d < hidden; d += 256) {
+        float sum = 0.0f;
+        for (int c = 0; c < streams; ++c) {
+            const std::uint64_t idx = (std::uint64_t(t) * streams + c) * hidden + d;
+            sum += sigmoid_f32(gate[idx]) * xn[idx];
+        }
+        mixed[std::size_t(t) * hidden + d] = sum * inv_s;
+    }
+}
+
+__launch_bounds__(256) __global__ void hc_post_kernel(float* __restrict__ h,
+                                                      const float* __restrict__ y,
+                                                      const float* __restrict__ w_inj,
+                                                      int tokens, int streams, int hidden,
+                                                      TraceSlot* __restrict__ trace_slot,
+                                                      unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t total = std::int64_t(tokens) * streams * hidden;
+    for (std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x; i < total;
+         i += std::int64_t(gridDim.x) * 256) {
+        const int d = int(i % hidden);
+        const int c = int((i / hidden) % streams);
+        const int t = int(i / (std::int64_t(streams) * hidden));
+        h[i] += y[std::size_t(t) * hidden + d] * w_inj[std::size_t(t) * streams + c];
+    }
+}
+
+__launch_bounds__(256) __global__ void ple_gate_kernel(
+    const float* __restrict__ k, const float* __restrict__ q, const float* __restrict__ value,
+    int tokens, int streams, int hidden, float* __restrict__ g_out,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    __shared__ float warp_sums[8];
+    const int block = int(blockIdx.x);
+    const int t = block / streams;
+    const int c = block % streams;
+    if (t >= tokens) return;
+    const std::uint64_t row = (std::uint64_t(t) * streams + c) * hidden;
+    float dot = 0.0f;
+    for (int d = int(threadIdx.x); d < hidden; d += 256)
+        dot = fmaf(k[row + d], q[row + d], dot);
+    dot = block_sum(dot, warp_sums);
+    const float s = dot / sqrtf(float(hidden));
+    const float sr = s == 0.0f ? 0.0f
+                               : copysignf(sqrtf(fmaxf(fabsf(s), 1.0e-6f)), s);
+    const float g = sigmoid_f32(sr);
+    for (int d = int(threadIdx.x); d < hidden; d += 256)
+        g_out[row + d] = g * value[std::size_t(t) * hidden + d];
+}
+
+__launch_bounds__(256) __global__ void ple_conv_kernel(
+    float* __restrict__ history, const float* __restrict__ n_new, const float* __restrict__ weight,
+    int tokens, int channels, float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (c >= channels) return;
+    float h[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) h[i] = history[std::size_t(i) * channels + c];
+    float w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = weight[std::size_t(c) * 4 + i];
+    for (int t = 0; t < tokens; ++t) {
+        const float x = n_new[std::size_t(t) * channels + c];
+        const float conv = w[0] * h[0] + w[1] * h[3] + w[2] * h[6] + w[3] * x;
+        out[std::size_t(t) * channels + c] = silu_f32(conv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) h[i] = h[i + 1];
+        h[8] = x;
+    }
+#pragma unroll
+    for (int i = 0; i < 9; ++i) history[std::size_t(i) * channels + c] = h[i];
+}
+
+__launch_bounds__(256) __global__ void ple_conv_batch_kernel(
+    BatchStatePtrs32 histories, const float* __restrict__ n_new,
+    const float* __restrict__ weight, int rows, int channels, float* __restrict__ out,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int row = int(blockIdx.y);
+    const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (row >= rows || c >= channels) return;
+    float* history = histories.p[row];
+    float h[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) h[i] = history[std::size_t(i) * channels + c];
+    float w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = weight[std::size_t(c) * 4 + i];
+    const float x = n_new[std::size_t(row) * channels + c];
+    const float conv = w[0] * h[0] + w[1] * h[3] + w[2] * h[6] + w[3] * x;
+    out[std::size_t(row) * channels + c] = silu_f32(conv);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) h[i] = h[i + 1];
+    h[8] = x;
+#pragma unroll
+    for (int i = 0; i < 9; ++i) history[std::size_t(i) * channels + c] = h[i];
+}
+
+__launch_bounds__(256) __global__ void ple_add_kernel(float* __restrict__ h,
+                                                     const float* __restrict__ g,
+                                                     const float* __restrict__ conv,
+                                                     std::int64_t n,
+                                                     TraceSlot* __restrict__ trace_slot,
+                                                     unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    for (std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x; i < n;
+         i += std::int64_t(gridDim.x) * 256)
+        h[i] += g[i] + conv[i];
+}
+
+__launch_bounds__(256) __global__ void gdn_conv_silu_kernel(
+    float* __restrict__ qkvz, const float* __restrict__ weight, float* __restrict__ state,
+    int tokens, int channels, int stride, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (c >= channels) return;
+    float h0 = state[std::size_t(0) * channels + c];
+    float h1 = state[std::size_t(1) * channels + c];
+    float h2 = state[std::size_t(2) * channels + c];
+    float w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = weight[std::size_t(c) * 4 + i];
+    for (int t = 0; t < tokens; ++t) {
+        const std::uint64_t idx = std::uint64_t(t) * stride + c;
+        const float x = qkvz[idx];
+        const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+        qkvz[idx] = silu_f32(conv);
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+    state[std::size_t(0) * channels + c] = h0;
+    state[std::size_t(1) * channels + c] = h1;
+    state[std::size_t(2) * channels + c] = h2;
+}
+
+__launch_bounds__(32) __global__ void l2norm_heads_kernel(float* __restrict__ x, int tokens,
+                                                          int heads, int head_dim,
+                                                          int token_stride, int base_offset,
+                                                          float scale, float eps,
+                                                          TraceSlot* __restrict__ trace_slot,
+                                                          unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int block = int(blockIdx.x);
+    const int t = block / heads;
+    const int h = block % heads;
+    if (t >= tokens) return;
+    const int lane = int(threadIdx.x);
+    float* ptr = x + std::uint64_t(t) * token_stride + base_offset + std::size_t(h) * head_dim;
+    float sum = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) sum = fmaf(ptr[d], ptr[d], sum);
+    sum = warp_sum_32(sum);
+    const float inv = scale / sqrtf(sum + eps);
+    for (int d = lane; d < head_dim; d += 32) ptr[d] *= inv;
+}
+
+__launch_bounds__(256) __global__ void gdn_controls_kernel(
+    const float* __restrict__ ba, const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a, int tokens, int heads, float* __restrict__ beta,
+    float* __restrict__ g, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t total = std::int64_t(tokens) * heads;
+    const std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i >= total) return;
+    const int t = int(i / heads);
+    const int c = int(i % heads);
+    const float b = sigmoid_f32(ba[std::size_t(t) * 2 * heads + c]);
+    const float a = ba[std::size_t(t) * 2 * heads + heads + c] + dt_bias[c];
+    beta[i] = b;
+    g[i] = ssm_a[c] * softplus_f32(a);
+}
+
+__launch_bounds__(512) __global__ void gdn_recurrent_kernel(
+    const float* __restrict__ qkvz, float* __restrict__ state, float* __restrict__ out,
+    int tokens, int v_heads, int k_heads, int head_dim, int q_offset, int k_offset,
+    int v_offset, int stride, const float* __restrict__ beta, const float* __restrict__ g,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    __shared__ float qsh[128];
+    __shared__ float ksh[128];
+    __shared__ float vsh[128];
+    const int s = int(blockIdx.x);
+    if (s >= v_heads) return;
+    const int tid = int(threadIdx.x);
+    const int d = tid >> 2;
+    const int p = tid & 3;
+    const int j0 = p * 32;
+    const int kh = s % k_heads;
+    // State layout [v_head][i = j & 31][tid = d * 4 + (j >> 5)]: every state load/store below
+    // reads 512 contiguous floats (four coalesced 128-byte warp transactions) instead of
+    // striding 512 bytes between lane groups in the old [v_head][d][j] layout.
+    const std::size_t state_base = std::size_t(s) * head_dim * head_dim;
+    float S[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] = state[state_base + std::size_t(i) * 512 + tid];
+    for (int t = 0; t < tokens; ++t) {
+        if (tid < head_dim) {
+            const std::uint64_t base = std::uint64_t(t) * stride;
+            qsh[tid] = qkvz[base + q_offset + std::size_t(kh) * head_dim + tid];
+            ksh[tid] = qkvz[base + k_offset + std::size_t(kh) * head_dim + tid];
+            vsh[tid] = qkvz[base + v_offset + std::size_t(s) * head_dim + tid];
+        }
+        __syncthreads();
+        const float decay = expf(g[std::size_t(t) * v_heads + s]);
+        const float b = beta[std::size_t(t) * v_heads + s];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) S[i] *= decay;
+        float pred = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) pred = fmaf(ksh[j0 + i], S[i], pred);
+        pred += __shfl_xor(pred, 1, 32);
+        pred += __shfl_xor(pred, 2, 32);
+        const float delta = vsh[d] - pred;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) S[i] = fmaf(b * ksh[j0 + i], delta, S[i]);
+        float o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) o = fmaf(qsh[j0 + i], S[i], o);
+        o += __shfl_xor(o, 1, 32);
+        o += __shfl_xor(o, 2, 32);
+        if (p == 0)
+            out[std::size_t(t) * v_heads * head_dim + std::size_t(s) * head_dim + d] = o;
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) state[state_base + std::size_t(i) * 512 + tid] = S[i];
+}
+
+// Fused GDN prep: one block per q/k/v head (128 threads). Conv+SiLU for all tokens with the
+// per-channel conv state updated in registers, then warp 0 applies the per-head L2 norm in the
+// same summation order as l2norm_heads_kernel. v heads skip normalization.
+__launch_bounds__(128) __global__ void gdn_prep_kernel(
+    float* __restrict__ qkvz, const float* __restrict__ weight, float* __restrict__ state,
+    int tokens, int v_heads, int k_heads, int head_dim, int stride, float eps,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    extern __shared__ float sh[];
+    const int blk = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int channels = 2 * k_heads * head_dim + v_heads * head_dim;
+    int base = 0;
+    int kind = 2; // 0 q, 1 k, 2 v
+    if (blk < k_heads) {
+        kind = 0;
+        base = blk * head_dim;
+    } else if (blk < 2 * k_heads) {
+        kind = 1;
+        base = k_heads * head_dim + (blk - k_heads) * head_dim;
+    } else {
+        kind = 2;
+        base = 2 * k_heads * head_dim + (blk - 2 * k_heads) * head_dim;
+    }
+    if (tid < head_dim) {
+        const int c = base + tid;
+        float h0 = state[c];
+        float h1 = state[std::size_t(channels) + c];
+        float h2 = state[std::size_t(2) * channels + c];
+        float w[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) w[i] = weight[std::size_t(c) * 4 + i];
+        for (int t = 0; t < tokens; ++t) {
+            const std::uint64_t idx = std::uint64_t(t) * stride + base + tid;
+            const float x = qkvz[idx];
+            const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+            h0 = h1;
+            h1 = h2;
+            h2 = x;
+            const float v = silu_f32(conv);
+            if (kind == 2) {
+                qkvz[idx] = v;
+            } else {
+                sh[t * head_dim + tid] = v;
+            }
+        }
+        state[c] = h0;
+        state[std::size_t(channels) + c] = h1;
+        state[std::size_t(2) * channels + c] = h2;
+    }
+    if (kind == 2) return;
+    __syncthreads();
+    const int warp = tid >> 5;
+    if (warp != 0) return;
+    const int lane = tid & 31;
+    const float scale = (kind == 0) ? (1.0f / sqrtf(float(head_dim))) : 1.0f;
+    for (int t = 0; t < tokens; ++t) {
+        float sum = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) {
+            const float v = sh[t * head_dim + d];
+            sum = fmaf(v, v, sum);
+        }
+        sum = warp_sum_32(sum);
+        const float inv = scale / sqrtf(sum + eps);
+        for (int d = lane; d < head_dim; d += 32) {
+            const float v = sh[t * head_dim + d] * inv;
+            qkvz[std::uint64_t(t) * stride + base + d] = v;
+        }
+    }
+}
+
+__launch_bounds__(128) __global__ void gdn_prep_batch_kernel(
+    float* __restrict__ qkvz, const float* __restrict__ weight, BatchStatePtrs32 states,
+    int rows, int v_heads, int k_heads, int head_dim, int stride, float eps,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    extern __shared__ float sh[];
+    const int row = int(blockIdx.y);
+    const int blk = int(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = int(threadIdx.x);
+    const int channels = 2 * k_heads * head_dim + v_heads * head_dim;
+    int base = 0;
+    int kind = 2;
+    if (blk < k_heads) {
+        kind = 0;
+        base = blk * head_dim;
+    } else if (blk < 2 * k_heads) {
+        kind = 1;
+        base = k_heads * head_dim + (blk - k_heads) * head_dim;
+    } else {
+        kind = 2;
+        base = 2 * k_heads * head_dim + (blk - 2 * k_heads) * head_dim;
+    }
+    float* row_qkvz = qkvz + std::uint64_t(row) * std::uint64_t(stride);
+    if (tid < head_dim) {
+        const int c = base + tid;
+        float* state = states.p[row];
+        const float h0 = state[c];
+        const float h1 = state[std::size_t(channels) + c];
+        const float h2 = state[std::size_t(2) * channels + c];
+        float w[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) w[i] = weight[std::size_t(c) * 4 + i];
+        const float x = row_qkvz[base + tid];
+        const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+        state[c] = h1;
+        state[std::size_t(channels) + c] = h2;
+        state[std::size_t(2) * channels + c] = x;
+        const float v = silu_f32(conv);
+        if (kind == 2) {
+            row_qkvz[base + tid] = v;
+        } else {
+            sh[tid] = v;
+        }
+    }
+    if (kind == 2) return;
+    __syncthreads();
+    const int warp = tid >> 5;
+    if (warp != 0) return;
+    const int lane = tid & 31;
+    const float scale = (kind == 0) ? (1.0f / sqrtf(float(head_dim))) : 1.0f;
+    float sum = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) {
+        const float v = sh[d];
+        sum = fmaf(v, v, sum);
+    }
+    sum = warp_sum_32(sum);
+    const float inv = scale / sqrtf(sum + eps);
+    for (int d = lane; d < head_dim; d += 32)
+        row_qkvz[base + d] = sh[d] * inv;
+}
+
+// Fused GDN controls + recurrence + gated RMS norm/gate. Same block/thread/state mapping as
+// gdn_recurrent_kernel; osh carries the per-value-head output into warp 0 for RMS norm and
+// sigmoid(z) gating, eliminating beta/g/rec global round-trips and two launches.
+__launch_bounds__(512) __global__ void gdn_recurrent_norm_kernel(
+    const float* __restrict__ qkvz, float* __restrict__ state, float* __restrict__ out,
+    int tokens, int v_heads, int k_heads, int head_dim, int q_offset, int k_offset,
+    int v_offset, int z_offset, int stride, const float* __restrict__ ba,
+    const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
+    const float* __restrict__ norm_w, float eps, bool gate_silu,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    // Pad each 32-value q/k segment by one float (132 total) so the four thread groups
+    // p = tid & 3 hit distinct LDS banks instead of a 4-way conflict.
+    __shared__ float qsh[132];
+    __shared__ float ksh[132];
+    __shared__ float vsh[128];
+    __shared__ float osh[128];
+    __shared__ float s_ctrl[2];
+    const int s = int(blockIdx.x);
+    if (s >= v_heads) return;
+    const int tid = int(threadIdx.x);
+    const int d = tid >> 2;
+    const int p = tid & 3;
+    const int kh = s % k_heads;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const std::size_t state_base = std::size_t(s) * head_dim * head_dim;
+    float S[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] = state[state_base + std::size_t(i) * 512 + tid];
+    for (int t = 0; t < tokens; ++t) {
+        if (tid < head_dim) {
+            const std::uint64_t base = std::uint64_t(t) * stride;
+            const int pd = (tid >> 5) * 33 + (tid & 31);
+            qsh[pd] = qkvz[base + q_offset + std::size_t(kh) * head_dim + tid];
+            ksh[pd] = qkvz[base + k_offset + std::size_t(kh) * head_dim + tid];
+            vsh[tid] = qkvz[base + v_offset + std::size_t(s) * head_dim + tid];
+        }
+        if (tid == 0) {
+            const float b = sigmoid_f32(ba[std::size_t(t) * 2 * v_heads + s]);
+            const float a = ba[std::size_t(t) * 2 * v_heads + v_heads + s] + dt_bias[s];
+            s_ctrl[0] = b;
+            s_ctrl[1] = expf(ssm_a[s] * softplus_f32(a));
+        }
+        __syncthreads();
+        const float b = s_ctrl[0];
+        const float decay = s_ctrl[1];
+        const int po = p * 33;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) S[i] *= decay;
+        float pred = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) pred = fmaf(ksh[po + i], S[i], pred);
+        pred += __shfl_xor(pred, 1, 32);
+        pred += __shfl_xor(pred, 2, 32);
+        const float delta = vsh[d] - pred;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) S[i] = fmaf(b * ksh[po + i], delta, S[i]);
+        float o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) o = fmaf(qsh[po + i], S[i], o);
+        o += __shfl_xor(o, 1, 32);
+        o += __shfl_xor(o, 2, 32);
+        if (p == 0) osh[d] = o;
+        __syncthreads();
+        if (warp == 0) {
+            float sum = 0.0f;
+            for (int dd = lane; dd < head_dim; dd += 32) {
+                const float val = osh[dd];
+                sum = fmaf(val, val, sum);
+            }
+            sum = warp_sum_32(sum);
+            const float inv = rsqrtf(sum / float(head_dim) + eps);
+            for (int dd = lane; dd < head_dim; dd += 32) {
+                const float zv = qkvz[std::uint64_t(t) * stride + z_offset +
+                                     std::size_t(s) * head_dim + dd];
+                const float gate = gate_silu ? silu_f32(zv) : sigmoid_f32(zv);
+                out[std::uint64_t(t) * v_heads * head_dim + std::size_t(s) * head_dim + dd] =
+                    osh[dd] * inv * norm_w[dd] * gate;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) state[state_base + std::size_t(i) * 512 + tid] = S[i];
+}
+
+__launch_bounds__(512) __global__ void gdn_recurrent_norm_batch_kernel(
+    const float* __restrict__ qkvz, BatchStatePtrs32 states, float* __restrict__ out,
+    int rows, int v_heads, int k_heads, int head_dim, int q_offset, int k_offset,
+    int v_offset, int z_offset, int stride, const float* __restrict__ ba,
+    const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
+    const float* __restrict__ norm_w, float eps, bool gate_silu,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    __shared__ float qsh[128];
+    __shared__ float ksh[128];
+    __shared__ float vsh[128];
+    __shared__ float osh[128];
+    const int row = int(blockIdx.y);
+    const int s = int(blockIdx.x);
+    if (row >= rows || s >= v_heads) return;
+    const int tid = int(threadIdx.x);
+    const int d = tid >> 2;
+    const int p = tid & 3;
+    const int j0 = p * 32;
+    const int kh = s % k_heads;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float* state = states.p[row] + std::size_t(s) * head_dim * head_dim;
+    const float* row_qkvz = qkvz + std::uint64_t(row) * std::uint64_t(stride);
+    const float* row_ba = ba + std::size_t(row) * 2 * v_heads;
+    float* row_out = out + std::size_t(row) * v_heads * head_dim;
+    float S[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] = state[std::size_t(i) * 512 + tid];
+    if (tid < head_dim) {
+        qsh[tid] = row_qkvz[q_offset + std::size_t(kh) * head_dim + tid];
+        ksh[tid] = row_qkvz[k_offset + std::size_t(kh) * head_dim + tid];
+        vsh[tid] = row_qkvz[v_offset + std::size_t(s) * head_dim + tid];
+    }
+    __syncthreads();
+    const float b = sigmoid_f32(row_ba[s]);
+    const float a = row_ba[v_heads + s] + dt_bias[s];
+    const float decay = expf(ssm_a[s] * softplus_f32(a));
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] *= decay;
+    float pred = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) pred = fmaf(ksh[j0 + i], S[i], pred);
+    pred += __shfl_xor(pred, 1, 32);
+    pred += __shfl_xor(pred, 2, 32);
+    const float delta = vsh[d] - pred;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] = fmaf(b * ksh[j0 + i], delta, S[i]);
+    float o = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) o = fmaf(qsh[j0 + i], S[i], o);
+    o += __shfl_xor(o, 1, 32);
+    o += __shfl_xor(o, 2, 32);
+    if (p == 0) osh[d] = o;
+    __syncthreads();
+    if (warp == 0) {
+        float sum = 0.0f;
+        for (int dd = lane; dd < head_dim; dd += 32) {
+            const float val = osh[dd];
+            sum = fmaf(val, val, sum);
+        }
+        sum = warp_sum_32(sum);
+        const float inv = rsqrtf(sum / float(head_dim) + eps);
+        for (int dd = lane; dd < head_dim; dd += 32) {
+            const float zv = row_qkvz[z_offset + std::size_t(s) * head_dim + dd];
+            const float gate = gate_silu ? silu_f32(zv) : sigmoid_f32(zv);
+            row_out[std::size_t(s) * head_dim + dd] =
+                osh[dd] * inv * norm_w[dd] * gate;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) state[std::size_t(i) * 512 + tid] = S[i];
+}
+
+__launch_bounds__(32) __global__ void gated_norm_gate_kernel(
+    const float* __restrict__ rec, const float* __restrict__ z_base, int z_stride, int z_offset,
+    const float* __restrict__ norm_w, int tokens, int heads, int head_dim, float eps,
+    bool gate_silu, float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int block = int(blockIdx.x);
+    const int t = block / heads;
+    const int h = block % heads;
+    if (t >= tokens) return;
+    const int lane = int(threadIdx.x);
+    const float* src = rec + (std::size_t(t) * heads + h) * head_dim;
+    const float* z = z_base + std::uint64_t(t) * z_stride + z_offset +
+                     std::size_t(h) * head_dim;
+    float* dst = out + (std::size_t(t) * heads + h) * head_dim;
+    float sum = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) sum = fmaf(src[d], src[d], sum);
+    sum = warp_sum_32(sum);
+    const float inv = rsqrtf(sum / float(head_dim) + eps);
+    for (int d = lane; d < head_dim; d += 32) {
+        const float gate = gate_silu ? silu_f32(z[d]) : sigmoid_f32(z[d]);
+        dst[d] = src[d] * inv * norm_w[d] * gate;
+    }
+}
+
+__launch_bounds__(256) __global__ void qsa_extract_qg_kernel(
+    const float* __restrict__ qg, float* __restrict__ q, float* __restrict__ gate, int tokens,
+    int heads, int head_dim, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t total = std::int64_t(tokens) * heads * head_dim;
+    for (std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x; i < total;
+         i += std::int64_t(gridDim.x) * 256) {
+        const int d = int(i % head_dim);
+        const int h = int((i / head_dim) % heads);
+        const int t = int(i / (std::int64_t(heads) * head_dim));
+        const std::uint64_t src = (std::uint64_t(t) * heads + h) * 2 * head_dim + d;
+        q[i] = qg[src];
+        gate[i] = qg[src + head_dim];
+    }
+}
+
+__launch_bounds__(256) __global__ void gate_mul_kernel(float* __restrict__ attn,
+                                                       const float* __restrict__ gate,
+                                                       std::int64_t n,
+                                                       TraceSlot* __restrict__ trace_slot,
+                                                       unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    for (std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x; i < n;
+         i += std::int64_t(gridDim.x) * 256)
+        attn[i] *= sigmoid_f32(gate[i]);
+}
+
+__launch_bounds__(256) __global__ void shared_gate_kernel(const float* __restrict__ x,
+                                                          const float* __restrict__ w,
+                                                          int tokens, int hidden,
+                                                          float* __restrict__ out,
+                                                          TraceSlot* __restrict__ trace_slot,
+                                                          unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    __shared__ float warp_sums[8];
+    const int t = int(blockIdx.x);
+    if (t >= tokens) return;
+    const float* row = x + std::size_t(t) * hidden;
+    float sum = 0.0f;
+    for (int d = int(threadIdx.x); d < hidden; d += 256) sum = fmaf(row[d], w[d], sum);
+    sum = block_sum(sum, warp_sums);
+    if (threadIdx.x == 0) out[t] = sigmoid_f32(sum);
+}
+
+__launch_bounds__(256) __global__ void scale_add_rows_kernel(float* __restrict__ dst,
+                                                             const float* __restrict__ src,
+                                                             const float* __restrict__ scale,
+                                                             int tokens, int width,
+                                                             TraceSlot* __restrict__ trace_slot,
+                                                             unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t total = std::int64_t(tokens) * width;
+    for (std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x; i < total;
+         i += std::int64_t(gridDim.x) * 256) {
+        const int t = int(i / width);
+        dst[i] += src[i] * scale[t];
+    }
+}
+
+__launch_bounds__(256) __global__ void mtp_stem_concat_kernel(
+    const float* __restrict__ e_norm, const float* __restrict__ h_norm, int tokens, int streams,
+    int hidden, float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t total =
+        std::int64_t(tokens) * streams * std::int64_t(2 * hidden);
+    const std::int64_t width = std::int64_t(2 * hidden);
+    for (std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x; i < total;
+         i += std::int64_t(gridDim.x) * 256) {
+        const std::int64_t row = i / width;
+        const int d = int(i - row * width);
+        const int t = int(row / streams);
+        const int s = int(row - std::int64_t(t) * streams);
+        out[i] = d < hidden
+                     ? e_norm[std::int64_t(t) * hidden + d]
+                     : h_norm[(std::int64_t(t) * streams + s) * hidden + (d - hidden)];
+    }
+}
+
+} // namespace
+
+void group_rmsnorm_f32(const float* in, const float* weight, float eps, int tokens, int groups,
+                       int width, float* out, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>(tokens * groups);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_group_rmsnorm", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * groups * (std::uint64_t(width) * 4ull + width * 4ull),
+        std::uint64_t(tokens) * groups * width * 4ull);
+    group_rmsnorm_kernel<<<grid, 256, 0, stream>>>(in, weight, eps, tokens, groups, width, out,
+                                                   ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void mtp_stem_concat_f32(const float* e_norm, const float* h_norm, int tokens, int streams,
+                         int hidden, float* out, hipStream_t stream) {
+    if (tokens <= 0 || streams <= 0 || hidden <= 0) return;
+    const std::int64_t total =
+        std::int64_t(tokens) * streams * std::int64_t(2 * hidden);
+    const unsigned grid = static_cast<unsigned>(
+        std::min<std::int64_t>((total + 255) / 256, 4096));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_mtp_stem_concat", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * (hidden + streams * hidden) * 4ull,
+        std::uint64_t(total) * 4ull);
+    mtp_stem_concat_kernel<<<grid, 256, 0, stream>>>(
+        e_norm, h_norm, tokens, streams, hidden, out, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void hc_lo_f32(const float* down, int tokens, int lowrank, int streams, float* lo,
+               hipStream_t stream) {
+    const std::int64_t total = std::int64_t(tokens) * lowrank;
+    if (total <= 0) return;
+    const unsigned grid = static_cast<unsigned>((total + 255) / 256);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_hc_lo", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(total) * 4ull, std::uint64_t(total) * 4ull);
+    hc_lo_kernel<<<grid, 256, 0, stream>>>(down, tokens, lowrank, streams, lo, ts.slot,
+                                           ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void hc_read_combine_f32(const float* xn, const float* gate, const float* down, int tokens,
+                         int streams, int hidden, int lowrank, float* mixed, float* w_inj,
+                         bool has_inject, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>(tokens);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_hc_read_combine", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * streams * hidden * 8ull,
+        std::uint64_t(tokens) * (hidden * 4ull + streams * 4ull));
+    hc_read_combine_kernel<<<grid, 256, 0, stream>>>(xn, gate, down, tokens, streams, hidden,
+                                                     lowrank, mixed, w_inj, has_inject, ts.slot,
+                                                     ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void hc_post_f32(float* h, const float* y, const float* w_inj, int tokens, int streams,
+                 int hidden, hipStream_t stream) {
+    const std::int64_t total = std::int64_t(tokens) * streams * hidden;
+    if (total <= 0) return;
+    const unsigned grid = static_cast<unsigned>(
+        std::min<std::int64_t>((total + 255) / 256, 4096));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_hc_post", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(total) * 4ull + std::uint64_t(tokens) * hidden * 4ull,
+        std::uint64_t(total) * 4ull);
+    hc_post_kernel<<<grid, 256, 0, stream>>>(h, y, w_inj, tokens, streams, hidden, ts.slot,
+                                             ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void ple_gate_f32(const float* k, const float* q, const float* value, int tokens, int streams,
+                  int hidden, float* g_out, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>(tokens * streams);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_ple_gate", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * streams * hidden * 8ull +
+            std::uint64_t(tokens) * hidden * 4ull,
+        std::uint64_t(tokens) * streams * hidden * 4ull);
+    ple_gate_kernel<<<grid, 256, 0, stream>>>(k, q, value, tokens, streams, hidden, g_out,
+                                              ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void ple_conv_f32(float* history, const float* n_new, const float* weight, int tokens,
+                  int channels, float* out, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>((channels + 255) / 256);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_ple_conv", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(channels) * (9ull + 4ull) * 4ull +
+            std::uint64_t(tokens) * channels * 4ull,
+        std::uint64_t(tokens) * channels * 4ull);
+    ple_conv_kernel<<<grid, 256, 0, stream>>>(history, n_new, weight, tokens, channels, out,
+                                              ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void ple_conv_batch_f32(float* const* histories, const float* n_new, const float* weight,
+                        int rows, int channels, float* out, hipStream_t stream) {
+    if (rows <= 0 || channels <= 0) return;
+    const unsigned blocks = static_cast<unsigned>((channels + 255) / 256);
+    for (int r0 = 0; r0 < rows; r0 += 32) {
+        const int chunk = std::min(32, rows - r0);
+        BatchStatePtrs32 hs{};
+        for (int i = 0; i < chunk; ++i) hs.p[i] = histories[r0 + i];
+        auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+            "qwen4_ple_conv_batch", blocks, static_cast<unsigned>(chunk), 1, 256, 1, 1, 0,
+            std::uint64_t(chunk) * channels * (9ull + 4ull) * 4ull +
+                std::uint64_t(chunk) * channels * 4ull,
+            std::uint64_t(chunk) * channels * 4ull);
+        ple_conv_batch_kernel<<<dim3(blocks, static_cast<unsigned>(chunk)), 256, 0, stream>>>(
+            hs, n_new + std::size_t(r0) * channels, weight, chunk, channels,
+            out + std::size_t(r0) * channels, ts.slot, ts.block_end);
+        ::ninfer::rdna2::detail::trace_end_kernel();
+        NINFER_HIP_CHECK(hipGetLastError());
+    }
+}
+
+void ple_add_f32(float* h, const float* g, const float* conv, int tokens, int streams,
+                 int hidden, hipStream_t stream) {
+    const std::int64_t n = std::int64_t(tokens) * streams * hidden;
+    if (n <= 0) return;
+    const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>((n + 255) / 256, 4096));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_ple_add", grid, 1, 1, 256, 1, 1, 0, std::uint64_t(n) * 12ull,
+        std::uint64_t(n) * 4ull);
+    ple_add_kernel<<<grid, 256, 0, stream>>>(h, g, conv, n, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_conv_silu_f32(float* qkvz, const float* weight, float* state, int tokens, int channels,
+                       int stride, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>((channels + 255) / 256);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gdn_conv_silu", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * channels * 8ull, std::uint64_t(tokens) * channels * 4ull);
+    gdn_conv_silu_kernel<<<grid, 256, 0, stream>>>(qkvz, weight, state, tokens, channels, stride,
+                                                   ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void l2norm_heads_f32(float* x, int tokens, int heads, int head_dim, int token_stride,
+                      int base_offset, float scale, float eps, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>(tokens * heads);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_l2norm_heads", grid, 1, 1, 32, 1, 1, 0,
+        std::uint64_t(tokens) * heads * head_dim * 8ull,
+        std::uint64_t(tokens) * heads * head_dim * 4ull);
+    l2norm_heads_kernel<<<grid, 32, 0, stream>>>(x, tokens, heads, head_dim, token_stride,
+                                                 base_offset, scale, eps, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_controls_f32(const float* ba, const float* dt_bias, const float* ssm_a, int tokens,
+                      int heads, float* beta, float* g, hipStream_t stream) {
+    const std::int64_t total = std::int64_t(tokens) * heads;
+    if (total <= 0) return;
+    const unsigned grid = static_cast<unsigned>((total + 255) / 256);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gdn_controls", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(total) * 8ull + std::uint64_t(heads) * 8ull,
+        std::uint64_t(total) * 8ull);
+    gdn_controls_kernel<<<grid, 256, 0, stream>>>(ba, dt_bias, ssm_a, tokens, heads, beta, g,
+                                                  ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_recurrent_f32(const float* qkvz, float* state, float* out, int tokens, int v_heads,
+                       int k_heads, int head_dim, int q_offset, int k_offset, int v_offset,
+                       int stride, const float* beta, const float* g, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>(v_heads);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gdn_recurrent", grid, 1, 1, 512, 1, 1, 0,
+        std::uint64_t(v_heads) * head_dim * head_dim * 8ull +
+            std::uint64_t(tokens) * v_heads * head_dim * 16ull,
+        std::uint64_t(tokens) * v_heads * head_dim * 4ull);
+    gdn_recurrent_kernel<<<grid, 512, 0, stream>>>(qkvz, state, out, tokens, v_heads, k_heads,
+                                                   head_dim, q_offset, k_offset, v_offset, stride,
+                                                   beta, g, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_prep_f32(float* qkvz, const float* weight, float* state, int tokens, int v_heads,
+                  int k_heads, int head_dim, int stride, float eps, hipStream_t stream) {
+    if (tokens <= 0 || head_dim <= 0 || head_dim > 128) return;
+    const int grid = 2 * k_heads + v_heads;
+    const std::uint64_t channels =
+        std::uint64_t(2 * k_heads + v_heads) * std::uint64_t(head_dim);
+    // The q/k conv outputs are staged in dynamic LDS so warp 0 can normalize each token.
+    // Cap the staged block at 32 KiB and continue the per-channel conv state across segments,
+    // keeping the same arithmetic order while allowing prefill chunks wider than 64 tokens.
+    const int step = std::max(1, 32768 / (head_dim * 4));
+    for (int t0 = 0; t0 < tokens; t0 += step) {
+        const int n = std::min(step, tokens - t0);
+        const std::size_t smem =
+            static_cast<std::size_t>(n) * static_cast<std::size_t>(head_dim) * sizeof(float);
+        auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+            "qwen4_gdn_prep", static_cast<unsigned>(grid), 1, 1, 128, 1, 1,
+            static_cast<unsigned>(smem),
+            std::uint64_t(n) * channels * 8ull + channels * 12ull + channels * 16ull,
+            std::uint64_t(n) * channels * 4ull + channels * 12ull);
+        gdn_prep_kernel<<<grid, 128, smem, stream>>>(
+            qkvz + std::uint64_t(t0) * std::uint64_t(stride), weight, state, n, v_heads,
+            k_heads, head_dim, stride, eps, ts.slot, ts.block_end);
+        ::ninfer::rdna2::detail::trace_end_kernel();
+    }
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_prep_batch_f32(float* qkvz, const float* weight, float* const* states, int rows,
+                        int v_heads, int k_heads, int head_dim, int stride, float eps,
+                        hipStream_t stream) {
+    if (rows <= 0 || head_dim <= 0 || head_dim > 128) return;
+    const int heads = 2 * k_heads + v_heads;
+    const std::size_t smem = static_cast<std::size_t>(head_dim) * sizeof(float);
+    const std::uint64_t channels =
+        std::uint64_t(2 * k_heads + v_heads) * std::uint64_t(head_dim);
+    for (int r0 = 0; r0 < rows; r0 += 32) {
+        const int chunk = std::min(32, rows - r0);
+        BatchStatePtrs32 sp{};
+        for (int i = 0; i < chunk; ++i) sp.p[i] = states[r0 + i];
+        auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+            "qwen4_gdn_prep_batch", static_cast<unsigned>(heads),
+            static_cast<unsigned>(chunk), 1, 128, 1, 1, static_cast<unsigned>(smem),
+            std::uint64_t(chunk) * channels * 8ull + channels * 12ull + channels * 16ull,
+            std::uint64_t(chunk) * channels * 4ull + channels * 12ull);
+        gdn_prep_batch_kernel<<<dim3(static_cast<unsigned>(heads),
+                                     static_cast<unsigned>(chunk)),
+                                128, smem, stream>>>(
+            qkvz + std::size_t(r0) * std::size_t(stride), weight, sp, chunk, v_heads,
+            k_heads, head_dim, stride, eps, ts.slot, ts.block_end);
+        ::ninfer::rdna2::detail::trace_end_kernel();
+        NINFER_HIP_CHECK(hipGetLastError());
+    }
+}
+
+void gdn_recurrent_norm_f32(const float* qkvz, float* state, float* out, int tokens, int v_heads,
+                            int k_heads, int head_dim, int q_offset, int k_offset, int v_offset,
+                            int z_offset, int stride, const float* ba, const float* dt_bias,
+                            const float* ssm_a, const float* norm_w, float eps,
+                            hipStream_t stream, bool gate_silu) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>(v_heads);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gdn_recurrent_norm", grid, 1, 1, 512, 1, 1, 0,
+        std::uint64_t(v_heads) * head_dim * head_dim * 8ull +
+            std::uint64_t(tokens) * v_heads * head_dim * 20ull,
+        std::uint64_t(tokens) * v_heads * head_dim * 4ull);
+    gdn_recurrent_norm_kernel<<<grid, 512, 0, stream>>>(
+        qkvz, state, out, tokens, v_heads, k_heads, head_dim, q_offset, k_offset, v_offset,
+        z_offset, stride, ba, dt_bias, ssm_a, norm_w, eps, gate_silu, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_recurrent_norm_batch_f32(const float* qkvz, float* const* states, float* out,
+                                  int rows, int v_heads, int k_heads, int head_dim,
+                                  int q_offset, int k_offset, int v_offset, int z_offset,
+                                  int stride, const float* ba, const float* dt_bias,
+                                  const float* ssm_a, const float* norm_w, float eps,
+                                  hipStream_t stream, bool gate_silu) {
+    if (rows <= 0) return;
+    const int heads = v_heads;
+    for (int r0 = 0; r0 < rows; r0 += 32) {
+        const int chunk = std::min(32, rows - r0);
+        BatchStatePtrs32 sp{};
+        for (int i = 0; i < chunk; ++i) sp.p[i] = states[r0 + i];
+        auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+            "qwen4_gdn_recurrent_norm_batch", static_cast<unsigned>(heads),
+            static_cast<unsigned>(chunk), 1, 512, 1, 1, 0,
+            std::uint64_t(chunk) * v_heads * head_dim * head_dim * 8ull +
+                std::uint64_t(chunk) * v_heads * head_dim * 20ull,
+            std::uint64_t(chunk) * v_heads * head_dim * 4ull);
+        gdn_recurrent_norm_batch_kernel<<<dim3(static_cast<unsigned>(heads),
+                                               static_cast<unsigned>(chunk)),
+                                          512, 0, stream>>>(
+            qkvz + std::size_t(r0) * std::size_t(stride), sp,
+            out + std::size_t(r0) * v_heads * head_dim, chunk, v_heads, k_heads, head_dim,
+            q_offset, k_offset, v_offset, z_offset, stride,
+            ba + std::size_t(r0) * 2 * v_heads, dt_bias, ssm_a, norm_w, eps, gate_silu,
+            ts.slot, ts.block_end);
+        ::ninfer::rdna2::detail::trace_end_kernel();
+        NINFER_HIP_CHECK(hipGetLastError());
+    }
+}
+
+void gated_norm_gate_f32(const float* rec, const float* z_base, int z_stride, int z_offset,
+                         const float* norm_w, int tokens, int heads, int head_dim, float eps,
+                         float* out, hipStream_t stream, bool gate_silu) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>(tokens * heads);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gated_norm_gate", grid, 1, 1, 32, 1, 1, 0,
+        std::uint64_t(tokens) * heads * head_dim * 12ull,
+        std::uint64_t(tokens) * heads * head_dim * 4ull);
+    gated_norm_gate_kernel<<<grid, 32, 0, stream>>>(rec, z_base, z_stride, z_offset, norm_w,
+                                                    tokens, heads, head_dim, eps, gate_silu, out,
+                                                    ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_extract_qg_f32(const float* qg, float* q, float* gate, int tokens, int heads,
+                        int head_dim, hipStream_t stream) {
+    const std::int64_t total = std::int64_t(tokens) * heads * head_dim;
+    if (total <= 0) return;
+    const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>((total + 255) / 256, 4096));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_extract_qg", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(total) * 8ull, std::uint64_t(total) * 8ull);
+    qsa_extract_qg_kernel<<<grid, 256, 0, stream>>>(qg, q, gate, tokens, heads, head_dim, ts.slot,
+                                                    ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gate_mul_f32(float* attn, const float* gate, std::int64_t n, hipStream_t stream) {
+    if (n <= 0) return;
+    const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>((n + 255) / 256, 4096));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gate_mul", grid, 1, 1, 256, 1, 1, 0, std::uint64_t(n) * 8ull,
+        std::uint64_t(n) * 4ull);
+    gate_mul_kernel<<<grid, 256, 0, stream>>>(attn, gate, n, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void shared_gate_f32(const float* x, const float* w, int tokens, int hidden, float* out,
+                     hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>(tokens);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_shared_gate", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * hidden * 4ull + std::uint64_t(hidden) * 4ull,
+        std::uint64_t(tokens) * 4ull);
+    shared_gate_kernel<<<grid, 256, 0, stream>>>(x, w, tokens, hidden, out, ts.slot,
+                                                 ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void scale_add_rows_f32(float* dst, const float* src, const float* scale, int tokens, int width,
+                        hipStream_t stream) {
+    const std::int64_t total = std::int64_t(tokens) * width;
+    if (total <= 0) return;
+    const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>((total + 255) / 256, 4096));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_scale_add_rows", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(total) * 8ull + std::uint64_t(tokens) * 4ull,
+        std::uint64_t(total) * 4ull);
+    scale_add_rows_kernel<<<grid, 256, 0, stream>>>(dst, src, scale, tokens, width, ts.slot,
+                                                    ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+// ---------------------------------------------------------------------------
+// QSA block indexer + sparse attention
+// ---------------------------------------------------------------------------
+namespace {
+__device__ __forceinline__ unsigned int qsa_float_key(float f) {
+    const unsigned int u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// One warp per completed 4-token block (idx_dim == 128, rope_dim == 64).
+__launch_bounds__(32) __global__ void qsa_indexer_pool_kernel(
+    const float* __restrict__ k_raw, const float* __restrict__ tail,
+    float* __restrict__ pooled, const float* __restrict__ k_norm, int b_first, int b_last,
+    int pos0, int idx_dim, int rope_dim, int pooled_slots, float eps,
+    const float* __restrict__ inv_freq, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int b = b_first + int(blockIdx.x);
+    if (b > b_last || b >= pooled_slots) return;
+    if (idx_dim != 128 || rope_dim != 64) return;
+    const int lane = int(threadIdx.x);
+    const int block_start = b * 4;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int r = 0; r < 4; ++r) {
+        const int qpos = block_start + r;
+        const float* src;
+        if (qpos < pos0) {
+            src = tail + std::size_t(qpos & 3) * idx_dim;
+        } else {
+            src = k_raw + std::size_t(qpos - pos0) * idx_dim;
+        }
+        acc[0] += src[lane];
+        acc[1] += src[lane + 32];
+        acc[2] += src[lane + 64];
+        acc[3] += src[lane + 96];
+    }
+    for (int i = 0; i < 4; ++i) acc[i] *= 0.25f;
+    float ss = acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2] + acc[3] * acc[3];
+    ss = warp_sum_32(ss);
+    const float rstd = rsqrtf(ss / float(idx_dim) + eps);
+    const float v0 = acc[0] * rstd * k_norm[lane];
+    const float v1 = acc[1] * rstd * k_norm[lane + 32];
+    const float v2 = acc[2] * rstd * k_norm[lane + 64];
+    const float v3 = acc[3] * rstd * k_norm[lane + 96];
+    // Partial 64-dim NeoX RoPE at the block start position.
+    const float angle = float(block_start) * inv_freq[lane];
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+    float* dst = pooled + std::size_t(b) * idx_dim;
+    dst[lane] = v0 * c - v1 * s;
+    dst[lane + 32] = v0 * s + v1 * c;
+    dst[lane + 64] = v2;
+    dst[lane + 96] = v3;
+}
+
+__launch_bounds__(128) __global__ void qsa_indexer_tail_update_kernel(
+    const float* __restrict__ k_raw, float* __restrict__ tail, int pos0, int tokens,
+    int idx_dim, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int d = int(blockIdx.x) * 128 + int(threadIdx.x);
+    if (d >= idx_dim) return;
+    const int last = pos0 + tokens - 1;
+    const int rlast = last & 3;
+    if (rlast == 3) return;
+    const int base = last - rlast;
+    for (int r = 0; r <= rlast; ++r) {
+        const int qpos = base + r;
+        if (qpos >= pos0)
+            tail[std::size_t(r) * idx_dim + d] =
+                k_raw[std::size_t(qpos - pos0) * idx_dim + d];
+    }
+}
+
+__launch_bounds__(128) __global__ void qsa_indexer_tail_replay_kernel(
+    float* __restrict__ tail, const float* __restrict__ tail_snap,
+    const float* __restrict__ k_hist, int accepted, int pos0, int idx_dim,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int d = int(blockIdx.x) * 128 + int(threadIdx.x);
+    if (d >= idx_dim) return;
+    for (int k = 0; k < 3; ++k)
+        tail[std::size_t(k) * idx_dim + d] = tail_snap[std::size_t(k) * idx_dim + d];
+    for (int t = 0; t < accepted; ++t) {
+        const int p = pos0 + t;
+        if ((p & 3) != 3)
+            tail[std::size_t(p & 3) * idx_dim + d] =
+                k_hist[std::size_t(t) * idx_dim + d];
+    }
+}
+
+// One warp computes one (token, block) score; 4 warps per 128-thread block.
+__launch_bounds__(128) __global__ void qsa_indexer_score_kernel(
+    const float* __restrict__ q_idx, const float* __restrict__ pooled,
+    float* __restrict__ scores, int tokens, int pos0, int idx_heads, int idx_dim,
+    int pooled_slots, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int t = int(blockIdx.y);
+    if (t >= tokens || idx_dim > 128) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int b = int(blockIdx.x) * 4 + warp;
+    const int vt = (pos0 + t + 1) / 4;
+    if (b >= vt) return;
+    const int dr = (idx_dim + 31) / 32;
+    const float* pk = pooled + std::size_t(b) * idx_dim;
+    float pkr[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int d = lane + 32 * r;
+        pkr[r] = (r < dr && d < idx_dim) ? pk[d] : 0.0f;
+    }
+    float total = 0.0f;
+    for (int h = 0; h < idx_heads; ++h) {
+        const float* qh = q_idx + (std::size_t(t) * idx_heads + h) * idx_dim;
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < dr) {
+                const int d = lane + 32 * r;
+                if (d < idx_dim) dot = fmaf(qh[d], pkr[r], dot);
+            }
+        }
+        dot = warp_sum_32(dot);
+        total += fmaxf(dot, 0.0f);
+    }
+    if (lane == 0) scores[std::size_t(t) * pooled_slots + b] = total;
+}
+
+__launch_bounds__(256) __global__ void qsa_indexer_select_kernel(
+    const float* __restrict__ scores, int* __restrict__ selected, int* __restrict__ counts,
+    int tokens, int pos0, int block_budget, int pooled_slots,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int t = int(blockIdx.x);
+    if (t >= tokens) return;
+    const int tid = int(threadIdx.x);
+    int vt = (pos0 + t + 1) / 4;
+    if (vt > pooled_slots) vt = pooled_slots;
+    int* sel = selected + std::size_t(t) * block_budget;
+    if (vt <= block_budget) {
+        for (int i = tid; i < vt; i += 256) sel[i] = i;
+        if (tid == 0) counts[t] = vt;
+        return;
+    }
+    __shared__ unsigned int hist[256];
+    const float* sc = scores + std::size_t(t) * pooled_slots;
+    unsigned int prefix = 0;
+    int rem = block_budget;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0u;
+        __syncthreads();
+        for (int b = tid; b < vt; b += 256) {
+            const unsigned int key = qsa_float_key(sc[b]);
+            const unsigned int hi_key =
+                (shift >= 24) ? 0u : (key >> (shift + 8));
+            const unsigned int hi_pre =
+                (shift >= 24) ? 0u : (prefix >> (shift + 8));
+            if (hi_key == hi_pre)
+                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        int chosen = 0;
+        unsigned int higher = 0;
+        for (int byte = 255; byte >= 0; --byte) {
+            const unsigned int c = hist[byte];
+            if (static_cast<unsigned int>(rem) <= higher + c) {
+                chosen = byte;
+                break;
+            }
+            higher += c;
+        }
+        rem -= static_cast<int>(higher);
+        prefix |= (static_cast<unsigned int>(chosen) << shift);
+        __syncthreads();
+    }
+    const unsigned int thr = prefix;
+    const int eq_take = rem;
+    if (tid == 0) {
+        int outn = 0;
+        int eq_used = 0;
+        for (int b = 0; b < vt; ++b) {
+            const unsigned int key = qsa_float_key(sc[b]);
+            if (key > thr) {
+                sel[outn++] = b;
+            } else if (key == thr && eq_used < eq_take) {
+                sel[outn++] = b;
+                ++eq_used;
+            }
+        }
+        counts[t] = outn;
+    }
+}
+
+// Sparse BF16 flat-cache attention (4 warps split the selected positions).
+__launch_bounds__(128) __global__ void qsa_sparse_attention_bf16_kernel(
+    const float* __restrict__ q, const std::uint16_t* __restrict__ k_cache,
+    const std::uint16_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
+    int kv_heads, int head_dim, int block_budget, float* __restrict__ out,
+    float score_scale, int cache_rows, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens || head_dim > kMaxD) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * head_dim;
+    const int dr = (head_dim + 31) / 32;
+    float qreg[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        qreg[r] = (d < head_dim) ? qvec[d] : 0.0f;
+    }
+    float acc[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+        if (pos < 0 || pos >= max_context || row < 0 || row >= max_context) continue;
+        const std::uint16_t* krow =
+            k_cache + (std::uint64_t(row) * kv_heads + kvh) * head_dim;
+        float dot = 0.0f;
+        for (int r = 0; r < dr; ++r) {
+            const int d = lane + 32 * r;
+            if (d < head_dim) dot = fmaf(qreg[r], bf16_to_f32(krow[d]), dot);
+        }
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+            const std::uint16_t* vrow =
+                v_cache + (std::uint64_t(row) * kv_heads + kvh) * head_dim;
+            for (int r = 0; r < dr; ++r) {
+                const int d = lane + 32 * r;
+                if (d < head_dim)
+                    acc[r] = acc[r] * alpha + bf16_to_f32(vrow[d]);
+            }
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+            const std::uint16_t* vrow =
+                v_cache + (std::uint64_t(row) * kv_heads + kvh) * head_dim;
+            for (int r = 0; r < dr; ++r) {
+                const int d = lane + 32 * r;
+                if (d < head_dim) acc[r] = fmaf(w, bf16_to_f32(vrow[d]), acc[r]);
+            }
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        if (d < head_dim) part_out[warp * kMaxD + d] = acc[r];
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+        for (int r = 0; r < dr; ++r) {
+            const int d = lane + 32 * r;
+            if (d < head_dim) gout[r] += scale * part_out[w * kMaxD + d];
+        }
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * head_dim;
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        if (d < head_dim) ovec[d] = gout[r] * inv;
+    }
+}
+
+// Sparse slab-paged BF16 attention (16-page slabs, tpp tokens per 4 KiB page).
+__launch_bounds__(128) __global__ void qsa_sparse_attention_paged_kernel(
+    const float* __restrict__ q, const std::uint64_t* __restrict__ page_table,
+    const int* __restrict__ selected, const int* __restrict__ counts, int tokens, int pos0,
+    int q_heads, int kv_heads, int head_dim, int tpp, int block_budget,
+    float* __restrict__ out, float score_scale, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens || head_dim > kMaxD) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * head_dim;
+    const int dr = (head_dim + 31) / 32;
+    float qreg[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        qreg[r] = (d < head_dim) ? qvec[d] : 0.0f;
+    }
+    float acc[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(kv_heads) * static_cast<std::size_t>(head_dim) * 2;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        if (pos < 0) continue;
+        const int page = pos / tpp;
+        const int slot = pos - page * tpp;
+        const std::uint64_t seg = page_table[page >> 4];
+        if (seg == 0) continue;
+        const std::uint64_t base = seg + std::uint64_t(page & 15) * 4096ull;
+        const std::size_t slot_off = static_cast<std::size_t>(slot) * 2 * row_bytes;
+        const auto* kbase = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(reinterpret_cast<const void*>(base)) +
+            slot_off) + std::size_t(kvh) * head_dim;
+        const auto* vbase = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(reinterpret_cast<const void*>(base)) +
+            slot_off + row_bytes) + std::size_t(kvh) * head_dim;
+        float dot = 0.0f;
+        for (int r = 0; r < dr; ++r) {
+            const int d = lane + 32 * r;
+            if (d < head_dim) dot = fmaf(qreg[r], bf16_to_f32(kbase[d]), dot);
+        }
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+            for (int r = 0; r < dr; ++r) {
+                const int d = lane + 32 * r;
+                if (d < head_dim) acc[r] = acc[r] * alpha + bf16_to_f32(vbase[d]);
+            }
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+            for (int r = 0; r < dr; ++r) {
+                const int d = lane + 32 * r;
+                if (d < head_dim) acc[r] = fmaf(w, bf16_to_f32(vbase[d]), acc[r]);
+            }
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        if (d < head_dim) part_out[warp * kMaxD + d] = acc[r];
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+        for (int r = 0; r < dr; ++r) {
+            const int d = lane + 32 * r;
+            if (d < head_dim) gout[r] += scale * part_out[w * kMaxD + d];
+        }
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * head_dim;
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        if (d < head_dim) ovec[d] = gout[r] * inv;
+    }
+}
+
+// Sparse per-page paged BF16 attention (page_table[logical_page] = page device address).
+__launch_bounds__(128) __global__ void qsa_sparse_attention_paged_page_kernel(
+    const float* __restrict__ q, const std::uint64_t* __restrict__ page_table,
+    const int* __restrict__ selected, const int* __restrict__ counts, int tokens, int pos0,
+    int q_heads, int kv_heads, int head_dim, int tpp, int block_budget,
+    float* __restrict__ out, float score_scale, int cache_rows,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens || head_dim > kMaxD) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * head_dim;
+    const int dr = (head_dim + 31) / 32;
+    float qreg[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        qreg[r] = (d < head_dim) ? qvec[d] : 0.0f;
+    }
+    float acc[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(kv_heads) * static_cast<std::size_t>(head_dim) * 2;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        if (pos < 0) continue;
+        const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+        const int page = row / tpp;
+        const int slot = row - page * tpp;
+        const std::uint64_t base = page_table[page];
+        if (base == 0) continue;
+        const std::size_t slot_off = static_cast<std::size_t>(slot) * 2 * row_bytes;
+        const auto* kbase = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(reinterpret_cast<const void*>(base)) +
+            slot_off) + std::size_t(kvh) * head_dim;
+        const auto* vbase = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(reinterpret_cast<const void*>(base)) +
+            slot_off + row_bytes) + std::size_t(kvh) * head_dim;
+        float dot = 0.0f;
+        for (int r = 0; r < dr; ++r) {
+            const int d = lane + 32 * r;
+            if (d < head_dim) dot = fmaf(qreg[r], bf16_to_f32(kbase[d]), dot);
+        }
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+            for (int r = 0; r < dr; ++r) {
+                const int d = lane + 32 * r;
+                if (d < head_dim) acc[r] = acc[r] * alpha + bf16_to_f32(vbase[d]);
+            }
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+            for (int r = 0; r < dr; ++r) {
+                const int d = lane + 32 * r;
+                if (d < head_dim) acc[r] = fmaf(w, bf16_to_f32(vbase[d]), acc[r]);
+            }
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        if (d < head_dim) part_out[warp * kMaxD + d] = acc[r];
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+        for (int r = 0; r < dr; ++r) {
+            const int d = lane + 32 * r;
+            if (d < head_dim) gout[r] += scale * part_out[w * kMaxD + d];
+        }
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * head_dim;
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        if (d < head_dim) ovec[d] = gout[r] * inv;
+    }
+}
+
+// Sparse QSA attention over rotated 4/8-bit quantized KV caches (same data/scale layout
+// and FWHT rotation as ops::ggml::kv_store_rot/attention_gqa_rot_f32).
+template <int R>
+__device__ __forceinline__ void qsa_rot_fwht(float (&v)[R], int lane) {
+#pragma unroll
+    for (int stride = 1; stride <= 16; stride <<= 1) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float own = v[r];
+            const float peer = __shfl_xor(own, stride, 32);
+            v[r] = ((lane & stride) == 0) ? (own + peer) : (peer - own);
+        }
+    }
+#pragma unroll
+    for (int span = 1; span < R; span <<= 1) {
+#pragma unroll
+        for (int base = 0; base < R; base += 2 * span) {
+#pragma unroll
+            for (int off = 0; off < span; ++off) {
+                const float lo = v[base + off];
+                const float hi = v[base + off + span];
+                v[base + off] = lo + hi;
+                v[base + off + span] = lo - hi;
+            }
+        }
+    }
+    const float inv = (R == 8) ? 0.0625f : rsqrtf(float(32 * R));
+#pragma unroll
+    for (int r = 0; r < R; ++r) v[r] *= inv;
+}
+
+template <int R, int Bits>
+__device__ __forceinline__ constexpr int qsa_rot_head_bytes() {
+    return R * (Bits * 4);
+}
+
+template <int R, int Bits>
+__device__ __forceinline__ std::size_t qsa_rot_data_bytes(int rows, int kv_heads) {
+    return (std::size_t(rows) * std::size_t(kv_heads) *
+                std::size_t(qsa_rot_head_bytes<R, Bits>()) +
+            3u) &
+           ~std::size_t(3u);
+}
+
+template <int Bits>
+__device__ __forceinline__ float qsa_rot_load(const std::uint8_t* data,
+                                              const std::uint8_t* scales, int r, int lane) {
+    if constexpr (Bits == 2) {
+        const std::uint8_t byte = data[r * 8 + (lane >> 2)];
+        const int code = (byte >> ((lane & 3) * 2)) & 3;
+        return (static_cast<float>(code) - 1.5f) *
+               bf16_to_f32(reinterpret_cast<const std::uint16_t*>(scales)[r]);
+    } else if constexpr (Bits == 4) {
+        const std::uint8_t byte = data[r * 16 + (lane >> 1)];
+        const int nib = (lane & 1) ? (byte >> 4) : (byte & 0xF);
+        const int q = (nib & 8) ? (nib - 16) : nib;
+        return static_cast<float>(q) *
+               bf16_to_f32(reinterpret_cast<const std::uint16_t*>(scales)[r]);
+    } else {
+        const int q = static_cast<int>(static_cast<std::int8_t>(data[r * 32 + lane]));
+        return static_cast<float>(q) * reinterpret_cast<const float*>(scales)[r];
+    }
+}
+
+template <int R, int KBits, int VBits>
+__launch_bounds__(128) __global__ void qsa_sparse_attention_rot_kernel(
+    const float* __restrict__ q, const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
+    int kv_heads, int block_budget, float* __restrict__ out, float score_scale,
+    int cache_rows, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    constexpr int kD = R * 32;
+    constexpr int kDataHead = qsa_rot_head_bytes<R, KBits>();
+    constexpr int vDataHead = qsa_rot_head_bytes<R, VBits>();
+    constexpr int kScaleHead = (KBits == 2 || KBits == 4) ? R * 2 : R * 4;
+    constexpr int vScaleHead = (VBits == 2 || VBits == 4) ? R * 2 : R * 4;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+    float qreg[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
+    qsa_rot_fwht<R>(qreg, lane);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    const int rows = (cache_rows > 0) ? cache_rows : max_context;
+    const std::size_t k_data_bytes = qsa_rot_data_bytes<R, KBits>(rows, kv_heads);
+    const std::size_t v_data_bytes = qsa_rot_data_bytes<R, VBits>(rows, kv_heads);
+    const std::uint8_t* k_scales = k_cache + k_data_bytes;
+    const std::uint8_t* v_scales = v_cache + v_data_bytes;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        if (pos < 0 || pos >= max_context) continue;
+        const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+        if (row < 0 || row >= rows) continue;
+        const std::size_t head_index =
+            std::size_t(row) * std::size_t(kv_heads) + std::size_t(kvh);
+        const std::uint8_t* kdata = k_cache + head_index * std::size_t(kDataHead);
+        const std::uint8_t* kscale = k_scales + head_index * std::size_t(kScaleHead);
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            dot = fmaf(qreg[r], qsa_rot_load<KBits>(kdata, kscale, r, lane), dot);
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        const std::uint8_t* vdata = v_cache + head_index * std::size_t(vDataHead);
+        const std::uint8_t* vscale = v_scales + head_index * std::size_t(vScaleHead);
+        float vv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            vv[r] = qsa_rot_load<VBits>(vdata, vscale, r, lane);
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = acc[r] * alpha + vv[r];
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = fmaf(w, vv[r], acc[r]);
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) part_out[warp * kMaxD + lane + 32 * r] = acc[r];
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    qsa_rot_fwht<R>(gout, lane);
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+    for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
+}
+
+// Sparse QSA attention over the per-(row, kv_head) INT8 cache layout of
+// ops::ggml::kv_store_int8 (aligned int8 data then FP32 per-row scales).
+template <int R>
+__launch_bounds__(128) __global__ void qsa_sparse_attention_int8_kernel(
+    const float* __restrict__ q, const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
+    int kv_heads, int block_budget, float* __restrict__ out, float score_scale,
+    int cache_rows, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    constexpr int kD = R * 32;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+    float qreg[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    const int rows = (cache_rows > 0) ? cache_rows : max_context;
+    const std::uint64_t data_bytes =
+        (std::uint64_t(rows) * std::uint64_t(kv_heads) * std::uint64_t(kD) + 3ull) & ~3ull;
+    const float* k_scales = reinterpret_cast<const float*>(k_cache + data_bytes);
+    const float* v_scales = reinterpret_cast<const float*>(v_cache + data_bytes);
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        if (pos < 0 || pos >= max_context) continue;
+        const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+        if (row < 0 || row >= rows) continue;
+        const std::size_t kvrow =
+            std::size_t(row) * std::size_t(kv_heads) + std::size_t(kvh);
+        const std::int8_t* krow =
+            reinterpret_cast<const std::int8_t*>(k_cache) + kvrow * std::size_t(kD);
+        const std::int8_t* vrow =
+            reinterpret_cast<const std::int8_t*>(v_cache) + kvrow * std::size_t(kD);
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; ++r) dot = fmaf(qreg[r], float(krow[lane + 32 * r]), dot);
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale * k_scales[kvrow];
+        const float vscale = v_scales[kvrow];
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                acc[r] = acc[r] * alpha + float(vrow[lane + 32 * r]) * vscale;
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+            const float wv = w * vscale;
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                acc[r] = fmaf(wv, float(vrow[lane + 32 * r]), acc[r]);
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) part_out[warp * kMaxD + lane + 32 * r] = acc[r];
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+    for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
+}
+
+// ---------------------------------------------------------------------------
+// Sparse QSA attention over the remaining flat ops::ggml::kv_store_rot codecs:
+// NVFP4/FlagRot (K 16/32/96, V 16), QJL-corrected NVFP4 K (64/16), SAW-INT4
+// (48/48) and KVLinC 2-bit (128/128 and 129/128 with QJL). Each kernel mirrors the
+// dense decoder arithmetic but visits only the selected 4-token blocks plus the
+// query's own tail block, splitting rows across four warps like the BF16 sparse kernel.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ std::size_t qsa_nvfp4_data_bytes(int rows, int kv_heads,
+                                                             int r_count) {
+    return (std::size_t(rows) * std::size_t(kv_heads) * std::size_t(r_count) * 16u + 3u) &
+           ~std::size_t(3u);
+}
+
+__device__ __forceinline__ float qsa_nvfp4_value(const std::uint8_t* data,
+                                                 const std::uint8_t* scales, int r,
+                                                 int lane) {
+    const std::uint8_t byte = data[r * 16 + (lane >> 1)];
+    const unsigned nib = (lane & 1) ? (unsigned(byte) >> 4) : (unsigned(byte) & 0xFu);
+    const unsigned raw = scales[2 * r + (lane >> 4)];
+    const unsigned sc = raw & 0x7Fu;
+    if (sc == 0u) return 0.0f;
+    return ::ninfer::rdna2::ops::ggml::nvfp4_e2m1(nib) *
+           ::ninfer::rdna2::ops::ggml::nvfp4_ue4m3(sc);
+}
+
+template <int R, bool FlagRotK>
+__launch_bounds__(128) __global__ void qsa_sparse_attention_nvfp4_kernel(
+    const float* __restrict__ q, const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
+    int kv_heads, int block_budget, float* __restrict__ out, float score_scale,
+    int cache_rows, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    constexpr int kD = R * 32;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+    const int rows = (cache_rows > 0) ? cache_rows : max_context;
+    const std::size_t data_bytes = qsa_nvfp4_data_bytes(rows, kv_heads, R);
+    const auto* kscales_base = k_cache + data_bytes;
+    const auto* vscales_base = v_cache + data_bytes;
+    float q_plain[R];
+    float q_whole[R];
+    float q_h32[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) q_plain[r] = qvec[lane + 32 * r];
+#pragma unroll
+    for (int r = 0; r < R; ++r) q_whole[r] = q_plain[r];
+    qsa_rot_fwht<R>(q_whole, lane);
+    if constexpr (FlagRotK) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float hv[1] = {q_plain[r]};
+            qsa_rot_fwht<1>(hv, lane);
+            q_h32[r] = hv[0];
+        }
+    }
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        if (pos < 0 || pos >= max_context) continue;
+        const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+        if (row < 0 || row >= rows) continue;
+        const std::size_t head_index =
+            std::size_t(row) * std::size_t(kv_heads) + std::size_t(kvh);
+        const std::uint8_t* kdata = k_cache + head_index * std::size_t(R * 16);
+        const std::uint8_t* kscale = kscales_base + head_index * std::size_t(R * 2);
+        bool whole_flag = false;
+        if constexpr (FlagRotK) whole_flag = (kscale[2 * R - 1] & 0x80u) != 0;
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float kv = qsa_nvfp4_value(kdata, kscale, r, lane);
+            float qv = q_whole[r];
+            if constexpr (FlagRotK) {
+                if (!whole_flag) {
+                    const bool piece_flag = (kscale[2 * r] & 0x80u) != 0;
+                    qv = piece_flag ? q_h32[r] : q_plain[r];
+                }
+            }
+            dot = fmaf(qv, kv, dot);
+        }
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        const std::uint8_t* vdata = v_cache + head_index * std::size_t(R * 16);
+        const std::uint8_t* vscale = vscales_base + head_index * std::size_t(R * 2);
+        float vv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) vv[r] = qsa_nvfp4_value(vdata, vscale, r, lane);
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = acc[r] * alpha + vv[r];
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = fmaf(w, vv[r], acc[r]);
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) part_out[warp * kMaxD + lane + 32 * r] = acc[r];
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    qsa_rot_fwht<R>(gout, lane);
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+    for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
+}
+
+__device__ __forceinline__ float qsa_qjl_sign(int d, int h) {
+    unsigned x = (static_cast<unsigned>(d) + 1u) * 0x9E3779B1u ^
+                 (static_cast<unsigned>(h) + 1u) * 0x85EBCA6Bu;
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return (x & 1u) ? -1.0f : 1.0f;
+}
+
+__device__ __forceinline__ std::size_t qsa_qjl_signs_off(int rows, int kv_heads,
+                                                          int r_count) {
+    const std::size_t scales = std::size_t(rows) * std::size_t(kv_heads) *
+                               std::size_t(r_count) * 2u;
+    return (qsa_nvfp4_data_bytes(rows, kv_heads, r_count) + scales + 3u) &
+           ~std::size_t(3u);
+}
+
+__device__ __forceinline__ std::size_t qsa_qjl_norms_off(int rows, int kv_heads,
+                                                          int r_count) {
+    const std::size_t signs = std::size_t(rows) * std::size_t(kv_heads) *
+                              std::size_t(r_count) * 4u;
+    return (qsa_qjl_signs_off(rows, kv_heads, r_count) + signs + 3u) & ~std::size_t(3u);
+}
+
+template <int R>
+__launch_bounds__(128) __global__ void qsa_sparse_attention_nvfp4_qjl_kernel(
+    const float* __restrict__ q, const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
+    int kv_heads, int block_budget, float* __restrict__ out, float score_scale,
+    int cache_rows, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    constexpr int kD = R * 32;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+    const int rows = (cache_rows > 0) ? cache_rows : max_context;
+    const std::size_t data_bytes = qsa_nvfp4_data_bytes(rows, kv_heads, R);
+    const std::size_t signs_off = qsa_qjl_signs_off(rows, kv_heads, R);
+    const std::size_t norms_off = qsa_qjl_norms_off(rows, kv_heads, R);
+    const auto* kscales_base = k_cache + data_bytes;
+    const auto* vscales_base = v_cache + data_bytes;
+    const auto* ksigns_base = reinterpret_cast<const std::uint32_t*>(k_cache + signs_off);
+    const auto* knorms_base = reinterpret_cast<const float*>(k_cache + norms_off);
+    float q_whole[R];
+    float q_sq[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) q_whole[r] = qvec[lane + 32 * r];
+    qsa_rot_fwht<R>(q_whole, lane);
+#pragma unroll
+    for (int r = 0; r < R; ++r) q_sq[r] = q_whole[r] * qsa_qjl_sign(lane + 32 * r, kvh);
+    qsa_rot_fwht<R>(q_sq, lane);
+    const float qjl_factor = 1.2533141373155f * rsqrtf(float(32 * R));
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        if (pos < 0 || pos >= max_context) continue;
+        const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+        if (row < 0 || row >= rows) continue;
+        const std::size_t head_index =
+            std::size_t(row) * std::size_t(kv_heads) + std::size_t(kvh);
+        const std::uint8_t* kdata = k_cache + head_index * std::size_t(R * 16);
+        const std::uint8_t* kscale = kscales_base + head_index * std::size_t(R * 2);
+        const std::uint32_t* sign_words = ksigns_base + head_index * std::size_t(R);
+        float base_dot = 0.0f;
+        float corr_dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            base_dot = fmaf(q_whole[r], qsa_nvfp4_value(kdata, kscale, r, lane), base_dot);
+            const float sgn = ((sign_words[r] >> lane) & 1u) ? 1.0f : -1.0f;
+            corr_dot = fmaf(q_sq[r], sgn, corr_dot);
+        }
+        base_dot = warp_sum_32(base_dot);
+        corr_dot = warp_sum_32(corr_dot);
+        const float norm = knorms_base[head_index];
+        const float scaled = (base_dot + qjl_factor * norm * corr_dot) * score_scale;
+        const std::uint8_t* vdata = v_cache + head_index * std::size_t(R * 16);
+        const std::uint8_t* vscale = vscales_base + head_index * std::size_t(R * 2);
+        float vv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) vv[r] = qsa_nvfp4_value(vdata, vscale, r, lane);
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = acc[r] * alpha + vv[r];
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = fmaf(w, vv[r], acc[r]);
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) part_out[warp * kMaxD + lane + 32 * r] = acc[r];
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    qsa_rot_fwht<R>(gout, lane);
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+    for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
+}
+
+template <int R>
+__device__ __forceinline__ void qsa_saw_rotate(float (&v)[R], int lane) {
+#pragma unroll
+    for (int base = 0; base < R; base += 4) {
+        float sub[4] = {v[base], v[base + 1], v[base + 2], v[base + 3]};
+        qsa_rot_fwht<4>(sub, lane);
+        v[base] = sub[0];
+        v[base + 1] = sub[1];
+        v[base + 2] = sub[2];
+        v[base + 3] = sub[3];
+    }
+}
+
+__device__ __forceinline__ std::size_t qsa_saw_data_bytes(int rows, int kv_heads,
+                                                           int r_count) {
+    return (std::size_t(rows) * std::size_t(kv_heads) * std::size_t(r_count) * 16u + 3u) &
+           ~std::size_t(3u);
+}
+
+__device__ __forceinline__ float qsa_saw_decode(const std::uint8_t* data, int r, int lane,
+                                                float scale, float zero) {
+    const std::uint8_t byte = data[r * 16 + (lane >> 1)];
+    const unsigned nib = (lane & 1) ? (unsigned(byte) >> 4) : (unsigned(byte) & 0xFu);
+    return fmaf(float(nib), scale, zero);
+}
+
+template <int R>
+__launch_bounds__(128) __global__ void qsa_sparse_attention_saw_kernel(
+    const float* __restrict__ q, const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
+    int kv_heads, int block_budget, float* __restrict__ out, float score_scale,
+    int cache_rows, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    constexpr int kD = R * 32;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+    const int rows = (cache_rows > 0) ? cache_rows : max_context;
+    const std::size_t data_bytes = qsa_saw_data_bytes(rows, kv_heads, R);
+    const auto* ktails = reinterpret_cast<const float*>(k_cache + data_bytes);
+    const auto* vtails = reinterpret_cast<const float*>(v_cache + data_bytes);
+    float qreg[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
+    qsa_saw_rotate<R>(qreg, lane);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        if (pos < 0 || pos >= max_context) continue;
+        const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+        if (row < 0 || row >= rows) continue;
+        const std::size_t head_index =
+            std::size_t(row) * std::size_t(kv_heads) + std::size_t(kvh);
+        const std::uint8_t* kdata = k_cache + head_index * std::size_t(R * 16);
+        const float ks = ktails[head_index * 2u];
+        const float kz = ktails[head_index * 2u + 1u];
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            dot = fmaf(qreg[r], qsa_saw_decode(kdata, r, lane, ks, kz), dot);
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        const std::uint8_t* vdata = v_cache + head_index * std::size_t(R * 16);
+        const float vs = vtails[head_index * 2u];
+        const float vz = vtails[head_index * 2u + 1u];
+        float vv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) vv[r] = qsa_saw_decode(vdata, r, lane, vs, vz);
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = acc[r] * alpha + vv[r];
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = fmaf(w, vv[r], acc[r]);
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) part_out[warp * kMaxD + lane + 32 * r] = acc[r];
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    qsa_saw_rotate<R>(gout, lane);
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+    for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
+}
+
+constexpr int qsa_kvlinc_group = 128;
+
+__device__ __forceinline__ std::size_t qsa_kvlinc_data_bytes(int rows, int h, int d) {
+    return std::size_t(rows) * std::size_t(h) * std::size_t(d / 4);
+}
+
+__device__ __forceinline__ std::size_t qsa_kvlinc_k_scale_bytes(int rows, int h, int d) {
+    const int ng = (rows + qsa_kvlinc_group - 1) / qsa_kvlinc_group;
+    return std::size_t(ng) * std::size_t(h) * std::size_t(d) * 4u;
+}
+
+__device__ __forceinline__ std::size_t qsa_kvlinc_v_scale_bytes(int rows, int h, int d) {
+    return std::size_t(rows) * std::size_t(h) * std::size_t(d / 128) * 4u;
+}
+
+__device__ __forceinline__ std::size_t qsa_kvlinc_scales_off(int rows, int h, int d) {
+    return (qsa_kvlinc_data_bytes(rows, h, d) + 3u) & ~std::size_t(3u);
+}
+
+__device__ __forceinline__ std::size_t qsa_kvlinc_tail_off(int rows, int h, int d) {
+    const std::size_t ks = qsa_kvlinc_k_scale_bytes(rows, h, d);
+    const std::size_t vs = qsa_kvlinc_v_scale_bytes(rows, h, d);
+    const std::size_t sm = ks > vs ? ks : vs;
+    return (qsa_kvlinc_scales_off(rows, h, d) + sm + 3u) & ~std::size_t(3u);
+}
+
+__device__ __forceinline__ std::size_t qsa_kvlinc_total_bytes(int rows, int h, int d) {
+    return qsa_kvlinc_tail_off(rows, h, d) +
+           std::size_t(qsa_kvlinc_group) * std::size_t(h) * std::size_t(d) * 2u;
+}
+
+template <int R, bool Qjl>
+__launch_bounds__(128) __global__ void qsa_sparse_attention_kvlinc_kernel(
+    const float* __restrict__ q, const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
+    int kv_heads, int block_budget, float* __restrict__ out, float score_scale,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    constexpr int kD = R * 32;
+    constexpr int kNCG = R / 4;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int H = kv_heads;
+    const int gsize = q_heads / kv_heads;
+    const int kvh = qh / gsize;
+    const int rows = max_context;
+    const int words = 2 * R;
+    const int completed = ((pos0 + tokens) / qsa_kvlinc_group) * qsa_kvlinc_group;
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+    const std::size_t scales_off = qsa_kvlinc_scales_off(rows, H, kD);
+    const std::size_t tail_off = qsa_kvlinc_tail_off(rows, H, kD);
+    const auto* kdata = reinterpret_cast<const std::uint32_t*>(k_cache);
+    const auto* vdata = reinterpret_cast<const std::uint32_t*>(v_cache);
+    const auto* kscales = reinterpret_cast<const std::uint16_t*>(k_cache + scales_off);
+    const auto* vscales = reinterpret_cast<const std::uint16_t*>(v_cache + scales_off);
+    const auto* ktail = reinterpret_cast<const std::uint16_t*>(k_cache + tail_off);
+    const auto* vtail = reinterpret_cast<const std::uint16_t*>(v_cache + tail_off);
+    const auto* signs_base = reinterpret_cast<const std::uint32_t*>(
+        k_cache + qsa_kvlinc_total_bytes(rows, H, kD));
+    const auto* norms_base = reinterpret_cast<const float*>(
+        k_cache + qsa_kvlinc_total_bytes(rows, H, kD) + std::size_t(rows) * H * R * 4u);
+    float qreg[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
+    float qsq[R];
+    if constexpr (Qjl) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) qsq[r] = qreg[r] * qsa_qjl_sign(32 * r + lane, kvh);
+        qsa_rot_fwht<R>(qsq, lane);
+    }
+    const float qjl_factor = 1.2533141373155f * rsqrtf(float(32 * R));
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        if (pos < 0 || pos >= max_context) continue;
+        const int s = pos;
+        const bool quant = s < completed;
+        float dot = 0.0f;
+        float corr = 0.0f;
+        if (quant) {
+            const int g = s >> 7;
+            const std::uint32_t* kw =
+                kdata + (std::size_t(s) * H + kvh) * std::size_t(words);
+            float kscale[R];
+            float kzero[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const std::size_t sidx =
+                    (((std::size_t(g) * H + kvh) * kD + std::size_t(32 * r + lane)) * 2u);
+                kscale[r] = fp16_to_f32(kscales[sidx]);
+                kzero[r] = fp16_to_f32(kscales[sidx + 1u]);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const std::uint32_t word = kw[2 * r + (lane >> 4)];
+                const unsigned qc = (word >> (2 * (lane & 15))) & 3u;
+                dot = fmaf(qreg[r], float(qc) * kscale[r] + kzero[r], dot);
+            }
+            if constexpr (Qjl) {
+                const std::uint32_t* sw =
+                    signs_base + (std::size_t(s) * H + kvh) * R;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float sgn = ((sw[r] >> lane) & 1u) ? 1.0f : -1.0f;
+                    corr = fmaf(qsq[r], sgn, corr);
+                }
+            }
+        } else {
+            const int slot = s % qsa_kvlinc_group;
+            const std::uint16_t* kt = ktail + (std::size_t(slot) * H + kvh) * kD;
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                dot = fmaf(qreg[r], fp16_to_f32(kt[32 * r + lane]), dot);
+        }
+        float dot_sum = warp_sum_32(dot);
+        if constexpr (Qjl) {
+            if (quant) {
+                const float corr_sum = warp_sum_32(corr);
+                const float norm = norms_base[std::size_t(s) * H + kvh];
+                dot_sum += qjl_factor * norm * corr_sum;
+            }
+        }
+        const float scaled = dot_sum * score_scale;
+        float vv[R];
+        if (quant) {
+            const std::uint32_t* vw =
+                vdata + (std::size_t(s) * H + kvh) * std::size_t(words);
+            float vs[kNCG];
+            float vz[kNCG];
+#pragma unroll
+            for (int cg = 0; cg < kNCG; ++cg) {
+                const std::size_t sidx =
+                    ((std::size_t(s) * H + kvh) * kNCG + std::size_t(cg)) * 2u;
+                vs[cg] = fp16_to_f32(vscales[sidx]);
+                vz[cg] = fp16_to_f32(vscales[sidx + 1u]);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const std::uint32_t word = vw[2 * r + (lane >> 4)];
+                const unsigned qc = (word >> (2 * (lane & 15))) & 3u;
+                const int cg = r >> 2;
+                vv[r] = float(qc) * vs[cg] + vz[cg];
+            }
+        } else {
+            const int slot = s % qsa_kvlinc_group;
+            const std::uint16_t* vt = vtail + (std::size_t(slot) * H + kvh) * kD;
+#pragma unroll
+            for (int r = 0; r < R; ++r) vv[r] = fp16_to_f32(vt[32 * r + lane]);
+        }
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = acc[r] * alpha + vv[r];
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = fmaf(w, vv[r], acc[r]);
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) part_out[warp * kMaxD + lane + 32 * r] = acc[r];
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    qsa_rot_fwht<R>(gout, lane);
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+    for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
+}
+
+// ---------------------------------------------------------------------------
+// Paged ROT KV cache: 4 KiB pages hold `tpp` token slots in a token-major slot
+// layout shared by dense, MTP and sparse-QSA attention. Per token slot:
+//   K data [H][R*KBits*4 bytes], V data [H][R*VBits*4 bytes],
+//   align4 K scales [H][R*(Bits<=4 ? 2 : 4) bytes],
+//   align4 V scales [H][R*(Bits<=4 ? 2 : 4) bytes].
+// `per_page` selects table[page] (host-backed evict pool) vs 16-page slab
+// table[page>>4] + (page&15)*4096 (lazily allocated shared slabs).
+// ---------------------------------------------------------------------------
+template <int R, int Bits>
+__device__ __forceinline__ constexpr std::size_t qsa_paged_rot_head_data_bytes() {
+    return std::size_t(R) * std::size_t(Bits * 4);
+}
+
+template <int R, int Bits>
+__device__ __forceinline__ constexpr std::size_t qsa_paged_rot_head_scale_bytes() {
+    return std::size_t(R) * (Bits <= 4 ? 2u : 4u);
+}
+
+template <int R, int Bits>
+__device__ __forceinline__ void qsa_paged_rot_store_head(std::uint8_t* data,
+                                                          std::uint8_t* scale,
+                                                          float (&v)[R], int lane) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float amax = fabsf(v[r]);
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1)
+            amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        if constexpr (Bits == 2) {
+            const float inv = (amax > 0.0f) ? (1.5f / amax) : 0.0f;
+            int q = __float2int_rd(v[r] * inv + 2.0f);
+            q = max(0, min(3, q));
+            const int base = 4 * (lane & 7);
+            const int q0 = __shfl(q, base + 0, 32);
+            const int q1 = __shfl(q, base + 1, 32);
+            const int q2 = __shfl(q, base + 2, 32);
+            const int q3 = __shfl(q, base + 3, 32);
+            if (lane < 8)
+                data[r * 8 + lane] = static_cast<std::uint8_t>(
+                    (q0 & 3) | ((q1 & 3) << 2) | ((q2 & 3) << 4) | ((q3 & 3) << 6));
+            if (lane == 0)
+                reinterpret_cast<std::uint16_t*>(scale)[r] =
+                    f32_to_bf16_rne(amax * (2.0f / 3.0f));
+        } else if constexpr (Bits == 4) {
+            const float inv = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+            int q = __float2int_rn(v[r] * inv);
+            q = max(-7, min(7, q));
+            const int qp = __shfl_xor(q, 1);
+            if ((lane & 1) == 0)
+                data[r * 16 + (lane >> 1)] =
+                    static_cast<std::uint8_t>((q & 0xF) | ((qp & 0xF) << 4));
+            if (lane == 0)
+                reinterpret_cast<std::uint16_t*>(scale)[r] =
+                    f32_to_bf16_rne(amax * (1.0f / 7.0f));
+        } else {
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q = __float2int_rn(v[r] * inv);
+            q = max(-127, min(127, q));
+            data[r * 32 + lane] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+            if (lane == 0)
+                reinterpret_cast<float*>(scale)[r] = amax * (1.0f / 127.0f);
+        }
+    }
+}
+
+__device__ __forceinline__ std::uint64_t qsa_paged_rot_page_base(
+    int per_page, const std::uint64_t* __restrict__ page_table, int page) {
+    if (per_page) return page_table[page];
+    const std::uint64_t seg = page_table[page >> 4];
+    if (seg == 0) return 0;
+    return seg + std::uint64_t(page & 15) * 4096ull;
+}
+
+template <int R, int KBits, int VBits>
+__launch_bounds__(256) __global__ void kv_store_paged_rot_kernel(
+    int per_page, const std::uint64_t* __restrict__ page_table,
+    const float* __restrict__ k, const float* __restrict__ v, int tokens, int pos0,
+    int kv_heads, int max_context, int tpp, int cache_rows,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int warp_global = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    const int lane = int(threadIdx.x) & 31;
+    const int total = tokens * kv_heads;
+    if (warp_global >= total) return;
+    const int t = warp_global / kv_heads;
+    const int h = warp_global - t * kv_heads;
+    const int pos = pos0 + t;
+    if (pos < 0 || pos >= max_context) return;
+    const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+    const int page = row / tpp;
+    const int slot = row - page * tpp;
+    const std::uint64_t base = qsa_paged_rot_page_base(per_page, page_table, page);
+    if (base == 0) return;
+    constexpr int kDataHead = int(qsa_paged_rot_head_data_bytes<R, KBits>());
+    constexpr int vDataHead = int(qsa_paged_rot_head_data_bytes<R, VBits>());
+    constexpr int kScaleHead = int(qsa_paged_rot_head_scale_bytes<R, KBits>());
+    constexpr int vScaleHead = int(qsa_paged_rot_head_scale_bytes<R, VBits>());
+    const std::size_t kDataBytes = std::size_t(kv_heads) * kDataHead;
+    const std::size_t vDataBytes = std::size_t(kv_heads) * vDataHead;
+    const std::size_t off_vdata = kDataBytes;
+    const std::size_t off_kscale = off_vdata + vDataBytes;
+    const std::size_t off_vscale =
+        (off_kscale + std::size_t(kv_heads) * kScaleHead + 3u) & ~std::size_t(3u);
+    const std::size_t slot_bytes =
+        (off_vscale + std::size_t(kv_heads) * vScaleHead + 3u) & ~std::size_t(3u);
+    const std::uint64_t src = (std::uint64_t(t) * kv_heads + h) * std::size_t(R * 32);
+    float kr[R];
+    float vr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int d = lane + 32 * r;
+        kr[r] = k[src + std::size_t(d)];
+        vr[r] = v[src + std::size_t(d)];
+    }
+    qsa_rot_fwht<R>(kr, lane);
+    qsa_rot_fwht<R>(vr, lane);
+    auto* slotp = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(base)) +
+                  std::size_t(slot) * slot_bytes;
+    qsa_paged_rot_store_head<R, KBits>(
+        slotp + std::size_t(h) * kDataHead,
+        slotp + off_kscale + std::size_t(h) * kScaleHead, kr, lane);
+    qsa_paged_rot_store_head<R, VBits>(
+        slotp + off_vdata + std::size_t(h) * vDataHead,
+        slotp + off_vscale + std::size_t(h) * vScaleHead, vr, lane);
+}
+
+template <int R, int KBits, int VBits>
+__launch_bounds__(128) __global__ void attention_gqa_paged_rot_kernel(
+    int per_page, const float* __restrict__ q, const std::uint64_t* __restrict__ page_table,
+    int tokens, int pos0, int max_context, int q_heads, int kv_heads, float* __restrict__ out,
+    float score_scale, int window, int tpp, int cache_rows,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    constexpr int kD = R * 32;
+    constexpr int kDataHead = int(qsa_paged_rot_head_data_bytes<R, KBits>());
+    constexpr int vDataHead = int(qsa_paged_rot_head_data_bytes<R, VBits>());
+    constexpr int kScaleHead = int(qsa_paged_rot_head_scale_bytes<R, KBits>());
+    constexpr int vScaleHead = int(qsa_paged_rot_head_scale_bytes<R, VBits>());
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+    const std::size_t kDataBytes = std::size_t(kv_heads) * kDataHead;
+    const std::size_t vDataBytes = std::size_t(kv_heads) * vDataHead;
+    const std::size_t off_vdata = kDataBytes;
+    const std::size_t off_kscale = off_vdata + vDataBytes;
+    const std::size_t off_vscale =
+        (off_kscale + std::size_t(kv_heads) * kScaleHead + 3u) & ~std::size_t(3u);
+    const std::size_t slot_bytes =
+        (off_vscale + std::size_t(kv_heads) * vScaleHead + 3u) & ~std::size_t(3u);
+    float qreg[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
+    qsa_rot_fwht<R>(qreg, lane);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
+    for (int s = s_begin + warp; s <= qpos; s += kMaxWarps) {
+        if (s < 0 || s >= max_context) continue;
+        const int row = (cache_rows > 0) ? (s % cache_rows) : s;
+        const int page = row / tpp;
+        const int slot = row - page * tpp;
+        const std::uint64_t base = qsa_paged_rot_page_base(per_page, page_table, page);
+        if (base == 0) continue;
+        const auto* slotp = reinterpret_cast<const std::uint8_t*>(
+                                static_cast<std::uintptr_t>(base)) +
+                            std::size_t(slot) * slot_bytes;
+        const std::uint8_t* kdata = slotp + std::size_t(kvh) * kDataHead;
+        const std::uint8_t* kscale = slotp + off_kscale + std::size_t(kvh) * kScaleHead;
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            dot = fmaf(qreg[r], qsa_rot_load<KBits>(kdata, kscale, r, lane), dot);
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        const std::uint8_t* vdata = slotp + off_vdata + std::size_t(kvh) * vDataHead;
+        const std::uint8_t* vscale = slotp + off_vscale + std::size_t(kvh) * vScaleHead;
+        float vv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) vv[r] = qsa_rot_load<VBits>(vdata, vscale, r, lane);
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = acc[r] * alpha + vv[r];
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = fmaf(w, vv[r], acc[r]);
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) part_out[warp * kMaxD + lane + 32 * r] = acc[r];
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, qpos - s_begin + 1);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    qsa_rot_fwht<R>(gout, lane);
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+    for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
+}
+
+template <int R, int KBits, int VBits>
+__launch_bounds__(128) __global__ void qsa_sparse_attention_paged_rot_kernel(
+    int per_page, const float* __restrict__ q, const std::uint64_t* __restrict__ page_table,
+    const int* __restrict__ selected, const int* __restrict__ counts, int tokens, int pos0,
+    int max_context, int q_heads, int kv_heads, int tpp, int block_budget,
+    float* __restrict__ out, float score_scale, int cache_rows,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    constexpr int kD = R * 32;
+    constexpr int kDataHead = int(qsa_paged_rot_head_data_bytes<R, KBits>());
+    constexpr int vDataHead = int(qsa_paged_rot_head_data_bytes<R, VBits>());
+    constexpr int kScaleHead = int(qsa_paged_rot_head_scale_bytes<R, KBits>());
+    constexpr int vScaleHead = int(qsa_paged_rot_head_scale_bytes<R, VBits>());
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens) return;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+    const std::size_t kDataBytes = std::size_t(kv_heads) * kDataHead;
+    const std::size_t vDataBytes = std::size_t(kv_heads) * vDataHead;
+    const std::size_t off_vdata = kDataBytes;
+    const std::size_t off_kscale = off_vdata + vDataBytes;
+    const std::size_t off_vscale =
+        (off_kscale + std::size_t(kv_heads) * kScaleHead + 3u) & ~std::size_t(3u);
+    const std::size_t slot_bytes =
+        (off_vscale + std::size_t(kv_heads) * vScaleHead + 3u) & ~std::size_t(3u);
+    float qreg[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
+    qsa_rot_fwht<R>(qreg, lane);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        if (pos < 0 || pos >= max_context) continue;
+        const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+        const int page = row / tpp;
+        const int slot = row - page * tpp;
+        const std::uint64_t base = qsa_paged_rot_page_base(per_page, page_table, page);
+        if (base == 0) continue;
+        const auto* slotp = reinterpret_cast<const std::uint8_t*>(
+                                static_cast<std::uintptr_t>(base)) +
+                            std::size_t(slot) * slot_bytes;
+        const std::uint8_t* kdata = slotp + std::size_t(kvh) * kDataHead;
+        const std::uint8_t* kscale = slotp + off_kscale + std::size_t(kvh) * kScaleHead;
+        float dot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            dot = fmaf(qreg[r], qsa_rot_load<KBits>(kdata, kscale, r, lane), dot);
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        const std::uint8_t* vdata = slotp + off_vdata + std::size_t(kvh) * vDataHead;
+        const std::uint8_t* vscale = slotp + off_vscale + std::size_t(kvh) * vScaleHead;
+        float vv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) vv[r] = qsa_rot_load<VBits>(vdata, vscale, r, lane);
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = acc[r] * alpha + vv[r];
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = fmaf(w, vv[r], acc[r]);
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) part_out[warp * kMaxD + lane + 32 * r] = acc[r];
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    qsa_rot_fwht<R>(gout, lane);
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+    for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
+}
+} // namespace
+
+void qsa_indexer_pool_f32(const float* k_raw, const float* tail, float* pooled,
+                          const float* k_norm, int b_first, int b_last, int pos0, int tokens,
+                          int idx_dim, int rope_dim, int pooled_slots, float eps,
+                          const float* inv_freq, hipStream_t stream) {
+    const int count = b_last - b_first + 1;
+    if (count <= 0) return;
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_indexer_pool", static_cast<unsigned>(count), 1, 1, 32, 1, 1, 0,
+        std::uint64_t(tokens) * idx_dim * 4ull + std::uint64_t(count) * 3ull * idx_dim * 4ull,
+        std::uint64_t(count) * idx_dim * 4ull);
+    qsa_indexer_pool_kernel<<<static_cast<unsigned>(count), 32, 0, stream>>>(
+        k_raw, tail, pooled, k_norm, b_first, b_last, pos0, idx_dim, rope_dim, pooled_slots,
+        eps, inv_freq, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_indexer_tail_update_f32(const float* k_raw, float* tail, int pos0, int tokens,
+                                 int idx_dim, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>((idx_dim + 127) / 128);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_indexer_tail", grid, 1, 1, 128, 1, 1, 0,
+        std::uint64_t(tokens) * idx_dim * 4ull,
+        std::uint64_t(std::min(tokens, 3)) * idx_dim * 4ull);
+    qsa_indexer_tail_update_kernel<<<grid, 128, 0, stream>>>(
+        k_raw, tail, pos0, tokens, idx_dim, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_indexer_tail_replay_f32(float* tail, const float* tail_snap, const float* k_hist,
+                                 int accepted, int pos0, int idx_dim, hipStream_t stream) {
+    const unsigned grid = static_cast<unsigned>((idx_dim + 127) / 128);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_indexer_tail_replay", grid, 1, 1, 128, 1, 1, 0,
+        std::uint64_t(3 + std::max(accepted, 0)) * idx_dim * 4ull,
+        std::uint64_t(3) * idx_dim * 4ull);
+    qsa_indexer_tail_replay_kernel<<<grid, 128, 0, stream>>>(
+        tail, tail_snap, k_hist, accepted, pos0, idx_dim, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_indexer_score_f32(const float* q_idx, const float* pooled, float* scores, int tokens,
+                           int pos0, int idx_heads, int idx_dim, int pooled_slots, int max_v,
+                           hipStream_t stream) {
+    if (tokens <= 0 || max_v <= 0) return;
+    const unsigned gx = static_cast<unsigned>((max_v + 3) / 4);
+    const unsigned gy = static_cast<unsigned>(tokens);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_indexer_score", gx, gy, 1, 128, 1, 1, 0,
+        std::uint64_t(tokens) * idx_heads * idx_dim * 4ull +
+            std::uint64_t(max_v) * std::min(std::uint64_t(tokens), 4ull) * idx_dim * 4ull,
+        std::uint64_t(tokens) * max_v * 4ull);
+    qsa_indexer_score_kernel<<<dim3(gx, gy), 128, 0, stream>>>(
+        q_idx, pooled, scores, tokens, pos0, idx_heads, idx_dim, pooled_slots, ts.slot,
+        ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_indexer_select_f32(const float* scores, int* selected, int* counts, int tokens,
+                            int pos0, int block_budget, int pooled_slots,
+                            hipStream_t stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = static_cast<unsigned>(tokens);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_indexer_select", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * pooled_slots * 4ull,
+        std::uint64_t(tokens) * block_budget * 4ull + std::uint64_t(tokens) * 4ull);
+    qsa_indexer_select_kernel<<<grid, 256, 0, stream>>>(
+        scores, selected, counts, tokens, pos0, block_budget, pooled_slots, ts.slot,
+        ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_sparse_attention_bf16_f32(const float* q, const std::uint16_t* k_cache,
+                                   const std::uint16_t* v_cache, const int* selected,
+                                   const int* counts, int tokens, int pos0, int max_context,
+                                   int q_heads, int kv_heads, int head_dim, int block_budget,
+                                   float* out, hipStream_t stream, float score_scale,
+                                   int cache_rows) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const int blocks = tokens * q_heads;
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention", static_cast<unsigned>(blocks), 1, 1, 128, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull +
+            std::uint64_t(tokens) * std::uint64_t(block_budget * 4 + 3) * kv_heads *
+                head_dim * 4ull,
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+    qsa_sparse_attention_bf16_kernel<<<static_cast<unsigned>(blocks), 128, smem, stream>>>(
+        q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads, kv_heads,
+        head_dim, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+// Head-grouped QSA sparse attention: one block per (token, kv_head) stages a batch of
+// selected K/V positions into shared memory once and all q_heads/kv_heads query warps
+// consume it, cutting K/V reads by the GQA group factor (8x-12x on Qwen4/Qwen3.8).
+__launch_bounds__(1024) __global__ void qsa_sparse_attention_bf16_grouped_kernel(
+    const float* __restrict__ q, const std::uint16_t* __restrict__ k_cache,
+    const std::uint16_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
+    int kv_heads, int head_dim, int block_budget, float* __restrict__ out,
+    float score_scale, int cache_rows, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kBatch = 16;
+    constexpr int kMaxC = 2;
+    extern __shared__ __align__(16) float smem[];
+    const int task = int(blockIdx.x);
+    const int t = task / kv_heads;
+    const int kvh = task - t * kv_heads;
+    if (t >= tokens) return;
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int q_per_kv = q_heads / kv_heads;
+    if (warp >= q_per_kv || head_dim > 256) return;
+    const int qh = kvh * q_per_kv + warp;
+    const int qpos = pos0 + t;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    const int chunks = (head_dim + 127) / 128;
+    float4 qreg[kMaxC];
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) qreg[c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float* qrow = q + (std::uint64_t(t) * q_heads + qh) * head_dim;
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) {
+        const int d = c * 128 + lane * 4;
+        if (c < chunks && d + 3 < head_dim)
+            qreg[c] = *reinterpret_cast<const float4*>(qrow + d);
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc[kMaxC];
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) acc[c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i0 = 0; i0 < total; i0 += kBatch) {
+        __syncthreads();
+        const int nb = min(kBatch, total - i0);
+        const int elems = 2 * head_dim;
+        for (int p = 0; p < nb; ++p) {
+            const int ii = i0 + p;
+            int pos;
+            if (ii < count * 4) {
+                const int b = sel[ii >> 2];
+                pos = b * 4 + (ii & 3);
+            } else {
+                pos = tail_begin + (ii - count * 4);
+            }
+            const bool valid = pos >= 0 && pos < max_context;
+            const int row = valid ? (cache_rows > 0 ? (pos % cache_rows) : pos) : -1;
+            const bool row_ok = row >= 0 && row < max_context;
+            const std::uint64_t rowoff =
+                row_ok ? (std::uint64_t(row) * kv_heads + kvh) * head_dim : 0;
+            for (int e = tid; e < elems; e += int(blockDim.x)) {
+                const int side = (e >= head_dim) ? 1 : 0;
+                const int d = e - side * head_dim;
+                float val = 0.0f;
+                if (row_ok) {
+                    const std::uint16_t* cache = (side == 0) ? k_cache : v_cache;
+                    val = dev::bf16_to_f32(cache[rowoff + d]);
+                }
+                smem[(p * 2 + side) * head_dim + d] = val;
+            }
+        }
+        __syncthreads();
+        for (int p = 0; p < nb; ++p) {
+            const float* kp = smem + (p * 2) * head_dim;
+            const float* vp = smem + (p * 2 + 1) * head_dim;
+            float dot = 0.0f;
+#pragma unroll
+            for (int c = 0; c < kMaxC; ++c) {
+                const int d = c * 128 + lane * 4;
+                if (c < chunks && d + 3 < head_dim) {
+                    const float4 kv = *reinterpret_cast<const float4*>(kp + d);
+                    dot = fmaf(qreg[c].x, kv.x, dot);
+                    dot = fmaf(qreg[c].y, kv.y, dot);
+                    dot = fmaf(qreg[c].z, kv.z, dot);
+                    dot = fmaf(qreg[c].w, kv.w, dot);
+                }
+            }
+            dot = dev::warp_sum_32(dot);
+            const float scaled = dot * score_scale;
+            if (scaled > m) {
+                const float alpha = expf(m - scaled);
+                l = l * alpha + 1.0f;
+#pragma unroll
+                for (int c = 0; c < kMaxC; ++c) {
+                    const int d = c * 128 + lane * 4;
+                    if (c < chunks && d + 3 < head_dim) {
+                        const float4 vv = *reinterpret_cast<const float4*>(vp + d);
+                        acc[c].x = fmaf(acc[c].x, alpha, vv.x);
+                        acc[c].y = fmaf(acc[c].y, alpha, vv.y);
+                        acc[c].z = fmaf(acc[c].z, alpha, vv.z);
+                        acc[c].w = fmaf(acc[c].w, alpha, vv.w);
+                    }
+                }
+                m = scaled;
+            } else {
+                const float w = expf(scaled - m);
+                l += w;
+#pragma unroll
+                for (int c = 0; c < kMaxC; ++c) {
+                    const int d = c * 128 + lane * 4;
+                    if (c < chunks && d + 3 < head_dim) {
+                        const float4 vv = *reinterpret_cast<const float4*>(vp + d);
+                        acc[c].x = fmaf(w, vv.x, acc[c].x);
+                        acc[c].y = fmaf(w, vv.y, acc[c].y);
+                        acc[c].z = fmaf(w, vv.z, acc[c].z);
+                        acc[c].w = fmaf(w, vv.w, acc[c].w);
+                    }
+                }
+            }
+        }
+    }
+    const float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+    float* orow = out + (std::uint64_t(t) * q_heads + qh) * head_dim;
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) {
+        const int d = c * 128 + lane * 4;
+        if (c < chunks && d + 3 < head_dim) {
+            float4 o;
+            o.x = acc[c].x * inv;
+            o.y = acc[c].y * inv;
+            o.z = acc[c].z * inv;
+            o.w = acc[c].w * inv;
+            *reinterpret_cast<float4*>(orow + d) = o;
+        }
+    }
+}
+
+void qsa_sparse_attention_bf16_grouped_f32(
+    const float* q, const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+    const int* selected, const int* counts, int tokens, int pos0, int max_context,
+    int q_heads, int kv_heads, int head_dim, int block_budget, float* out,
+    hipStream_t stream, float score_scale, int cache_rows) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const int q_per_kv = q_heads / kv_heads;
+    const unsigned blocks = static_cast<unsigned>(tokens * kv_heads);
+    const unsigned threads = static_cast<unsigned>(q_per_kv * 32);
+    const int smem = 16 * 2 * head_dim * int(sizeof(float));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_grouped", blocks, 1, 1, threads, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull +
+            std::uint64_t(tokens) * std::uint64_t(block_budget * 4 + 3) * kv_heads *
+                head_dim * 2ull,
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+    qsa_sparse_attention_bf16_grouped_kernel<<<blocks, threads, smem, stream>>>(
+        q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+        kv_heads, head_dim, block_budget, out, score_scale, cache_rows, ts.slot,
+        ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_sparse_attention_paged_f32(const float* q, const std::uint64_t* page_table,
+                                    const int* selected, const int* counts, int tokens,
+                                    int pos0, int q_heads, int kv_heads, int head_dim,
+                                    int tpp, int block_budget, float* out,
+                                    hipStream_t stream, float score_scale) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const int blocks = tokens * q_heads;
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_paged", static_cast<unsigned>(blocks), 1, 1, 128, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull +
+            std::uint64_t(tokens) * std::uint64_t(block_budget * 4 + 3) * kv_heads *
+                head_dim * 4ull,
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+    qsa_sparse_attention_paged_kernel<<<static_cast<unsigned>(blocks), 128, smem, stream>>>(
+        q, page_table, selected, counts, tokens, pos0, q_heads, kv_heads, head_dim, tpp,
+        block_budget, out, score_scale, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_sparse_attention_paged_page_f32(const float* q, const std::uint64_t* page_table,
+                                         const int* selected, const int* counts, int tokens,
+                                         int pos0, int q_heads, int kv_heads, int head_dim,
+                                         int tpp, int block_budget, float* out,
+                                         hipStream_t stream, float score_scale,
+                                         int cache_rows) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const int blocks = tokens * q_heads;
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_paged_page", static_cast<unsigned>(blocks), 1, 1, 128, 1,
+        1, static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull +
+            std::uint64_t(tokens) * std::uint64_t(block_budget * 4 + 3) * kv_heads *
+                head_dim * 4ull,
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+    qsa_sparse_attention_paged_page_kernel<<<static_cast<unsigned>(blocks), 128, smem,
+                                              stream>>>(
+        q, page_table, selected, counts, tokens, pos0, q_heads, kv_heads, head_dim, tpp,
+        block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+namespace {
+
+template <int R>
+void launch_qsa_sparse_attention_rot(int k_bits, int v_bits, const float* q,
+                                     const std::uint8_t* k_cache,
+                                     const std::uint8_t* v_cache, const int* selected,
+                                     const int* counts, int tokens, int pos0, int max_context,
+                                     int q_heads, int kv_heads, int block_budget, float* out,
+                                     float score_scale, int cache_rows, hipStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    const std::uint64_t kv_elems =
+        std::uint64_t(tokens) *
+        (std::uint64_t(block_budget) * 4ull + 3ull) * std::uint64_t(kv_heads) *
+        std::size_t(R * 32);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_rot", blocks, 1, 1, 128, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_elems * 2ull,
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
+    if (k_bits == 2 && v_bits == 2) {
+        qsa_sparse_attention_rot_kernel<R, 2, 2>
+            <<<blocks, 128, smem, stream>>>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    } else if (k_bits == 4 && v_bits == 4) {
+        qsa_sparse_attention_rot_kernel<R, 4, 4>
+            <<<blocks, 128, smem, stream>>>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    } else if (k_bits == 4 && v_bits == 8) {
+        qsa_sparse_attention_rot_kernel<R, 4, 8>
+            <<<blocks, 128, smem, stream>>>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    } else if (k_bits == 8 && v_bits == 4) {
+        qsa_sparse_attention_rot_kernel<R, 8, 4>
+            <<<blocks, 128, smem, stream>>>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    } else {
+        qsa_sparse_attention_rot_kernel<R, 8, 8>
+            <<<blocks, 128, smem, stream>>>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    }
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+template <int R>
+void launch_qsa_sparse_attention_int8(const float* q, const std::uint8_t* k_cache,
+                                      const std::uint8_t* v_cache, const int* selected,
+                                      const int* counts, int tokens, int pos0,
+                                      int max_context, int q_heads, int kv_heads,
+                                      int block_budget, float* out, float score_scale,
+                                      int cache_rows, hipStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    const std::uint64_t kv_elems =
+        std::uint64_t(tokens) *
+        (std::uint64_t(block_budget) * 4ull + 3ull) * std::uint64_t(kv_heads) *
+        std::size_t(R * 32);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_int8", blocks, 1, 1, 128, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_elems * 2ull,
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
+    qsa_sparse_attention_int8_kernel<R><<<blocks, 128, smem, stream>>>(
+        q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads, kv_heads,
+        block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+template <int R, bool FlagRotK>
+void launch_qsa_sparse_attention_nvfp4(const float* q, const std::uint8_t* k_cache,
+                                       const std::uint8_t* v_cache, const int* selected,
+                                       const int* counts, int tokens, int pos0,
+                                       int max_context, int q_heads, int kv_heads,
+                                       int block_budget, float* out, float score_scale,
+                                       int cache_rows, hipStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    const std::uint64_t kv_bytes = std::uint64_t(tokens) *
+                                   std::uint64_t(block_budget * 4 + 3) *
+                                   std::uint64_t(kv_heads) * std::size_t(R * 18);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        FlagRotK ? "qwen4_qsa_sparse_attention_nvfp4_flagrot"
+                 : "qwen4_qsa_sparse_attention_nvfp4",
+        blocks, 1, 1, 128, 1, 1, static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_bytes * 2ull,
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
+    qsa_sparse_attention_nvfp4_kernel<R, FlagRotK><<<blocks, 128, smem, stream>>>(
+        q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads, kv_heads,
+        block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+template <int R>
+void launch_qsa_sparse_attention_nvfp4_qjl(const float* q, const std::uint8_t* k_cache,
+                                           const std::uint8_t* v_cache, const int* selected,
+                                           const int* counts, int tokens, int pos0,
+                                           int max_context, int q_heads, int kv_heads,
+                                           int block_budget, float* out, float score_scale,
+                                           int cache_rows, hipStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    const std::uint64_t kv_bytes =
+        std::uint64_t(tokens) * std::uint64_t(block_budget * 4 + 3) *
+        std::uint64_t(kv_heads) * std::size_t(R * 18 + R * 4 + 4);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_nvfp4_qjl", blocks, 1, 1, 128, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_bytes * 2ull,
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
+    qsa_sparse_attention_nvfp4_qjl_kernel<R><<<blocks, 128, smem, stream>>>(
+        q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads, kv_heads,
+        block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+template <int R>
+void launch_qsa_sparse_attention_saw(const float* q, const std::uint8_t* k_cache,
+                                     const std::uint8_t* v_cache, const int* selected,
+                                     const int* counts, int tokens, int pos0,
+                                     int max_context, int q_heads, int kv_heads,
+                                     int block_budget, float* out, float score_scale,
+                                     int cache_rows, hipStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    const std::uint64_t kv_bytes =
+        std::uint64_t(tokens) * std::uint64_t(block_budget * 4 + 3) *
+        std::uint64_t(kv_heads) * std::size_t(R * 16 + 8);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_saw", blocks, 1, 1, 128, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_bytes * 2ull,
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
+    qsa_sparse_attention_saw_kernel<R><<<blocks, 128, smem, stream>>>(
+        q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads, kv_heads,
+        block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+template <int R, bool Qjl>
+void launch_qsa_sparse_attention_kvlinc(const float* q, const std::uint8_t* k_cache,
+                                        const std::uint8_t* v_cache, const int* selected,
+                                        const int* counts, int tokens, int pos0,
+                                        int max_context, int q_heads, int kv_heads,
+                                        int block_budget, float* out, float score_scale,
+                                        hipStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    const std::uint64_t kv_bytes =
+        std::uint64_t(tokens) * std::uint64_t(block_budget * 4 + 3) *
+        std::uint64_t(kv_heads) * std::size_t(R * 10 + (Qjl ? R * 4 + 4 : 0));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        Qjl ? "qwen4_qsa_sparse_attention_kvlinc_qjl"
+            : "qwen4_qsa_sparse_attention_kvlinc",
+        blocks, 1, 1, 128, 1, 1, static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_bytes * 2ull,
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
+    qsa_sparse_attention_kvlinc_kernel<R, Qjl><<<blocks, 128, smem, stream>>>(
+        q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads, kv_heads,
+        block_budget, out, score_scale, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+template <int R>
+void launch_kv_store_paged_rot(int k_bits, int v_bits, int per_page,
+                               const std::uint64_t* page_table, const float* k,
+                               const float* v, int tokens, int pos0, int kv_heads,
+                               int max_context, int tpp, int cache_rows,
+                               hipStream_t stream) {
+    const int warps = tokens * kv_heads;
+    const unsigned blocks = static_cast<unsigned>((warps + 7) / 8);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "kv_store_paged_rot_kernel", blocks, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * kv_heads * std::size_t(R * 32) * 8ull,
+        std::uint64_t(tokens) * kv_heads * std::size_t(R * 18) * 2ull);
+    if (k_bits == 2 && v_bits == 2)
+        kv_store_paged_rot_kernel<R, 2, 2><<<blocks, 256, 0, stream>>>(
+            per_page, page_table, k, v, tokens, pos0, kv_heads, max_context, tpp, cache_rows,
+            ts.slot, ts.block_end);
+    else if (k_bits == 4 && v_bits == 4)
+        kv_store_paged_rot_kernel<R, 4, 4><<<blocks, 256, 0, stream>>>(
+            per_page, page_table, k, v, tokens, pos0, kv_heads, max_context, tpp, cache_rows,
+            ts.slot, ts.block_end);
+    else if (k_bits == 4 && v_bits == 8)
+        kv_store_paged_rot_kernel<R, 4, 8><<<blocks, 256, 0, stream>>>(
+            per_page, page_table, k, v, tokens, pos0, kv_heads, max_context, tpp, cache_rows,
+            ts.slot, ts.block_end);
+    else if (k_bits == 8 && v_bits == 4)
+        kv_store_paged_rot_kernel<R, 8, 4><<<blocks, 256, 0, stream>>>(
+            per_page, page_table, k, v, tokens, pos0, kv_heads, max_context, tpp, cache_rows,
+            ts.slot, ts.block_end);
+    else
+        kv_store_paged_rot_kernel<R, 8, 8><<<blocks, 256, 0, stream>>>(
+            per_page, page_table, k, v, tokens, pos0, kv_heads, max_context, tpp, cache_rows,
+            ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+template <int R>
+void launch_attention_gqa_paged_rot(int k_bits, int v_bits, int per_page, const float* q,
+                                    const std::uint64_t* page_table, int tokens, int pos0,
+                                    int max_context, int q_heads, int kv_heads, float* out,
+                                    float score_scale, int window, int tpp, int cache_rows,
+                                    hipStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    const std::uint64_t kv_elems =
+        std::uint64_t(tokens) *
+        (std::uint64_t(std::min(max_context, pos0 + tokens)) + 1ull) *
+        std::uint64_t(kv_heads) * std::size_t(R * 32);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "attention_gqa_paged_rot_kernel", blocks, 1, 1, 128, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_elems * 2ull,
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
+    if (k_bits == 2 && v_bits == 2)
+        attention_gqa_paged_rot_kernel<R, 2, 2><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
+            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+    else if (k_bits == 4 && v_bits == 4)
+        attention_gqa_paged_rot_kernel<R, 4, 4><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
+            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+    else if (k_bits == 4 && v_bits == 8)
+        attention_gqa_paged_rot_kernel<R, 4, 8><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
+            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+    else if (k_bits == 8 && v_bits == 4)
+        attention_gqa_paged_rot_kernel<R, 8, 4><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
+            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+    else
+        attention_gqa_paged_rot_kernel<R, 8, 8><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
+            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+template <int R>
+void launch_qsa_sparse_attention_paged_rot(int k_bits, int v_bits, int per_page,
+                                           const float* q,
+                                           const std::uint64_t* page_table,
+                                           const int* selected, const int* counts, int tokens,
+                                           int pos0, int max_context, int q_heads,
+                                           int kv_heads, int tpp, int block_budget, float* out,
+                                           float score_scale, int cache_rows,
+                                           hipStream_t stream) {
+    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    const std::uint64_t kv_elems =
+        std::uint64_t(tokens) * (std::uint64_t(block_budget) * 4ull + 3ull) *
+        std::uint64_t(kv_heads) * std::size_t(R * 32);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_paged_rot", blocks, 1, 1, 128, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_elems * 2ull,
+        std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
+    if (k_bits == 2 && v_bits == 2)
+        qsa_sparse_attention_paged_rot_kernel<R, 2, 2><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    else if (k_bits == 4 && v_bits == 4)
+        qsa_sparse_attention_paged_rot_kernel<R, 4, 4><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    else if (k_bits == 4 && v_bits == 8)
+        qsa_sparse_attention_paged_rot_kernel<R, 4, 8><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    else if (k_bits == 8 && v_bits == 4)
+        qsa_sparse_attention_paged_rot_kernel<R, 8, 4><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    else
+        qsa_sparse_attention_paged_rot_kernel<R, 8, 8><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+} // namespace
+
+void qsa_sparse_attention_rot_f32(int k_bits, int v_bits, const float* q,
+                                  const std::uint8_t* k_cache, const std::uint8_t* v_cache,
+                                  const int* selected, const int* counts, int tokens, int pos0,
+                                  int max_context, int q_heads, int kv_heads, int head_dim,
+                                  int block_budget, float* out, hipStream_t stream,
+                                  float score_scale, int cache_rows) {
+    if (tokens <= 0) return;
+    const bool bits_ok =
+        (k_bits == 2 && v_bits == 2) ||
+        ((k_bits == 4 || k_bits == 8) && (v_bits == 4 || v_bits == 8));
+    if (!bits_ok)
+        throw std::invalid_argument(
+            "qsa_sparse_attention_rot_f32: supports 2/2 and 4/8-bit K and V");
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    switch (head_dim) {
+    case 32:
+        launch_qsa_sparse_attention_rot<1>(k_bits, v_bits, q, k_cache, v_cache, selected,
+                                           counts, tokens, pos0, max_context, q_heads, kv_heads,
+                                           block_budget, out, score_scale, cache_rows, stream);
+        break;
+    case 64:
+        launch_qsa_sparse_attention_rot<2>(k_bits, v_bits, q, k_cache, v_cache, selected,
+                                           counts, tokens, pos0, max_context, q_heads, kv_heads,
+                                           block_budget, out, score_scale, cache_rows, stream);
+        break;
+    case 128:
+        launch_qsa_sparse_attention_rot<4>(k_bits, v_bits, q, k_cache, v_cache, selected,
+                                           counts, tokens, pos0, max_context, q_heads, kv_heads,
+                                           block_budget, out, score_scale, cache_rows, stream);
+        break;
+    case 256:
+        launch_qsa_sparse_attention_rot<8>(k_bits, v_bits, q, k_cache, v_cache, selected,
+                                           counts, tokens, pos0, max_context, q_heads, kv_heads,
+                                           block_budget, out, score_scale, cache_rows, stream);
+        break;
+    case 512:
+        launch_qsa_sparse_attention_rot<16>(k_bits, v_bits, q, k_cache, v_cache, selected,
+                                            counts, tokens, pos0, max_context, q_heads,
+                                            kv_heads, block_budget, out, score_scale, cache_rows,
+                                            stream);
+        break;
+    default:
+        throw std::invalid_argument(
+            "qsa_sparse_attention_rot_f32: unsupported head_dim");
+    }
+}
+
+void qsa_sparse_attention_nvfp4_f32(const float* q, const std::uint8_t* k_cache,
+                                    const std::uint8_t* v_cache, const int* selected,
+                                    const int* counts, int tokens, int pos0, int max_context,
+                                    int q_heads, int kv_heads, int head_dim, int block_budget,
+                                    float* out, hipStream_t stream, float score_scale,
+                                    int cache_rows, bool flagrot_k) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    auto run = [&](auto tag) {
+        constexpr int R = decltype(tag)::value;
+        if (flagrot_k)
+            launch_qsa_sparse_attention_nvfp4<R, true>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, cache_rows, stream);
+        else
+            launch_qsa_sparse_attention_nvfp4<R, false>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, cache_rows, stream);
+    };
+    switch (head_dim) {
+    case 32: run(std::integral_constant<int, 1>{}); break;
+    case 64: run(std::integral_constant<int, 2>{}); break;
+    case 128: run(std::integral_constant<int, 4>{}); break;
+    case 256: run(std::integral_constant<int, 8>{}); break;
+    case 512: run(std::integral_constant<int, 16>{}); break;
+    default:
+        throw std::invalid_argument("qsa_sparse_attention_nvfp4_f32: unsupported head_dim");
+    }
+}
+
+void qsa_sparse_attention_nvfp4_qjl_f32(const float* q, const std::uint8_t* k_cache,
+                                        const std::uint8_t* v_cache, const int* selected,
+                                        const int* counts, int tokens, int pos0,
+                                        int max_context, int q_heads, int kv_heads,
+                                        int head_dim, int block_budget, float* out,
+                                        hipStream_t stream, float score_scale,
+                                        int cache_rows) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    auto run = [&](auto tag) {
+        constexpr int R = decltype(tag)::value;
+        launch_qsa_sparse_attention_nvfp4_qjl<R>(
+            q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+            kv_heads, block_budget, out, score_scale, cache_rows, stream);
+    };
+    switch (head_dim) {
+    case 32: run(std::integral_constant<int, 1>{}); break;
+    case 64: run(std::integral_constant<int, 2>{}); break;
+    case 128: run(std::integral_constant<int, 4>{}); break;
+    case 256: run(std::integral_constant<int, 8>{}); break;
+    case 512: run(std::integral_constant<int, 16>{}); break;
+    default:
+        throw std::invalid_argument("qsa_sparse_attention_nvfp4_qjl_f32: unsupported head_dim");
+    }
+}
+
+void qsa_sparse_attention_saw_f32(const float* q, const std::uint8_t* k_cache,
+                                  const std::uint8_t* v_cache, const int* selected,
+                                  const int* counts, int tokens, int pos0, int max_context,
+                                  int q_heads, int kv_heads, int head_dim, int block_budget,
+                                  float* out, hipStream_t stream, float score_scale,
+                                  int cache_rows) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    auto run = [&](auto tag) {
+        constexpr int R = decltype(tag)::value;
+        launch_qsa_sparse_attention_saw<R>(
+            q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+            kv_heads, block_budget, out, score_scale, cache_rows, stream);
+    };
+    switch (head_dim) {
+    case 128: run(std::integral_constant<int, 4>{}); break;
+    case 256: run(std::integral_constant<int, 8>{}); break;
+    case 512: run(std::integral_constant<int, 16>{}); break;
+    default:
+        throw std::invalid_argument("qsa_sparse_attention_saw_f32: unsupported head_dim");
+    }
+}
+
+void qsa_sparse_attention_kvlinc_f32(const float* q, const std::uint8_t* k_cache,
+                                     const std::uint8_t* v_cache, const int* selected,
+                                     const int* counts, int tokens, int pos0,
+                                     int max_context, int q_heads, int kv_heads, int head_dim,
+                                     int block_budget, float* out, hipStream_t stream,
+                                     float score_scale, bool qjl) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    auto run = [&](auto tag) {
+        constexpr int R = decltype(tag)::value;
+        if (qjl)
+            launch_qsa_sparse_attention_kvlinc<R, true>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, stream);
+        else
+            launch_qsa_sparse_attention_kvlinc<R, false>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, stream);
+    };
+    switch (head_dim) {
+    case 128: run(std::integral_constant<int, 4>{}); break;
+    case 256: run(std::integral_constant<int, 8>{}); break;
+    case 512: run(std::integral_constant<int, 16>{}); break;
+    default:
+        throw std::invalid_argument("qsa_sparse_attention_kvlinc_f32: unsupported head_dim");
+    }
+}
+
+void kv_store_paged_rot_f32(int k_bits, int v_bits, int per_page,
+                            const std::uint64_t* page_table, const float* k, const float* v,
+                            int tokens, int pos0, int kv_heads, int head_dim, int tpp,
+                            int max_context, int cache_rows, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const bool bits_ok =
+        (k_bits == 2 && v_bits == 2) ||
+        ((k_bits == 4 || k_bits == 8) && (v_bits == 4 || v_bits == 8));
+    if (!bits_ok)
+        throw std::invalid_argument("kv_store_paged_rot_f32: supports 2/2 and 4/8-bit K/V");
+    auto run = [&](auto tag) {
+        constexpr int R = decltype(tag)::value;
+        launch_kv_store_paged_rot<R>(k_bits, v_bits, per_page, page_table, k, v, tokens,
+                                     pos0, kv_heads, max_context, tpp, cache_rows, stream);
+    };
+    switch (head_dim) {
+    case 32: run(std::integral_constant<int, 1>{}); break;
+    case 64: run(std::integral_constant<int, 2>{}); break;
+    case 128: run(std::integral_constant<int, 4>{}); break;
+    case 256: run(std::integral_constant<int, 8>{}); break;
+    case 512: run(std::integral_constant<int, 16>{}); break;
+    default:
+        throw std::invalid_argument("kv_store_paged_rot_f32: unsupported head_dim");
+    }
+}
+
+void attention_gqa_paged_rot_f32(int k_bits, int v_bits, int per_page, const float* q,
+                                 const std::uint64_t* page_table, int tokens, int pos0,
+                                 int max_context, int q_heads, int kv_heads, int head_dim,
+                                 int tpp, float* out, hipStream_t stream, float score_scale,
+                                 int window, int cache_rows) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const bool bits_ok =
+        (k_bits == 2 && v_bits == 2) ||
+        ((k_bits == 4 || k_bits == 8) && (v_bits == 4 || v_bits == 8));
+    if (!bits_ok)
+        throw std::invalid_argument(
+            "attention_gqa_paged_rot_f32: supports 2/2 and 4/8-bit K/V");
+    auto run = [&](auto tag) {
+        constexpr int R = decltype(tag)::value;
+        launch_attention_gqa_paged_rot<R>(k_bits, v_bits, per_page, q, page_table, tokens,
+                                         pos0, max_context, q_heads, kv_heads, out, score_scale,
+                                         window, tpp, cache_rows, stream);
+    };
+    switch (head_dim) {
+    case 32: run(std::integral_constant<int, 1>{}); break;
+    case 64: run(std::integral_constant<int, 2>{}); break;
+    case 128: run(std::integral_constant<int, 4>{}); break;
+    case 256: run(std::integral_constant<int, 8>{}); break;
+    case 512: run(std::integral_constant<int, 16>{}); break;
+    default:
+        throw std::invalid_argument("attention_gqa_paged_rot_f32: unsupported head_dim");
+    }
+}
+
+void qsa_sparse_attention_paged_rot_f32(int k_bits, int v_bits, int per_page, const float* q,
+                                        const std::uint64_t* page_table, const int* selected,
+                                        const int* counts, int tokens, int pos0,
+                                        int max_context, int q_heads, int kv_heads,
+                                        int head_dim, int tpp, int block_budget, float* out,
+                                        hipStream_t stream, float score_scale,
+                                        int cache_rows) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const bool bits_ok =
+        (k_bits == 2 && v_bits == 2) ||
+        ((k_bits == 4 || k_bits == 8) && (v_bits == 4 || v_bits == 8));
+    if (!bits_ok)
+        throw std::invalid_argument(
+            "qsa_sparse_attention_paged_rot_f32: supports 2/2 and 4/8-bit K/V");
+    auto run = [&](auto tag) {
+        constexpr int R = decltype(tag)::value;
+        launch_qsa_sparse_attention_paged_rot<R>(
+            k_bits, v_bits, per_page, q, page_table, selected, counts, tokens, pos0,
+            max_context, q_heads, kv_heads, tpp, block_budget, out, score_scale, cache_rows,
+            stream);
+    };
+    switch (head_dim) {
+    case 32: run(std::integral_constant<int, 1>{}); break;
+    case 64: run(std::integral_constant<int, 2>{}); break;
+    case 128: run(std::integral_constant<int, 4>{}); break;
+    case 256: run(std::integral_constant<int, 8>{}); break;
+    case 512: run(std::integral_constant<int, 16>{}); break;
+    default:
+        throw std::invalid_argument("qsa_sparse_attention_paged_rot_f32: unsupported head_dim");
+    }
+}
+
+void qsa_sparse_attention_int8_f32(const float* q, const std::uint8_t* k_cache,
+                                   const std::uint8_t* v_cache, const int* selected,
+                                   const int* counts, int tokens, int pos0, int max_context,
+                                   int q_heads, int kv_heads, int head_dim, int block_budget,
+                                   float* out, hipStream_t stream, float score_scale,
+                                   int cache_rows) {
+    if (tokens <= 0) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    switch (head_dim) {
+    case 32:
+        launch_qsa_sparse_attention_int8<1>(q, k_cache, v_cache, selected, counts, tokens,
+                                            pos0, max_context, q_heads, kv_heads, block_budget,
+                                            out, score_scale, cache_rows, stream);
+        break;
+    case 64:
+        launch_qsa_sparse_attention_int8<2>(q, k_cache, v_cache, selected, counts, tokens,
+                                            pos0, max_context, q_heads, kv_heads, block_budget,
+                                            out, score_scale, cache_rows, stream);
+        break;
+    case 128:
+        launch_qsa_sparse_attention_int8<4>(q, k_cache, v_cache, selected, counts, tokens,
+                                            pos0, max_context, q_heads, kv_heads, block_budget,
+                                            out, score_scale, cache_rows, stream);
+        break;
+    case 256:
+        launch_qsa_sparse_attention_int8<8>(q, k_cache, v_cache, selected, counts, tokens,
+                                            pos0, max_context, q_heads, kv_heads, block_budget,
+                                            out, score_scale, cache_rows, stream);
+        break;
+    case 512:
+        launch_qsa_sparse_attention_int8<16>(q, k_cache, v_cache, selected, counts, tokens,
+                                             pos0, max_context, q_heads, kv_heads, block_budget,
+                                             out, score_scale, cache_rows, stream);
+        break;
+    default:
+        throw std::invalid_argument("qsa_sparse_attention_int8_f32: unsupported head_dim");
+    }
+}
+
+__launch_bounds__(256) __global__ void hadamard_f32_kernel(
+    const float* __restrict__ in, const float* __restrict__ signs, float* __restrict__ out,
+    int tokens, int width, int blocks_per_row, bool inverse,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int task = int(blockIdx.x);
+    const int t = task / blocks_per_row;
+    const int b = task % blocks_per_row;
+    if (t >= tokens) return;
+    __shared__ float s[1024];
+    const int base_col = b * 1024;
+    for (int i = int(threadIdx.x); i < 1024; i += 256) {
+        float v = in[std::size_t(t) * width + base_col + i];
+        if (!inverse) v *= signs[base_col + i];
+        s[i] = v;
+    }
+    __syncthreads();
+    for (int len = 1; len < 1024; len <<= 1) {
+        for (int p = int(threadIdx.x); p < 512; p += 256) {
+            const int blk = p / len;
+            const int off = p % len;
+            const int i0 = blk * 2 * len + off;
+            const int i1 = i0 + len;
+            const float a = s[i0];
+            const float bb = s[i1];
+            s[i0] = a + bb;
+            s[i1] = a - bb;
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / 32.0f;
+    for (int i = int(threadIdx.x); i < 1024; i += 256) {
+        float v = s[i] * inv;
+        if (inverse) v *= signs[base_col + i];
+        out[std::size_t(t) * width + base_col + i] = v;
+    }
+}
+
+__launch_bounds__(256) __global__ void gdn_reorder_v_heads_kernel(
+    const float* __restrict__ in, float* __restrict__ out, int tokens, int k_heads,
+    int v_heads, int head_dim, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t total = std::int64_t(tokens) * v_heads * head_dim;
+    const std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i >= total) return;
+    const int d = int(i % head_dim);
+    const int s = int((i / head_dim) % v_heads);
+    const int t = int(i / (std::int64_t(head_dim) * v_heads));
+    const int per = v_heads / k_heads;
+    const int h = (s % k_heads) * per + s / k_heads;
+    out[std::size_t(t) * v_heads * head_dim + std::size_t(h) * head_dim + d] = in[i];
+}
+
+void hadamard_f32(const float* in, const float* signs, float* out, int tokens, int width,
+                  bool inverse, hipStream_t stream) {
+    if (tokens <= 0 || width <= 0) return;
+    if (width % 1024 != 0) throw std::invalid_argument("hadamard_f32: width % 1024 != 0");
+    const int blocks_per_row = width / 1024;
+    const unsigned grid = static_cast<unsigned>(tokens * blocks_per_row);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_hadamard", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * width * 8ull, std::uint64_t(tokens) * width * 4ull);
+    hadamard_f32_kernel<<<grid, 256, 0, stream>>>(in, signs, out, tokens, width,
+                                                  blocks_per_row, inverse, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_reorder_v_heads_f32(const float* in, float* out, int tokens, int k_heads, int v_heads,
+                             int head_dim, hipStream_t stream) {
+    if (tokens <= 0) return;
+    const std::int64_t total = std::int64_t(tokens) * v_heads * head_dim;
+    const unsigned grid = static_cast<unsigned>((total + 255) / 256);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gdn_reorder", grid, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(total) * 4ull, std::uint64_t(total) * 4ull);
+    gdn_reorder_v_heads_kernel<<<grid, 256, 0, stream>>>(
+        in, out, tokens, k_heads, v_heads, head_dim, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+} // namespace ninfer::rdna2::ops::qwen4

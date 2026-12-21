@@ -1,6 +1,7 @@
 #include "text/tokenizer.h"
 
 #include "text/unicode.h"
+#include "text/tokenizer_patterns.h"
 
 #include <nlohmann/json.hpp>
 
@@ -26,14 +27,7 @@ namespace uni = ninfer::text::unicode_internal;
 
 constexpr std::int64_t kMaxTokenId = 1'000'000;
 
-constexpr std::string_view kQwenSplitPattern =
-    R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
-
-constexpr std::string_view kLetterDigit3Pattern =
-    R"glm((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)glm";
-
-constexpr std::string_view kO200kSplitPattern =
-    R"o200k([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)o200k";
+// Split patterns live in tokenizer_patterns.h.
 
 BpePipeline parse_pipeline(const Json& root, const Json& model) {
     const auto require = [](bool valid, const char* field) {
@@ -64,14 +58,21 @@ BpePipeline parse_pipeline(const Json& root, const Json& model) {
                 "pre_tokenizer.Split");
         const auto pattern = split["pattern"].value("Regex", std::string{});
         require(pattern == kQwenSplitPattern || pattern == kLetterDigit3Pattern ||
-                    pattern == kO200kSplitPattern,
+                    pattern == kO200kSplitPattern || pattern == kDeepseekLlmPattern ||
+                    pattern == kDeepseek3Pattern || pattern == kLagunaSplitPattern,
                 "pre_tokenizer.Split.pattern");
         if (pattern == kQwenSplitPattern) {
             pipeline.split = BpeSplit::LetterMarkDigit1;
         } else if (pattern == kLetterDigit3Pattern) {
             pipeline.split = BpeSplit::LetterDigit3;
-        } else {
+        } else if (pattern == kO200kSplitPattern) {
             pipeline.split = BpeSplit::O200k;
+        } else if (pattern == kDeepseekLlmPattern) {
+            pipeline.split = BpeSplit::DeepseekLlm;
+        } else if (pattern == kLagunaSplitPattern) {
+            pipeline.split = BpeSplit::Laguna;
+        } else {
+            pipeline.split = BpeSplit::Deepseek3;
         }
         require(type(bytes, "ByteLevel") && bytes.value("add_prefix_space", Json(true)) == false &&
                     bytes.value("use_regex", Json(true)) == false,
@@ -721,6 +722,169 @@ std::size_t word_end_o200k(std::string_view text, std::size_t begin) {
     return after_first;
 }
 
+bool is_cjk_llm(std::int32_t c) noexcept {
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3040 && c <= 0x30FF) ||
+           (c >= 0xAC00 && c <= 0xD7AF);
+}
+bool is_cjk_ds3(std::int32_t c) noexcept {
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3040 && c <= 0x30FF);
+}
+bool is_ascii_punct(std::int32_t c) noexcept {
+    return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) ||
+           (c >= 123 && c <= 126);
+}
+bool is_ascii_alpha(std::int32_t c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+bool is_punct_or_symbol(std::int32_t c) noexcept {
+    return !uni::is_whitespace(c) && !uni::is_letter(c) && !uni::is_mark(c) && !uni::is_number(c);
+}
+
+std::size_t word_end_deepseek_llm(std::string_view text, std::size_t begin) {
+    const uni::CodepointSpan first = input_codepoint_at(text, begin);
+    const std::size_t after_first = begin + first.length;
+    const std::int32_t cp = first.value;
+    if (cp == '\r' || cp == '\n') return after_first;
+    const bool has_next = after_first < text.size();
+    const std::int32_t next = has_next ? input_codepoint_at(text, after_first).value : 0;
+    if (is_cjk_llm(cp)) {
+        std::size_t end = after_first;
+        while (end < text.size()) {
+            const auto v = input_codepoint_at(text, end);
+            if (!is_cjk_llm(v.value)) break;
+            end += v.length;
+        }
+        return end;
+    }
+    if (uni::is_letter(cp)) {
+        std::size_t end = after_first;
+        while (end < text.size()) {
+            const auto v = input_codepoint_at(text, end);
+            if (!uni::is_letter(v.value)) break;
+            end += v.length;
+        }
+        return end;
+    }
+    if (uni::is_whitespace(cp)) {
+        if (cp != '\r' && cp != '\n' && has_next &&
+            (uni::is_letter(next) || is_punct_or_symbol(next))) {
+            // \s?[letters]+ or \s?[punct]+
+            std::size_t end = after_first;
+            if (uni::is_letter(next)) {
+                if (is_cjk_llm(next)) {
+                    while (end < text.size() && is_cjk_llm(input_codepoint_at(text, end).value))
+                        end += input_codepoint_at(text, end).length;
+                } else {
+                    while (end < text.size() && uni::is_letter(input_codepoint_at(text, end).value))
+                        end += input_codepoint_at(text, end).length;
+                }
+            } else {
+                while (end < text.size() && is_punct_or_symbol(input_codepoint_at(text, end).value))
+                    end += input_codepoint_at(text, end).length;
+            }
+            return end;
+        }
+        std::size_t end = after_first;
+        while (end < text.size() && uni::is_whitespace(input_codepoint_at(text, end).value))
+            end += input_codepoint_at(text, end).length;
+        return end;
+    }
+    if (is_punct_or_symbol(cp)) {
+        std::size_t end = after_first;
+        while (end < text.size() && is_punct_or_symbol(input_codepoint_at(text, end).value))
+            end += input_codepoint_at(text, end).length;
+        return end;
+    }
+    if (uni::is_number(cp)) {
+        std::size_t end = after_first;
+        while (end < text.size() && uni::is_number(input_codepoint_at(text, end).value))
+            end += input_codepoint_at(text, end).length;
+        return end;
+    }
+    return after_first;
+}
+
+std::size_t word_end_deepseek3(std::string_view text, std::size_t begin) {
+    const uni::CodepointSpan first = input_codepoint_at(text, begin);
+    const std::size_t after_first = begin + first.length;
+    const std::int32_t cp = first.value;
+    const bool has_next = after_first < text.size();
+    const std::int32_t next = has_next ? input_codepoint_at(text, after_first).value : 0;
+    if (uni::is_number(cp)) {
+        std::size_t end = after_first;
+        for (int count = 1; count < 3 && end < text.size(); ++count) {
+            const auto v = input_codepoint_at(text, end);
+            if (!uni::is_number(v.value)) break;
+            end += v.length;
+        }
+        return end;
+    }
+    if (is_cjk_ds3(cp)) {
+        std::size_t end = after_first;
+        while (end < text.size()) {
+            const auto v = input_codepoint_at(text, end);
+            if (!is_cjk_ds3(v.value)) break;
+            end += v.length;
+        }
+        return end;
+    }
+    if (is_ascii_punct(cp) && has_next && is_ascii_alpha(next)) {
+        std::size_t end = after_first;
+        while (end < text.size() && is_ascii_alpha(input_codepoint_at(text, end).value))
+            end += input_codepoint_at(text, end).length;
+        return end;
+    }
+    const auto is_word = [](std::int32_t c) noexcept {
+        return uni::is_letter(c) || uni::is_mark(c);
+    };
+    if (is_word(cp)) {
+        std::size_t end = after_first;
+        while (end < text.size() && is_word(input_codepoint_at(text, end).value))
+            end += input_codepoint_at(text, end).length;
+        return end;
+    }
+    if (cp == ' ' && has_next && is_punct_or_symbol(next)) {
+        std::size_t end = after_first;
+        while (end < text.size() && is_punct_or_symbol(input_codepoint_at(text, end).value))
+            end += input_codepoint_at(text, end).length;
+        while (end < text.size()) {
+            const auto v = input_codepoint_at(text, end);
+            if (!is_newline(v.value)) break;
+            end += v.length;
+        }
+        return end;
+    }
+    if (is_punct_or_symbol(cp)) {
+        std::size_t end = after_first;
+        while (end < text.size() && is_punct_or_symbol(input_codepoint_at(text, end).value))
+            end += input_codepoint_at(text, end).length;
+        while (end < text.size()) {
+            const auto v = input_codepoint_at(text, end);
+            if (!is_newline(v.value)) break;
+            end += v.length;
+        }
+        return end;
+    }
+    if (uni::is_whitespace(cp)) {
+        std::size_t end = begin;
+        std::size_t last_begin = begin;
+        std::size_t last_newline_end = std::string_view::npos;
+        std::size_t count = 0;
+        while (end < text.size()) {
+            const auto v = input_codepoint_at(text, end);
+            if (!uni::is_whitespace(v.value)) break;
+            last_begin = end;
+            end += v.length;
+            ++count;
+            if (is_newline(v.value)) last_newline_end = end;
+        }
+        if (last_newline_end != std::string_view::npos) return last_newline_end;
+        if (end == text.size()) return end;
+        return count >= 2 ? last_begin : end;
+    }
+    return after_first;
+}
+
 std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t begin) {
     switch (split) {
     case BpeSplit::LetterMarkDigit1:
@@ -729,6 +893,12 @@ std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t beg
         return word_end<BpeSplit::LetterDigit3>(text, begin);
     case BpeSplit::O200k:
         return word_end_o200k(text, begin);
+    case BpeSplit::DeepseekLlm:
+        return word_end_deepseek_llm(text, begin);
+    case BpeSplit::Deepseek3:
+        return word_end_deepseek3(text, begin);
+    case BpeSplit::Laguna:
+        return word_end<BpeSplit::Laguna>(text, begin);
     }
     return begin + 1;
 }
@@ -793,19 +963,37 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
     if (normalized.empty()) { return true; }
     if (ids.size() == max_tokens) { return false; }
 
-    for (std::size_t begin = 0; begin < normalized.size();) {
-        const std::size_t end = next_word_end(pipeline.split, normalized, begin);
-        const std::string_view word(normalized.data() + begin, end - begin);
-        if (pipeline.ignore_merges) {
-            if (const auto found = whole_tokens.find(word); found != whole_tokens.end()) {
-                ids.push_back(found->second);
-                if (token_ends) token_ends->push_back(end);
-                if (ids.size() == max_tokens) return false;
-                if (word_ends) word_ends->push_back({end, ids.size()});
-                begin = end;
-                continue;
+    // Laguna's tokenizer first splits the text into newline runs and non-newline line
+    // bodies, then applies the word splitter to each piece. This keeps whitespace before a
+    // newline out of the newline token chunk exactly as the upstream pre-tokenizer does.
+    for (std::size_t seg_begin = 0; seg_begin < normalized.size();) {
+        std::size_t seg_end = normalized.size();
+        if (pipeline.split == BpeSplit::Laguna) {
+            if (normalized[seg_begin] == '\n') {
+                seg_end = seg_begin;
+                while (seg_end < normalized.size() && normalized[seg_end] == '\n') ++seg_end;
+            } else {
+                const std::size_t nl = normalized.find('\n', seg_begin);
+                if (nl != std::string_view::npos) seg_end = nl;
             }
         }
+        const std::string_view segment =
+            normalized.substr(seg_begin, seg_end - seg_begin);
+        for (std::size_t begin = 0; begin < segment.size();) {
+            const std::size_t end = next_word_end(pipeline.split, segment, begin);
+            const std::string_view word = segment.substr(begin, end - begin);
+            const std::size_t abs_begin = seg_begin + begin;
+            const std::size_t abs_end = seg_begin + end;
+            if (pipeline.ignore_merges) {
+                if (const auto found = whole_tokens.find(word); found != whole_tokens.end()) {
+                    ids.push_back(found->second);
+                    if (token_ends) token_ends->push_back(abs_end);
+                    if (ids.size() == max_tokens) return false;
+                    if (word_ends) word_ends->push_back({abs_end, ids.size()});
+                    begin = end;
+                    continue;
+                }
+            }
         auto& nodes = scratch.nodes;
         nodes.clear();
         nodes.reserve(word.size());
@@ -874,15 +1062,17 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
              node     = nodes[static_cast<std::size_t>(node)].next) {
             ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
             if (token_ends != nullptr) {
-                token_ends->push_back(begin + nodes[static_cast<std::size_t>(node)].end);
+                token_ends->push_back(abs_begin + nodes[static_cast<std::size_t>(node)].end);
             }
             if (ids.size() == max_tokens) { return false; }
         }
         if (word_ends != nullptr) {
             word_ends->push_back(
-                BpeWordEnd{.normalized_offset = end, .token_frontier = ids.size()});
+                BpeWordEnd{.normalized_offset = abs_end, .token_frontier = ids.size()});
         }
         begin = end;
+        }
+        seg_begin = seg_end;
     }
     return true;
 }

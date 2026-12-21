@@ -1,0 +1,156 @@
+#pragma once
+#include "ninfer/rdna2/types.h"
+#include "rdna2/core/device.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::rdna2 {
+
+struct EngineOptions {
+    std::filesystem::path model_path; // direct GGUF path (no .ninfer conversion prerequisite)
+    LinearPolicy linear_policy = LinearPolicy::A16Only;
+    int max_context = 4096;
+    int prefill_chunk = 512;
+    int lanes_per_row = 16; // 8 or 16, compile-time-stable row reduction width
+    // Opt-in lossless greedy context-lookup speculative decoding: maximum draft tokens
+    // verified per step (0 disables; 1..8 enabled). Default off preserves eager decode.
+    int lookup_draft_tokens = 0;
+    // Qwen4 embedded MTP block drafting: number of draft tokens verified per target pass
+    // (0 disables; 1..7 enabled; default 0 = plain decode, measured faster on RDNA2:
+    // warm Qwen4-35B 32-token story 49.8 tok/s tool off vs 45.5/38.2/38.6/33.2 at MTP 1/2/3/4).
+    // Drafting runs the full MTP layer + shared head; opt in with NINFER_RDNA2_MTP_TOKENS.
+    int mtp_draft_tokens = 0;
+    // Optional standalone MTP head GGUF for qwen35moe (qwen35moe-mtp.gguf); loaded
+    // resident when present (or via NINFER_RDNA2_MTP_FILE) and used when mtp_draft_tokens > 0.
+    std::filesystem::path mtp_model_path;
+    // Optional DFlash drafter GGUF (Laguna target; dflash.decoder_arch=laguna). When set,
+    // target hidden states at the drafter's target_layers feed the drafter encoder and
+    // block-diffusion draft/verify loop replaces context-lookup drafts. All target outputs
+    // remain exact greedy because the target verifies every drafted token.
+    std::filesystem::path dflash_model_path;
+    // Maximum draft tokens per DFlash block (0 uses 3, the measured best verification width on
+    // this RDNA2 path; 1..block_size-1 tunes the block trade-off).
+    int dflash_draft_tokens = 0;
+    // Multi-sequence DFlash drafting keeps only the leading draft prefix whose softmax
+    // probability is at least this threshold (<=0 keeps every drafted token). Gating avoids
+    // paying target verification rows for low-confidence drafts; measured best default 0.49
+    // on the RDNA2 Laguna multi-sequence path. Single-sequence DFlash drafting is unchanged.
+    float dflash_multi_min_prob = 0.49f;
+    // Drafter confidence can collapse between rounds even above the absolute floor; require
+    // each draft's top probability to be at least this fraction of the same sequence's previous
+    // round leading draft probability (<=0 disables the relative-drop check). Default 0.75
+    // rejected every low-confidence verification row on the measured 3x8 Laguna workload.
+    float dflash_multi_min_rel_prob = 0.75f;
+    // Bounded device VRAM weight-tile cache for the streaming GGUF runtime (MiB). 0 selects the
+    // automatic budget (device total minus a 2 GiB workspace/driver reserve); pinned dense weights
+    // and a heat-aware routed-expert pool share this fixed budget. The rest streams through a
+    // small staging ring.
+    std::uint64_t vram_weight_cache_mib = 0;
+    // Bounded private host RAM cache for streaming experts (MiB; 0 selects an automatic budget:
+    // available physical RAM minus an 8 GiB reserve, capped at 18 GiB and by the total expert
+    // payload). Slots live in 16-slot pinned host slabs allocated lazily, so the process pins
+    // only the slabs it actually touches and avoids per-slot WDDM 4 MiB rounding overhead.
+    std::uint64_t host_expert_cache_mib = 0;
+    // Optional per-query expert planning budget in seconds (0 disables, the default). Loading
+    // predicted experts before decode measured slower than on-demand loading with pinned decode
+    // hot slots and a decode-only profile, so opt in only for benchmarking that policy.
+    double query_plan_seconds = 0.0;
+    // Per-purpose persistent JSON routing profile. Empty uses
+    // %LOCALAPPDATA%/infer-rdna2/expert_profiles/<arch>_<model>_<purpose>.json. Loaded at startup
+    // to size layer quotas / seed routing heat and updated (decayed + this run's routes) after
+    // every generation.
+    std::filesystem::path expert_profile_path;
+    std::string expert_profile_purpose = "chat";
+    // Opt-in multi-sequence generation slots. 1 keeps the existing single-sequence engine
+    // unchanged; >1 initializes one shared bounded 4 KiB paged KV pool with per-(sequence, layer)
+    // tables (Laguna and Qwen4 generic runtimes; Qwen4 also carries per-sequence GDN/PLE state)
+    // for generate_multi_tokens. Laguna batches greedy speculative verification for
+    // lookup_draft_tokens or dflash_model_path (per-sequence DFlash draft caches and confidence
+    // gating); Qwen4 uses plain greedy batched decode.
+    int max_sequences = 1;
+    // Opt-in Qwen4 multi-sequence state offload: keep per-sequence GDN conv/recurrent states in
+    // pinned host memory and stream one layer at a time through double-buffered per-sequence
+    // device scratch on an async copy stream, overlapping next-layer H2D and current-layer D2H
+    // with compute. Trades state-transfer traffic for much lower device KV/state memory while
+    // preserving bit-exact state values and token IDs. Default false.
+    bool offload_multi_sequence_state = false;
+    TraceOptions trace;
+};
+
+struct GenerationOptions {
+    int max_new_tokens = 32;
+    bool use_chat_template = true;
+    bool enable_thinking = false;
+    std::string system_prompt;
+    // Empty uses the tokenizer's release EOS (<|im_end|>) plus <|endoftext|>.
+    std::vector<int> stop_token_ids;
+};
+
+struct GenerationResult {
+    std::vector<int> prompt_token_ids;
+    std::vector<int> output_token_ids;
+    std::string text;
+    double prepare_seconds = 0.0;
+    double prefill_seconds = 0.0;
+    double decode_seconds = 0.0;
+    double total_seconds = 0.0;
+    int prefill_tokens = 0;
+    int decode_tokens = 0;
+    bool hit_stop = false;
+};
+
+class Rdna2Engine {
+public:
+    explicit Rdna2Engine(EngineOptions options);
+    ~Rdna2Engine();
+    Rdna2Engine(const Rdna2Engine&) = delete;
+    Rdna2Engine& operator=(const Rdna2Engine&) = delete;
+
+    [[nodiscard]] const DeviceFacts& facts() const;
+    [[nodiscard]] std::string startup_report() const;
+
+    [[nodiscard]] std::vector<int> tokenize(std::string_view text) const;
+    [[nodiscard]] std::string decode(const std::vector<int>& ids,
+                                     bool skip_special = true) const;
+    [[nodiscard]] std::string render_chat(std::string_view user_text,
+                                          std::string_view system_text = {},
+                                          bool enable_thinking = false) const;
+    [[nodiscard]] std::size_t public_token_count() const noexcept;
+    [[nodiscard]] int eos_token_id() const noexcept;
+
+    [[nodiscard]] GenerationResult generate_text(std::string_view prompt,
+                                                 const GenerationOptions& options);
+    [[nodiscard]] GenerationResult generate_tokens(std::vector<int> prompt_token_ids,
+                                                   const GenerationOptions& options);
+    // Multi-sequence greedy generation sharing one bounded paged KV pool with per-(sequence,
+    // layer) page tables. Requires EngineOptions::max_sequences >= prompts.size() and a generic
+    // runtime architecture that implements the shared paged path (Laguna or Qwen4; both batch
+    // prefill tile/token rows and decode rows across active sequences). All sequences share the
+    // model weights/expert cache; Laguna may verify per-sequence lookup/DFlash drafts in one
+    // batched target forward while preserving exact greedy outputs. Results follow the input
+    // prompt/options order.
+    [[nodiscard]] std::vector<GenerationResult> generate_multi_tokens(
+        const std::vector<std::vector<int>>& prompt_token_ids,
+        const std::vector<GenerationOptions>& options);
+    // Causal log-probabilities log p(tokens[i] | tokens[0..i)) for i in [first_target, N).
+    [[nodiscard]] std::vector<float> score_tokens(const std::vector<int>& tokens,
+                                                  int first_target);
+    // Causal full-vocabulary logits over the public token domain for the same targets as
+    // score_tokens: row r predicts tokens[first_target + r] from tokens[0..first_target+r-1].
+    // Layout is [rows][public_token_count()].
+    [[nodiscard]] std::vector<float> score_logits(const std::vector<int>& tokens,
+                                                  int first_target);
+    void reset_state();
+    void write_trace();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ninfer::rdna2
