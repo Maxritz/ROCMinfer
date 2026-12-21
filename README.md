@@ -1,378 +1,191 @@
-# NInfer
+# NInfer-all-RDNA — native ROCm/HIP RDNA2 backend
 
-> Native C++/CUDA inference for selected models on RTX 5090 and DGX Spark.
+Native **AMD RDNA2 (gfx1031, RX 6700 XT)** GGUF inference engine implemented with
+HIP/ROCm and custom handwritten kernels. This branch is **RDNA2-first**: the
+`rdna2` target does not compile, translate, or emulate CUDA kernels. It uses a
+separate native runtime under `src/rdna2/` and the upstream CUDA tree is left
+inert (`cmake/Rdna2.cmake` returns before the CUDA build).
 
-NInfer runs text and image/video generation through a local CLI or OpenAI- and
-Anthropic-compatible HTTP APIs. It supports single-device execution and model-parallel execution
-across two DGX Sparks, with CUDA Graph decode, speculative decoding, and shared-prefix caching.
-One Engine serves one model with a configurable resident-request capacity. Startup checks the
-resources required by that capacity; decode batches use the requests currently ready to run.
-
-## Supported models and deployments
-
-| Model | Architecture | Deployment | Speculative backends |
-|---|---|---|---|
-| Qwen3.6-27B / Qwen3.8-27B | Qwen3.5 Dense | RTX 5090 | MTP; DFlash2 for Qwen3.8-27B with companion weights |
-| Qwen3.6-35B-A3B | Qwen3.5 MoE | RTX 5090, resident or CPU expert offload | MTP or DFlash with companion weights |
-| Qwen4-35B-A3B | Qwen4 MoE | RTX 5090 (resident experts, Host RAM PLE); one Spark (resident weights and Device PLE) | MTP or DFlash2 |
-| Qwen3.8-Flash-Next | Qwen4 (legacy Qwen4Exp) | RTX 5090 with CPU expert offload; one or two Sparks | MTP |
-| GLM-5.3-Flash | GLM5Next | Two Sparks | MTP or DFlash2 with companion weights |
-| Inkling-2-Mini | Inkling2 | RTX 5090 | DSpark |
-
-All rows support text, Vision (image-only on Inkling-2-Mini), tools, constrained output, and offline perplexity scoring.
-Vision and speculative decoding require the corresponding components in the artifact and must be
-enabled at startup. Scoring loads Text only. CPU expert offload applies to the RTX 5090 target;
-Spark execution keeps selected weights on the GPU. Flash Next offload also needs substantial system
-RAM for expert weights; see the [CLI guide](docs/cli.md#cpu-expert-offload).
-
-Dual-Spark Flash Next uses TP2, optionally with EP2. GLM uses TP2 plus attention DP2, optionally
-with EP2. The [deployment guide](docs/startup-configuration.md#distributed-deployment) explains
-these settings and worker startup. [Example configurations](examples/configs/) cover the common
-deployments, including Vision, FP8 KV, speculative decoding, and the optimized draft head.
+Measured host: Windows 11 WDDM, AMD Radeon RX 6700 XT 12 GB (gfx1031, 20 WGPs,
+80 CUs, 96 MB Infinity Cache), Ryzen 5 5600X, 48 GB DDR4, AMD driver
+32.0.21045.29003, HIP runtime 71826491, `HSA_OVERRIDE_GFX_VERSION=10.3.1`.
+ReBAR/SAM enabled. All benchmark jobs were run sequentially; full logs,
+methodology, and caveats live in [`benchmark-6700xt.m`](benchmark-6700xt.m)
+and [`diagnose-6700xt.m`](diagnose-6700xt.m).
 
 ## Build
 
-Build natively on Linux: x86-64 / `sm_120a` for RTX 5090, AArch64 / `sm_121a` for DGX Spark.
-Dependencies are a CUDA toolkit supporting the target, CMake 3.28+, a C++20 host compiler,
-Ninja, `pkg-config`, libjpeg development headers, FFmpeg development libraries
-(`libavformat`, `libavcodec`, `libavutil`, `libswscale`), `hwloc >= 2.5`, `liburing >= 2.5`,
-and `libcurl >= 7.85`. CUDA 13.4 is the development toolkit; CMake checks the requested architecture.
+Requirements: Windows x86-64, CMake 3.28+, Ninja, Clang/HIP from ROCm (default
+`C:/Rocm10`), and the runtime DLLs staged automatically by CMake.
 
-```bash
-git clone https://github.com/Neroued/ninfer.git
-cd ninfer
-cmake --preset rtx5090-release
-cmake --build build/rtx5090-release -j
+```powershell
+cd <repo>
+cmake -S . -B build/rdna2-dev -G Ninja `
+  -DNINFER_TARGET=rdna2 `
+  -DNINFER_ROCM_ROOT=C:/Rocm10 `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DBUILD_TESTING=ON
+cmake --build build/rdna2-dev -j 8
+$env:HSA_OVERRIDE_GFX_VERSION = '10.3.1'
 ```
 
-For a single Spark, use `dgx-spark-release` and `build/dgx-spark-release`.
-For two Sparks, install NCCL and libibverbs development headers and libraries
-(`libibverbs-dev` on Debian/Ubuntu), then build on **both nodes**:
-
-```bash
-cmake --preset dgx-spark-release -DNINFER_ENABLE_DISTRIBUTED=ON
-cmake --build build/dgx-spark-release -j
-```
-
-Communication is selected during preparation. Two-rank Spark groups prefer the Native RDMA
-backend; NCCL remains available for other supported routes. See the
-[deployment guide](docs/startup-configuration.md#distributed-deployment) for network selection.
-
-Product binaries are `apps/ninfer`, `apps/ninfer-serve`, `apps/ninfer-perplexity`, and, with
-distributed execution enabled, `apps/ninfer-worker`. Run them from the build tree; keep its `lib/`
-directory alongside `apps/` when moving outputs. There is no installed C++ SDK.
-
-Product presets omit tests and benchmarks. The `rtx5090-dev` / `dgx-spark-dev` presets enable
-both; the corresponding `-ops` presets build only the lower-level libraries and their checks.
-See [build organization](docs/maintainer/build-system.md) for development options.
-
-## Get weights
-
-The Engine reads v3 `.ninfer` artifacts containing weights, configuration, tokenizer, chat template,
-and component resources. These official downloads are available:
-
-| Model | Weights | Artifact | Download and model card |
-|---|---|---|---|
-| Qwen3.6-27B | `groupwise-int` | `qwen3_6_27b.ninfer` | [Qwen3.6-27B](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) |
-| Qwen3.6-27B | `nvfp4` | `qwen3_6_27b_nvfp4.ninfer` | [Qwen3.6-27B NVFP4](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) |
-| Qwen3.8-27B | `groupwise-int` | `qwen3_8_27b.ninfer` | [Qwen3.8-27B](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) |
-| Qwen3.8-27B | `nvfp4` | `qwen3_8_27b_nvfp4.ninfer` | [Qwen3.8-27B NVFP4](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) |
-| Qwen3.6-35B-A3B | `groupwise-int` | `qwen3_6_35b_a3b.ninfer` | [Qwen3.6-35B-A3B](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) |
-| Qwen3.8-Flash-Next | Mixed NVFP4/Q8/NF4 | `qwen3_8_flash_next.ninfer` + 3 parts | [Qwen3.8-Flash-Next](https://huggingface.co/neroued/Qwen3.8-Flash-Next-NInfer) |
-| GLM-5.3-Flash | Mixed NVFP4/Q8 | `glm5_3_flash.ninfer` + 5 parts | [GLM-5.3-Flash](https://huggingface.co/neroued/GLM-5.3-Flash-NInfer) |
-| Inkling-2-Mini | Native NVFP4_MUL/MXFP8 | `inkling2_mini.ninfer` | [Inkling-2-Mini](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) |
-| Qwen4-35B-A3B | Calibrated NVFP4/FP8/NF4 PLE (+ optional Q8/BF16 n-gram tables) | `qwen4_35b_a3b.ninfer` (+ optional `.ngram-{q8,bf16}.ninfer`) | [Qwen4-35B-A3B](https://huggingface.co/neroued/Qwen4-35B-A3B-NInfer) |
-
-```bash
-hf download neroued/Qwen4-35B-A3B-NInfer \
-  qwen4_35b_a3b.ninfer --local-dir models
-
-# Optional higher-precision n-gram table override (Q8 20.35 GiB or BF16 38.15 GiB):
-# hf download neroued/Qwen4-35B-A3B-NInfer qwen4_35b_a3b.ngram-q8.ninfer --local-dir models
-# Use with --ngram-table models/qwen4_35b_a3b.ngram-q8.ninfer (or model.ngram_table in TOML).
-
-hf download neroued/Qwen3.8-27B-nvfp4-NInfer \
-  qwen3_8_27b_nvfp4.ninfer --local-dir models
-
-hf download neroued/Inkling-2-Mini-NInfer \
-  inkling2_mini.ninfer --local-dir models
-```
-
-Download Flash Next or GLM with all their storage parts:
-
-```bash
-hf download neroued/Qwen3.8-Flash-Next-NInfer \
-  --include 'qwen3_8_flash_next.ninfer*' \
-  --local-dir models/Qwen3.8-Flash-Next-NInfer
-
-hf download neroued/GLM-5.3-Flash-NInfer \
-  --include 'glm5_3_flash.ninfer*' \
-  --local-dir models/GLM-5.3-Flash-NInfer
-```
-
-Flash Next uses 101.00 GiB across four files; GLM uses 178.33 GiB across six. Keep every part beside
-the entry file and pass only the entry path to NInfer. For two Sparks, place the complete set on each
-node; rank-specific slicing happens during loading. The model cards describe their mixed precision,
-components and deployment options.
-
-For custom weights, including GLM FP4 Local and additional companion components, follow
-[weight conversion](docs/weight-conversion.md). The download table describes the
-published artifacts recorded by their model cards. Older v2 files can be
-[upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact).
+The engine library is `build/rdna2-dev/bin/ninfer_rdna2_engine.dll`; test and
+benchmark executables are `build/rdna2-dev/bin/ninfer_rdna2_*.exe`. The public
+header is `include/ninfer/rdna2/engine.h`.
 
 ## Run
 
-Run one request on RTX 5090:
+Greedy chat smoke test (model, prompt, output tokens):
 
-```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
-  --prompt "Explain prefill and decode briefly." \
-  --max-context 8192 --max-tokens 1024 --kv-dtype fp8
+```powershell
+$bin = 'build\rdna2-dev\bin\ninfer_rdna2_test_smoke.exe'
+$env:NINFER_RDNA2_MAX_CONTEXT = '1024'
+$env:NINFER_RDNA2_CHUNK = '64'
+$env:NINFER_RDNA2_RUNS = '1'
+& $bin 'E:\Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf' `
+  'What is 2+2? Answer with one number.' 2
 ```
 
-Answer content goes to stdout; reasoning, startup information and the result report go to stderr.
-Use `--messages FILE` and `--vision` for image/video input. See the [CLI guide](docs/cli.md).
+Large-context / paged-KV example at declared 1,048,576 context:
 
-For a persistent service, edit a deployment example and launch it:
-
-```bash
-cp examples/configs/rtx5090-qwen3_8-27b-nvfp4.toml ninfer.local.toml
-# Edit model.path for your artifact.
-./build/rtx5090-release/apps/ninfer-serve --config ninfer.local.toml
+```powershell
+$env:NINFER_RDNA2_MAX_CONTEXT = '1048576'
+$env:NINFER_RDNA2_CHUNK = '64'
+$env:NINFER_RDNA2_KV_ROT_MODE = 'rot4'
+$env:NINFER_RDNA2_KV_POOL_MIB = '16'   # host-backed 4 KiB evict pool
+& $bin 'E:\Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf' `
+  'What is 2+2? Answer with one number.' 2
 ```
 
-The example enables Vision, FP8 KV, MTP3 and the optimized draft head. It sets a per-request
-context limit of 240,000 tokens; the actual shared KV/State capacity depends on available memory.
-The startup log reports the Context pool size and an estimated token capacity.
+Useful environment controls:
 
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Hello!"}],"max_tokens":1024}'
+| Variable | Purpose |
+|---|---|
+| `NINFER_RDNA2_MAX_CONTEXT` | Max context up to 1,048,576 |
+| `NINFER_RDNA2_CHUNK` | Prefill chunk size (64/512/1024) |
+| `NINFER_RDNA2_RUNS` | Repeats in one process |
+| `NINFER_RDNA2_CACHE_MIB` | Explicit VRAM weight-cache budget |
+| `NINFER_RDNA2_HOST_CACHE_MIB` | Explicit pinned host expert-cache budget (`16000`/`30000`/`40000` tested) |
+| `NINFER_RDNA2_KV_INT8` | Opt-in flat INT8 KV cache |
+| `NINFER_RDNA2_KV_ROT_MODE` | `rot2`, `rot4`, `rot8`, `k4v8`, `k8v4`, `nvfp4`, `flagrot`, `flagrot-qw`, `saw`, `qjl`, `kvlinc`, `kvlinc-qjl` |
+| `NINFER_RDNA2_KV_PAGED` | Lazy 4 KiB slab-paged KV |
+| `NINFER_RDNA2_KV_POOL_MIB` / `NINFER_RDNA2_KV_POOL_PAGES` | Host-backed evict pool size (`tpp=7` for Qwen4 ROT4 pages, 2 for BF16) |
+| `NINFER_RDNA2_KV_HOST` | Host-backed ROT KV staging (`k2-horizon`, `qwen3moe`) |
+| `NINFER_RDNA2_MTP_TOKENS` | Opt-in speculative drafting depth (1..7; default off) |
+| `NINFER_RDNA2_MTP_FILE` | Explicit MTP/DSpark/DFlash2 companion GGUF |
+| `NINFER_RDNA2_DS41_REPLAY` | Opt-in DeepSeek-V4.1 decoder SWA bounded replay |
+| `NINFER_RDNA2_INK_DS_HOST_KV` | 0/1 override for Inkling2 DSpark host-backed draft KV |
+
+## Currently supported models and measured results
+
+All timings below are from the RX 6700 XT test host; `prefill` is tokens/s,
+`decode` is decode steps/s (`tool` = output tokens / decode seconds as printed
+by the smoke binary). Default KV is BF16; quantized modes are opt-in.
+See `benchmark-6700xt.m` for exact commands and unfavorable results.
+
+### Main verified models
+
+| Model (GGUF) | Architecture | Size | Declared / tested context | KV mode and VRAM | Host RAM / host cache | Prefill / decode scores |
+|---|---|---:|---:|---|---|---|
+| `E:\Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI.gguf` | Qwen3.8-Flash-Next (`qwen4exp`, 48L, 320E top-10) | 62.4 GB | 262,144 / **262,144** | BF16 flat; auto cache **4,727 MiB**, `kv_bytes=6.963 GB` | 48 GB host, auto cap 30 GiB; 16/30/40 GiB tested | Cat prompt 20 tok / 32 out: **51.6 prefill**, **29.3 decode** (30.3 tool). 15,027-tok prompt: **185.2 tok/s prefill**; 16/30/40 GiB warm **54.0-57.1 prefill, 32.9-33.7 decode** (37.2-38.5 tool). Answers `4` at full context. |
+| `E:\Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf` (+ `-00002-of-00002.gguf`) | Qwen4-35B-A3B (`qwen4exp`, 40L + MTP, 256E top-8) | 49 GB | 1,048,576 / **1,048,576** | ROT4 flat: auto cache **4,149 MiB**, `kv_bytes=7.448 GB`; BF16 paged evict (16/64 MiB pool): auto **9,799 MiB**, `kv_bytes=1.450 GB`; paged ROT4 (16 MiB pool): auto **9,876 MiB**, `kv_bytes=1.420 GB` | Auto host cache cap 30 GiB; 16/30/40 GiB tests: slots/budget 8,354/15,999, 10,240/19,540, 10,240/19,540 MiB | Cat prompt 31 tok / 32 out, MTP off: **48.3 decode** (49.8 tool); host cache 16/30/40 GiB warm **49.2/50.2/49.9 decode** (50.8/51.8/51.5 tool). 3,227-token prompt at 1M, paged ROT4 pool 16 MiB: **22.68 s / 142.3 tok/s prefill**, **0.1197 s / 33.4 tool decode**, 19,167 evictions / 18,643 host loads / 18.0 MiB pinned host KV, ids match flat ROT4 (`2064 5686 1040 488`). Flat ROT4 same prompt: 35.06 s / 92.05 tok/s prefill, 0.1734 s decode. Answers `4` at 1M in all flat ROT modes (`rot2` 6,706 MiB/4.76 GB KV; `rot8`/hybrids; `nvfp4`/`flagrot`/`flagrot-qw` 4,149 MiB/7.45 GB; `qjl` 3,430 MiB/8.20 GB; `saw` 4,469 MiB/7.11 GB; `kvlinc` 7,026 MiB/4.43 GB; `kvlinc-qjl` 6,307 MiB/5.19 GB). |
+| `E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf` | Qwen3.5 MoE (`qwen35moe`) | 19.7 GB | 262,144 / **262,144** | BF16 flat; auto cache **5,124 MiB**, `kv_bytes=5.435 GB`; MTP k=1 at 262K cache **5,031 MiB**, `q35m_mtp_vram_mib=1116` | 48 GB host; 10,240 expert slots auto host cache 17,208 MiB | Cat prompt 20 tok / 32 out: off **2.659 s** decode (12.04 tool); MTP k=1 **1.372 s** (23.32 tool), k=2 1.707 s. 128-tok output: off 7.345 s (17.43 tool), k=2 **4.238 s** (30.21 tool), k=1 4.470 s; ids identical to off. Full 262,144 with k=1 answers `4` (prefill 1.65 s). |
+| `E:\Tiel-Coder-35B-A3B-MTP-APEX.gguf` | Qwen3.5 MoE + embedded `blk.40` nextn MTP | 26.7 GB | 262,144 / **262,144** | ROT4/BF16; embedded MTP `q35m_mtp_vram_mib=1466`, cache **4,681 MiB**, `kv_bytes=5.435 GB` | Auto host cache | 198-tok prompt / 32 out: off 1.354 s (23.64 tool), embedded k=1 **1.324 s** (24.17 tool), k=2 1.428 s, k=3 1.660 s; ids identical. Full 262,144 k=1 answers `4` (prefill 6.11 s). |
+| `E:\Ornith-1.5-122B-UD-IQ2_XXS.gguf` | Qwen3.5 MoE (`qwen35moe`, 48L) | 40 GB | 262,144 / **262,144** | ROT4 flat: auto cache **9,526 MiB**, `kv_bytes=1.968 GB`; + embedded MTP k=1: **6,635 MiB**, `q35m_mtp_vram_mib=2890`; + DFlash2 Q4_K_M opt-in: **8,734 MiB**, `q35m_df2_vram_mib=791` | Automatic host cache; DFlash2 Q4_K_M/Q2_0 slow on short prompts vs off | 16-token cat: off 3.009 s (5.32 tool), embedded MTP k=1 **2.643 s** (6.05 tool); full 262,144 ROT4 answers `4`. DFlash2 Q4_K_M attaches (ids identical) but 2.433 s vs 2.080 s off; Q2_0 5.35 s vs 3.64 s. |
+| `E:\Laguna-S-2.1-PS-IQ2_XXS.gguf` | Poolside Laguna (`laguna`) | 31 GB | 262,144 / **262,144** | ROT4 opt-in: auto cache **6,781 MiB**, `kv_bytes=3.666 GB` | Automatic host cache | Answers `4` at 262,144. DFlash companion `E:\laguna-s-2.1-DFlash-Q4_K_M.gguf` supported opt-in. |
+| `E:\Qwen3-Coder-53B-A3B-Instruct-TOTAL-RECALL-v2-MASTER-CODER-L.i1-Q4_K_M.gguf` | Qwen3-MoE (`qwen3moe`, 53B) | 32.1 GB | 262,144 / **262,144** | ROT2 flat: auto cache **4,554 MiB**, `kv_bytes=7.046 GB`; ROT4 + `KV_HOST`: **11,248 MiB** VRAM + **12.684 GB** host KV | Host cache 18,621 MiB (ROT4+KV_HOST); auto host cache 30 GiB cap | 1K BF16: prefill 4.43 s, decode 1.16 s; ROT4 flat 4.10 s/1.10 s; ROT2 flat 4.09 s/0.89 s. 262,144 ROT2 flat: **7.88 s prefill / 0.704 s decode (4 tok)**, ids match 1K ROT2. 262,144 ROT4+KV_HOST: **4.20 s / 1.155 s (8 tok)**, ids identical to 1K ROT4. |
+| `E:\K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf` | K2-Horizon (`k2-horizon`) | 21 GB | 524,288 / **524,288** | ROT4+`KV_HOST`: auto **11,248 MiB** + **28.991 GB** host KV; ROT2+`KV_HOST`: **11,248 MiB** + **16.106 GB** host KV; BF16 flat tested 32,768 (**4,272 MiB**, `kv_bytes=6.442 GB`) | Auto host cache 3,070 MiB (ROT4) / 15,255 MiB (ROT2) on 48 GB host; flat ROT at 1,024 = 10,224 MiB | 1K BF16: 5.07 s/1.42 s; ROT4 2.44 s/0.98 s; ROT2 2.36 s/1.05 s. 524,288 ROT4+KV_HOST: **1.78 s prefill / 0.927 s decode (8 tok)**; ROT2+KV_HOST: **2.36 s / 0.891 s**; both ids match 1K runs. |
+| `E:\Inkling-2-Mini-UD-Q2_K_XL.gguf` | Inkling2 (`inkling2_loop`, 24 layers / 48 visits) | 8.5 GB | 1,048,576 / **1,048,576** | ROT4 opt-in: auto cache **2,038 MiB**, `kv_bytes=9.754 GB`; DSpark k=1 at 1M: cache **1,505 MiB**, `ink_ds_vram_mib=532`, host draft KV **4,097 MiB** | 48 GB host; DSpark host KV subtracted from host cache (7,529 MiB budget in that run) | 1,048,576 ROT4: **1.30 s prefill / 0.23 s decode**, ids match 1K run (`The user`). 1K cat / 48 tok: off **3.239 s** (14.82 tool), DSpark Q8_0 k=1 **2.743 s** (17.50 tool), all ids identical. 262,144 DSpark k=2: 0.854 s vs 1.014 s off, cache 7,392 MiB, `ink_ds_vram_mib=1557`. |
+| `C:\models\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-0000[1-6]-of-00006.gguf` | DeepSeek-V4.1-Flash (`deepseek41`, 6 shards) | 130 GB | 1,048,576 / **1,048,576** | Compressed latent/indexer; auto cache **9,078 MiB**, `kv_bytes=0.939 GB` + 256 MiB score buffer | Automatic host cache; explicit 2,048 MiB VRAM cache tested for replay | Answers `4` at 1M. Opt-in `DS41_REPLAY=1`: 352-tok prompt prefill **34.80 -> 25.24 s** (10.11 -> 13.94 tok/s), 3,294-tok needle **278.60 -> 126.71 s** (11.82 -> 26.00 tok/s), identical ids (`MERIDIAN-742`). |
+| `E:\DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf` + `E:\DeepSeek-V4-Flash-0731-K160-REAP-MTP-IQ2XXS-w2Q2K-AttnQ8-SExpQ8-ROCm.gguf` | DeepSeek-V4-Flash (`deepseek4`) + preview MTP companion (`deepseek4-dspark`) | 53.5 / 57.5 GB + 1.31 GB companion | 1,048,576 / **1,048,576** | Compressed latent/indexer; auto cache **8,056 MiB** (target) / **7,773 MiB** (with MTP, `ds4_mtp_vram_mib=1306`), `kv_bytes=2.025 GB` | Automatic host cache | Answers `4` at 1M. Prime prompt 16 tok / 16 out: off decode 4.13589 s cold / 1.75026 s warm; MTP k=1 3.51485 s / 1.75724 s (8 batches, 16 verified, 14 accepted per run); ids identical. k=2/k=3 slower; default off. |
+| `E:\GLM-4.7-Flash-Q4_K_M.gguf` | GLM-4.7 (`deepseek2` split MLA) | 16.9 GB | 202,752 / **202,752** | BF16 MLA latent; auto cache **831 MiB**, `kv_bytes=10.978 GB` | Automatic host cache | Answers `4` at full 202,752 context (after split-MLA resident fix). |
+| `C:\models\DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf` | DeepSeek-V2 (`deepseek2`) | 9.7 GB | 163,840 / **163,840** | BF16 MLA latent; auto cache **6,418 MiB**, `kv_bytes=5.096 GB` | Automatic host cache | Coherent output (`The answer`) at full 163,840 context. |
+
+### Also verified during the model sweep
+
+Small/dense, ternary and extra GGUF targets load and generate: Ternary-Bonsai
+2B/27B PTQ1/PQ2/Abliterated-PTQ1-MTP, `Llama-3.2-1B-Instruct-Q8_0.gguf`,
+`MiniCPM5-2B-Q4_K_M.gguf`, `caden-sql-1.5b-q4_k_m.gguf`,
+`camne-1.5b-Q4_K_M.gguf`, `smolcode-coder-cpp-1.5b-q4_k_m.gguf`,
+`Bitnet-SmolLM-135M` Q3_K_M/Q8_0, `bitnet-b1.58-2B-4T-TQ2_0.gguf`,
+`tinyllama-15M-stories-Q3_K_M.gguf`, `Tiny-Moe.Q4_K_M.gguf`,
+`Whittle-Next-27B-A3B-v4.4-Q5_K_M.gguf`, `Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf`,
+Inkling2 `AH-Inkling-2-Mini-IQ2_M.gguf` / `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` /
+`26B-A1.5B-Inkling-The-Deckard4-GLM-ps1-HERE2-Q4_K_M.gguf`.
+
+Supported families/architectures in the RDNA2 runtime: `qwen3_5`/`qwen35`,
+`qwen35moe`, `qwen3moe`, `qwen4exp`, `inkling2_loop`, `deepseek2`,
+`deepseek4`, `deepseek41`, `k2-horizon`, `laguna`, `llama`, `qwen2`, `bitnet`,
+plus GGUF companion paths for Qwen35-MoE MTP/embedded nextn, DFlash, DFlash2,
+Inkling2 DSpark, and DeepSeek-V4 preview MTP.
+
+## Large-context and KV features
+
+- **Sparse QSA KV** for Qwen4/Qwen3.8: flat INT8 and every flat ROT codec
+  (`rot2/4/8`, `k4v8/k8v4`, `nvfp4`, `flagrot`, `flagrot-qw`, `qjl`, `saw`,
+  `kvlinc`, `kvlinc-qjl`) with exact full/suffix dense parity.
+- **Paged ROT KV** for Qwen4/Qwen3.8: `rot2/4/8` and hybrids in packed 4 KiB
+  token slots (Qwen4 ROT4 geometry `576 B/token`, `tpp=7`) for both the
+  host-backed evict pool and lazy slab tables. Paged INT8 and paged
+  NVFP4/FlagRot/QJL/SAW/KVLinC remain rejected.
+- **Host-backed ROT KV** for `k2-horizon`/`qwen3moe` (`NINFER_RDNA2_KV_HOST=1`):
+  4-aligned streaming chunks with online-softmax state in the rotated domain.
+- **Context cap** raised to **1,048,576**. Automatic VRAM budgeting reserves
+  KV/indexer/state growth before sizing the weight cache; host-cache budget
+  reserves full-context host KV backing (BF16 or packed ROT bytes) and caps
+  automatic pinned experts at 30 GiB.
+- **Drafting** (all opt-in, default off): Qwen35-MoE MTP companion/embedded,
+  Inkling2 DSpark, Ornith DFlash2 Q4_K_M/Q2_0, Laguna DFlash, DeepSeek-V4
+  preview MTP with auto-discovery.
+
+## Tests and verification
+
+```powershell
+$env:HSA_OVERRIDE_GFX_VERSION = '10.3.1'
+cd build\rdna2-dev\bin
+.\ninfer_rdna2_test_gguf_formats.exe
+.\ninfer_rdna2_test_paged_multi.exe
+.\ninfer_rdna2_test_e2e.exe 'E:\Ternary-Bonsai-2-2B-PTQ1_0.gguf' scores
 ```
 
-The server defaults to loopback. For LAN access, set `server.host = "0.0.0.0"` and configure
-`server.api_key` as needed. The [Serve guide](docs/serving.md) covers endpoints, tools,
-structured output, streaming, metrics, and request logs.
+Current gate status: build exit 0; `test_gguf_formats` exit 0 (includes
+paged-ROT `qwen4_paged_rot` 20 checks `max_abs=0`, flat sparse-QSA full/suffix
+`max_abs=0`); `test_paged_multi` exit 0; PTQ1 gate exit 0 with
+`scores -6.73554707 -12.9865961`, `next_after_three=0`.
 
-Both programs accept `--config FILE`; explicit command-line values override it. The root
-[ninfer.example.toml](ninfer.example.toml) lists every field, while
-[deployment examples](examples/configs/) provide focused starting points.
-[Startup configuration](docs/startup-configuration.md) explains defaults, resource controls,
-and distributed launch. Personal TOML files are ignored by Git.
+## Not supported yet / known gaps
 
-## Context and prefix reuse
+- Missing model families: **Gemma4** (26B-A4B/31B; target GGUF absent on this
+  host, only MTP/DFlash companion files present), **Flint**, **Hy4-Flash**
+  (Tencent `HYV4FlashForCausalLM`; Poolside Laguna is separate and supported),
+  **dense Qwen4** (`Qwen4ForCausalLM`), **Edge0-145B/120B**, and **Dexter-1**
+  (`DexterPolicy`/ActionEngine).
+- Artifact format: GGUF only; upstream `.ninfer` v3/v4 package loading is not
+  implemented in the RDNA2 runtime.
+- Paged INT8 and paged NVFP4/FlagRot/QJL/SAW/KVLinC KV are rejected; only ROT
+  paged modes are supported.
+- TQ1/TQ2 GGUF artifacts on disk are misquantized/missing tokenizer metadata
+  (diagnosis in `diagnose-6700xt.m` §2.5); the codec kernels themselves pass
+  real-shape oracle tests.
+- No serving stack (HTTP/OpenAI/Anthropic/WebSocket), vision tower, video,
+  tensor parallelism, pipeline stages, or distributed multi-GPU in this RDNA2
+  tree. The runtime is single-sequence except explicit `max_sequences > 1`
+  paths for Laguna/Qwen4.
+- DeepSeek-V4 preview MTP is neutral warm and slower at k>=2; only the first
+  draft is accepted. DFlash2 is slower than off on the short Ornith prompts.
+  All drafting defaults remain off.
+- Long-active-context host-KV attention is PCIe/host-bandwidth bound and only
+  short prompts at declared context were measured (e.g. K2 524K host KV,
+  Inkling2 DSpark 1M host KV).
 
-`max_context` limits a request's input plus generated tokens. `context_capacity` controls a separate,
-startup-sized byte pool on each rank, shared by growing KV histories and continuation state.
-With `auto`, the pool uses the available budget after weights and execution resources are planned.
-It is not multiplied by concurrency, and a logical context limit does not guarantee that every
-active request can simultaneously reach that length.
+## Repository layout
 
-Serve retains exact text and multimodal prefixes, including the state needed to continue them.
-Memory pressure can reclaim cached prefixes or pause active requests for later restoration/replay.
-RTX 5090 can also retain context in pinned Host memory; Spark uses Device context storage.
-See [resource controls](docs/startup-configuration.md#context-and-memory) for tuning.
+- `src/rdna2/` — native HIP kernels, GGUF artifact loader, streaming weight
+  cache, paged KV pool, tokenizer adapters, runtime (`~55k` lines)
+- `tests/rdna2/` — smoke, format/codec/oracle, paged, optimized and E2E tests
+- `docs/rdna2/` — long-context/KV research notes, trace maps, benchmark context
+- `cmake/Rdna2.cmake`, `cmake/NinferPlatform.cmake` — `NINFER_TARGET=rdna2`
+- `benchmark-6700xt.m`, `diagnose-6700xt.m` — measured run log and diagnosis
 
-## Performance
-
-The [performance index](docs/performance.md) links to recorded RTX 5090 and DGX Spark measurements,
-their configurations, and [measurement rules](docs/performance/methodology.md). The tables below
-are excerpts from the model result pages.
-
-### DGX Spark
-
-#### Qwen4-35B-A3B (Single Spark, DFlash2 K=7)
-
-[Measured December 7, 2026](docs/performance/qwen4-35b-a3b.md): calibrated W4A4 NVFP4 routed MoE
-experts, row-scaled FP8 projections/head, Device NF4 PLE (all weights resident in unified memory),
-FP8 KV, adaptive DFlash2 `K=7` (optimized Q4 head), CUDA Graphs, and a 4,096-token prefill chunk.
-Structured JSONL decode saturation (`8,192`-token budget) scales from **251.3 tok/s at C=1** to
-**1,672.1 tok/s at C=32** (80.1%–86.9% acceptance, 6.65× scaling, `133.75 ms/step` at C=32), while
-C++ copy-edit saturation scales from **168.2 tok/s at C=1** to **1,096.7 tok/s at C=32** (6.52×
-scaling). Single-request Long NIAH prefill reaches **8,573.8 tok/s** at 7,691 tokens and
-**7,009.8 tok/s** at 260,107 tokens (**37.14 s** TTFT), with DFlash2 decode reaching
-**91.1–180.2 tok/s** (1.34×–2.93× over MTP0). On the 75-request fixed corpus, serving throughput
-scales from **143.5 tok/s at C=1** (177.0 tok/s Code, 205.0 tok/s Structured) to **343.8 tok/s at
-C=8** (2.21× makespan speedup, 2.40× decode throughput).
-
-#### Qwen3.8-Flash-Next (MTP3)
-
-[Measured November 15–16, 2026](docs/performance/qwen3.8-flash-next.md): NVFP4 experts, FP8 KV,
-MTP3 with optimized head, CUDA Graphs, and a 4,096-token prefill chunk. Dual Spark uses TP2,
-including expert TP, and Native communication. Saturation uses the JSONL fixture with an
-8,192-token output budget; cells show steady decode tok/s and draft-token acceptance.
-
-| Deployment | C=1 tok/s / accept | C=2 tok/s / accept | C=4 tok/s / accept | C=8 tok/s / accept | C=16 tok/s / accept | C=32 tok/s / accept |
-|---|---:|---:|---:|---:|---:|---:|
-| Single Spark | 70.0 / 99.5% | 107.9 / 99.5% | 160.1 / 99.3% | 226.4 / 99.3% | 328.5 / 99.1% | — |
-| Dual Spark, TP2 | 109.5 / 99.6% | 177.1 / 99.3% | 281.0 / 99.6% | 399.6 / 99.4% | 581.6 / 99.5% | 811.9 / 99.1% |
-
-MTP3 single-request phase means, in tok/s:
-
-| Deployment | 7,680-token prefill | 260,096-token prefill | Structured decode |
-|---|---:|---:|---:|
-| Single Spark | 3,219.2 | 2,975.0 | 66.8 |
-| Dual Spark, TP2 | 4,783.1 | 4,303.8 | 107.2 |
-
-The [full report](docs/performance/qwen3.8-flash-next.md) includes decode step latency, MTP0/MTP3
-context profiles, scenario statistics, and the 75-request corpus at C=1/2/4/8.
-
-### RTX 5090
-
-These campaigns used FP8 E4M3 row-256 KV for Qwen3.8 and INT8 group-64 KV for Qwen3.6.
-Their model pages retain the measured engine versions, cache formats, and resource settings.
-
-#### Concurrent MTP3 decode
-
-Saturated decode used CUDA Graphs, MTP3, and one 8,192-token generation per active
-request. Throughput uses aggregate committed decode tokens from complete intervals whose actual
-decode batch equaled the configured concurrency. Acceptance covers the complete request wave;
-these rates are steady decode (tok/s).
-
-| Model profile | C=1 tok/s / accept | C=2 tok/s / accept | C=4 tok/s / accept | C=8 tok/s / accept |
-|---|---:|---:|---:|---:|
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#decode-saturation) `groupwise-int` | 185.8 / 68.2% | 247.0 / 69.0% | 309.5 / 68.4% | 535.0 / 68.3% |
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#decode-saturation) `nvfp4` | 202.4 / 69.3% | 399.7 / 71.4% | 699.7 / 69.3% | 1,146.9 / 68.6% |
-| [Qwen3.6-35B-A3B](docs/performance/qwen3.6-35b-a3b.md#decode-saturation) `groupwise-int` | 642.5 / 68.6% | 907.2 / 66.3% | 1,213.5 / 69.6% | 1,380.7 / 68.0% |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#decode-saturation) `groupwise-int` | 136.5 / 44.4% | 253.3 / 45.2% | 398.1 / 46.1% | 582.4 / 46.4% |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#decode-saturation) `nvfp4` | 147.7 / 46.2% | 291.0 / 48.7% | 522.2 / 45.8% | 922.4 / 46.1% |
-
-#### Single-request serving
-
-The serial serving corpus used CUDA Graphs, a 1,024-token prefill chunk, and five
-fixed seeds after warm-up. The table keeps one short-prefill, one extreme-prefill, and one
-structured-output MTP3 point for each published profile; the full context and scenario matrices are
-linked from each model below.
-
-| Model profile | 7,680-token prefill | 260,096-token prefill | Structured MTP3 decode |
-|---|---:|---:|---:|
-| [Qwen3.6-35B-A3B](docs/performance/qwen3.6-35b-a3b.md#single-request-speculative-decode) `groupwise-int` | 17,705.4 tok/s | 5,247.0 tok/s | 779.6 tok/s |
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#single-request-speculative-decode) `groupwise-int` | 3,218.1 tok/s | 1,614.8 tok/s | 193.0 tok/s |
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#single-request-speculative-decode) `nvfp4` | 11,191.5 tok/s | 2,510.6 tok/s | 252.2 tok/s |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `groupwise-int` | 3,331.9 tok/s | 2,139.4 tok/s | 214.7 tok/s |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `nvfp4` | 12,819.1 tok/s | 4,016.4 tok/s | 231.7 tok/s |
-
-#### Qwen4-35B-A3B (DFlash2 K=7)
-
-[Measured December 5, 2026](docs/performance/qwen4-35b-a3b.md): calibrated W4A4 NVFP4 routed MoE
-experts, row-scaled FP8 projections/head, Host RAM NF4 PLE (zero MoE offload), FP8 KV, adaptive
-DFlash2 `K=7` (full FP8 head), CUDA Graphs, and a 4,096-token prefill chunk. Structured JSONL decode
-saturation (`8,192`-token budget) scales from **1,288.6 tok/s at C=1** to **9,197.5 tok/s at C=32**
-(79.3%–92.1% acceptance, 7.14× scaling, `24.54 ms/step` at C=32), while C++ copy-edit saturation
-scales from **860.3 tok/s at C=1** to **6,210.5 tok/s at C=32** (7.22× scaling). Single-request Long
-NIAH prefill reaches **45,728.4 tok/s** at 7,691 tokens and **34,914.5 tok/s** at 260,107 tokens
-(**7.48 s** TTFT), with DFlash2 decode reaching **518.1–1,210.1 tok/s** (1.62×–3.66× over MTP0). On
-the 75-request fixed corpus, serving throughput scales from **661.5 tok/s at C=1** (859.0 tok/s
-Code, 993.7 tok/s Structured) to **1,993.6 tok/s at C=8** (2.97× makespan speedup).
-
-#### Inkling-2-Mini (DSpark K=7)
-
-[Measured November 27, 2026](docs/performance/inkling2-mini.md): calibrated native NVFP4_MUL /
-MXFP8 experts, FP8 full-attention KV, BF16 SWA KV, DSpark `K=7` (adaptive, full head), CUDA
-Graphs, and a 4,096-token prefill chunk. Copy-edit decode saturation (`8,192`-token budget) scales
-from **568.8 tok/s at C=1** to **4,360.8 tok/s at C=16** (94.1%–94.6% acceptance, 7.67× scaling),
-with a supplementary `--swa-kv-dtype fp8` C=32 wave sustaining **6,439.6 tok/s** across 28 active
-streams (peak 1s **6,804.0 tok/s**). Single-request Long NIAH prefill reaches **27,526.6 tok/s**
-at 8,142 tokens and **10,945.2 tok/s** at 275,395 tokens, while DSpark `K=7` decode reaches
-**388.5–286.4 tok/s** (2.00×–2.36× over MTP0). On the 75-request fixed corpus, serving throughput
-scales from **352.0 tok/s at C=1** to **1,224.5 tok/s at C=8** (3.16× makespan speedup).
-
-## Evaluation
-
-The 27B/35B capability scores below were measured through NInfer's OpenAI-compatible serving route with thinking
-enabled, MTP3, and EvalScope 1.9.0 (0-shot, rule scoring, one sample per problem):
-
-| Model profile | AIME 2025 | AIME 2026 | GPQA-Diamond | ERQA | RealWorldQA |
-|---|---:|---:|---:|---:|---:|
-| [Qwen3.6-27B groupwise-int](model-cards/Qwen3.6-27B-NInfer/README.md) | 86.67% | 93.33% | 86.87% | — | — |
-| [Qwen3.6-27B NVFP4](model-cards/Qwen3.6-27B-nvfp4-NInfer/README.md) | 93.33% | 93.33% | 84.34% | — | — |
-| [Qwen3.6-35B-A3B groupwise-int](model-cards/Qwen3.6-35B-A3B-NInfer/README.md) | 90.00% | 90.00% | 85.35% | — | — |
-| [Qwen3.8-27B groupwise-int](model-cards/Qwen3.8-27B-NInfer/README.md) | 96.67% | 96.67% | 87.37% | 66.25% | 82.22% |
-| [Qwen3.8-27B NVFP4](model-cards/Qwen3.8-27B-nvfp4-NInfer/README.md) | 96.67% | 96.67% | 90.40% | 66.25% | 83.53% |
-
-The Qwen3.6 rows used temperature 0.6 and presence penalty 1.0; the Qwen3.8 rows used temperature
-1.0 and presence penalty 0.0. Multimodal evaluation used `--vision` and an 81,920-token context
-limit. Text evaluation used 262,144 tokens except Qwen3.8-27B NVFP4, which used 252,928 tokens to
-fit the RTX 5090 after weights. Each score is one sample per problem; model cards contain the
-correct/total counts and evaluation notes.
-
-[Flash Next](model-cards/Qwen3.8-Flash-Next-NInfer/README.md#evaluation) was evaluated separately on
-two Sparks with TP2/EP2, BF16 KV, Vision, MTP3, optimized draft head and EvalScope 1.10.0:
-
-| Benchmark | Accuracy | Correct / scored samples | Repeats per question |
-|---|---:|---:|---:|
-| GPQA-Diamond | 91.79% | 727 / 792 | 4 |
-| AIME 2026 | 97.78% | 88 / 90 | 3 |
-| ERQA | 68.00% | 272 / 400 | 1 |
-| RealWorldQA | 85.75% | 656 / 765 | 1 |
-| MMMU-Pro, standard 10 options | 80.81% | 1,398 / 1,730 | 1 |
-
-These are mean sample accuracies, not pass@k. The card records the generation settings and includes
-the truncated/unparsed samples in the totals. Vision scores retain the original campaign's decoder
-and scoring behavior.
-
-[Inkling-2-Mini](model-cards/Inkling-2-Mini-NInfer/README.md#evaluation) was evaluated on one RTX
-5090 with FP8 full-attention KV, BF16 SWA KV, CUDA Graphs and EvalScope 1.10.0 (0-shot, rule
-scoring, one sample per question):
-
-| Benchmark | Metric | Score | Scored / slice | Configuration |
-|---|---|---:|---:|---|
-| IFBench | Prompt-level strict (loose) | 71.33% (76.00%) | 300 / 300 | DSpark K=7, C=8, 131K ctx, `xhigh` |
-| GPQA-Diamond | Accuracy | 87.88% | 174 / 198 | DSpark K=7, C=8, 196K ctx, `high` |
-| MMMU-Pro, standard 10 options | Accuracy | 75.66% | 1,309 / 1,730 | Vision + DSpark K=7, C=8, 163K ctx, `high` |
-| OpenAI MRCR, 8-needle 262K–524K | Overall MRCR score | 51.52% | 99 / 99 | MTP0, C=1, 589K ctx, `high` |
-
-The [Inkling-2-Mini model card](model-cards/Inkling-2-Mini-NInfer/README.md#evaluation) records
-all generation parameters, budgets, and retained context-truncated or unparsed samples.
-
-[Qwen4-35B-A3B](model-cards/Qwen4-35B-A3B-NInfer/README.md#evaluation) was evaluated on one RTX 5090
-with FP8 KV, FP32 linear state, Host RAM NF4 PLE, adaptive DFlash2 `K=7` (`--proposal-head full`),
-CUDA Graphs, official Qwen4 Thinking sampling (`T=1.0`, `top_p=0.95`, `top_k=20`, default
-`reasoning_effort="high"`), and EvalScope 1.10.0 (0-shot, rule scoring):
-
-| Benchmark | Metric | Score | Correct / scored | Repeats | Configuration |
-|---|---|---:|---:|---:|---|
-| GPQA-Diamond | Mean sample accuracy | 87.12% | 690 / 792 | 4 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
-| AIME 2026 | Mean sample accuracy | 94.44% | 85 / 90 | 3 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
-| AIME 2025 | Mean sample accuracy | 96.67% | 87 / 90 | 3 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
-| MMMU-Pro, standard 10 options | Accuracy | 76.30% | 1,320 / 1,730 | 1 | Vision + DFlash2 K=7, C=24, 163K ctx, 98K budget |
-| IFBench | Prompt-level strict (loose) | 45.67% (54.33%) | 137 / 300 | 1 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
-
-All 3,002 scored samples completed with zero failures and zero truncations (1 MMMU-Pro sample was
-unparsed and remains in the reported total). See the
-[Qwen4-35B-A3B model card](model-cards/Qwen4-35B-A3B-NInfer/README.md#evaluation) for full
-provenance and diagnostics.
-
-## Docker
-
-The included Dockerfile builds the RTX 5090 CLI and server. It requires the NVIDIA Container Toolkit
-on the host:
-
-```bash
-docker build --tag ninfer:local .
-docker run --rm --gpus '"device=0"' --publish 8080:8080 \
-  --volume "$PWD/models:/models:ro" ninfer:local \
-  ninfer-serve /models/qwen3_8_27b_nvfp4.ninfer \
-  --host 0.0.0.0 --max-context 8192 --kv-dtype fp8
-```
-
-## Documentation
-
-- [Deployment configurations](examples/configs/) and [startup parameters](docs/startup-configuration.md)
-- [CLI](docs/cli.md), [HTTP serving](docs/serving.md), and [perplexity](docs/perplexity.md)
-- [Monitoring API](docs/serving.md#monitoring-api) and [Dashboard](dashboard/README.md)
-- [Weight conversion](docs/weight-conversion.md)
-- [Recorded performance](docs/performance.md), [benchmarks](bench/README.md), and [evaluation](eval/README.md)
-- [Documentation index](docs/README.md) and [contributing](CONTRIBUTING.md)
-
-## License
-
-NInfer is licensed under the [Apache License 2.0](LICENSE).
-
-The 27B, 35B-A3B, Qwen4-35B-A3B and Inkling-2-Mini artifact sources use Apache-2.0, as recorded in their model cards.
-Flash Next combines the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE)
-source with [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)
-weights. GLM's source weights use [MIT](https://huggingface.co/zai-org/GLM-5.3-Flash/blob/main/LICENSE).
-Model licenses are separate from NInfer's software license. Vendored dependencies retain their own
-license files under `third_party/`.
+Based on NInfer (Apache-2.0); RDNA2/HIP implementation and this branch's engine
+are an independent native backend.
