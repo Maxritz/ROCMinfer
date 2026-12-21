@@ -199,9 +199,7 @@ code, but it builds on their interfaces, formats, data and ideas.
 ### Engines, libraries and tools
 
 - **NInfer upstream** — [Neroued/ninfer](https://github.com/Neroued/ninfer)
-  (Neroued and contributors) and the NInfer-3090/NInfer-all contributors
-  (including Don-Chad, ashalliants, WarlaxZ, iamwavecut and everyone credited in
-  upstream `CONTRIBUTORS.md`), Apache-2.0. The original engine architecture,
+  (Neroued and contributors), Apache-2.0. The original engine architecture,
   documentation, model-math references, tooling and benchmark methodology.
 - **llama.cpp / ggml** — [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
   (Georgi Gerganov and contributors, MIT): GGUF format and schema, ggml block
