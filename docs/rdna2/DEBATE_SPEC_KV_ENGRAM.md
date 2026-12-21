@@ -962,7 +962,7 @@ becomes a target.
 
 ```mermaid
 flowchart LR
-    E["Spec decode speedup < 1.0 (or < 1.3)"] 
+    E["Spec decode speedup < 1.0 (or < 1.3)"]
     E --- C1["Acceptance / draft quality"]
     C1 --- C1a["No drafter loaded (MTP/DSpark absent)"]
     C1 --- C1b["ngram context too short / ngram=3 mismatches"]

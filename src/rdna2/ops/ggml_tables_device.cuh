@@ -634,5 +634,3 @@ __device__ __constant__ uint32_t kIq3sGrid[512] = {
 };
 
 } // namespace ninfer::rdna2::ops::ggml
-
-
