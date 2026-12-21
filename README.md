@@ -189,3 +189,112 @@ paged-ROT `qwen4_paged_rot` 20 checks `max_abs=0`, flat sparse-QSA full/suffix
 
 Based on NInfer (Apache-2.0); RDNA2/HIP implementation and this branch's engine
 are an independent native backend.
+
+## Acknowledgements and references
+
+Thanks to the people, projects and authors whose open-source work, specifications,
+models and research made this engine possible. This RDNA2 backend is independent
+code, but it builds on their interfaces, formats, data and ideas.
+
+### Engines, libraries and tools
+
+- **NInfer upstream** — [Neroued/ninfer](https://github.com/Neroued/ninfer)
+  (Neroued and contributors) and the NInfer-3090/NInfer-all contributors
+  (including Don-Chad, ashalliants, WarlaxZ, iamwavecut and everyone credited in
+  upstream `CONTRIBUTORS.md`), Apache-2.0. The original engine architecture,
+  documentation, model-math references, tooling and benchmark methodology.
+- **llama.cpp / ggml** — [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
+  (Georgi Gerganov and contributors, MIT): GGUF format and schema, ggml block
+  quantization formats and reference decode formulas (Q2_0, Q4_K, Q5_K, Q6_K,
+  Q8_0, IQ formats, TQ1_0/TQ2_0), and model-conversion conventions. The device
+  codec comments cite `ggml-quants` / llama.cpp commit
+  `a25c9865fe03c954c93fd755b5d79ae86ba99750`.
+- **Nibbler** — Helge Keck (MIT): the NVFP4 format notes
+  (`docs/spec/05-nvfp4.md`) referenced for E2M1/UE4M3 decode math in
+  `src/rdna2/ops/ggml_quant.cuh`.
+- **llama-jinja / Jinja** — derived in NInfer from llama.cpp's `common/jinja`
+  (commit `7609846557c50f9d984719a9e1e8c5f3d02f807b`, MIT, Copyright The ggml
+  authors): chat-template rendering. Unicode case tables come from Unicode
+  17.0.0 `SpecialCasing.txt`/`DerivedCoreProperties.txt` under their license.
+- **utf8proc** — Jan Behrens and the Public Software Group; Steven G. Johnson,
+  Jiahao Chen, Tony Kelman, Jonas Fonseca, JuliaStrings and contributors (MIT):
+  Unicode normalization/UTF-8 support used by the text/tokenizer path.
+- **nlohmann/json** — Niels Lohmann (MIT): JSON parsing used in the runtime and
+  GGUF metadata tooling.
+- **Bundled upstream components** (present in `third_party/` for the inherited
+  NInfer build; not linked into the RDNA2 runtime): cpp-httplib (yhirose, MIT),
+  spdlog (Gabi Melman and contributors, MIT), tomlplusplus (Mark Gillard, MIT),
+  XGrammar (XGrammar Contributors, see `third_party/xgrammar/LICENSE`).
+- **AMD ROCm / HIP** — AMD and the ROCm/HIP contributors: HIP runtime, AMD clang
+  compiler, ROCm tooling and GPUOpen RDNA2 ISA/performance documentation. The
+  native gfx1031 build relies directly on this stack.
+
+### Model authors, quantizers and artifact publishers
+
+- **Qwen team (Alibaba)** — Qwen3.5, Qwen3.8-Flash-Next and Qwen4 model
+  architectures, tokenizer and chat-template definitions; Qwen2, Qwen3-MoE and
+  Qwen3-Coder model families. **Unsloth** and other GGUF quantizers for the
+  Qwen GGUF releases tested here.
+- **Poolside** — Laguna model family (`Laguna-S-2.1`) and the Laguna DFlash
+  companion artifact.
+- **Thinking Machines** — Inkling 2 Mini architecture and model card; the
+  Inkling 2 GGUF quantizers and DSpark companion publishers.
+- **DeepSeek-AI** — DeepSeek-V2, DeepSeek-V4 and DeepSeek-V4.1-Flash model
+  architecture and the DeepSeek-V4.1-Flash technical report
+  ([arXiv:2609.19969](https://arxiv.org/abs/2609.19969)).
+- **ISTA-DASLab** — GSQ-RCO DeepSeek-V4.1-Flash GGUF artifacts and Engram table.
+- **PrismML / ProCreations / Qwen** — Ternary Bonsai model weights, MTP head and
+  DFlash2 adapter components.
+- **K2-Horizon, Ornith, Tiel, BitNet and all other model/card authors and GGUF
+  quantizers** whose artifacts are listed in `benchmark-6700xt.m`. Check each
+  model card and license for weight usage terms; model weights are not included
+  in this repository.
+
+### Research papers, codecs and project references
+
+- Full literature and feasibility review: `docs/rdna2/ARXIV_RDNA2_OPTIMIZATION_PLAN.md`,
+  `docs/rdna2/MOE_EXPERT_TIER_RESEARCH.md`, and `diagnose-6700xt.m` section 4.
+- **MFlashKV** — [arXiv:2612.09588](https://arxiv.org/abs/2612.09588): checked
+  KV streaming pattern referenced by the paged/host-backed KV design.
+- **Tideway** — [arXiv:2611.14848](https://arxiv.org/abs/2611.14848): 3-tier
+  expert storage, heat/pin policies (practical subset implemented).
+- **Speculating Experts** — [arXiv:2603.19289](https://arxiv.org/abs/2603.19289):
+  online cross-layer route prediction/prefetch (evaluated; default off).
+- **MoEpic** — [arXiv:2509.08342](https://arxiv.org/abs/2509.08342) and
+  **MoE-SpeQ** — [arXiv:2511.14102](https://arxiv.org/abs/2511.14102): expert
+  offload/quantization ideas evaluated against measured host/PCIe limits.
+- **Seppia** — [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia):
+  3-tier cache, heat pinning and speculative-verification references.
+- **Strata** — [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT,
+  Copyright 2026 Niko1221 and contributors): n-gram hash, expert-cache and
+  CPU-miss-share reference design for the NInfer family.
+- **Basalt** — [jesdga95/basalt](https://github.com/jesdga95/basalt):
+  MoE streaming/cache references in `docs/rdna2/BASALT_MOE_STREAMING_NOTES.md`.
+- **KV cache codecs** — KVLinC, SAW-INT4, TurboQuant/QJL, FlagRot/FlagRot-QW,
+  NVFP4 and KVLinC-QJL definitions and measurements are documented in
+  `docs/rdna2/QWEN4_MTP_AND_CACHE.md` and captured in the upstream NInfer cache
+  research/implementation this branch follows.
+- **JEPA / world-model references** (reviewed and evaluated; not imported as
+  runtime code, except the optional verification-gating principle used by the
+  DeepSeek-V4 preview MTP drafter):
+  INTACT ([arXiv:2607.26056v2](https://arxiv.org/abs/2607.26056)) and
+  `vanwayplus/open_solved_jepa`; SADL
+  ([arXiv:2611.21596](https://arxiv.org/abs/2611.21596)) and
+  `zju3dv/SADL`; LeJEPA
+  ([arXiv:2511.08544](https://arxiv.org/abs/2511.08544)); LeWorldModel
+  ([arXiv:2603.19312](https://arxiv.org/abs/2603.19312)); V-JEPA 2
+  ([arXiv:2506.09985](https://arxiv.org/abs/2506.09985)); Platonic
+  representations ([arXiv:2610.39302](https://arxiv.org/abs/2610.39302));
+  LeVJEPA scaling laws ([arXiv:2612.06223](https://arxiv.org/abs/2612.06223));
+  Chen ([arXiv:2612.26987](https://arxiv.org/abs/2612.26987)); 360-JEPA
+  ([arXiv:2612.22573](https://arxiv.org/abs/2612.22573)).
+- **Reference implementations consulted for model support** — Hugging Face
+  `transformers`, vLLM, llama.cpp, z-lab DFlash/DSpark and associated model
+  cards for the architectures and companion formats listed above.
+
+### Licenses
+
+This repository's original code and NInfer-derived tree are Apache-2.0
+(`LICENSE`). Third-party licenses and notices remain in `third_party/*/LICENSE`
+and `third_party/xgrammar/NOTICE`; model weights and artifacts are governed by
+their own model cards and licenses.
