@@ -61,6 +61,16 @@ void gdn_recurrent_norm_f32(const float* qkvz, float* state, float* out, int tok
                             int z_offset, int stride, const float* ba, const float* dt_bias,
                             const float* ssm_a, const float* norm_w, float eps,
                             hipStream_t stream, bool gate_silu = false);
+// Tree verification of the gated delta rule (Twig): solves every node of a proposal tree
+// exactly from one immutable pre-tree state (`state_pre` is not modified) using the
+// ancestor-masked (I+G)^-1 Neumann solve, and writes the gated output per node. `parent`
+// is a device int array in topological order; `nodes` <= 8; `head_dim` must be 128.
+void gdn_tree_verify_f32(const float* qkvz, const float* state_pre, const int* parent,
+                         float* out, int nodes, int v_heads, int k_heads, int head_dim,
+                         int q_offset, int k_offset, int v_offset, int z_offset, int stride,
+                         const float* ba, const float* dt_bias, const float* ssm_a,
+                         const float* norm_w, float eps, hipStream_t stream,
+                         bool gate_silu = false);
 // Batched one-token GDN recurrence/norm for independent sequences: states is a host array of
 // `rows` per-sequence recurrent-state device pointers; qkvz/ba/out are row-major. Chunks of 32.
 void gdn_recurrent_norm_batch_f32(const float* qkvz, float* const* states, float* out, int rows,

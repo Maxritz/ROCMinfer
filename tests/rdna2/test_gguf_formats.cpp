@@ -2754,6 +2754,70 @@ bool test_requant_codecs() {
     return ok;
 }
 
+bool test_gdn_tree_verify(Device& device, Stream& stream) {
+    (void)device;
+    const auto h = stream.handle();
+    const int nodes = 4, vh = 2, kh = 1, hd = 128;
+    const int qdim = kh * hd, kdim = kh * hd, vdim = vh * hd, zdim = vh * hd;
+    const int q_off = 0, k_off = qdim, v_off = qdim + kdim, z_off = qdim + kdim + vdim;
+    const int stride = qdim + kdim + vdim + zdim;
+    std::mt19937 rng(8123);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<float> qkvz(std::size_t(nodes) * stride);
+    for (auto& v : qkvz) v = dist(rng);
+    std::vector<float> ba(std::size_t(nodes) * 2 * vh);
+    for (auto& v : ba) v = dist(rng);
+    std::vector<float> dtb(vh), ssma(vh), nw(hd), state(std::size_t(vh) * hd * hd);
+    for (auto& v : dtb) v = 0.1f + 0.2f * std::fabs(dist(rng));
+    for (auto& v : ssma) v = -0.5f - std::fabs(dist(rng));
+    for (auto& v : nw) v = 1.0f + 0.1f * dist(rng);
+    for (auto& v : state) v = 0.1f * dist(rng);
+    std::vector<int> parent(nodes);
+    for (int t = 0; t < nodes; ++t) parent[std::size_t(t)] = t - 1;  // chain = serial oracle
+    DeviceBuffer qd = DeviceBuffer::allocate(qkvz.size() * 4, "tv_q");
+    DeviceBuffer bad = DeviceBuffer::allocate(ba.size() * 4, "tv_ba");
+    DeviceBuffer dtbd = DeviceBuffer::allocate(dtb.size() * 4, "tv_dtb");
+    DeviceBuffer ssad = DeviceBuffer::allocate(ssma.size() * 4, "tv_ssma");
+    DeviceBuffer nwd = DeviceBuffer::allocate(nw.size() * 4, "tv_nw");
+    DeviceBuffer pd = DeviceBuffer::allocate(std::size_t(nodes) * 4, "tv_parent");
+    DeviceBuffer st_serial = DeviceBuffer::allocate(state.size() * 4, "tv_st_s");
+    DeviceBuffer st_tree = DeviceBuffer::allocate(state.size() * 4, "tv_st_t");
+    DeviceBuffer o_serial = DeviceBuffer::allocate(std::size_t(nodes) * vh * hd * 4, "tv_o_s");
+    DeviceBuffer o_tree = DeviceBuffer::allocate(std::size_t(nodes) * vh * hd * 4, "tv_o_t");
+    h2d(qd, qkvz, stream);
+    h2d(bad, ba, stream);
+    h2d(dtbd, dtb, stream);
+    h2d(ssad, ssma, stream);
+    h2d(nwd, nw, stream);
+    h2d(pd, parent, stream);
+    h2d(st_serial, state, stream);
+    h2d(st_tree, state, stream);
+    ops::qwen4::gdn_recurrent_norm_f32(
+        qd.as<float>(), st_serial.as<float>(), o_serial.as<float>(), nodes, vh, kh, hd, q_off,
+        k_off, v_off, z_off, stride, bad.as<float>(), dtbd.as<float>(), ssad.as<float>(),
+        nwd.as<float>(), 1e-6f, h, true);
+    ops::qwen4::gdn_tree_verify_f32(
+        qd.as<float>(), st_tree.as<float>(), pd.as<int>(), o_tree.as<float>(), nodes, vh, kh, hd,
+        q_off, k_off, v_off, z_off, stride, bad.as<float>(), dtbd.as<float>(), ssad.as<float>(),
+        nwd.as<float>(), 1e-6f, h, true);
+    NINFER_HIP_CHECK(hipStreamSynchronize(h));
+    auto a = d2h<float>(o_serial, std::size_t(nodes) * vh * hd, stream);
+    auto b = d2h<float>(o_tree, std::size_t(nodes) * vh * hd, stream);
+    auto st = d2h<float>(st_tree, state.size(), stream);
+    double max_abs = 0.0, max_rel = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double diff = std::fabs(double(a[i]) - double(b[i]));
+        max_abs = std::max(max_abs, diff);
+        max_rel = std::max(max_rel, diff / std::max(1e-6, std::fabs(double(a[i]))));
+    }
+    int state_diff = 0;
+    for (std::size_t i = 0; i < state.size(); ++i) state_diff += st[i] != state[i];
+    const bool ok = max_abs < 1e-4 && state_diff == 0;
+    std::printf("gdn_tree_verify chain max_abs=%.3g max_rel=%.3g state_diff=%d %s\n", max_abs,
+                max_rel, state_diff, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool test_gdn_fused(Device& device, Stream& stream) {
     const int vh = 4, kh = 2, hd = 128, tokens = 3;
     const int gdn_k = kh * hd, gdn_v = vh * hd;
@@ -8872,7 +8936,7 @@ int main() {
                         test_argmax_prob(device, *stream) &&
                         test_attention_grouped_oracle(device, *stream) &&
                         test_short_decode_oracles(device, *stream) &&
-                        test_matmul_multi_types(device, *stream) && test_splitk_matmul(device, *stream) && test_requant_codecs() && test_gdn_fused(device, *stream) &&
+                        test_matmul_multi_types(device, *stream) && test_splitk_matmul(device, *stream) && test_requant_codecs() && test_gdn_fused(device, *stream) && test_gdn_tree_verify(device, *stream) &&
                         test_fused_moe(device, *stream) && test_grouped_moe(device, *stream) &&
                         test_grouped_moe_situ(device, *stream) &&
                         test_grouped_moe_small(device, *stream, false) &&
@@ -8892,6 +8956,8 @@ int main() {
         return 1;
     }
 }
+
+
 
 
 

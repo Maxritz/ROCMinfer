@@ -543,6 +543,193 @@ __launch_bounds__(512) __global__ void gdn_recurrent_norm_kernel(
     for (int i = 0; i < 32; ++i) state[state_base + std::size_t(i) * 512 + tid] = S[i];
 }
 
+// Tree verification of the gated delta rule (Twig): every proposal node is solved
+// exactly from ONE immutable pre-tree state instead of replaying the chain. With the
+// parent array pi(t) and path decay products P_t = prod_{r in anc(t) u {t}} gamma_r,
+//     G = D_beta D_P [(K K^T) o M^-] D_P^-1      (strict ancestors, strictly lower)
+//     C = D_P [(Q K^T) o M^+] D_P^-1             (ancestors or self)
+//     R = D_beta (V - D_P K S_pre)
+//     O = D_P Q S_pre + C (I + G)^-1 R.
+// G is depth-bounded nilpotent (G^(depth) = 0), so (I+G)^-1 is the finite Neumann
+// series sum_{m<depth} (-G)^m solved on chip. state_pre is NOT modified; the caller
+// commits the accepted path (restore + replay today). Nodes are in topological order
+// (parent index < child index), nodes <= 8, head_dim == 128. Same thread/state layout
+// as gdn_recurrent_norm_kernel so the serial kernel is the oracle.
+__launch_bounds__(512) __global__ void gdn_tree_verify_kernel(
+    const float* __restrict__ qkvz, const float* __restrict__ state_pre,
+    const int* __restrict__ parent, float* __restrict__ out, int nodes, int v_heads,
+    int k_heads, int head_dim, int q_offset, int k_offset, int v_offset, int z_offset,
+    int stride, const float* __restrict__ ba, const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a, const float* __restrict__ norm_w, float eps,
+    bool gate_silu, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxNodes = 8;
+    __shared__ float qsh[kMaxNodes][132];
+    __shared__ float ksh[kMaxNodes][132];
+    __shared__ float vsh[kMaxNodes][128];
+    __shared__ float Psh[kMaxNodes];
+    __shared__ float bsh[kMaxNodes];
+    __shared__ int par[kMaxNodes];
+    __shared__ unsigned char anc[kMaxNodes][kMaxNodes];
+    __shared__ float G[kMaxNodes][kMaxNodes];
+    __shared__ float Cm[kMaxNodes][kMaxNodes];
+    __shared__ float pred[kMaxNodes][128];
+    __shared__ float qbase[kMaxNodes][128];
+    __shared__ float Rt[kMaxNodes][128];
+    __shared__ float Ua[kMaxNodes][128];
+    __shared__ float Ub[kMaxNodes][128];
+    __shared__ float Osh[kMaxNodes][128];
+    const int s = int(blockIdx.x);
+    if (s >= v_heads) return;
+    const int tid = int(threadIdx.x);
+    const int d = tid >> 2;
+    const int p = tid & 3;
+    const int kh = s % k_heads;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const std::size_t state_base = std::size_t(s) * head_dim * head_dim;
+    float S[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] = state_pre[state_base + std::size_t(i) * 512 + tid];
+    if (nodes > kMaxNodes) nodes = kMaxNodes;
+    for (int t = 0; t < nodes; ++t) {
+        if (tid < head_dim) {
+            const std::uint64_t base = std::uint64_t(t) * stride;
+            const int pd = (tid >> 5) * 33 + (tid & 31);
+            qsh[t][pd] = qkvz[base + q_offset + std::size_t(kh) * head_dim + tid];
+            ksh[t][pd] = qkvz[base + k_offset + std::size_t(kh) * head_dim + tid];
+            vsh[t][tid] = qkvz[base + v_offset + std::size_t(s) * head_dim + tid];
+        }
+        if (tid == 0) {
+            bsh[t] = sigmoid_f32(ba[std::size_t(t) * 2 * v_heads + s]);
+            par[t] = parent[t];
+        }
+    }
+    if (tid == 0) {
+        for (int t = 0; t < nodes; ++t) {
+            const float a = ba[std::size_t(t) * 2 * v_heads + v_heads + s] + dt_bias[s];
+            const float dec = expf(ssm_a[s] * softplus_f32(a));
+            Psh[t] = dec * (par[t] >= 0 && par[t] < t ? Psh[par[t]] : 1.0f);
+        }
+        for (int i = 0; i < nodes; ++i)
+            for (int j = 0; j < nodes; ++j) {
+                unsigned char is = 0;
+                if (j == i) {
+                    is = 1;
+                } else if (j < i) {
+                    int a2 = par[i];
+                    while (a2 >= 0) {
+                        if (a2 == j) {
+                            is = 1;
+                            break;
+                        }
+                        a2 = par[a2];
+                    }
+                }
+                anc[i][j] = is;
+            }
+    }
+    __syncthreads();
+    // Pairwise K K^T and Q K^T over the ancestor structure (four-thread k segments).
+    for (int i = 0; i < nodes; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            float kk = 0.0f;
+            float qk = 0.0f;
+#pragma unroll
+            for (int ii = 0; ii < 32; ++ii) {
+                const int kx = p * 33 + ii;
+                kk = fmaf(ksh[i][kx], ksh[j][kx], kk);
+                qk = fmaf(qsh[i][kx], ksh[j][kx], qk);
+            }
+            kk += __shfl_xor(kk, 1, 32);
+            kk += __shfl_xor(kk, 2, 32);
+            qk += __shfl_xor(qk, 1, 32);
+            qk += __shfl_xor(qk, 2, 32);
+            if (p == 0) {
+                const float ratio = Psh[i] / Psh[j];
+                G[i][j] = (anc[i][j] && j != i) ? bsh[i] * ratio * kk : 0.0f;
+                Cm[i][j] = anc[i][j] ? ratio * qk : 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+    // k_t . S_pre and q_t . S_pre (S_pre is never updated here).
+    for (int t = 0; t < nodes; ++t) {
+        float pr = 0.0f;
+        float qb = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const int kx = p * 33 + i;
+            pr = fmaf(ksh[t][kx], S[i], pr);
+            qb = fmaf(qsh[t][kx], S[i], qb);
+        }
+        pr += __shfl_xor(pr, 1, 32);
+        pr += __shfl_xor(pr, 2, 32);
+        qb += __shfl_xor(qb, 1, 32);
+        qb += __shfl_xor(qb, 2, 32);
+        if (p == 0) {
+            pred[t][d] = pr;
+            qbase[t][d] = qb;
+        }
+    }
+    __syncthreads();
+    int depth = 0;
+    for (int t = 0; t < nodes; ++t) {
+        int len = 0;
+        for (int a2 = t; a2 >= 0; a2 = par[a2]) ++len;
+        depth = depth > len ? depth : len;
+    }
+    if (tid < 128) {
+        for (int t = 0; t < nodes; ++t) {
+            Rt[t][tid] = bsh[t] * (vsh[t][tid] - Psh[t] * pred[t][tid]);
+            Ua[t][tid] = Rt[t][tid];
+        }
+    }
+    __syncthreads();
+    // Neumann series U = (I+G)^-1 R = R - G R + G^2 R - ... (depth terms).
+    for (int m = 1; m < depth; ++m) {
+        if (tid < 128) {
+            for (int t = 0; t < nodes; ++t) {
+                float acc = Rt[t][tid];
+                for (int j = 0; j < t; ++j) acc = fmaf(-G[t][j], Ua[j][tid], acc);
+                Ub[t][tid] = acc;
+            }
+        }
+        __syncthreads();
+        if (tid < 128)
+            for (int t = 0; t < nodes; ++t) Ua[t][tid] = Ub[t][tid];
+        __syncthreads();
+    }
+    if (tid < 128) {
+        for (int t = 0; t < nodes; ++t) {
+            float acc = Psh[t] * qbase[t][tid];
+            for (int j = 0; j <= t; ++j) acc = fmaf(Cm[t][j], Ua[j][tid], acc);
+            Osh[t][tid] = acc;
+        }
+    }
+    __syncthreads();
+    // L2-normalized output and z gate, exactly as the serial kernel does per row.
+    if (warp == 0) {
+        for (int t = 0; t < nodes; ++t) {
+            float sum = 0.0f;
+            for (int dd = lane; dd < head_dim; dd += 32) {
+                const float val = Osh[t][dd];
+                sum = fmaf(val, val, sum);
+            }
+            sum = warp_sum_32(sum);
+            const float inv = rsqrtf(sum / float(head_dim) + eps);
+            for (int dd = lane; dd < head_dim; dd += 32) {
+                const float zv = qkvz[std::uint64_t(t) * stride + z_offset +
+                                     std::size_t(s) * head_dim + dd];
+                const float gate = gate_silu ? silu_f32(zv) : sigmoid_f32(zv);
+                out[std::uint64_t(t) * v_heads * head_dim + std::size_t(s) * head_dim + dd] =
+                    Osh[t][dd] * inv * norm_w[dd] * gate;
+            }
+        }
+    }
+}
+
 __launch_bounds__(512) __global__ void gdn_recurrent_norm_batch_kernel(
     const float* __restrict__ qkvz, BatchStatePtrs32 states, float* __restrict__ out,
     int rows, int v_heads, int k_heads, int head_dim, int q_offset, int k_offset,
@@ -993,6 +1180,30 @@ void gdn_recurrent_norm_f32(const float* qkvz, float* state, float* out, int tok
     gdn_recurrent_norm_kernel<<<grid, 512, 0, stream>>>(
         qkvz, state, out, tokens, v_heads, k_heads, head_dim, q_offset, k_offset, v_offset,
         z_offset, stride, ba, dt_bias, ssm_a, norm_w, eps, gate_silu, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_tree_verify_f32(const float* qkvz, const float* state_pre, const int* parent,
+                         float* out, int nodes, int v_heads, int k_heads, int head_dim,
+                         int q_offset, int k_offset, int v_offset, int z_offset, int stride,
+                         const float* ba, const float* dt_bias, const float* ssm_a,
+                         const float* norm_w, float eps, hipStream_t stream, bool gate_silu) {
+    if (nodes <= 0 || nodes > 8 || head_dim != 128) {
+        if (nodes > 8 || (nodes > 0 && head_dim != 128))
+            throw std::invalid_argument("gdn_tree_verify_f32: nodes <= 8 and head_dim == 128");
+        return;
+    }
+    const unsigned grid = static_cast<unsigned>(v_heads);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gdn_tree_verify", grid, 1, 1, 512, 1, 1, 0,
+        std::uint64_t(v_heads) * head_dim * head_dim * 8ull +
+            std::uint64_t(nodes) * v_heads * head_dim * 20ull,
+        std::uint64_t(nodes) * v_heads * head_dim * 4ull);
+    gdn_tree_verify_kernel<<<grid, 512, 0, stream>>>(
+        qkvz, state_pre, parent, out, nodes, v_heads, k_heads, head_dim, q_offset, k_offset,
+        v_offset, z_offset, stride, ba, dt_bias, ssm_a, norm_w, eps, gate_silu, ts.slot,
+        ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }
