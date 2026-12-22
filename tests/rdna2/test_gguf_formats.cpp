@@ -2784,6 +2784,8 @@ bool test_gdn_tree_verify(Device& device, Stream& stream) {
     DeviceBuffer st_tree = DeviceBuffer::allocate(state.size() * 4, "tv_st_t");
     DeviceBuffer o_serial = DeviceBuffer::allocate(std::size_t(nodes) * vh * hd * 4, "tv_o_s");
     DeviceBuffer o_tree = DeviceBuffer::allocate(std::size_t(nodes) * vh * hd * 4, "tv_o_t");
+    DeviceBuffer uf = DeviceBuffer::allocate(std::size_t(nodes) * vh * hd * 4, "tv_uf");
+    DeviceBuffer pf = DeviceBuffer::allocate(std::size_t(nodes) * vh * 4, "tv_pf");
     h2d(qd, qkvz, stream);
     h2d(bad, ba, stream);
     h2d(dtbd, dtb, stream);
@@ -2799,7 +2801,7 @@ bool test_gdn_tree_verify(Device& device, Stream& stream) {
     ops::qwen4::gdn_tree_verify_f32(
         qd.as<float>(), st_tree.as<float>(), pd.as<int>(), o_tree.as<float>(), nodes, vh, kh, hd,
         q_off, k_off, v_off, z_off, stride, bad.as<float>(), dtbd.as<float>(), ssad.as<float>(),
-        nwd.as<float>(), 1e-6f, h, true);
+        nwd.as<float>(), 1e-6f, h, true, uf.as<float>(), pf.as<float>());
     NINFER_HIP_CHECK(hipStreamSynchronize(h));
     auto a = d2h<float>(o_serial, std::size_t(nodes) * vh * hd, stream);
     auto b = d2h<float>(o_tree, std::size_t(nodes) * vh * hd, stream);
@@ -2812,9 +2814,28 @@ bool test_gdn_tree_verify(Device& device, Stream& stream) {
     }
     int state_diff = 0;
     for (std::size_t i = 0; i < state.size(); ++i) state_diff += st[i] != state[i];
-    const bool ok = max_abs < 1e-4 && state_diff == 0;
-    std::printf("gdn_tree_verify chain max_abs=%.3g max_rel=%.3g state_diff=%d %s\n", max_abs,
-                max_rel, state_diff, ok ? "PASS" : "FAIL");
+    // Commit the accepted path (every node on a chain) and compare the advanced state with
+    // the serial kernel's state after the same tokens.
+    std::vector<int> path(nodes);
+    for (int t = 0; t < nodes; ++t) path[std::size_t(t)] = t;
+    DeviceBuffer accd = DeviceBuffer::allocate(std::size_t(nodes) * 4, "tv_acc");
+    h2d(accd, path, stream);
+    ops::qwen4::gdn_tree_commit_f32(qd.as<float>(), st_tree.as<float>(), accd.as<int>(), nodes,
+                                   uf.as<float>(), pf.as<float>(), vh, kh, hd, k_off, stride,
+                                   h);
+    NINFER_HIP_CHECK(hipStreamSynchronize(h));
+    auto stc = d2h<float>(st_tree, state.size(), stream);
+    auto sts = d2h<float>(st_serial, state.size(), stream);
+    double c_max_abs = 0.0, c_max_rel = 0.0;
+    for (std::size_t i = 0; i < stc.size(); ++i) {
+        const double diff = std::fabs(double(sts[i]) - double(stc[i]));
+        c_max_abs = std::max(c_max_abs, diff);
+        c_max_rel = std::max(c_max_rel, diff / std::max(1e-6, std::fabs(double(sts[i]))));
+    }
+    const bool ok = max_abs < 1e-4 && state_diff == 0 && c_max_abs < 1e-4;
+    std::printf("gdn_tree_verify chain max_abs=%.3g max_rel=%.3g state_diff=%d commit max_abs=%.3g "
+                "max_rel=%.3g %s\n",
+                max_abs, max_rel, state_diff, c_max_abs, c_max_rel, ok ? "PASS" : "FAIL");
     return ok;
 }
 

@@ -561,8 +561,8 @@ __launch_bounds__(512) __global__ void gdn_tree_verify_kernel(
     int k_heads, int head_dim, int q_offset, int k_offset, int v_offset, int z_offset,
     int stride, const float* __restrict__ ba, const float* __restrict__ dt_bias,
     const float* __restrict__ ssm_a, const float* __restrict__ norm_w, float eps,
-    bool gate_silu, TraceSlot* __restrict__ trace_slot,
-    unsigned int* __restrict__ trace_block_end) {
+    bool gate_silu, float* __restrict__ u_out, float* __restrict__ p_out,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr int kMaxNodes = 8;
     __shared__ float qsh[kMaxNodes][132];
@@ -712,9 +712,15 @@ __launch_bounds__(512) __global__ void gdn_tree_verify_kernel(
             float acc = Psh[t] * qbase[t][tid];
             for (int j = 0; j <= t; ++j) acc = fmaf(Cm[t][j], Ua[j][tid], acc);
             Osh[t][tid] = acc;
+            // Export the solved factors for the accepted-path commit
+            // (S_A = P_A S_pre + K_A^T U_A).
+            if (u_out != nullptr)
+                u_out[(std::size_t(t) * v_heads + s) * head_dim + tid] = Ua[t][tid];
         }
     }
     __syncthreads();
+    if (tid == 0 && p_out != nullptr)
+        for (int t = 0; t < nodes; ++t) p_out[std::size_t(t) * v_heads + s] = lPsh[t];
     // L2-normalized output and z gate, exactly as the serial kernel does per row.
     if (warp == 0) {
         for (int t = 0; t < nodes; ++t) {
@@ -734,6 +740,56 @@ __launch_bounds__(512) __global__ void gdn_tree_verify_kernel(
             }
         }
     }
+}
+
+// Accepted-path commit for Twig verification: S_new = P_A S_pre + sum_{t in A} k_t U_t^T,
+// one matmul per layer instead of the dense snapshot copy plus token replay. `state`
+// holds S_pre on entry (tree verify never advanced it) and S_new on exit. `accepted` is a
+// device int array of node indices in topological order; `u_factors` is
+// [node][v_heads][head_dim] and `p_factors` [node][v_heads], as exported by the tree kernel.
+__launch_bounds__(512) __global__ void gdn_tree_commit_kernel(
+    const float* __restrict__ qkvz, float* __restrict__ state,
+    const int* __restrict__ accepted, int accepted_count,
+    const float* __restrict__ u_factors, const float* __restrict__ p_factors, int v_heads,
+    int k_heads, int head_dim, int k_offset, int stride,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    __shared__ float ksh[132];
+    __shared__ float ush[128];
+    const int s = int(blockIdx.x);
+    if (s >= v_heads) return;
+    const int tid = int(threadIdx.x);
+    const int p = tid & 3;
+    const int d = tid >> 2;
+    const int kh = s % k_heads;
+    const std::size_t state_base = std::size_t(s) * head_dim * head_dim;
+    float S[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] = state[state_base + std::size_t(i) * 512 + tid];
+    // p_factors holds the LOG path product; the per-node contribution carries the decay
+    // from that node to the accepted tip: S_A = P_A S_pre + sum (P_A/P_t) k_t U_t.
+    float lA = 0.0f;
+    if (accepted_count > 0)
+        lA = p_factors[std::size_t(accepted[accepted_count - 1]) * v_heads + s];
+    const float pA = expf(lA);
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] *= pA;
+    for (int a = 0; a < accepted_count; ++a) {
+        const int t = accepted[a];
+        if (tid < head_dim) {
+            const int pd = (tid >> 5) * 33 + (tid & 31);
+            ksh[pd] =
+                qkvz[std::uint64_t(t) * stride + k_offset + std::size_t(kh) * head_dim + tid];
+            ush[tid] = u_factors[(std::size_t(t) * v_heads + s) * head_dim + tid];
+        }
+        __syncthreads();
+        const float u = ush[d] * expf(lA - p_factors[std::size_t(t) * v_heads + s]);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) S[i] = fmaf(ksh[p * 33 + i], u, S[i]);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) state[state_base + std::size_t(i) * 512 + tid] = S[i];
 }
 
 __launch_bounds__(512) __global__ void gdn_recurrent_norm_batch_kernel(
@@ -1194,7 +1250,8 @@ void gdn_tree_verify_f32(const float* qkvz, const float* state_pre, const int* p
                          float* out, int nodes, int v_heads, int k_heads, int head_dim,
                          int q_offset, int k_offset, int v_offset, int z_offset, int stride,
                          const float* ba, const float* dt_bias, const float* ssm_a,
-                         const float* norm_w, float eps, hipStream_t stream, bool gate_silu) {
+                         const float* norm_w, float eps, hipStream_t stream, bool gate_silu,
+                         float* u_out, float* p_out) {
     if (nodes <= 0 || nodes > 8 || head_dim != 128) {
         if (nodes > 8 || (nodes > 0 && head_dim != 128))
             throw std::invalid_argument("gdn_tree_verify_f32: nodes <= 8 and head_dim == 128");
@@ -1208,8 +1265,25 @@ void gdn_tree_verify_f32(const float* qkvz, const float* state_pre, const int* p
         std::uint64_t(nodes) * v_heads * head_dim * 4ull);
     gdn_tree_verify_kernel<<<grid, 512, 0, stream>>>(
         qkvz, state_pre, parent, out, nodes, v_heads, k_heads, head_dim, q_offset, k_offset,
-        v_offset, z_offset, stride, ba, dt_bias, ssm_a, norm_w, eps, gate_silu, ts.slot,
-        ts.block_end);
+        v_offset, z_offset, stride, ba, dt_bias, ssm_a, norm_w, eps, gate_silu, u_out, p_out,
+        ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_tree_commit_f32(const float* qkvz, float* state, const int* accepted,
+                         int accepted_count, const float* u_factors, const float* p_factors,
+                         int v_heads, int k_heads, int head_dim, int k_offset, int stride,
+                         hipStream_t stream) {
+    if (accepted_count <= 0 || v_heads <= 0 || head_dim != 128) return;
+    const unsigned grid = static_cast<unsigned>(v_heads);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gdn_tree_commit", grid, 1, 1, 512, 1, 1, 0,
+        std::uint64_t(accepted_count) * v_heads * head_dim * 8ull,
+        std::uint64_t(v_heads) * head_dim * head_dim * 4ull);
+    gdn_tree_commit_kernel<<<grid, 512, 0, stream>>>(
+        qkvz, state, accepted, accepted_count, u_factors, p_factors, v_heads, k_heads,
+        head_dim, k_offset, stride, ts.slot, ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }
