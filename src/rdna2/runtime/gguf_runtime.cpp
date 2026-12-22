@@ -5269,6 +5269,11 @@ struct GenericRuntime::Impl {
     // by q4_gdn_tree_commit_f32 instead of a snapshot copy plus token replay.
     DeviceBuffer q4_twig_u, q4_twig_p, q4_twig_nodes;
     bool q4_twig_active = false;
+    // Verification tree parent array (topological order). nodes > 0 switches the QSA
+    // and GDN verify kernels to their ancestor-masked variants; a chain parent array is
+    // bitwise equivalent to the causal path, a branching one is the real tree.
+    DeviceBuffer q4_verify_parent;
+    int q4_verify_nodes = 0;
     // QSA block-indexer state (allocated only when max_context needs block pruning).
     std::vector<int> q4_qsa_slot;
     int q4_idx_budget_blocks = 0;
@@ -14926,6 +14931,8 @@ struct GenericRuntime::Impl {
                 "qwen4_twig_p");
             q4_twig_nodes = DeviceBuffer::allocate(
                 static_cast<std::size_t>(q4_verify_max_rows) * 4, "qwen4_twig_nodes");
+            q4_verify_parent = DeviceBuffer::allocate(
+                static_cast<std::size_t>(q4_verify_max_rows) * 4, "qwen4_verify_parent");
         }
 
         // Embedded Qwen4 MTP block (block c.layers): one QSA+MoE layer plus the nextn stem and
@@ -15871,7 +15878,9 @@ struct GenericRuntime::Impl {
                                // here; the accepted path is committed by
                                // qwen4_restore_verified_state's replay.
                                ops::qwen4::gdn_tree_verify_f32(
-                                   qkvz, w.recurrent_state.as<float>(), nullptr,
+                                   qkvz, w.recurrent_state.as<float>(),
+                                   (q4_verify_nodes > 0 ? q4_verify_parent.as<int>()
+                                                        : nullptr),
                                    q4_gated.as<float>(), T, c.gdn_v_heads, c.gdn_k_heads,
                                    c.gdn_head_dim, 0, GDN_K, 2 * GDN_K, GDN_QKV, QKVZ, ba,
                                    w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
@@ -16369,7 +16378,18 @@ struct GenericRuntime::Impl {
                             c.head_dim, max_context, stream_h);
                         if (qsa_pruned) {
                             const int q_per_kv = c.q_heads / c.kv_heads;
-                            if (c.head_dim <= 256 && (c.head_dim & 3) == 0 &&
+                            if (q4_verify_nodes > 0) {
+                                // Tree verification: ancestor-masked QSA variant.
+                                ops::qwen4::qsa_sparse_attention_bf16_tree_f32(
+                                    q, w.k_cache.as<std::uint16_t>(),
+                                    w.v_cache.as<std::uint16_t>(),
+                                    q4_idx_selected.as<std::int32_t>(),
+                                    q4_idx_counts.as<std::int32_t>(),
+                                    q4_verify_parent.as<int>(), T, pos0, max_context,
+                                    c.q_heads, c.kv_heads, c.head_dim, q4_idx_budget_blocks,
+                                    q4_attn_out.as<float>(), stream_h,
+                                    1.0f / std::sqrt(float(c.head_dim)), 0);
+                            } else if (c.head_dim <= 256 && (c.head_dim & 3) == 0 &&
                                 c.q_heads % c.kv_heads == 0 && q_per_kv >= 8 &&
                                 q_per_kv <= 32) {
                                 ops::qwen4::qsa_sparse_attention_bf16_grouped_f32(
@@ -25439,11 +25459,23 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                 batch.push_back(token);
                 for (int d : drafts) batch.push_back(d);
                 im.trace.set_step("verify", decode_step++);
+                if (im.arch == "qwen4exp" && K <= im.q4_verify_max_rows) {
+                    // Chain parent array for now: proves the parent plumbing through the
+                    // GDN and QSA tree kernels end to end (bitwise equivalent to the
+                    // causal path). A branching drafter fills a real tree here.
+                    std::vector<int> par(static_cast<std::size_t>(K));
+                    for (int r = 0; r < K; ++r) par[std::size_t(r)] = r - 1;
+                    NINFER_HIP_CHECK(hipMemcpy(im.q4_verify_parent.data(), par.data(),
+                                               par.size() * sizeof(int),
+                                               hipMemcpyHostToDevice));
+                    im.q4_verify_nodes = K;
+                }
                 im.q4_record_state = true;
                 im.ds4_record_state = (im.arch == "deepseek4");
                 im.forward(batch, pos);
                 im.q4_record_state = false;
                 im.ds4_record_state = false;
+                im.q4_verify_nodes = 0;
                 ++im.prof_spec_batches;
                 im.prof_spec_verified += static_cast<std::uint64_t>(K);
                 const int V = im.vocab_size();
