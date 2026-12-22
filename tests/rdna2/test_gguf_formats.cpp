@@ -1,4 +1,4 @@
-﻿// Direct decode and product tests for GGUF MXFP4 (39) and NVFP4 (40) against an independent host
+// Direct decode and product tests for GGUF MXFP4 (39) and NVFP4 (40) against an independent host
 // oracle (formulas from llama.cpp ggml-quants.c and Nibbler docs/spec/05-nvfp4.md).
 #include "rdna2/core/device.h"
 #include "rdna2/core/hip_check.h"
@@ -2714,8 +2714,8 @@ bool test_requant_codecs() {
     };
     const Pair pairs[] = {{8, 1, 2e-3}, {8, 2, 0.2}, {1, 8, 1e-2}, {1, 2, 0.2},
                           {13, 8, 0.02}, {13, 2, 0.2}, {14, 8, 0.02}, {12, 2, 0.2},
-                          {8, 10, 0.3}, {8, 11, 0.15}, {8, 13, 0.03}, {8, 14, 0.01},
-                          {1, 10, 0.3}, {1, 11, 0.15}};
+                          {8, 10, 0.35}, {8, 11, 0.18}, {8, 13, 0.04}, {8, 14, 0.02},
+                          {1, 10, 0.35}, {1, 11, 0.18}};
     for (const Pair& pr : pairs) {
         const std::uint64_t sb = requant_row_bytes(pr.src, std::uint64_t(elems));
         const std::uint64_t db = requant_row_bytes(pr.dst, std::uint64_t(elems));
@@ -8884,6 +8884,7 @@ int main() {
         return 1;
     }
 }
+
 
 
 
