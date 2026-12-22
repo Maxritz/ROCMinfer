@@ -2757,7 +2757,7 @@ bool test_requant_codecs() {
 bool test_fused_gate_up_oracle(Device& device, Stream& stream) {
     (void)device;
     const auto h = stream.handle();
-    const int rows = 64, k = 256, tokens = 2;
+    const int rows = 64, k = 1024, tokens = 2;
     std::mt19937 rng(5150);
     std::uniform_int_distribution<int> bd(0, 255);
     std::normal_distribution<float> xd(0.0f, 0.5f);
@@ -2768,26 +2768,30 @@ bool test_fused_gate_up_oracle(Device& device, Stream& stream) {
     bool ok = true;
     for (const std::uint32_t type : {14u, 10u}) {  // Q6_K control, Q2_K
         const int bb = type == 14u ? 210 : 84;
+        const int nblk = k / 256;
         const int scale_off = type == 14u ? 208 : 0;
-        std::vector<std::uint8_t> wg(std::size_t(rows) * bb);
-        std::vector<std::uint8_t> wu(std::size_t(rows) * bb);
+        std::vector<std::uint8_t> wg(std::size_t(rows) * nblk * bb);
+        std::vector<std::uint8_t> wu(std::size_t(rows) * nblk * bb);
         for (auto& b : wg) b = std::uint8_t(bd(rng));
         for (auto& b : wu) b = std::uint8_t(bd(rng));
         for (int r = 0; r < rows; ++r) {
             for (int t2 = 0; t2 < 2; ++t2) {
-                std::uint8_t* blk = (t2 ? wu : wg).data() + std::size_t(r) * bb;
-                blk[scale_off] = 0x00;
-                blk[scale_off + 1] = 0x28;
-                if (type == 10u) {
-                    blk[80] = 0x00;
-                    blk[81] = 0x24;
-                    blk[82] = 0x00;
-                    blk[83] = 0x24;
-                } else {
-                    blk[2] = 0x00;
-                    blk[3] = 0x24;
-                    blk[4] = 0x00;
-                    blk[5] = 0x24;
+                for (int bl = 0; bl < nblk; ++bl) {
+                    std::uint8_t* blk =
+                        (t2 ? wu : wg).data() + (std::size_t(r) * nblk + bl) * bb;
+                    blk[scale_off] = 0x00;
+                    blk[scale_off + 1] = 0x28;
+                    if (type == 10u) {
+                        blk[80] = 0x00;
+                        blk[81] = 0x24;
+                        blk[82] = 0x00;
+                        blk[83] = 0x24;
+                    } else {
+                        blk[2] = 0x00;
+                        blk[3] = 0x24;
+                        blk[4] = 0x00;
+                        blk[5] = 0x24;
+                    }
                 }
             }
         }
