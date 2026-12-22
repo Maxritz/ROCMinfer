@@ -55,30 +55,52 @@ int main() {
         std::printf("h2d_pinned mode=%s bytes=%.1fMB time=%.4fs GB/s=%.2f\n",
                     mode == 1 ? "writecombined" : "regular", bytes / 1e6, t1 - t0,
                     bytes / 1e9 / (t1 - t0));
-        // Copy/compute overlap: busy kernel on s0 and H2D on s1 (or same stream).
-        const int blocks = 20 * 4, threads = 256, iters = 60000;
-        CHECK(hipStreamSynchronize(s0)); CHECK(hipStreamSynchronize(s1));
-        double a0 = now_s();
-        busy_kernel<<<blocks, threads, 0, s0>>>(out, iters);
-        CHECK(hipStreamSynchronize(s0));
-        double a1 = now_s();
-        double b0 = now_s();
-        for (int i = 0; i < reps; ++i) CHECK(hipMemcpyAsync(dev, host, chunk, hipMemcpyHostToDevice, s0));
-        CHECK(hipStreamSynchronize(s0));
-        double b1 = now_s();
-        double c0 = now_s();
-        busy_kernel<<<blocks, threads, 0, s0>>>(out, iters);
-        for (int i = 0; i < reps; ++i) CHECK(hipMemcpyAsync(dev, host, chunk, hipMemcpyHostToDevice, s1));
-        CHECK(hipStreamSynchronize(s0));
-        CHECK(hipStreamSynchronize(s1));
-        double c1 = now_s();
-        double d0 = now_s();
-        busy_kernel<<<blocks, threads, 0, s0>>>(out, iters);
-        for (int i = 0; i < reps; ++i) CHECK(hipMemcpyAsync(dev, host, chunk, hipMemcpyHostToDevice, s0));
-        CHECK(hipStreamSynchronize(s0));
-        double d1 = now_s();
-        std::printf("overlap mode=%s compute=%.4fs copy=%.4fs conc_streams=%.4fs same_stream=%.4fs\n",
-                    mode == 1 ? "wc" : "regular", a1 - a0, b1 - b0, c1 - c0, d1 - d0);
+        // Per-transfer overhead: the same total bytes split into smaller copies (the
+        // expert streaming path issues one copy per expert, 100-500 KB each).
+        for (const size_t small : {64ull << 10, 256ull << 10, 1ull << 20}) {
+            const int n = static_cast<int>((32ull << 20) / small);
+            for (int i = 0; i < 4; ++i)
+                CHECK(hipMemcpyAsync(dev, host, small, hipMemcpyHostToDevice, s0));
+            CHECK(hipStreamSynchronize(s0));
+            double q0 = now_s();
+            for (int i = 0; i < n; ++i)
+                CHECK(hipMemcpyAsync(dev, host, small, hipMemcpyHostToDevice, s0));
+            CHECK(hipStreamSynchronize(s0));
+            double q1 = now_s();
+            const double qb = double(small) * n;
+            std::printf("h2d_small mode=%s chunk=%4.0fKB copies=%4d bytes=%.1fMB time=%.4fs GB/s=%.2f us/copy=%.1f\n",
+                        mode == 1 ? "wc" : "regular", small / 1024.0, n, qb / 1e6, q1 - q0,
+                        qb / 1e9 / (q1 - q0), (q1 - q0) * 1e6 / n);
+        }
+        // Copy/compute overlap: busy kernel on s0 and H2D on s1 (or same stream), for a
+        // short and a long compute kernel so the overlap capability is visible at both ends.
+        for (const int iters : {60000, 600000}) {
+            const int blocks = 20 * 4, threads = 256;
+            CHECK(hipStreamSynchronize(s0)); CHECK(hipStreamSynchronize(s1));
+            double a0 = now_s();
+            busy_kernel<<<blocks, threads, 0, s0>>>(out, iters);
+            CHECK(hipStreamSynchronize(s0));
+            double a1 = now_s();
+            double b0 = now_s();
+            for (int i = 0; i < reps; ++i) CHECK(hipMemcpyAsync(dev, host, chunk, hipMemcpyHostToDevice, s0));
+            CHECK(hipStreamSynchronize(s0));
+            double b1 = now_s();
+            double c0 = now_s();
+            busy_kernel<<<blocks, threads, 0, s0>>>(out, iters);
+            for (int i = 0; i < reps; ++i) CHECK(hipMemcpyAsync(dev, host, chunk, hipMemcpyHostToDevice, s1));
+            CHECK(hipStreamSynchronize(s0));
+            CHECK(hipStreamSynchronize(s1));
+            double c1 = now_s();
+            double d0 = now_s();
+            busy_kernel<<<blocks, threads, 0, s0>>>(out, iters);
+            for (int i = 0; i < reps; ++i) CHECK(hipMemcpyAsync(dev, host, chunk, hipMemcpyHostToDevice, s0));
+            CHECK(hipStreamSynchronize(s0));
+            double d1 = now_s();
+            std::printf("overlap mode=%s iters=%d compute=%.4fs copy=%.4fs conc_streams=%.4fs "
+                        "same_stream=%.4fs hidden=%.2f\n",
+                        mode == 1 ? "wc" : "regular", iters, a1 - a0, b1 - b0, c1 - c0, d1 - d0,
+                        ((a1 - a0) + (b1 - b0) - (c1 - c0)) / (a1 - a0));
+        }
         CHECK(hipHostFree(host));
     }
 #if defined(_WIN32)

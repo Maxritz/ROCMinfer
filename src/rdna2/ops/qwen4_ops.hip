@@ -2,6 +2,7 @@
 #include "rdna2/ops/qwen4_kernels.h"
 #include "rdna2/ops/device_math.cuh"
 #include "rdna2/ops/ggml_quant.cuh"
+#include "rdna2/ops/kivi_layout.cuh"
 #include "rdna2/core/hip_check.h"
 #include "rdna2/core/trace_device.cuh"
 #include "rdna2/core/trace_slot.h"
@@ -1721,6 +1722,7 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_rot_kernel(
     constexpr int vDataHead = qsa_rot_head_bytes<R, VBits>();
     constexpr int kScaleHead = (KBits == 2 || KBits == 4) ? R * 2 : R * 4;
     constexpr int vScaleHead = (VBits == 2 || VBits == 4) ? R * 2 : R * 4;
+    constexpr bool kKivi = (KBits == 130 && (VBits == 131 || VBits == 132));
     extern __shared__ float smem[];
     float* part_out = smem;
     float* part_m = smem + kMaxWarps * kMaxD;
@@ -1737,7 +1739,8 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_rot_kernel(
     float qreg[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
-    qsa_rot_fwht<R>(qreg, lane);
+    // KIVI stores its codes in the unrotated domain (kv_store_kivi), unlike the ROT cache.
+    if constexpr (!kKivi) qsa_rot_fwht<R>(qreg, lane);
     float acc[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.0f;
@@ -1754,6 +1757,24 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_rot_kernel(
     const std::size_t v_data_bytes = qsa_rot_data_bytes<R, VBits>(rows, kv_heads);
     const std::uint8_t* k_scales = k_cache + k_data_bytes;
     const std::uint8_t* v_scales = v_cache + v_data_bytes;
+    // KIVI layout (shared with kv_store_kivi and the generic attention): a 32-token FP32
+    // window at the front, then packed 2-bit K/V and their scales.
+    const int pos_total = pos0 + tokens;
+    const std::size_t elems = std::size_t(kv_heads) * kD;
+    std::size_t k_pack_off = 0, k_sc_off = 0, v_sc_off = 0;
+    if constexpr (kKivi) {
+        k_pack_off = kivi::align256(kivi::win_bytes(kv_heads, kD));
+        k_sc_off = kivi::align256(k_pack_off + kivi::pack_bytes(rows, kv_heads, kD));
+        v_sc_off = kivi::align256(
+            k_pack_off + (VBits == 132 ? kivi::v1_pack_bytes(rows, kv_heads, kD)
+                                      : kivi::pack_bytes(rows, kv_heads, kD)));
+    }
+    const float* k_win = reinterpret_cast<const float*>(k_cache);
+    const float* v_win = reinterpret_cast<const float*>(v_cache);
+    const std::uint8_t* k_pack = k_cache + k_pack_off;
+    const std::uint8_t* v_pack = v_cache + k_pack_off;
+    const float* k_sc = reinterpret_cast<const float*>(k_cache + k_sc_off);
+    const float* v_sc = reinterpret_cast<const float*>(v_cache + v_sc_off);
     for (int i = warp; i < total; i += kMaxWarps) {
         int pos;
         if (i < count * 4) {
@@ -1770,17 +1791,70 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_rot_kernel(
         const std::uint8_t* kdata = k_cache + head_index * std::size_t(kDataHead);
         const std::uint8_t* kscale = k_scales + head_index * std::size_t(kScaleHead);
         float dot = 0.0f;
+        if constexpr (kKivi) {
+            if ((pos + kivi::kWindow) > pos_total) {
+                const float* kw = k_win + std::size_t(pos % kivi::kWindow) * elems +
+                                  std::size_t(kvh) * kD;
 #pragma unroll
-        for (int r = 0; r < R; ++r)
-            dot = fmaf(qreg[r], qsa_rot_load<KBits>(kdata, kscale, r, lane), dot);
+                for (int r = 0; r < R; ++r) dot = fmaf(qreg[r], kw[lane + 32 * r], dot);
+            } else {
+                const int kgroup = row / kivi::kGroup;
+                const std::uint8_t* kbytes =
+                    k_pack + std::size_t(row) * kv_heads * (kD / 4) +
+                    std::size_t(kvh) * (kD / 4);
+                const float* kscale2 =
+                    k_sc + (std::size_t(kgroup) * kv_heads + kvh) * kD * 2;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int d = lane + 32 * r;
+                    const unsigned code = (kbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                    dot = fmaf(qreg[r], float(code) * kscale2[d * 2] + kscale2[d * 2 + 1],
+                               dot);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                dot = fmaf(qreg[r], qsa_rot_load<KBits>(kdata, kscale, r, lane), dot);
+        }
         dot = warp_sum_32(dot);
         const float scaled = dot * score_scale;
         const std::uint8_t* vdata = v_cache + head_index * std::size_t(vDataHead);
         const std::uint8_t* vscale = v_scales + head_index * std::size_t(vScaleHead);
         float vv[R];
+        if constexpr (kKivi) {
+            if ((pos + kivi::kWindow) > pos_total) {
+                const float* vw = v_win + std::size_t(pos % kivi::kWindow) * elems +
+                                  std::size_t(kvh) * kD;
 #pragma unroll
-        for (int r = 0; r < R; ++r)
-            vv[r] = qsa_rot_load<VBits>(vdata, vscale, r, lane);
+                for (int r = 0; r < R; ++r) vv[r] = vw[lane + 32 * r];
+            } else {
+                const float* vscale2 =
+                    v_sc + (std::size_t(row) * kv_heads + kvh) * (kD / 32) * 2;
+                if constexpr (VBits == 132) {
+                    const unsigned* vwords = reinterpret_cast<const unsigned*>(
+                        v_pack + (std::size_t(row) * kv_heads + kvh) * (kD / 8));
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        vv[r] = float((vwords[r] >> lane) & 1u) * vscale2[r * 2] +
+                                vscale2[r * 2 + 1];
+                } else {
+                    const std::uint8_t* vbytes =
+                        v_pack + std::size_t(row) * kv_heads * (kD / 4) +
+                        kvh * (kD / 4);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int d = lane + 32 * r;
+                        const unsigned code = (vbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                        vv[r] = float(code) * vscale2[r * 2] + vscale2[r * 2 + 1];
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                vv[r] = qsa_rot_load<VBits>(vdata, vscale, r, lane);
+        }
         if (scaled > m) {
             const float alpha = expf(m - scaled);
             l = l * alpha + 1.0f;
@@ -1817,7 +1891,7 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_rot_kernel(
             gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
     }
     const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
-    qsa_rot_fwht<R>(gout, lane);
+    if constexpr (!kKivi) qsa_rot_fwht<R>(gout, lane);
     float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
 #pragma unroll
     for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
@@ -2683,6 +2757,153 @@ __device__ __forceinline__ std::uint64_t qsa_paged_rot_page_base(
     return seg + std::uint64_t(page & 15) * 4096ull;
 }
 
+// KIVI over the paged pool: the per-token page slot holds the packed 2-bit K and V rows
+// plus the per-token V scales; the 32-token K group scales and the FP32 residual window
+// live in flat per-layer side buffers (they cannot be expressed in per-token slots).
+template <int R>
+struct KiviPagedSlot {
+    static constexpr int kD = R * 32;
+    static constexpr int k_pack_head = kD / 4;
+    static constexpr int v_pack_head = kD / 4;
+    static constexpr int v1_pack_head = (kD / 32) * 4;
+    static constexpr int v_scale_head = (kD / 32) * 8;
+    __host__ __device__ static int bytes(int kv_heads, int v_bits) {
+        const int vp = v_bits == 1 ? v1_pack_head : v_pack_head;
+        return static_cast<int>(
+            (std::size_t(kv_heads) * std::size_t(k_pack_head + vp + v_scale_head) + 3u) &
+            ~std::size_t(3u));
+    }
+    __host__ __device__ static int off_vpack(int kv_heads) { return kv_heads * k_pack_head; }
+    __host__ __device__ static int off_vscale(int kv_heads, int v_bits) {
+        const int vp = v_bits == 1 ? v1_pack_head : v_pack_head;
+        return kv_heads * k_pack_head + kv_heads * vp;
+    }
+};
+
+template <int R, int VBits>
+__launch_bounds__(256) __global__ void kv_store_paged_kivi_kernel(
+    int per_page, const std::uint64_t* __restrict__ page_table, const float* __restrict__ k,
+    const float* __restrict__ v, int tokens, int pos0, int H, int D, int rows, int tpp,
+    float* __restrict__ k_window, float* __restrict__ v_window,
+    float* __restrict__ k_group_scales, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int elems = H * D;
+    const int v_pack_off = KiviPagedSlot<R>::off_vpack(H);
+    const int v_scale_off = KiviPagedSlot<R>::off_vscale(H, VBits == 1 ? 1 : 2);
+    const int slot_bytes = KiviPagedSlot<R>::bytes(H, VBits == 1 ? 1 : 2);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int tok = 0; tok < tokens; ++tok) {
+        const int pos = pos0 + tok;
+        const float* krow = k + std::size_t(tok) * elems;
+        const float* vrow = v + std::size_t(tok) * elems;
+        const int wrow = pos % kivi::kWindow;
+        const int rrow = pos % rows;
+        const int page = rrow / tpp;
+        const int slot = rrow - page * tpp;
+        const std::uint64_t base = qsa_paged_rot_page_base(per_page, page_table, page);
+        std::uint8_t* slotp = nullptr;
+        if (base != 0)
+            slotp = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(base)) +
+                    std::size_t(slot) * std::size_t(slot_bytes);
+        for (int i = tid; i < elems; i += int(blockDim.x)) {
+            k_window[std::size_t(wrow) * elems + i] = krow[i];
+            v_window[std::size_t(wrow) * elems + i] = vrow[i];
+        }
+        __syncthreads();
+        // Per-token V quantization: one warp per 32-value group.
+        for (int gi = warp; gi < elems / 32; gi += int(blockDim.x) / 32) {
+            const int idx = gi * 32 + lane;
+            const float val = vrow[idx];
+            const float mn = kivi::warp_min(val);
+            const float mx = kivi::warp_max(val);
+            const float scale = mx > mn ? (mx - mn) / (VBits == 1 ? 1.0f : 3.0f) : 1.0f;
+            const float zero = mn;
+            unsigned code = unsigned(kivi::round_code(val, scale, zero));
+            if (slotp == nullptr) continue;
+            if constexpr (VBits == 1) {
+                code = code > 1u ? 1u : code;
+                const unsigned word = __ballot(code != 0u);
+                if (lane == 0) {
+                    reinterpret_cast<unsigned*>(slotp + v_pack_off)[gi] = word;
+                    const std::size_t so = std::size_t(v_scale_off) / 4u + std::size_t(gi) * 2u;
+                    reinterpret_cast<float*>(slotp)[so] = scale;
+                    reinterpret_cast<float*>(slotp)[so + 1] = zero;
+                }
+                continue;
+            }
+            const int b0 = __shfl(code, (lane & ~3) + 0, 32);
+            const int b1 = __shfl(code, (lane & ~3) + 1, 32);
+            const int b2 = __shfl(code, (lane & ~3) + 2, 32);
+            const int b3 = __shfl(code, (lane & ~3) + 3, 32);
+            const int byte = (gi * 32 + lane) / 4;
+            if ((lane & 3) == 0)
+                slotp[v_pack_off + byte] =
+                    std::uint8_t(b0 | (b1 << 2) | (b2 << 4) | (b3 << 6));
+            if (lane == 0) {
+                const std::size_t so = std::size_t(v_scale_off) / 4u + std::size_t(gi) * 2u;
+                reinterpret_cast<float*>(slotp)[so] = scale;
+                reinterpret_cast<float*>(slotp)[so + 1] = zero;
+            }
+        }
+        // Finalize a completed 32-token K group: per-channel asymmetric 2-bit over the
+        // window rows, written into the side scale buffer and every row's page slot.
+        if ((pos + 1) % kivi::kGroup == 0) {
+            __syncthreads();
+            const int group = rrow / kivi::kGroup;
+            for (int t = tid; t < H * (D / 4); t += int(blockDim.x)) {
+                const int h = t / (D / 4);
+                const int byte = t % (D / 4);
+                const int c0 = byte * 4;
+                float sc[4], zr[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float mn = 1e30f, mx = -1e30f;
+                    for (int i = 0; i < kivi::kGroup; ++i) {
+                        const int row = pos - (kivi::kGroup - 1) + i;
+                        const int wr = row % kivi::kWindow;
+                        const float val = k_window[std::size_t(wr) * elems + h * D + c0 + j];
+                        mn = val < mn ? val : mn;
+                        mx = val > mx ? val : mx;
+                    }
+                    sc[j] = mx > mn ? (mx - mn) / 3.0f : 1.0f;
+                    zr[j] = mn;
+                }
+                float* gs = k_group_scales + (std::size_t(group) * H + h) * D * 2 + c0 * 2;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    gs[2 * j] = sc[j];
+                    gs[2 * j + 1] = zr[j];
+                }
+                for (int i = 0; i < kivi::kGroup; ++i) {
+                    const int row = pos - (kivi::kGroup - 1) + i;
+                    const int rr = row % rows;
+                    const int pg = rr / tpp;
+                    const int sl = rr - pg * tpp;
+                    const std::uint64_t b = qsa_paged_rot_page_base(per_page, page_table, pg);
+                    if (b == 0) continue;
+                    std::uint8_t* sp =
+                        reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(b)) +
+                        std::size_t(sl) * std::size_t(slot_bytes);
+                    const int wr = row % kivi::kWindow;
+                    std::uint8_t packed = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float val = k_window[std::size_t(wr) * elems + h * D + c0 + j];
+                        const unsigned code =
+                            unsigned(kivi::round_code(val, sc[j], zr[j]));
+                        packed |= std::uint8_t(code << (2 * j));
+                    }
+                    sp[std::size_t(h) * (KiviPagedSlot<R>::kD / 4) + std::size_t(byte)] = packed;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <int R, int KBits, int VBits>
 __launch_bounds__(256) __global__ void kv_store_paged_rot_kernel(
     int per_page, const std::uint64_t* __restrict__ page_table,
@@ -2740,7 +2961,8 @@ template <int R, int KBits, int VBits>
 __launch_bounds__(128) __global__ void attention_gqa_paged_rot_kernel(
     int per_page, const float* __restrict__ q, const std::uint64_t* __restrict__ page_table,
     int tokens, int pos0, int max_context, int q_heads, int kv_heads, float* __restrict__ out,
-    float score_scale, int window, int tpp, int cache_rows,
+    float score_scale, int window, int tpp, int cache_rows, const float* __restrict__ k_window,
+    const float* __restrict__ v_window, const float* __restrict__ k_group_scales,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr int kMaxD = 512;
@@ -2750,6 +2972,7 @@ __launch_bounds__(128) __global__ void attention_gqa_paged_rot_kernel(
     constexpr int vDataHead = int(qsa_paged_rot_head_data_bytes<R, VBits>());
     constexpr int kScaleHead = int(qsa_paged_rot_head_scale_bytes<R, KBits>());
     constexpr int vScaleHead = int(qsa_paged_rot_head_scale_bytes<R, VBits>());
+    constexpr bool kKivi = (KBits == 130 && (VBits == 131 || VBits == 132));
     extern __shared__ float smem[];
     float* part_out = smem;
     float* part_m = smem + kMaxWarps * kMaxD;
@@ -2771,10 +2994,18 @@ __launch_bounds__(128) __global__ void attention_gqa_paged_rot_kernel(
         (off_kscale + std::size_t(kv_heads) * kScaleHead + 3u) & ~std::size_t(3u);
     const std::size_t slot_bytes =
         (off_vscale + std::size_t(kv_heads) * vScaleHead + 3u) & ~std::size_t(3u);
+    const std::size_t slot_stride =
+        kKivi ? std::size_t(KiviPagedSlot<R>::bytes(kv_heads, VBits == 132 ? 1 : 2))
+              : slot_bytes;
+    const std::size_t elems = std::size_t(kv_heads) * std::size_t(kD);
+    const int pos_total = pos0 + tokens;
+    const std::size_t v_slot_pack = std::size_t(KiviPagedSlot<R>::off_vpack(kv_heads));
+    const std::size_t v_slot_scale =
+        std::size_t(KiviPagedSlot<R>::off_vscale(kv_heads, VBits == 132 ? 1 : 2));
     float qreg[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
-    qsa_rot_fwht<R>(qreg, lane);
+    if constexpr (!kKivi) qsa_rot_fwht<R>(qreg, lane);
     float acc[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.0f;
@@ -2790,20 +3021,70 @@ __launch_bounds__(128) __global__ void attention_gqa_paged_rot_kernel(
         if (base == 0) continue;
         const auto* slotp = reinterpret_cast<const std::uint8_t*>(
                                 static_cast<std::uintptr_t>(base)) +
-                            std::size_t(slot) * slot_bytes;
-        const std::uint8_t* kdata = slotp + std::size_t(kvh) * kDataHead;
-        const std::uint8_t* kscale = slotp + off_kscale + std::size_t(kvh) * kScaleHead;
+                            std::size_t(slot) * slot_stride;
         float dot = 0.0f;
+        if constexpr (kKivi) {
+            if ((s + kivi::kWindow) > pos_total) {
+                const float* kw = k_window + std::size_t(s % kivi::kWindow) * elems +
+                                  std::size_t(kvh) * kD;
 #pragma unroll
-        for (int r = 0; r < R; ++r)
-            dot = fmaf(qreg[r], qsa_rot_load<KBits>(kdata, kscale, r, lane), dot);
+                for (int r = 0; r < R; ++r) dot = fmaf(qreg[r], kw[lane + 32 * r], dot);
+            } else {
+                const int kgroup = row / kivi::kGroup;
+                const float* ks =
+                    k_group_scales + (std::size_t(kgroup) * kv_heads + kvh) * kD * 2;
+                const std::uint8_t* kbytes = slotp + std::size_t(kvh) * (kD / 4);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int d = lane + 32 * r;
+                    const unsigned code = (kbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                    dot = fmaf(qreg[r], float(code) * ks[2 * d] + ks[2 * d + 1], dot);
+                }
+            }
+        } else {
+            const std::uint8_t* kdata = slotp + std::size_t(kvh) * kDataHead;
+            const std::uint8_t* kscale =
+                slotp + off_kscale + std::size_t(kvh) * kScaleHead;
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                dot = fmaf(qreg[r], qsa_rot_load<KBits>(kdata, kscale, r, lane), dot);
+        }
         dot = warp_sum_32(dot);
         const float scaled = dot * score_scale;
-        const std::uint8_t* vdata = slotp + off_vdata + std::size_t(kvh) * vDataHead;
-        const std::uint8_t* vscale = slotp + off_vscale + std::size_t(kvh) * vScaleHead;
         float vv[R];
+        if constexpr (kKivi) {
+            if ((s + kivi::kWindow) > pos_total) {
+                const float* vw = v_window + std::size_t(s % kivi::kWindow) * elems +
+                                  std::size_t(kvh) * kD;
 #pragma unroll
-        for (int r = 0; r < R; ++r) vv[r] = qsa_rot_load<VBits>(vdata, vscale, r, lane);
+                for (int r = 0; r < R; ++r) vv[r] = vw[lane + 32 * r];
+            } else {
+                const float* vs = reinterpret_cast<const float*>(slotp + v_slot_scale) +
+                                  std::size_t(kvh) * (kD / 32) * 2;
+                if constexpr (VBits == 132) {
+                    const unsigned* vwords =
+                        reinterpret_cast<const unsigned*>(slotp + v_slot_pack) +
+                        std::size_t(kvh) * (kD / 32);
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        vv[r] = float((vwords[r] >> lane) & 1u) * vs[2 * r] + vs[2 * r + 1];
+                } else {
+                    const std::uint8_t* vbytes = slotp + v_slot_pack + std::size_t(kvh) * (kD / 4);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int d = lane + 32 * r;
+                        const unsigned code = (vbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                        vv[r] = float(code) * vs[2 * r] + vs[2 * r + 1];
+                    }
+                }
+            }
+        } else {
+            const std::uint8_t* vdata = slotp + off_vdata + std::size_t(kvh) * vDataHead;
+            const std::uint8_t* vscale =
+                slotp + off_vscale + std::size_t(kvh) * vScaleHead;
+#pragma unroll
+            for (int r = 0; r < R; ++r) vv[r] = qsa_rot_load<VBits>(vdata, vscale, r, lane);
+        }
         if (scaled > m) {
             const float alpha = expf(m - scaled);
             l = l * alpha + 1.0f;
@@ -2840,7 +3121,7 @@ __launch_bounds__(128) __global__ void attention_gqa_paged_rot_kernel(
             gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
     }
     const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
-    qsa_rot_fwht<R>(gout, lane);
+    if constexpr (!kKivi) qsa_rot_fwht<R>(gout, lane);
     float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
 #pragma unroll
     for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
@@ -2852,6 +3133,8 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_paged_rot_kernel(
     const int* __restrict__ selected, const int* __restrict__ counts, int tokens, int pos0,
     int max_context, int q_heads, int kv_heads, int tpp, int block_budget,
     float* __restrict__ out, float score_scale, int cache_rows,
+    const float* __restrict__ k_window, const float* __restrict__ v_window,
+    const float* __restrict__ k_group_scales,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr int kMaxD = 512;
@@ -2861,6 +3144,7 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_paged_rot_kernel(
     constexpr int vDataHead = int(qsa_paged_rot_head_data_bytes<R, VBits>());
     constexpr int kScaleHead = int(qsa_paged_rot_head_scale_bytes<R, KBits>());
     constexpr int vScaleHead = int(qsa_paged_rot_head_scale_bytes<R, VBits>());
+    constexpr bool kKivi = (KBits == 130 && (VBits == 131 || VBits == 132));
     extern __shared__ float smem[];
     float* part_out = smem;
     float* part_m = smem + kMaxWarps * kMaxD;
@@ -2882,10 +3166,18 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_paged_rot_kernel(
         (off_kscale + std::size_t(kv_heads) * kScaleHead + 3u) & ~std::size_t(3u);
     const std::size_t slot_bytes =
         (off_vscale + std::size_t(kv_heads) * vScaleHead + 3u) & ~std::size_t(3u);
+    const std::size_t slot_stride =
+        kKivi ? std::size_t(KiviPagedSlot<R>::bytes(kv_heads, VBits == 132 ? 1 : 2))
+              : slot_bytes;
+    const std::size_t elems = std::size_t(kv_heads) * std::size_t(kD);
+    const int pos_total = pos0 + tokens;
+    const std::size_t v_slot_pack = std::size_t(KiviPagedSlot<R>::off_vpack(kv_heads));
+    const std::size_t v_slot_scale =
+        std::size_t(KiviPagedSlot<R>::off_vscale(kv_heads, VBits == 132 ? 1 : 2));
     float qreg[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
-    qsa_rot_fwht<R>(qreg, lane);
+    if constexpr (!kKivi) qsa_rot_fwht<R>(qreg, lane);
     float acc[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.0f;
@@ -2913,20 +3205,71 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_paged_rot_kernel(
         if (base == 0) continue;
         const auto* slotp = reinterpret_cast<const std::uint8_t*>(
                                 static_cast<std::uintptr_t>(base)) +
-                            std::size_t(slot) * slot_bytes;
-        const std::uint8_t* kdata = slotp + std::size_t(kvh) * kDataHead;
-        const std::uint8_t* kscale = slotp + off_kscale + std::size_t(kvh) * kScaleHead;
+                            std::size_t(slot) * slot_stride;
         float dot = 0.0f;
+        if constexpr (kKivi) {
+            if ((pos + kivi::kWindow) > pos_total) {
+                const float* kw = k_window + std::size_t(pos % kivi::kWindow) * elems +
+                                  std::size_t(kvh) * kD;
 #pragma unroll
-        for (int r = 0; r < R; ++r)
-            dot = fmaf(qreg[r], qsa_rot_load<KBits>(kdata, kscale, r, lane), dot);
+                for (int r = 0; r < R; ++r) dot = fmaf(qreg[r], kw[lane + 32 * r], dot);
+            } else {
+                const int kgroup = row / kivi::kGroup;
+                const float* ks =
+                    k_group_scales + (std::size_t(kgroup) * kv_heads + kvh) * kD * 2;
+                const std::uint8_t* kbytes = slotp + std::size_t(kvh) * (kD / 4);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int d = lane + 32 * r;
+                    const unsigned code = (kbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                    dot = fmaf(qreg[r], float(code) * ks[2 * d] + ks[2 * d + 1], dot);
+                }
+            }
+        } else {
+            const std::uint8_t* kdata = slotp + std::size_t(kvh) * kDataHead;
+            const std::uint8_t* kscale =
+                slotp + off_kscale + std::size_t(kvh) * kScaleHead;
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                dot = fmaf(qreg[r], qsa_rot_load<KBits>(kdata, kscale, r, lane), dot);
+        }
         dot = warp_sum_32(dot);
         const float scaled = dot * score_scale;
-        const std::uint8_t* vdata = slotp + off_vdata + std::size_t(kvh) * vDataHead;
-        const std::uint8_t* vscale = slotp + off_vscale + std::size_t(kvh) * vScaleHead;
         float vv[R];
+        if constexpr (kKivi) {
+            if ((pos + kivi::kWindow) > pos_total) {
+                const float* vw = v_window + std::size_t(pos % kivi::kWindow) * elems +
+                                  std::size_t(kvh) * kD;
 #pragma unroll
-        for (int r = 0; r < R; ++r) vv[r] = qsa_rot_load<VBits>(vdata, vscale, r, lane);
+                for (int r = 0; r < R; ++r) vv[r] = vw[lane + 32 * r];
+            } else {
+                const float* vs =
+                    reinterpret_cast<const float*>(slotp + v_slot_scale) +
+                    std::size_t(kvh) * (kD / 32) * 2;
+                if constexpr (VBits == 132) {
+                    const unsigned* vwords =
+                        reinterpret_cast<const unsigned*>(slotp + v_slot_pack) +
+                        std::size_t(kvh) * (kD / 32);
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        vv[r] = float((vwords[r] >> lane) & 1u) * vs[2 * r] + vs[2 * r + 1];
+                } else {
+                    const std::uint8_t* vbytes = slotp + v_slot_pack;
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int d = lane + 32 * r;
+                        const unsigned code = (vbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                        vv[r] = float(code) * vs[2 * r] + vs[2 * r + 1];
+                    }
+                }
+            }
+        } else {
+            const std::uint8_t* vdata = slotp + off_vdata + std::size_t(kvh) * vDataHead;
+            const std::uint8_t* vscale =
+                slotp + off_vscale + std::size_t(kvh) * vScaleHead;
+#pragma unroll
+            for (int r = 0; r < R; ++r) vv[r] = qsa_rot_load<VBits>(vdata, vscale, r, lane);
+        }
         if (scaled > m) {
             const float alpha = expf(m - scaled);
             l = l * alpha + 1.0f;
@@ -2963,7 +3306,7 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_paged_rot_kernel(
             gout[r] += scale * part_out[w * kMaxD + lane + 32 * r];
     }
     const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
-    qsa_rot_fwht<R>(gout, lane);
+    if constexpr (!kKivi) qsa_rot_fwht<R>(gout, lane);
     float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
 #pragma unroll
     for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
@@ -3308,7 +3651,17 @@ void launch_qsa_sparse_attention_rot(int k_bits, int v_bits, const float* q,
         static_cast<unsigned>(smem),
         std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_elems * 2ull,
         std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
-    if (k_bits == 2 && v_bits == 2) {
+    if (k_bits == 130 && v_bits == 132) {
+        qsa_sparse_attention_rot_kernel<R, 130, 132>
+            <<<blocks, 128, smem, stream>>>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    } else if (k_bits == 130 && v_bits == 131) {
+        qsa_sparse_attention_rot_kernel<R, 130, 131>
+            <<<blocks, 128, smem, stream>>>(
+                q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+                kv_heads, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    } else if (k_bits == 2 && v_bits == 2) {
         qsa_sparse_attention_rot_kernel<R, 2, 2>
             <<<blocks, 128, smem, stream>>>(
                 q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
@@ -3502,7 +3855,8 @@ void launch_attention_gqa_paged_rot(int k_bits, int v_bits, int per_page, const 
                                     const std::uint64_t* page_table, int tokens, int pos0,
                                     int max_context, int q_heads, int kv_heads, float* out,
                                     float score_scale, int window, int tpp, int cache_rows,
-                                    hipStream_t stream) {
+                                    const float* k_window, const float* v_window,
+                                const float* k_group_scales, hipStream_t stream) {
     const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
     const int smem = (4 * 512 + 8) * int(sizeof(float));
     const std::uint64_t kv_elems =
@@ -3514,26 +3868,41 @@ void launch_attention_gqa_paged_rot(int k_bits, int v_bits, int per_page, const 
         static_cast<unsigned>(smem),
         std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_elems * 2ull,
         std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
-    if (k_bits == 2 && v_bits == 2)
+    if (k_bits == 130 && v_bits == 132)
+        attention_gqa_paged_rot_kernel<R, 130, 132><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
+            score_scale, window, tpp, cache_rows, k_window, v_window, k_group_scales, ts.slot,
+            ts.block_end);
+    else if (k_bits == 130 && v_bits == 131)
+        attention_gqa_paged_rot_kernel<R, 130, 131><<<blocks, 128, smem, stream>>>(
+            per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
+            score_scale, window, tpp, cache_rows, k_window, v_window, k_group_scales, ts.slot,
+            ts.block_end);
+    else if (k_bits == 2 && v_bits == 2)
         attention_gqa_paged_rot_kernel<R, 2, 2><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+            score_scale, window, tpp, cache_rows, k_window, v_window, k_group_scales, ts.slot,
+                                   ts.block_end);
     else if (k_bits == 4 && v_bits == 4)
         attention_gqa_paged_rot_kernel<R, 4, 4><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+            score_scale, window, tpp, cache_rows, k_window, v_window, k_group_scales, ts.slot,
+                                   ts.block_end);
     else if (k_bits == 4 && v_bits == 8)
         attention_gqa_paged_rot_kernel<R, 4, 8><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+            score_scale, window, tpp, cache_rows, k_window, v_window, k_group_scales, ts.slot,
+                                   ts.block_end);
     else if (k_bits == 8 && v_bits == 4)
         attention_gqa_paged_rot_kernel<R, 8, 4><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+            score_scale, window, tpp, cache_rows, k_window, v_window, k_group_scales, ts.slot,
+                                   ts.block_end);
     else
         attention_gqa_paged_rot_kernel<R, 8, 8><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, tpp, cache_rows, ts.slot, ts.block_end);
+            score_scale, window, tpp, cache_rows, k_window, v_window, k_group_scales, ts.slot,
+                                   ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }
@@ -3545,7 +3914,9 @@ void launch_qsa_sparse_attention_paged_rot(int k_bits, int v_bits, int per_page,
                                            const int* selected, const int* counts, int tokens,
                                            int pos0, int max_context, int q_heads,
                                            int kv_heads, int tpp, int block_budget, float* out,
-                                           float score_scale, int cache_rows,
+                                           float score_scale, int cache_rows, const float* k_window,
+                                           const float* v_window,
+                                           const float* k_group_scales,
                                            hipStream_t stream) {
     const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
     const int smem = (4 * 512 + 8) * int(sizeof(float));
@@ -3560,23 +3931,28 @@ void launch_qsa_sparse_attention_paged_rot(int k_bits, int v_bits, int per_page,
     if (k_bits == 2 && v_bits == 2)
         qsa_sparse_attention_paged_rot_kernel<R, 2, 2><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
-            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, k_window, v_window, k_group_scales,
+                                   ts.slot, ts.block_end);
     else if (k_bits == 4 && v_bits == 4)
         qsa_sparse_attention_paged_rot_kernel<R, 4, 4><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
-            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, k_window, v_window, k_group_scales,
+                                   ts.slot, ts.block_end);
     else if (k_bits == 4 && v_bits == 8)
         qsa_sparse_attention_paged_rot_kernel<R, 4, 8><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
-            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, k_window, v_window, k_group_scales,
+                                   ts.slot, ts.block_end);
     else if (k_bits == 8 && v_bits == 4)
         qsa_sparse_attention_paged_rot_kernel<R, 8, 4><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
-            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, k_window, v_window, k_group_scales,
+                                   ts.slot, ts.block_end);
     else
         qsa_sparse_attention_paged_rot_kernel<R, 8, 8><<<blocks, 128, smem, stream>>>(
             per_page, q, page_table, selected, counts, tokens, pos0, max_context, q_heads,
-            kv_heads, tpp, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+            kv_heads, tpp, block_budget, out, score_scale, cache_rows, k_window, v_window, k_group_scales,
+                                   ts.slot, ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }
@@ -3590,12 +3966,13 @@ void qsa_sparse_attention_rot_f32(int k_bits, int v_bits, const float* q,
                                   int block_budget, float* out, hipStream_t stream,
                                   float score_scale, int cache_rows) {
     if (tokens <= 0) return;
+    const bool kivi = (k_bits == 130 && (v_bits == 131 || v_bits == 132));
     const bool bits_ok =
         (k_bits == 2 && v_bits == 2) ||
-        ((k_bits == 4 || k_bits == 8) && (v_bits == 4 || v_bits == 8));
+        ((k_bits == 4 || k_bits == 8) && (v_bits == 4 || v_bits == 8)) || kivi;
     if (!bits_ok)
         throw std::invalid_argument(
-            "qsa_sparse_attention_rot_f32: supports 2/2 and 4/8-bit K and V");
+            "qsa_sparse_attention_rot_f32: supports 2/2 and 4/8-bit K and V, or kivi");
     if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
     switch (head_dim) {
     case 32:
@@ -3763,24 +4140,85 @@ void kv_store_paged_rot_f32(int k_bits, int v_bits, int per_page,
     }
 }
 
+void kv_store_paged_kivi_f32(int v_bits, int per_page, const std::uint64_t* page_table,
+                             const float* k, const float* v, int tokens, int pos0,
+                             int kv_heads, int head_dim, int tpp, int max_context,
+                             hipStream_t stream, float* k_window, float* v_window,
+                             float* k_group_scales) {
+    if (tokens <= 0) return;
+    if (head_dim <= 0 || (head_dim % 32) != 0 || head_dim > 512)
+        throw std::invalid_argument("kv_store_paged_kivi_f32: head_dim must be 32..512");
+    if ((max_context % 32) != 0)
+        throw std::invalid_argument("kv_store_paged_kivi_f32: max_context must be % 32");
+    const unsigned warps = static_cast<unsigned>(tokens * kv_heads);
+    const unsigned blocks = (warps + 7) / 8;
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "kv_store_paged_kivi_kernel", blocks, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * kv_heads * head_dim * 9ull,
+        std::uint64_t(tokens) * kv_heads * head_dim * 2ull);
+    auto run = [&](auto tag) {
+        constexpr int R = decltype(tag)::value;
+        if (v_bits == 1)
+            kv_store_paged_kivi_kernel<R, 1><<<blocks, 256, 0, stream>>>(
+                per_page, page_table, k, v, tokens, pos0, kv_heads, head_dim, max_context,
+                tpp, k_window, v_window, k_group_scales, ts.slot, ts.block_end);
+        else
+            kv_store_paged_kivi_kernel<R, 2><<<blocks, 256, 0, stream>>>(
+                per_page, page_table, k, v, tokens, pos0, kv_heads, head_dim, max_context,
+                tpp, k_window, v_window, k_group_scales, ts.slot, ts.block_end);
+    };
+    switch (head_dim) {
+    case 32: run(std::integral_constant<int, 1>{}); break;
+    case 64: run(std::integral_constant<int, 2>{}); break;
+    case 128: run(std::integral_constant<int, 4>{}); break;
+    case 256: run(std::integral_constant<int, 8>{}); break;
+    case 512: run(std::integral_constant<int, 16>{}); break;
+    default:
+        throw std::invalid_argument("kv_store_paged_kivi_f32: unsupported head_dim");
+    }
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+std::size_t qsa_paged_kivi_slot_bytes(int kv_heads, int head_dim, int v_bits) {
+    if (kv_heads <= 0 || head_dim <= 0 || (head_dim % 32) != 0 || head_dim > 512) return 0;
+    if (v_bits != 1 && v_bits != 2) return 0;
+    switch (head_dim) {
+    case 32: return std::size_t(KiviPagedSlot<1>::bytes(kv_heads, v_bits));
+    case 64: return std::size_t(KiviPagedSlot<2>::bytes(kv_heads, v_bits));
+    case 128: return std::size_t(KiviPagedSlot<4>::bytes(kv_heads, v_bits));
+    case 256: return std::size_t(KiviPagedSlot<8>::bytes(kv_heads, v_bits));
+    case 512: return std::size_t(KiviPagedSlot<16>::bytes(kv_heads, v_bits));
+    default: return 0;
+    }
+}
+
 void attention_gqa_paged_rot_f32(int k_bits, int v_bits, int per_page, const float* q,
                                  const std::uint64_t* page_table, int tokens, int pos0,
                                  int max_context, int q_heads, int kv_heads, int head_dim,
                                  int tpp, float* out, hipStream_t stream, float score_scale,
-                                 int window, int cache_rows) {
+                                 int window, int cache_rows, const float* k_window,
+                                   const float* v_window, const float* k_group_scales) {
     if (tokens <= 0) return;
     if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const bool kivi = (k_bits == 130 && (v_bits == 131 || v_bits == 132));
     const bool bits_ok =
         (k_bits == 2 && v_bits == 2) ||
-        ((k_bits == 4 || k_bits == 8) && (v_bits == 4 || v_bits == 8));
+        ((k_bits == 4 || k_bits == 8) && (v_bits == 4 || v_bits == 8)) || kivi;
     if (!bits_ok)
         throw std::invalid_argument(
-            "attention_gqa_paged_rot_f32: supports 2/2 and 4/8-bit K/V");
+            "attention_gqa_paged_rot_f32: supports 2/2, 4/8-bit K/V and kivi");
+    if (kivi && (k_window == nullptr || v_window == nullptr || k_group_scales == nullptr))
+        throw std::invalid_argument(
+            "attention_gqa_paged_rot_f32: kivi needs the window and group-scale buffers");
+    if (kivi && (max_context % 32) != 0)
+        throw std::invalid_argument(
+            "attention_gqa_paged_rot_f32: kivi needs max_context %% 32 == 0");
     auto run = [&](auto tag) {
         constexpr int R = decltype(tag)::value;
         launch_attention_gqa_paged_rot<R>(k_bits, v_bits, per_page, q, page_table, tokens,
                                          pos0, max_context, q_heads, kv_heads, out, score_scale,
-                                         window, tpp, cache_rows, stream);
+                                         window, tpp, cache_rows, k_window, v_window, k_group_scales,
+                                  stream);
     };
     switch (head_dim) {
     case 32: run(std::integral_constant<int, 1>{}); break;
@@ -3799,7 +4237,9 @@ void qsa_sparse_attention_paged_rot_f32(int k_bits, int v_bits, int per_page, co
                                         int max_context, int q_heads, int kv_heads,
                                         int head_dim, int tpp, int block_budget, float* out,
                                         hipStream_t stream, float score_scale,
-                                        int cache_rows) {
+                                        int cache_rows, const float* k_window,
+                                           const float* v_window,
+                                           const float* k_group_scales) {
     if (tokens <= 0) return;
     if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
     const bool bits_ok =
@@ -3813,7 +4253,7 @@ void qsa_sparse_attention_paged_rot_f32(int k_bits, int v_bits, int per_page, co
         launch_qsa_sparse_attention_paged_rot<R>(
             k_bits, v_bits, per_page, q, page_table, selected, counts, tokens, pos0,
             max_context, q_heads, kv_heads, tpp, block_budget, out, score_scale, cache_rows,
-            stream);
+            k_window, v_window, k_group_scales, stream);
     };
     switch (head_dim) {
     case 32: run(std::integral_constant<int, 1>{}); break;

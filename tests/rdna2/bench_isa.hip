@@ -79,6 +79,143 @@ __global__ void k_dot8(int* out, int iters) {
     out[blockIdx.x * blockDim.x + threadIdx.x] = a0^a1^a2^a3^a4^a5^a6^a7;
 }
 
+// V_PERM_B32: byte permute across two source dwords.
+__global__ void k_perm(unsigned* out, int iters) {
+    unsigned b = 0xF0E0D0C0u;
+    unsigned a0 = 0x01020304u + threadIdx.x, a1 = a0 + 1, a2 = a0 + 2, a3 = a0 + 3;
+    unsigned a4 = a0 + 4, a5 = a0 + 5, a6 = a0 + 6, a7 = a0 + 7;
+    for (int i = 0; i < iters; ++i) {
+        a0 = __builtin_amdgcn_perm(a0, b, 0x1312); a1 = __builtin_amdgcn_perm(a1, b, 0x0213);
+        a2 = __builtin_amdgcn_perm(a2, b, 0x1130); a3 = __builtin_amdgcn_perm(a3, b, 0x3120);
+        a4 = __builtin_amdgcn_perm(a4, b, 0x2031); a5 = __builtin_amdgcn_perm(a5, b, 0x1302);
+        a6 = __builtin_amdgcn_perm(a6, b, 0x0210); a7 = __builtin_amdgcn_perm(a7, b, 0x3021);
+    }
+    out[blockIdx.x * blockDim.x + threadIdx.x] = a0^a1^a2^a3^a4^a5^a6^a7;
+}
+
+// DS_BPERMUTE: arbitrary cross-lane read through LDS.
+__global__ void k_bpermute(unsigned* out, int iters) {
+    unsigned a0 = threadIdx.x, a1 = a0 + 1, a2 = a0 + 2, a3 = a0 + 3;
+    unsigned a4 = a0 + 4, a5 = a0 + 5, a6 = a0 + 6, a7 = a0 + 7;
+    for (int i = 0; i < iters; ++i) {
+        a0 = __builtin_amdgcn_ds_bpermute((int(a1 & 31) << 2), a0);
+        a1 = __builtin_amdgcn_ds_bpermute((int(a2 & 31) << 2), a1);
+        a2 = __builtin_amdgcn_ds_bpermute((int(a3 & 31) << 2), a2);
+        a3 = __builtin_amdgcn_ds_bpermute((int(a4 & 31) << 2), a3);
+        a4 = __builtin_amdgcn_ds_bpermute((int(a5 & 31) << 2), a4);
+        a5 = __builtin_amdgcn_ds_bpermute((int(a6 & 31) << 2), a5);
+        a6 = __builtin_amdgcn_ds_bpermute((int(a7 & 31) << 2), a6);
+        a7 = __builtin_amdgcn_ds_bpermute((int(a0 & 31) << 2), a7);
+    }
+    out[blockIdx.x * blockDim.x + threadIdx.x] = a0^a1^a2^a3^a4^a5^a6^a7;
+}
+
+// DS_SWIZZLE: LDS data-exchange patterns.
+__global__ void k_swizzle(unsigned* out, int iters) {
+    unsigned a0 = threadIdx.x, a1 = a0 + 1, a2 = a0 + 2, a3 = a0 + 3;
+    unsigned a4 = a0 + 4, a5 = a0 + 5, a6 = a0 + 6, a7 = a0 + 7;
+    for (int i = 0; i < iters; ++i) {
+        a0 = __builtin_amdgcn_ds_swizzle(a0, 0x1F00);
+        a1 = __builtin_amdgcn_ds_swizzle(a1, 0x0410);
+        a2 = __builtin_amdgcn_ds_swizzle(a2, 0x0E32);
+        a3 = __builtin_amdgcn_ds_swizzle(a3, 0x1234);
+        a4 = __builtin_amdgcn_ds_swizzle(a4, 0x1F00);
+        a5 = __builtin_amdgcn_ds_swizzle(a5, 0x0410);
+        a6 = __builtin_amdgcn_ds_swizzle(a6, 0x0E32);
+        a7 = __builtin_amdgcn_ds_swizzle(a7, 0x1234);
+    }
+    out[blockIdx.x * blockDim.x + threadIdx.x] = a0^a1^a2^a3^a4^a5^a6^a7;
+}
+
+// V_MBCNT: mask popcount below the lane, the ballot-to-index primitive.
+__global__ void k_mbcnt(unsigned* out, int iters) {
+    unsigned a0 = threadIdx.x, a1 = a0 + 1, a2 = a0 + 2, a3 = a0 + 3;
+    unsigned a4 = a0 + 4, a5 = a0 + 5, a6 = a0 + 6, a7 = a0 + 7;
+    for (int i = 0; i < iters; ++i) {
+        a0 = __builtin_amdgcn_mbcnt_lo(0xFFFFFFFFu, a0);
+        a1 = __builtin_amdgcn_mbcnt_lo(0xFFFFFFFFu, a1);
+        a2 = __builtin_amdgcn_mbcnt_lo(0xFFFFFFFFu, a2);
+        a3 = __builtin_amdgcn_mbcnt_lo(0xFFFFFFFFu, a3);
+        a4 = __builtin_amdgcn_mbcnt_lo(0xFFFFFFFFu, a4);
+        a5 = __builtin_amdgcn_mbcnt_lo(0xFFFFFFFFu, a5);
+        a6 = __builtin_amdgcn_mbcnt_lo(0xFFFFFFFFu, a6);
+        a7 = __builtin_amdgcn_mbcnt_lo(0xFFFFFFFFu, a7);
+    }
+    out[blockIdx.x * blockDim.x + threadIdx.x] = a0^a1^a2^a3^a4^a5^a6^a7;
+}
+
+// V_PK_MAX_F16: packed half maximum, issued natively (there is no portable __hmax2 here).
+__device__ __forceinline__ unsigned pk_max_f16(unsigned a, unsigned b) {
+    unsigned r;
+    asm volatile("v_pk_max_f16 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
+    return r;
+}
+
+__global__ void k_pkmax(unsigned* out, int iters) {
+    const unsigned b = 0x38003800u;
+    unsigned a0 = 0x2E662E66u + threadIdx.x, a1 = a0 + 1, a2 = a0 + 2, a3 = a0 + 3;
+    unsigned a4 = a0 + 4, a5 = a0 + 5, a6 = a0 + 6, a7 = a0 + 7;
+    for (int i = 0; i < iters; ++i) {
+        a0 = pk_max_f16(a0, b); a1 = pk_max_f16(a1, b); a2 = pk_max_f16(a2, b); a3 = pk_max_f16(a3, b);
+        a4 = pk_max_f16(a4, b); a5 = pk_max_f16(a5, b); a6 = pk_max_f16(a6, b); a7 = pk_max_f16(a7, b);
+    }
+    out[blockIdx.x * blockDim.x + threadIdx.x] = a0^a1^a2^a3^a4^a5^a6^a7;
+}
+
+// Mixed stream: 8 FMA (VALU) + 8 DS_BPERMUTE (LDS) per iteration. Comparing its time
+// with the sum of the pure kernels shows how much the two pipes overlap.
+__global__ void k_mixed(float* out, int iters) {
+    float a0 = 0.999f + threadIdx.x * 1e-7f, a1 = a0 + 0.1f, a2 = a0 + 0.2f, a3 = a0 + 0.3f;
+    float a4 = a0 + 0.4f, a5 = a0 + 0.5f, a6 = a0 + 0.6f, a7 = a0 + 0.7f;
+    const float b = 1.000001f, c = 1e-7f;
+    unsigned u0 = threadIdx.x, u1 = u0 + 1, u2 = u0 + 2, u3 = u0 + 3;
+    unsigned u4 = u0 + 4, u5 = u0 + 5, u6 = u0 + 6, u7 = u0 + 7;
+    for (int i = 0; i < iters; ++i) {
+        a0 = fmaf(a0, b, c); a1 = fmaf(a1, b, c); a2 = fmaf(a2, b, c); a3 = fmaf(a3, b, c);
+        a4 = fmaf(a4, b, c); a5 = fmaf(a5, b, c); a6 = fmaf(a6, b, c); a7 = fmaf(a7, b, c);
+        u0 = __builtin_amdgcn_ds_bpermute((int(u1 & 31) << 2), u0);
+        u1 = __builtin_amdgcn_ds_bpermute((int(u2 & 31) << 2), u1);
+        u2 = __builtin_amdgcn_ds_bpermute((int(u3 & 31) << 2), u2);
+        u3 = __builtin_amdgcn_ds_bpermute((int(u4 & 31) << 2), u3);
+        u4 = __builtin_amdgcn_ds_bpermute((int(u5 & 31) << 2), u4);
+        u5 = __builtin_amdgcn_ds_bpermute((int(u6 & 31) << 2), u5);
+        u6 = __builtin_amdgcn_ds_bpermute((int(u7 & 31) << 2), u6);
+        u7 = __builtin_amdgcn_ds_bpermute((int(u0 & 31) << 2), u7);
+    }
+    out[blockIdx.x * blockDim.x + threadIdx.x] =
+        a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + float(u0^u1^u2^u3^u4^u5^u6^u7);
+}
+
+// SALU: uniform integer arithmetic (one value per wave). The compiler scalarizes it onto
+// the scalar unit, which issues independently of the VALU.
+__global__ void k_salu(unsigned* out, int iters) {
+    unsigned u0 = blockIdx.x, u1 = u0 + 1, u2 = u0 + 2, u3 = u0 + 3;
+    unsigned u4 = u0 + 4, u5 = u0 + 5, u6 = u0 + 6, u7 = u0 + 7;
+    for (int i = 0; i < iters; ++i) {
+        u0 = u0 * 3u + 1u; u1 = u1 * 3u + 1u; u2 = u2 * 3u + 1u; u3 = u3 * 3u + 1u;
+        u4 = u4 * 3u + 1u; u5 = u5 * 3u + 1u; u6 = u6 * 3u + 1u; u7 = u7 * 3u + 1u;
+    }
+    out[blockIdx.x] = u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6 ^ u7;
+}
+
+// SALU and VALU together: if the scalar unit is a separate issue port, the vector time
+// should not grow by the scalar work.
+__global__ void k_salu_fma(float* out, int iters) {
+    float a0 = 0.999f + threadIdx.x * 1e-7f, a1 = a0 + 0.1f, a2 = a0 + 0.2f, a3 = a0 + 0.3f;
+    float a4 = a0 + 0.4f, a5 = a0 + 0.5f, a6 = a0 + 0.6f, a7 = a0 + 0.7f;
+    const float b = 1.000001f, c = 1e-7f;
+    unsigned u0 = blockIdx.x, u1 = u0 + 1, u2 = u0 + 2, u3 = u0 + 3;
+    unsigned u4 = u0 + 4, u5 = u0 + 5, u6 = u0 + 6, u7 = u0 + 7;
+    for (int i = 0; i < iters; ++i) {
+        a0 = fmaf(a0, b, c); a1 = fmaf(a1, b, c); a2 = fmaf(a2, b, c); a3 = fmaf(a3, b, c);
+        a4 = fmaf(a4, b, c); a5 = fmaf(a5, b, c); a6 = fmaf(a6, b, c); a7 = fmaf(a7, b, c);
+        u0 = u0 * 3u + 1u; u1 = u1 * 3u + 1u; u2 = u2 * 3u + 1u; u3 = u3 * 3u + 1u;
+        u4 = u4 * 3u + 1u; u5 = u5 * 3u + 1u; u6 = u6 * 3u + 1u; u7 = u7 * 3u + 1u;
+    }
+    out[blockIdx.x * blockDim.x + threadIdx.x] =
+        a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + float(u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6 ^ u7);
+}
+
 template <class F>
 static double bench(F launch, hipEvent_t e0, hipEvent_t e1, int reps = 7) {
     launch(); CHECK(hipDeviceSynchronize());
@@ -124,6 +261,59 @@ int main() {
         double ms = bench([&]{ k_dot8<<<blocks, threads>>>(oi, iters); }, e0, e1);
         double ops = 2.0 * threads_total * iters * 8.0 * 8.0;
         std::printf("dot8i4  median_ms=%.5f TOPs=%.3f\n", ms, ops / (ms * 1e9));
+    }
+    {
+        double ms = bench([&]{ k_perm<<<blocks, threads>>>(ou, iters); }, e0, e1);
+        const double ops = threads_total * iters * 8.0;
+        std::printf("perm    median_ms=%.5f Gops=%.3f\n", ms, ops / (ms * 1e6));
+    }
+    {
+        double ms = bench([&]{ k_bpermute<<<blocks, threads>>>(ou, iters); }, e0, e1);
+        const double ops = threads_total * iters * 8.0;
+        std::printf("bpermut median_ms=%.5f Gops=%.3f\n", ms, ops / (ms * 1e6));
+    }
+    {
+        double ms = bench([&]{ k_swizzle<<<blocks, threads>>>(ou, iters); }, e0, e1);
+        const double ops = threads_total * iters * 8.0;
+        std::printf("swizzle median_ms=%.5f Gops=%.3f\n", ms, ops / (ms * 1e6));
+    }
+    {
+        double ms = bench([&]{ k_mbcnt<<<blocks, threads>>>(ou, iters); }, e0, e1);
+        const double ops = threads_total * iters * 8.0;
+        std::printf("mbcnt   median_ms=%.5f Gops=%.3f\n", ms, ops / (ms * 1e6));
+    }
+    {
+        double ms = bench([&]{ k_pkmax<<<blocks, threads>>>(ou, iters); }, e0, e1);
+        const double ops = threads_total * iters * 8.0;
+        std::printf("pkmax   median_ms=%.5f Gops=%.3f\n", ms, ops / (ms * 1e6));
+    }
+    {
+        // Multi-issue: VALU (FMA) and LDS (bpermute) streams, alone and interleaved.
+        const double ms_f = bench([&]{ k_fma<<<blocks, threads>>>(of, iters); }, e0, e1);
+        const double ms_b = bench([&]{ k_bpermute<<<blocks, threads>>>(ou, iters); }, e0, e1);
+        const double ms_m = bench([&]{ k_mixed<<<blocks, threads>>>(of, iters); }, e0, e1);
+        std::printf("multi   fma=%.5f lds=%.5f mixed=%.5f overlap=%.2fx\n", ms_f, ms_b,
+                    ms_m, (ms_f + ms_b) / ms_m);
+    }
+    {
+        // Scalar unit: uniform integer work alone and beside the FMA stream.
+        const double ms_s = bench([&]{ k_salu<<<blocks, threads>>>(ou, iters); }, e0, e1);
+        const double ms_f = bench([&]{ k_fma<<<blocks, threads>>>(of, iters); }, e0, e1);
+        const double ms_sf = bench([&]{ k_salu_fma<<<blocks, threads>>>(of, iters); }, e0, e1);
+        std::printf("salu    salu=%.5f fma=%.5f both=%.5f overhead=%.2fx\n", ms_s, ms_f,
+                    ms_sf, ms_sf / ms_f);
+    }
+    {
+        // Launch batching: the same total work as many small launches or one large one.
+        const int small = 4096, per = 4;
+        auto batch_launch = [&] {
+            for (int i = 0; i < small / per; ++i)
+                k_fma<<<per, threads>>>(of, iters / 64);
+        };
+        const double ms_batch = bench(batch_launch, e0, e1);
+        const double ms_one = bench([&]{ k_fma<<<small, threads>>>(of, iters / 64); }, e0, e1);
+        std::printf("launch  batched=%d x %d blocks=%.5f one_launch=%.5f overhead=%.2fx\n",
+                    small / per, per, ms_batch, ms_one, ms_batch / ms_one);
     }
     return 0;
 }

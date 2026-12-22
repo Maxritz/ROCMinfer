@@ -174,6 +174,12 @@ struct Rdna2Engine::Impl {
                 } else if (m == "kvlinc-qjl" || m == "kvlincqjl") {
                     kv_rot_k_bits = 129;
                     kv_rot_v_bits = 128;
+                } else if (m == "kivi") {
+                    kv_rot_k_bits = 130;
+                    kv_rot_v_bits = 131;
+                } else if (m == "kivi-k2v1" || m == "kivi2v1") {
+                    kv_rot_k_bits = 130;
+                    kv_rot_v_bits = 132;
                 } else if (m == "off" || m == "0") {
                     kv_rot_k_bits = 0;
                     kv_rot_v_bits = 0;
@@ -199,6 +205,10 @@ struct Rdna2Engine::Impl {
             generic->write_metadata();
             return;
         }
+        if (kv_rot && (kv_rot_k_bits == 130 || kv_rot_k_bits == 131))
+            throw std::invalid_argument(
+                "NINFER_RDNA2_KV_ROT_MODE=kivi is not supported on the registered qwen35-2b "
+                "path");
 
         model = std::make_unique<GgufQwen35Model>(gguf, device, *stream);
 
@@ -1158,7 +1168,7 @@ struct Rdna2Engine::Impl {
         result.decode_seconds = std::chrono::duration<double>(decode_end - decode_start).count();
         result.total_seconds = std::chrono::duration<double>(decode_end - total_start).count();
         result.decode_tokens = static_cast<int>(result.output_token_ids.size());
-        result.text = tok.decode(result.output_token_ids, true);
+        if (!go.skip_text_decode) result.text = tok.decode(result.output_token_ids, true);
         return result;
     }
 };

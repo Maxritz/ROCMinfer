@@ -1,5 +1,6 @@
 // Inkling 2 native RDNA2 kernels.
 #include "rdna2/ops/inkling2_kernels.h"
+#include "rdna2/ops/kivi_layout.cuh"
 #include "rdna2/ops/device_math.cuh"
 #include "rdna2/core/hip_check.h"
 #include "rdna2/core/trace_device.cuh"
@@ -364,6 +365,127 @@ __launch_bounds__(256) __global__ void attention_kernel(
     }
 }
 
+// Split-KV decode variant of attention_kernel (F16 caches): one CTA per (pair, chunk),
+// 8 warps stride the chunk's kp range into per-warp online-softmax state;
+// attention_split_finalize_kernel merges chunks*8 states and applies the sink and gate.
+__launch_bounds__(256) __global__ void attention_split_kernel(
+    const float* __restrict__ q, const float* __restrict__ r,
+    const float* __restrict__ table, const std::uint16_t* __restrict__ k_cache,
+    const std::uint16_t* __restrict__ v_cache, int tokens, int q_heads, int kv_heads,
+    int head_dim, int rel, int extent, int window, int ring_slots, int pos0, bool sliding,
+    float scale, int chunks, float* __restrict__ state_m, float* __restrict__ state_l,
+    float* __restrict__ state_acc, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int pair_block = int(blockIdx.x);
+    const int pair = pair_block / chunks;
+    const int chunk = pair_block - pair * chunks;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int t = pair / q_heads;
+    const int h = pair - t * q_heads;
+    if (t >= tokens) return;
+    const int group = q_heads / kv_heads;
+    const int kh = h / group;
+    const int p = pos0 + t;
+    const std::int64_t qbase = (std::int64_t(t) * q_heads + h) * head_dim;
+    float qv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) qv[j] = q[qbase + 4 * lane + j];
+    const std::int64_t rbase = (std::int64_t(t) * q_heads + h) * rel;
+    const float rreg = lane < rel ? r[rbase + lane] : 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m = -INFINITY, l = 0.0f;
+    const int lo = sliding ? max(0, p - window + 1) : 0;
+    const int span = p - lo + 1;
+    const int per = ((span + chunks - 1) / chunks + 7) & ~7;
+    const int c0 = lo + chunk * per;
+    const int c1 = min(p + 1, c0 + per);
+    for (int kp = c0 + warp; kp < c1; kp += 8) {
+        const int slot = kp % ring_slots;
+        const std::int64_t base = (std::int64_t(kh) * ring_slots + slot) * head_dim;
+        float qk = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = 4 * lane + j;
+            qk += qv[j] * fp16_to_f32(k_cache[base + d]);
+        }
+        const float dotq = warp_sum_32(qk) * scale;
+        const int dist = p - kp;
+        float relb = 0.0f;
+        if (rel > 0 && dist < extent && lane < rel)
+            relb = rreg * table[std::int64_t(dist) * rel + lane];
+        relb = warp_sum_32(relb);
+        const float s = dotq + relb;
+        if (s > m) {
+            const float alpha = expf(m - s);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float vv = fp16_to_f32(v_cache[base + 4 * lane + j]);
+                acc[j] = acc[j] * alpha + vv;
+            }
+            m = s;
+        } else {
+            const float w = expf(s - m);
+            l += w;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float vv = fp16_to_f32(v_cache[base + 4 * lane + j]);
+                acc[j] += w * vv;
+            }
+        }
+    }
+    const std::size_t sidx =
+        (std::size_t(pair) * std::size_t(chunks) + std::size_t(chunk)) * 8ull +
+        std::size_t(warp);
+    if (lane == 0) {
+        state_m[sidx] = m;
+        state_l[sidx] = l;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) state_acc[sidx * 128 + 4 * lane + j] = acc[j];
+}
+
+__launch_bounds__(32) __global__ void attention_split_finalize_kernel(
+    const float* __restrict__ state_m, const float* __restrict__ state_l,
+    const float* __restrict__ state_acc, int tokens, int q_heads, int groups, int head_dim,
+    const float* __restrict__ sinks, const float* __restrict__ gate, float* __restrict__ out,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int pair = int(blockIdx.x);
+    const int t = pair / q_heads;
+    const int h = pair - t * q_heads;
+    if (t >= tokens) return;
+    const int lane = int(threadIdx.x) & 31;
+    const std::size_t base = std::size_t(pair) * std::size_t(groups);
+    float gm = -INFINITY;
+    for (int g = 0; g < groups; ++g) gm = fmaxf(gm, state_m[base + std::size_t(g)]);
+    float gl = 0.0f;
+    float gout[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int g = 0; g < groups; ++g) {
+        const float mg = state_m[base + std::size_t(g)];
+        const float s = (mg == -INFINITY) ? 0.0f : expf(mg - gm);
+        gl += state_l[base + std::size_t(g)] * s;
+        const float* aw = state_acc + (base + std::size_t(g)) * 128;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) gout[j] += s * aw[4 * lane + j];
+    }
+    const float sink = sinks[std::int64_t(t) * q_heads + h];
+    const float top = fmaxf(gm, sink);
+    const float w = expf(gm - top);
+    const float denom = gl * w + expf(sink - top);
+    const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+    const std::int64_t obase = (std::int64_t(t) * q_heads + h) * head_dim;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int d = 4 * lane + j;
+        float o = gout[j] * w * inv;
+        if (gate != nullptr) o *= sigmoid_f32(gate[obase + d]);
+        out[obase + d] = o;
+    }
+}
+
 __launch_bounds__(32) __global__ void route_kernel(
     const float* __restrict__ logits, const float* __restrict__ bias,
     const float* __restrict__ gu_scale, const float* __restrict__ down_scale, int tokens,
@@ -576,6 +698,51 @@ __launch_bounds__(32) __global__ void kv_finalize_rot_kernel(
     ink_rot_store<R, VBits>(v_cache, head_index, v_data_bytes, vv, lane);
 }
 
+// KIVI preparation: the same K L2 clip and V RMSNorm as kv_finalize_rot_kernel plus the
+// Hadamard rotation, applied in place so the generic KIVI store can consume the rows.
+__launch_bounds__(32) __global__ void kv_prepare_kivi_kernel(
+    float* __restrict__ k, float* __restrict__ v, int tokens, int kv_heads, int head_dim,
+    float qk_clip, float v_eps, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int R = 4;
+    const int task = int(blockIdx.x);
+    const int t = task / kv_heads;
+    const int kh = task - t * kv_heads;
+    if (t >= tokens) return;
+    const int lane = int(threadIdx.x);
+    const int kv_dim = kv_heads * head_dim;
+    float* kp = k + std::int64_t(t) * kv_dim + kh * head_dim;
+    float* vp = v + std::int64_t(t) * kv_dim + kh * head_dim;
+    float kv[R], vv[R];
+    float sk = 0.0f, sv = 0.0f;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int d = lane + 32 * r;
+        kv[r] = kp[d];
+        vv[r] = vp[d];
+        sk += kv[r] * kv[r];
+        sv += vv[r] * vv[r];
+    }
+    const float tk = warp_sum_32(sk);
+    const float tv = warp_sum_32(sv);
+    const float kscale = fminf(1.0f, fmaxf(0.0f, qk_clip / (sqrtf(tk) + 1e-6f)));
+    const float vinv = rsqrtf(tv / float(head_dim) + v_eps);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        kv[r] *= kscale;
+        vv[r] *= vinv;
+    }
+    ink_rot_fwht<R>(kv, lane);
+    ink_rot_fwht<R>(vv, lane);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int d = lane + 32 * r;
+        kp[d] = kv[r];
+        vp[d] = vv[r];
+    }
+}
+
 template <int KBits, int VBits>
 __launch_bounds__(256) __global__ void attention_rot_kernel(
     const float* __restrict__ q, const float* __restrict__ r,
@@ -591,6 +758,7 @@ __launch_bounds__(256) __global__ void attention_rot_kernel(
     constexpr int vDataHead = ink_rot_head_bytes<R, VBits>();
     constexpr int kScaleHead = (KBits == 4) ? R * 2 : R * 4;
     constexpr int vScaleHead = (VBits == 4) ? R * 2 : R * 4;
+    constexpr bool kKivi = (KBits == 130 && (VBits == 131 || VBits == 132));
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const int task = int(blockIdx.x) * 8 + warp;
@@ -613,6 +781,23 @@ __launch_bounds__(256) __global__ void attention_rot_kernel(
     for (int rr = 0; rr < R; ++rr) acc[rr] = 0.0f;
     float m = -INFINITY, l = 0.0f;
     const int lo = sliding ? max(0, p - window + 1) : 0;
+    const int pos_total = pos0 + tokens;
+    const std::size_t elems = std::size_t(kv_heads) * head_dim;
+    std::size_t k_pack_off = 0, k_sc_off = 0, v_sc_off = 0;
+    if constexpr (kKivi) {
+        k_pack_off = kivi::align256(kivi::win_bytes(kv_heads, head_dim));
+        k_sc_off =
+            kivi::align256(k_pack_off + kivi::pack_bytes(ring_slots, kv_heads, head_dim));
+        v_sc_off = kivi::align256(
+            k_pack_off + (VBits == 132 ? kivi::v1_pack_bytes(ring_slots, kv_heads, head_dim)
+                                      : kivi::pack_bytes(ring_slots, kv_heads, head_dim)));
+    }
+    const float* k_win = reinterpret_cast<const float*>(k_cache);
+    const float* v_win = reinterpret_cast<const float*>(v_cache);
+    const std::uint8_t* k_pack = k_cache + k_pack_off;
+    const std::uint8_t* v_pack = v_cache + k_pack_off;
+    const float* k_sc = reinterpret_cast<const float*>(k_cache + k_sc_off);
+    const float* v_sc = reinterpret_cast<const float*>(v_cache + v_sc_off);
     const std::size_t k_data_bytes = ink_rot_data_bytes<R, KBits>(ring_slots, kv_heads);
     const std::size_t v_data_bytes = ink_rot_data_bytes<R, VBits>(ring_slots, kv_heads);
     const std::uint8_t* k_scales_base = k_cache + k_data_bytes;
@@ -624,9 +809,31 @@ __launch_bounds__(256) __global__ void attention_rot_kernel(
         const std::uint8_t* kdata = k_cache + head_index * std::size_t(kDataHead);
         const std::uint8_t* kscale = k_scales_base + head_index * std::size_t(kScaleHead);
         float dot = 0.0f;
+        if constexpr (kKivi) {
+            if ((kp | 31) >= pos_total) {
+                const float* kw =
+                    k_win + std::size_t(kp % kivi::kWindow) * elems + kh * head_dim;
 #pragma unroll
-        for (int rr = 0; rr < R; ++rr)
-            dot = fmaf(qv[rr], ink_rot_load<KBits>(kdata, kscale, rr, lane), dot);
+                for (int rr = 0; rr < R; ++rr) dot = fmaf(qv[rr], kw[lane + 32 * rr], dot);
+            } else {
+                const int kgroup = slot / kivi::kGroup;
+                const std::uint8_t* kbytes =
+                    k_pack + std::size_t(slot) * kv_heads * (head_dim / 4) +
+                    kh * (head_dim / 4);
+                const float* kscale =
+                    k_sc + (std::size_t(kgroup) * kv_heads + kh) * head_dim * 2;
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    const int d = lane + 32 * rr;
+                    const unsigned code = (kbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                    dot = fmaf(qv[rr], float(code) * kscale[d * 2] + kscale[d * 2 + 1], dot);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr)
+                dot = fmaf(qv[rr], ink_rot_load<KBits>(kdata, kscale, rr, lane), dot);
+        }
         const float dotq = warp_sum_32(dot) * scale;
         const int dist = p - kp;
         float relb = 0.0f;
@@ -637,9 +844,39 @@ __launch_bounds__(256) __global__ void attention_rot_kernel(
         const std::uint8_t* vdata = v_cache + head_index * std::size_t(vDataHead);
         const std::uint8_t* vscale = v_scales_base + head_index * std::size_t(vScaleHead);
         float vv[R];
+        if constexpr (kKivi) {
+            if ((kp | 31) >= pos_total) {
+                const float* vw =
+                    v_win + std::size_t(kp % kivi::kWindow) * elems + kh * head_dim;
 #pragma unroll
-        for (int rr = 0; rr < R; ++rr)
-            vv[rr] = ink_rot_load<VBits>(vdata, vscale, rr, lane);
+                for (int rr = 0; rr < R; ++rr) vv[rr] = vw[lane + 32 * rr];
+            } else {
+                const float* vscale =
+                    v_sc + (std::size_t(slot) * kv_heads + kh) * (head_dim / 32) * 2;
+                if constexpr (VBits == 132) {
+                    const unsigned* vwords = reinterpret_cast<const unsigned*>(
+                        v_pack + (std::size_t(slot) * kv_heads + kh) * (head_dim / 8));
+#pragma unroll
+                    for (int rr = 0; rr < R; ++rr)
+                        vv[rr] = float((vwords[rr] >> lane) & 1u) * vscale[rr * 2] +
+                                 vscale[rr * 2 + 1];
+                } else {
+                    const std::uint8_t* vbytes =
+                        v_pack + std::size_t(slot) * kv_heads * (head_dim / 4) +
+                        kh * (head_dim / 4);
+#pragma unroll
+                    for (int rr = 0; rr < R; ++rr) {
+                        const int d = lane + 32 * rr;
+                        const unsigned code = (vbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                        vv[rr] = float(code) * vscale[rr * 2] + vscale[rr * 2 + 1];
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr)
+                vv[rr] = ink_rot_load<VBits>(vdata, vscale, rr, lane);
+        }
         if (s > m) {
             const float alpha = expf(m - s);
             l = l * alpha + 1.0f;
@@ -666,6 +903,220 @@ __launch_bounds__(256) __global__ void attention_rot_kernel(
     for (int rr = 0; rr < R; ++rr) {
         const int d = lane + 32 * rr;
         float o = acc[rr];
+        if (gate != nullptr) o *= sigmoid_f32(gate[obase + d]);
+        out[obase + d] = o;
+    }
+}
+
+// Split-KV decode variant of attention_rot_kernel: the causal span of each (token, head)
+// pair is cut into `chunks` contiguous ranges, one CTA per (pair, chunk), and 8 warps
+// stride the range into per-warp online-softmax state. The finalize kernel merges
+// chunks*8 states and applies the sink, the gate and the inverse FWHT.
+template <int KBits, int VBits>
+__launch_bounds__(256) __global__ void attention_rot_split_kernel(
+    const float* __restrict__ q, const float* __restrict__ r,
+    const float* __restrict__ table, const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache, int tokens, int q_heads, int kv_heads,
+    int head_dim, int rel, int extent, int window, int ring_slots, int pos0, bool sliding,
+    float scale, int chunks, float* __restrict__ state_m, float* __restrict__ state_l,
+    float* __restrict__ state_acc, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int R = 4;
+    constexpr int kDataHead = ink_rot_head_bytes<R, KBits>();
+    constexpr int vDataHead = ink_rot_head_bytes<R, VBits>();
+    constexpr int kScaleHead = (KBits == 4) ? R * 2 : R * 4;
+    constexpr int vScaleHead = (VBits == 4) ? R * 2 : R * 4;
+    constexpr bool kKivi = (KBits == 130 && (VBits == 131 || VBits == 132));
+    const int pair_block = int(blockIdx.x);
+    const int pair = pair_block / chunks;
+    const int chunk = pair_block - pair * chunks;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int t = pair / q_heads;
+    const int h = pair - t * q_heads;
+    if (t >= tokens) return;
+    const int group = q_heads / kv_heads;
+    const int kh = h / group;
+    const int p = pos0 + t;
+    const std::int64_t qbase = (std::int64_t(t) * q_heads + h) * head_dim;
+    float qv[R];
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) qv[rr] = q[qbase + lane + 32 * rr];
+    ink_rot_fwht<R>(qv, lane);
+    const std::int64_t rbase = (std::int64_t(t) * q_heads + h) * rel;
+    const float rreg = lane < rel ? r[rbase + lane] : 0.0f;
+    float acc[R];
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) acc[rr] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    const int lo = sliding ? max(0, p - window + 1) : 0;
+    const int span = p - lo + 1;
+    const int per = ((span + chunks - 1) / chunks + 7) & ~7;
+    const int c0 = lo + chunk * per;
+    const int c1 = min(p + 1, c0 + per);
+    const int pos_total = pos0 + tokens;
+    const std::size_t elems = std::size_t(kv_heads) * head_dim;
+    std::size_t k_pack_off = 0, k_sc_off = 0, v_sc_off = 0;
+    if constexpr (kKivi) {
+        k_pack_off = kivi::align256(kivi::win_bytes(kv_heads, head_dim));
+        k_sc_off =
+            kivi::align256(k_pack_off + kivi::pack_bytes(ring_slots, kv_heads, head_dim));
+        v_sc_off = kivi::align256(
+            k_pack_off + (VBits == 132 ? kivi::v1_pack_bytes(ring_slots, kv_heads, head_dim)
+                                      : kivi::pack_bytes(ring_slots, kv_heads, head_dim)));
+    }
+    const float* k_win = reinterpret_cast<const float*>(k_cache);
+    const float* v_win = reinterpret_cast<const float*>(v_cache);
+    const std::uint8_t* k_pack = k_cache + k_pack_off;
+    const std::uint8_t* v_pack = v_cache + k_pack_off;
+    const float* k_sc = reinterpret_cast<const float*>(k_cache + k_sc_off);
+    const float* v_sc = reinterpret_cast<const float*>(v_cache + v_sc_off);
+    const std::size_t k_data_bytes = ink_rot_data_bytes<R, KBits>(ring_slots, kv_heads);
+    const std::size_t v_data_bytes = ink_rot_data_bytes<R, VBits>(ring_slots, kv_heads);
+    const std::uint8_t* k_scales_base = k_cache + k_data_bytes;
+    const std::uint8_t* v_scales_base = v_cache + v_data_bytes;
+    for (int kp = c0 + warp; kp < c1; kp += 8) {
+        const int slot = kp % ring_slots;
+        const std::size_t head_index =
+            std::size_t(slot) * std::size_t(kv_heads) + std::size_t(kh);
+        const std::uint8_t* kdata = k_cache + head_index * std::size_t(kDataHead);
+        const std::uint8_t* kscale = k_scales_base + head_index * std::size_t(kScaleHead);
+        float dot = 0.0f;
+        if constexpr (kKivi) {
+            if ((kp | 31) >= pos_total) {
+                const float* kw =
+                    k_win + std::size_t(kp % kivi::kWindow) * elems + kh * head_dim;
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) dot = fmaf(qv[rr], kw[lane + 32 * rr], dot);
+            } else {
+                const int kgroup = slot / kivi::kGroup;
+                const std::uint8_t* kbytes =
+                    k_pack + std::size_t(slot) * kv_heads * (head_dim / 4) +
+                    kh * (head_dim / 4);
+                const float* kscale =
+                    k_sc + (std::size_t(kgroup) * kv_heads + kh) * head_dim * 2;
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    const int d = lane + 32 * rr;
+                    const unsigned code = (kbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                    dot = fmaf(qv[rr], float(code) * kscale[d * 2] + kscale[d * 2 + 1], dot);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr)
+                dot = fmaf(qv[rr], ink_rot_load<KBits>(kdata, kscale, rr, lane), dot);
+        }
+        const float dotq = warp_sum_32(dot) * scale;
+        const int dist = p - kp;
+        float relb = 0.0f;
+        if (rel > 0 && dist < extent && lane < rel)
+            relb = rreg * table[std::int64_t(dist) * rel + lane];
+        relb = warp_sum_32(relb);
+        const float s = dotq + relb;
+        const std::uint8_t* vdata = v_cache + head_index * std::size_t(vDataHead);
+        const std::uint8_t* vscale = v_scales_base + head_index * std::size_t(vScaleHead);
+        float vv[R];
+        if constexpr (kKivi) {
+            if ((kp | 31) >= pos_total) {
+                const float* vw =
+                    v_win + std::size_t(kp % kivi::kWindow) * elems + kh * head_dim;
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) vv[rr] = vw[lane + 32 * rr];
+            } else {
+                const float* vscale2 =
+                    v_sc + (std::size_t(slot) * kv_heads + kh) * (head_dim / 32) * 2;
+                if constexpr (VBits == 132) {
+                    const unsigned* vwords = reinterpret_cast<const unsigned*>(
+                        v_pack + (std::size_t(slot) * kv_heads + kh) * (head_dim / 8));
+#pragma unroll
+                    for (int rr = 0; rr < R; ++rr)
+                        vv[rr] = float((vwords[rr] >> lane) & 1u) * vscale2[rr * 2] +
+                                 vscale2[rr * 2 + 1];
+                } else {
+                    const std::uint8_t* vbytes =
+                        v_pack + std::size_t(slot) * kv_heads * (head_dim / 4) +
+                        kh * (head_dim / 4);
+#pragma unroll
+                    for (int rr = 0; rr < R; ++rr) {
+                        const int d = lane + 32 * rr;
+                        const unsigned code = (vbytes[d >> 2] >> (2 * (d & 3))) & 3u;
+                        vv[rr] = float(code) * vscale2[rr * 2] + vscale2[rr * 2 + 1];
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr)
+                vv[rr] = ink_rot_load<VBits>(vdata, vscale, rr, lane);
+        }
+        if (s > m) {
+            const float alpha = expf(m - s);
+            l = l * alpha + 1.0f;
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) acc[rr] = acc[rr] * alpha + vv[rr];
+            m = s;
+        } else {
+            const float w = expf(s - m);
+            l += w;
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) acc[rr] = fmaf(w, vv[rr], acc[rr]);
+        }
+    }
+    const std::size_t sidx =
+        (std::size_t(pair) * std::size_t(chunks) + std::size_t(chunk)) * 8ull +
+        std::size_t(warp);
+    if (lane == 0) {
+        state_m[sidx] = m;
+        state_l[sidx] = l;
+    }
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) state_acc[sidx * (R * 32) + lane + 32 * rr] = acc[rr];
+}
+
+template <int KBits, int VBits>
+__launch_bounds__(32) __global__ void attention_rot_split_finalize_kernel(
+    const float* __restrict__ state_m, const float* __restrict__ state_l,
+    const float* __restrict__ state_acc, int tokens, int q_heads, int groups,
+    const float* __restrict__ sinks, const float* __restrict__ gate, float* __restrict__ out,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int R = 4;
+    constexpr int kD = 128;
+    const int pair = int(blockIdx.x);
+    const int t = pair / q_heads;
+    const int h = pair - t * q_heads;
+    if (t >= tokens) return;
+    const int lane = int(threadIdx.x) & 31;
+    const std::size_t base = std::size_t(pair) * std::size_t(groups);
+    float gm = -INFINITY;
+    for (int g = 0; g < groups; ++g) gm = fmaxf(gm, state_m[base + std::size_t(g)]);
+    float gl = 0.0f;
+    float gout[R];
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) gout[rr] = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const float mg = state_m[base + std::size_t(g)];
+        const float s = (mg == -INFINITY) ? 0.0f : expf(mg - gm);
+        gl += state_l[base + std::size_t(g)] * s;
+        const float* aw = state_acc + (base + std::size_t(g)) * (R * 32);
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) gout[rr] += s * aw[lane + 32 * rr];
+    }
+    const float sink = sinks[std::int64_t(t) * q_heads + h];
+    const float top = fmaxf(gm, sink);
+    const float w = expf(gm - top);
+    const float denom = gl * w + expf(sink - top);
+    const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) gout[rr] *= w * inv;
+    ink_rot_fwht<R>(gout, lane);
+    const std::int64_t obase = (std::int64_t(t) * q_heads + h) * kD;
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) {
+        const int d = lane + 32 * rr;
+        float o = gout[rr];
         if (gate != nullptr) o *= sigmoid_f32(gate[obase + d]);
         out[obase + d] = o;
     }
@@ -1196,8 +1647,49 @@ void attention_f32(const float* q, const float* r, const float* table, const flo
                    const std::uint16_t* k_cache, const std::uint16_t* v_cache,
                    const float* gate, float* out, int tokens, int q_heads, int kv_heads,
                    int head_dim, int rel, int extent, int window, int ring_slots, int pos0,
-                   bool sliding, float scale, hipStream_t stream) {
+                   bool sliding, float scale, hipStream_t stream, float* split_state,
+                   int split_chunks) {
     if (tokens <= 0 || q_heads <= 0) return;
+    // Split-KV decode (FlashDecoding++), same workspace layout as the ROT path.
+    int chunks = 0;
+    if (split_state != nullptr && split_chunks > 1 && tokens <= 8) {
+        const int span_rows = sliding ? std::min(pos0 + tokens, window) : (pos0 + tokens);
+        chunks = std::min(split_chunks, std::max(1, span_rows / 1024));
+        if (chunks <= 1) chunks = 0;
+    }
+    if (chunks > 0) {
+        const std::size_t entries =
+            std::size_t(tokens) * std::size_t(q_heads) * std::size_t(chunks) * 8ull;
+        float* state_m = split_state;
+        float* state_l = state_m + entries;
+        float* state_acc = state_l + entries;
+        const unsigned pairs = static_cast<unsigned>(tokens * q_heads);
+        const unsigned grid = pairs * static_cast<unsigned>(chunks);
+        {
+            auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+                "ink.attention_split", grid, 1, 1, 256, 1, 1, 0,
+                std::uint64_t(tokens) * q_heads * head_dim * 8ull,
+                std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+            attention_split_kernel<<<grid, 256, 0, stream>>>(
+                q, r, table, k_cache, v_cache, tokens, q_heads, kv_heads, head_dim, rel,
+                extent, window, ring_slots, pos0, sliding, scale, chunks, state_m, state_l,
+                state_acc, ts.slot, ts.block_end);
+            ::ninfer::rdna2::detail::trace_end_kernel();
+            NINFER_HIP_CHECK(hipGetLastError());
+        }
+        {
+            auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+                "ink.attention_split_finalize", pairs, 1, 1, 32, 1, 1, 0,
+                std::uint64_t(tokens) * q_heads * chunks * 8 * 130ull * 4ull,
+                std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+            attention_split_finalize_kernel<<<pairs, 32, 0, stream>>>(
+                state_m, state_l, state_acc, tokens, q_heads, chunks * 8, head_dim, sinks,
+                gate, out, ts.slot, ts.block_end);
+            ::ninfer::rdna2::detail::trace_end_kernel();
+            NINFER_HIP_CHECK(hipGetLastError());
+        }
+        return;
+    }
     const int warps = tokens * q_heads;
     const unsigned grid = static_cast<unsigned>((warps + 7) / 8);
     auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
@@ -1273,12 +1765,59 @@ void launch_kv_finalize_rot(const float* kconv, const float* vconv, int tokens, 
 }
 
 template <int KBits, int VBits>
+void launch_attention_rot_split(const float* q, const float* r, const float* table,
+                                const float* sinks, const std::uint8_t* k_cache,
+                                const std::uint8_t* v_cache, const float* gate, float* out,
+                                int tokens, int q_heads, int kv_heads, int head_dim, int rel,
+                                int extent, int window, int ring_slots, int pos0, bool sliding,
+                                float scale, float* split_state, int chunks,
+                                hipStream_t stream) {
+    const std::size_t entries =
+        std::size_t(tokens) * std::size_t(q_heads) * std::size_t(chunks) * 8ull;
+    float* state_m = split_state;
+    float* state_l = state_m + entries;
+    float* state_acc = state_l + entries;
+    const unsigned pairs = static_cast<unsigned>(tokens * q_heads);
+    const unsigned grid = pairs * static_cast<unsigned>(chunks);
+    {
+        auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+            "ink.attention_rot_split", grid, 1, 1, 256, 1, 1, 0,
+            std::uint64_t(tokens) * q_heads * head_dim * 8ull,
+            std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+        attention_rot_split_kernel<KBits, VBits><<<grid, 256, 0, stream>>>(
+            q, r, table, k_cache, v_cache, tokens, q_heads, kv_heads, head_dim, rel, extent,
+            window, ring_slots, pos0, sliding, scale, chunks, state_m, state_l, state_acc,
+            ts.slot, ts.block_end);
+        ::ninfer::rdna2::detail::trace_end_kernel();
+        NINFER_HIP_CHECK(hipGetLastError());
+    }
+    {
+        auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+            "ink.attention_rot_split_finalize", pairs, 1, 1, 32, 1, 1, 0,
+            std::uint64_t(tokens) * q_heads * chunks * 8 * 130ull * 4ull,
+            std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+        attention_rot_split_finalize_kernel<KBits, VBits><<<pairs, 32, 0, stream>>>(
+            state_m, state_l, state_acc, tokens, q_heads, chunks * 8, sinks, gate, out, ts.slot,
+            ts.block_end);
+        ::ninfer::rdna2::detail::trace_end_kernel();
+        NINFER_HIP_CHECK(hipGetLastError());
+    }
+}
+
+template <int KBits, int VBits>
 void launch_attention_rot(const float* q, const float* r, const float* table,
                           const float* sinks, const std::uint8_t* k_cache,
                           const std::uint8_t* v_cache, const float* gate, float* out,
                           int tokens, int q_heads, int kv_heads, int head_dim, int rel,
                           int extent, int window, int ring_slots, int pos0, bool sliding,
-                          float scale, hipStream_t stream) {
+                          float scale, float* split_state, int chunks, hipStream_t stream) {
+    if (split_state != nullptr && chunks > 1) {
+        launch_attention_rot_split<KBits, VBits>(
+            q, r, table, sinks, k_cache, v_cache, gate, out, tokens, q_heads, kv_heads,
+            head_dim, rel, extent, window, ring_slots, pos0, sliding, scale, split_state,
+            chunks, stream);
+        return;
+    }
     const int warps = tokens * q_heads;
     const unsigned grid = static_cast<unsigned>((warps + 7) / 8);
     auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
@@ -1318,35 +1857,73 @@ void kv_finalize_rot(const float* kconv, const float* vconv, int tokens, int kv_
                                      k_cache, v_cache, ring_slots, pos0, stream);
 }
 
+void kv_prepare_kivi(float* k, float* v, int tokens, int kv_heads, int head_dim,
+                     float qk_clip, float v_eps, hipStream_t stream) {
+    if (tokens <= 0) return;
+    if (head_dim != 128)
+        throw std::invalid_argument("inkling2::kv_prepare_kivi: head_dim must be 128");
+    const unsigned grid = static_cast<unsigned>(tokens * kv_heads);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "ink.kv_prepare_kivi", grid, 1, 1, 32, 1, 1, 0,
+        std::uint64_t(tokens) * kv_heads * head_dim * 8ull,
+        std::uint64_t(tokens) * kv_heads * head_dim * 8ull);
+    kv_prepare_kivi_kernel<<<grid, 32, 0, stream>>>(k, v, tokens, kv_heads, head_dim, qk_clip,
+                                                   v_eps, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+// Split-KV decode (FlashDecoding++) is used when split_state is non-null, split_chunks > 1,
+// tokens <= 8 and the causal span is at least 1024 rows: the span is cut into up to
+// split_chunks ranges merged by a finalize kernel. The workspace holds
+// tokens*q_heads*chunks*8 entries of 130 floats (m, l, acc[128]).
 void attention_rot_f32(int k_bits, int v_bits, const float* q, const float* r,
                        const float* table, const float* sinks, const std::uint8_t* k_cache,
                        const std::uint8_t* v_cache, const float* gate, float* out, int tokens,
                        int q_heads, int kv_heads, int head_dim, int rel, int extent, int window,
                        int ring_slots, int pos0, bool sliding, float scale,
-                       hipStream_t stream) {
+                       hipStream_t stream, float* split_state, int split_chunks) {
     if (tokens <= 0 || q_heads <= 0) return;
     if (head_dim != 128)
         throw std::invalid_argument("inkling2::attention_rot_f32: head_dim must be 128");
+    const bool kivi = (k_bits == 130 && (v_bits == 131 || v_bits == 132));
     const bool ok = (k_bits == 4 || k_bits == 8) && (v_bits == 4 || v_bits == 8);
-    if (!ok)
+    if (!ok && !kivi)
         throw std::invalid_argument(
-            "inkling2::attention_rot_f32: supports only 4/8-bit K and V");
-    if (k_bits == 4 && v_bits == 4)
+            "inkling2::attention_rot_f32: supports only 4/8-bit K and V (or kivi 130/131, "
+            "130/132)");
+    // Split-KV decode (FlashDecoding++): only for short token batches at long spans; the
+    // workspace must hold tokens*heads*chunks*8 entries of 130 floats.
+    int chunks = 0;
+    if (split_state != nullptr && split_chunks > 1 && tokens <= 8) {
+        const int span_rows = sliding ? std::min(pos0 + tokens, window) : (pos0 + tokens);
+        chunks = std::min(split_chunks, std::max(1, span_rows / 1024));
+        if (chunks <= 1) chunks = 0;
+    }
+    if (k_bits == 130 && v_bits == 132)
+        launch_attention_rot<130, 132>(q, r, table, sinks, k_cache, v_cache, gate, out, tokens,
+                                       q_heads, kv_heads, head_dim, rel, extent, window, ring_slots,
+                                       pos0, sliding, scale, split_state, chunks, stream);
+    else if (kivi)
+        launch_attention_rot<130, 131>(q, r, table, sinks, k_cache, v_cache, gate, out, tokens,
+                                       q_heads, kv_heads, head_dim, rel, extent, window, ring_slots,
+                                       pos0, sliding, scale, split_state, chunks, stream);
+    else if (k_bits == 4 && v_bits == 4)
         launch_attention_rot<4, 4>(q, r, table, sinks, k_cache, v_cache, gate, out, tokens,
                                    q_heads, kv_heads, head_dim, rel, extent, window, ring_slots,
-                                   pos0, sliding, scale, stream);
+                                   pos0, sliding, scale, split_state, chunks, stream);
     else if (k_bits == 4 && v_bits == 8)
         launch_attention_rot<4, 8>(q, r, table, sinks, k_cache, v_cache, gate, out, tokens,
                                    q_heads, kv_heads, head_dim, rel, extent, window, ring_slots,
-                                   pos0, sliding, scale, stream);
+                                   pos0, sliding, scale, split_state, chunks, stream);
     else if (k_bits == 8 && v_bits == 4)
         launch_attention_rot<8, 4>(q, r, table, sinks, k_cache, v_cache, gate, out, tokens,
                                    q_heads, kv_heads, head_dim, rel, extent, window, ring_slots,
-                                   pos0, sliding, scale, stream);
+                                   pos0, sliding, scale, split_state, chunks, stream);
     else
         launch_attention_rot<8, 8>(q, r, table, sinks, k_cache, v_cache, gate, out, tokens,
                                    q_heads, kv_heads, head_dim, rel, extent, window, ring_slots,
-                                   pos0, sliding, scale, stream);
+                                   pos0, sliding, scale, split_state, chunks, stream);
 }
 
 void ds_mix_f32(const DSparkMixArgs& a, hipStream_t stream) {

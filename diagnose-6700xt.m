@@ -1025,3 +1025,237 @@ Remove-Item Env:NINFER_RDNA2_KV_HOST -ErrorAction SilentlyContinue
 .\ninfer_rdna2_test_paged_multi.exe
 .\ninfer_rdna2_test_e2e.exe 'E:\Ternary-Bonsai-2-2B-PTQ1_0.gguf' scores
 ```
+
+## 8. 2026-12-21 update: Gemma 4 and Flint text runtimes (synthetic parity)
+
+Implemented and synthetic-verified (not yet real-artifact verified; see
+`benchmark-6700xt.m` section 7 and `TODO.md`):
+
+- **Gemma 4 text (`gemma4`)**: `init_gemma4` / `gemma4_forward_chunk` /
+  `gemma4_logits_rows`, per-layer KV heads/dims, sliding ring + linear full
+  caches, K=V full layers, proportional RoPE via `rope_freqs.weight`,
+  Q/K/V RMS norms, GeGLU dense MLP, softmax top-k MoE with per-expert output
+  scales and combined `ffn_gate_up_exps.weight` two-bank WeightCache,
+  sandwich norms, per-layer output scale, tied head, logit soft cap, and the
+  `gemma4` BPE tokenizer (U+2581 spaces, merges, `<0xXX>` byte fallback).
+  Synthetic MoE/dense greedy ids match `tools/reference/gemma4.py`; top-1
+  logits differ by 0.0016/0.0011 from BF16 K/V storage.
+- **Flint text (`flint`)**: `init_flint` / `flint_forward_chunk` /
+  `flint_logits_rows`, GQA with QK RMS norms and per-head learned attention
+  sinks implemented by native `attention_gqa_sink_f32` (32-lane warp kernel,
+  BF16 K/V caches, causal + sliding ring windows), `rope_pattern` layers with
+  NeoX RoPE and full layers without positional encoding, leading dense SwiGLU
+  blocks, sigmoid top-k MoE with normalized weights plus always-on shared
+  expert, untied head, and `flint` pre-tokenizer split pattern
+  (`kFlintSplitPattern`, `BpeSplit::Flint`). Synthetic 3-layer greedy ids
+  `29 29 29 29` and top-5 logits match `tools/reference/flint.py`.
+- **Ops/tests**: new `gelu_tanh_mul_f32`, `scale_inplace_f32`,
+  `scale_cols_f32`, `softcap_f32`, `attention_gqa_sink_f32`; new
+  `tests/rdna2/test_families.cpp` oracle test binary (all PASS, max_abs
+  <= 4.5e-7 for elementwise, 7.55e-8 for sink attention).
+- **Gates**: rebuild exit 0; `test_families`, `test_gguf_formats`,
+  `test_paged_multi`, PTQ1 `scores -6.73554707 -12.9865961`,
+  `next_after_three=0`, all exit 0; `git diff --check` exit 0.
+- **Remaining**: real Gemma 4 26B-A4B/31B QAT and Flint UD-Q4_K_XL artifacts
+  are absent locally and network downloads are too slow (Gemma 4 14.44 GB at
+  ~0.2-0.3 MB/s; Flint ~23.4 GB); real-tokenizer/tool-call tests, KV codecs,
+  drafters, vision and serving for these families remain pending. See
+  `TODO.md` for the complete papers/references and model-support register.
+
+## 9. 2026-12-21 update: Hy4-Flash (`hy_v4_flash`) text runtime (synthetic parity)
+
+Implemented Tencent Hy4-Flash's GGUF text runtime and synthetic-verified it
+(real artifact unavailable; see `benchmark-6700xt.m` §8 and `TODO.md`):
+
+- **Runtime**: `init_hy4` / `hy4_forward_chunk` / `hy4_logits_rows`, startup
+  report and context-budget reserve (BF16 `[kv_lora + rope]` latent cache per
+  layer, ring for SWA layers; pooled/tail indexer and score/pick workspace).
+  Implements 4-stream iHC pre/post/output collapse, hybrid absorbed gated MLA
+  with per-head sinks, per-layer SWA vs sparse layers, compressed k-pool
+  indexer with interleaved partial RoPE, leading dense SwiGLU layer, latent
+  clamped-SwiGLU MoE top-k sigmoid routing + shared expert, and Engram blocks
+  (hash token map + `per_layer_token_embd` Q4_0/IQ4_NL/Q8_0 table lookup +
+  RMS gate residual).
+- **Kernels** (`hy4_kernels.h`/`hy4_ops.hip`): `ihc_gates_f32`,
+  `ihc_collapse_norm_f32`, `ihc_post_f32`, `engram_lookup_norm_f32`,
+  `engram_apply_f32`, `swiglu_clamped_f32`, `mla_attention_f32` (ring/window,
+  sinks, sparse pick blocks + tail), `indexer_pool_f32`, `indexer_tail_write_f32`
+  (latest-token-per-slot, race-free), `indexer_scores_f32`,
+  `indexer_select_f32` (radix top-k stable lower-index ties), plus head
+  transpose/copy/kv-store helpers.
+- **Synthetic parity** (`hy4_tiny.gguf`, 3 layers, hidden 256, 4 experts
+  top-2, Engram layer 1, window 16, kpool=4/top-k=8):
+  - `ab` → `3 407 335 493` (matches FP64 reference; top-5 `3(1.0182)
+    414(0.8865) 345(0.7943) 303(0.7897) 407(0.7575)` vs FP64 `3(1.014727)
+    414(0.885703) 345(0.795216) 303(0.793302) 407(0.753315)`).
+  - `ababab` chunk=2 and chunk=8 → `329 393 401 369`; BF16-KV reference
+    top-5 at q8 matches exactly (`369(0.7983) 114(0.7891) 319(0.7753)
+    311(0.7685) 151(0.7647)`), confirming BF16 cache rounding accounts for the
+    FP64 difference. Fixed a multi-token indexer tail-ring write race found in
+    this check.
+  - 24-token prompt over the 16-token window → `355 96 122`; top-5 matches
+    BF16 reference within ~0.007.
+  - `max_context=4096`, `RUNS=2` → both `3 407`; auto cache 10222 MiB.
+- **Permanent tests**: 14 new Hy4 checks in `ninfer_rdna2_test_families.exe`
+  all PASS (max_abs ≤ 4.44e-7; exact indexer tail checks; select exact).
+- **Gates**: build exit 0; `test_families`/`test_gguf_formats`/
+  `test_paged_multi` exit 0; PTQ1 gate `scores -6.73554707 -12.9865961`,
+  `next_after_three=0`; `git diff --check` exit 0.
+- **Gaps**: real Hy4 release artifact/tokenizer unverified; KV only BF16 (no
+  paged/quantized/host-backed KV; 1M context needs >12 GB for sparse latent
+  KV); per-head MLA linear launches and indexer radix selection unoptimized;
+  no context cache/serving/TP; single-sequence only.
+
+
+### 9.1 2026-12-22 update: Hy4 host-backed sparse KV and batched MLA/indexer
+
+- **Host-backed sparse KV** (`NINFER_RDNA2_KV_HOST=1` for `hy_v4_flash`):
+  pageable host store for sparse-layer BF16 latent rows (~13.5 GiB real 1M
+  geometry), per-chunk staging of early causal rows + unique selected complete
+  kpool blocks + per-token tails, and `mla_attention_staged_f32`. Automatic
+  VRAM reserve excludes sparse KV; configured host cache budget subtracts
+  `hy4_host_kv_bytes`; report adds `hy4_host_*` counters and
+  `host_cache_budget_cfg_mib`.
+- **Measured synthetic 1M parity**: normal vs `KV_HOST=1` on a 32-token prompt
+  at `max_context=1048576` both output `303 398 430 101` with identical top-5
+  (`diff_count=0`); normal `kv_bytes=402,702,336`, cache 10,728 MiB vs host
+  `kv_bytes=49,152`, cache 11,112 MiB (+384 MiB VRAM free, host KV 384 MiB).
+  Auto/16000/30000/40000 MiB host budgets report configured
+  `30336/15616/29616/39616` MiB (all exit 0).
+- **Optimizations**: pinned Q absorption uses batched `mla_absorb_wk_f32`,
+  pinned V projection uses new `mla_v_batched_f32` (6/6 fast on synthetic
+  prefill+decode, no slow fallbacks); indexer score kernel loads pooled row once
+  per warp and reuses across all heads.
+- **Tests**: 16 Hy4 checks in `test_families` PASS (new `hy4_mla_staged_host`
+  3.523e-08, `hy4_mla_v_batched_q8` 2.415e-05); build and all gates exit 0.
+- **Remaining**: real Hy4 artifact/tokenizer; quantized/paged KV; overlapped
+  host staging (one sync per sparse layer/chunk currently); unpinned batched
+  MLA; faster indexer top-k; serving/TP/prefix cache.
+
+
+## 10. 2026-12-22 update: Gemma 4/Flint performance attribution, KV/context matrix, rejected variants
+
+> Historical pass: section 11 records the later final build (1,533 prefill,
+> ~127.8 tool decode, 635 kernels/step, LooM opt-in); numbers below are
+> superseded.
+
+- **Measured state at this pass (High performance, `HSA_OVERRIDE_GFX_VERSION=10.3.1`)**:
+  Gemma 4 26B Q2_K_XL warm prefill 614 tok **0.4058 s = 1,513 tok/s**, warm
+  decode `Hello` 9 tok median **~120.6 tool / 107.2 steps tok/s** across 8
+  warm runs (range 119.7-121.7; ids unchanged `9259 236888 2088 740 564 1601
+  611 3124 236881`). Before this pass: 1,479 tok/s, 118.4 tool.
+- **What produced the delta**: Q5_K dense 64x128/512-thread prefill tile
+  (~149 ms total dense i8 vs 154.4 ms; Q5_K route 95.3 ms at ~14.3 TF/s);
+  fused `gemma4_qkv_norm_rope_f32` (norm_heads+RoPE 3.2 -> 1.73 ms prefill,
+  0.127 -> 0.100 ms/step decode; two launches -> one per layer); fused
+  `gemma4_post_norms_f32` (pair+add_rmsnorm+add_scale ~3.2 -> 1.84 ms prefill,
+  ~0.127 -> 0.087 ms/step decode; three launches -> one per layer).
+- **Attribution**: prefill device 404 ms: dense Q5_K 95.3, Q6_K 38.0, Q8_0
+  17.6, MoE gate/up tiled 128.0 + IQ3_XXS r2 11.0, MoE down 66.3, attention
+  28.2 + kv_store 1.25, reduce 3.96, router F32 3.95, quantize 3.50, norms/
+  RoPE fused 3.57, other 3.5. Decode device 8.12 ms/step (783 kernels): dense
+  matmul 4.70, MoE gate 0.99, MoE down 0.89, Q8_0 0.58, router F32 0.13,
+  route_topk 0.13, attention 0.11, qkv_norm_rope 0.10, rmsnorm 0.09, post
+  norms 0.09, rest 0.22; plus ~1.2 ms launch/host/sync overhead (~0.1 ms
+  softcap+argmax+D2H sync measured separately: 3.2 us + 23.1 us + 50.9 us
+  wall).
+- **Bottleneck diagnosis**: i8 kernels are issue-bound by stored-format
+  decoding/scale arithmetic plus LDS/sync stalls, not raw dot4 peak. Raw
+  `v_dot4c_i32_i8` probe 47.4 TOPS; hot Q5_K block 128 dots + 133 non-dot
+  instructions, Q6 64+91, gate 48+83, down 96+91 (optimal mix 17-24 TF/s;
+  achieved 13-15 dense, 8.8-9.1 MoE, ~0.6 IPC). Attention prefill is ~41% of
+  FP32 issue peak (DPP reduction, BF16->F32 shifts and scalar softmax per p).
+  Decode is 76% of raw VRAM bandwidth overall (dense 316-334 GB/s, MoE
+  282-300 GB/s, output head 363 GB/s) and pays 783 kernel launches/step.
+- **Rejected / reverted variants**: 64x128 tile for Q6_K/Q8_0 (bench_i8 14%
+  slower: 0.529/0.485 vs 0.470/0.427 ms; VGPR 159/160 vs Q5_K 114); tile128
+  `__launch_bounds__(...,2)` register cap (Q5_K 15.0 -> 13.0 TF/s, spills/
+  scheduling); 512-thread MoE row-halves (gate 8.79 -> 8.19, down 8.81 ->
+  6.13 TF/s; reverted); MoE `launch_bounds`/`waves_per_eu`/unroll(2) variants
+  (noise); inline-asm LDS loads without waitcnt (wrong results, timing-only
+  artifact rejected).
+- **Context/KV verification**: all 13 Gemma 4 KV modes (`off/rot2/rot4/rot8/
+  k4v8/k8v4/nvfp4/flagrot/flagrot-qw/saw-int4/qjl/kvlinc/kvlinc-qjl`) plus
+  `KV_INT8` pass at 4,096 output `9259`; INT8/ROT2/ROT4/NVFP4/QJL pass at
+  262,144 output `9259`; host KV 262,144 and 1,048,576 output `1509` (1,468 /
+  1,466 tok/s); 1,215-token chunked prompt device/host `1509 5724`;
+  `HOST_CACHE_MIB=16000/30000/40000` at 1M report configured 0/9520/19520 MiB
+  after 20,480 MiB host-KV reserve. 26B Q4_0 and 31B Q4_0 reach declared
+  262,144 with `KV_HOST=1` (`9259`; 26B 1,215-token prompt `1509 5724` at
+  69.7 tok/s prefill, wall 20.0 s), 31B short prompt prefill 3.88 s / wall
+  30.4 s. Flint q4_1 reaches declared 262,144 (auto weight cache shrinks to
+  4,108 MiB, KV 7.57 GB; `Hello` -> `150006`, warm prefill 0.676 s) and was
+  tested at 2K/8K/16K/32K/64K/128K/262K.
+- **Tests**: `test_gguf_formats` exit 0 including new fused
+  `gemma4_post_norms_f32` and `gemma4_qkv_norm_rope_f32` comparisons; families,
+  paged, PTQ1 gate pass; `git diff --check` pass. Remaining gaps: targets
+  >2500 prefill / >140 decode not met (1,513 / ~120.6 tool), IQ3_XXS fast path,
+  quantize into producer, decode graph/persistent dispatch, Gemma 4
+  MTP/vision/unified, Hy4 real artifact, serving/TP/pipeline.
+
+## 11. 2026-12-22 final update: LooM opt-in, final Gemma 4 decode pass, gates
+
+- **LooM (paper [arXiv:2611.06835v1](https://arxiv.org/html/2611.06835v1))**
+  implemented as opt-in `NINFER_RDNA2_INK_LOOM=1` in `gguf_runtime.cpp`:
+  publish-once loop-invariant KV for `inkling2_loop`. First visit of each
+  layer owns the K/V cache (`kv_owner`); later core passes skip K/V
+  projections/conv/finalize/history commits and attend on the owner cache.
+  `estimate_context_state` counts unique layers once, `reset_state` skips
+  shared visits, startup reports `ink_loom=1`. Kernel oracle
+  `test_inkling2_loom_publish_once` PASS for `f16_full`, `f16_sliding`,
+  `rot4_full` (`untouched=1`, `copy_diff=0`, changed output on altered
+  cache). Real `E:\Inkling-2-Mini-UD-Q2_K_XL.gguf`: 1K BF16 `kv_bytes`
+  242,221,056 -> 141,557,760 (15.49 -> 16.68 tok/s decode); 262K BF16
+  8,809,086,976 -> 4,424,990,720 (17.99 -> 21.01 tok/s; cache 3,078 ->
+  7,163 MiB); 1M ROT4 9,754,705,920 -> 4,897,800,192 (14.88 -> 19.64 tok/s;
+  cache 2,038 -> 6,643 MiB); chunked 192-token prompt prefill 61.85 -> 71.40
+  tok/s; LooM+DSpark k=1 1K BF16 21.34 tok/s with ids matching LooM first 16;
+  LooM 1K ROT4 17.04 tok/s. **Unfavorable/limitation**: existing checkpoint
+  was trained with per-visit KV, so output is approximate/not lossless; on
+  the 48-token cat prompt text stays coherent but diverges after ~12 tokens
+  (48/48 ids differ at 48 tokens). No LooM-trained checkpoint exists locally
+  to measure true quality. Only cache sharing is implemented (no random-depth/
+  static path search, skipped-layer publication reuse, learned planner,
+  grouped memory or SWA replay prefill); default off. NLL follow-up pass
+  (85-token prose prompt, 84 scored positions, `NINFER_RDNA2_SCORE_ONLY=1`,
+  modes via `NINFER_RDNA2_INK_LOOM_MODE`, layers via `_LAYERS`): default
+  2.35785; ROT4 KV without LooM 2.38984 (+0.032, kv 2.51 GB at 262K);
+  LooM `mid` 2.48388 (+0.126, best LooM, kv 4.42 GB); `pair_first` 2.50279;
+  `pair_last` 2.52114; `overwrite` 2.81818; `pair_outer` 2.87366;
+  `publish` 3.03709 (+0.679). Same NLL at 1K and 262K; greedy ids can match
+  default while NLL degrades. Conclusion: the loss is inherent to sharing on
+  a per-visit-KV checkpoint (the paper's fix is Random-Depth training plus
+  path search) and KV quantization dominates LooM on quality and memory.
+- **Final Gemma 4 26B-A4B UD-Q2_K_XL state**: warm prefill 614 tokens
+  **0.4005 s = 1,533 tok/s** (1533.13/1532.45/1532.38; cold 0.667 s / 920.3);
+  warm decode `Hello`/9 tokens combined 8 warm runs **median ~127.77 tool /
+  ~113.57 steps tok/s** (range 127.22-128.20; 70.3-70.7 ms/8 steps); traced
+  decode **8.066 ms/step device, 635 kernels/step**; ids unchanged `9259
+  236888 2088 740 564 1601 611 3124 236881`, prefill `1509`; `KV_HOST=1`
+  614-token prompt 262,144 = 0.4131 s / 1,486 tok/s, 1,048,576 = 0.4137 s /
+  1,484 tok/s, output `1509`.
+- **Retained final-build optimizations**: fusions A/B/C
+  (`NINFER_RDNA2_NO_FUSE_A/B/C` opt-out: post-norms+next attn norm precompute,
+  rmsnorm_add_then_norm, rmsnorm_quantize_i8 MoE prequant), IQ3_XXS i8 fast
+  path (grouped gate/up tiled/down; no r2 fallback), IQ2_XS precomputed mask
+  table, RPW=2 grouped gate/up, shape-specific Q5_K/Q6_K multirow decode
+  dispatch (Q5_K k=2816 rows=4096 RW2 / rows>=16384 RW3; Q6_K k=2816 rows=2048
+  RW2 / k=8192 rows=2816 RW3), K-quant x-staging removal (E1).
+- **Final decode attribution**: dense Q5_K+Q6_K 3.871 ms (multirow 2.769 +
+  decode 1.102), MoE gate/up 1.028 ms (~240-272 GB/s), MoE down 0.893 ms,
+  dense gate/up fused 0.770 ms, Q8_0 0.578 ms, F32 router 0.133, route_topk
+  0.131, post_norms 0.116, attention 0.107, qkv_norm_rope 0.102, rest ~0.93;
+  untraced ~8.8 ms/step incl. ~0.7 ms launch/host overhead (635 launches).
+  Rejected after interleaved A/B: IQ2_XS paired-block prefetch / sign-mask E2,
+  matmul_decode preload removal, 2/3-row per-warp decode, global multirow
+  dispatch, NWARPS 4/16/32, RPW 3/4 grouped gate/up, dense gate/up RPW2,
+  128-thread Block256 decode, IQ2_XS 2-block preload.
+- **Gates (final build)**: `test_gguf_formats` 283 lines / 277 PASS incl.
+  LooM oracle; `test_families` PASS; `test_paged_multi` PASS (`max_abs=0`);
+  PTQ1 `scores -6.73554707 -12.9865961`, `next_after_three=0`; synthetic PLE
+  `output_ids: 109 88 56`, `text=[hS3]`; all exit 0.
+- **Remaining**: >2500 prefill / >140 decode unmet (1,533 / ~127.8 tool);
+  MoE gate/up bandwidth deficit and 635 launches/step; LooM path search/
+  planner/SWA replay; Gemma 4 Assistant MTP/vision/unified 12B; Flint
+  tool-call/KV; Hy4 real artifact; dense Qwen4/Edge0/Dexter `.ninfer`,
+  serving/TP/pipeline.

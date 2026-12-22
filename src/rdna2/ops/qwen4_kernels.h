@@ -211,17 +211,32 @@ void kv_store_paged_rot_f32(int k_bits, int v_bits, int per_page,
                             const std::uint64_t* page_table, const float* k, const float* v,
                             int tokens, int pos0, int kv_heads, int head_dim, int tpp,
                             int max_context, int cache_rows, hipStream_t stream);
+// Paged ROT attention; KIVI (k_bits 130, v_bits 131/132) reads the packed rows from the
+// pages and the FP32 window / 32-token K group scales from the side buffers.
 void attention_gqa_paged_rot_f32(int k_bits, int v_bits, int per_page, const float* q,
                                  const std::uint64_t* page_table, int tokens, int pos0,
                                  int max_context, int q_heads, int kv_heads, int head_dim,
                                  int tpp, float* out, hipStream_t stream, float score_scale,
-                                 int window, int cache_rows);
+                                 int window, int cache_rows,
+                                 const float* k_window = nullptr,
+                                 const float* v_window = nullptr,
+                                 const float* k_group_scales = nullptr);
+// KIVI store over the paged pool: writes the packed per-token rows into the page slots and
+// the FP32 window / 32-token K group scales into the side buffers.
+void kv_store_paged_kivi_f32(int v_bits, int per_page, const std::uint64_t* page_table,
+                             const float* k, const float* v, int tokens, int pos0,
+                             int kv_heads, int head_dim, int tpp, int max_context,
+                             hipStream_t stream, float* k_window, float* v_window,
+                             float* k_group_scales);
+std::size_t qsa_paged_kivi_slot_bytes(int kv_heads, int head_dim, int v_bits);
 void qsa_sparse_attention_paged_rot_f32(int k_bits, int v_bits, int per_page, const float* q,
                                         const std::uint64_t* page_table, const int* selected,
                                         const int* counts, int tokens, int pos0,
                                         int max_context, int q_heads, int kv_heads,
                                         int head_dim, int tpp, int block_budget, float* out,
                                         hipStream_t stream, float score_scale,
-                                        int cache_rows);
+                                        int cache_rows, const float* k_window = nullptr,
+                                        const float* v_window = nullptr,
+                                        const float* k_group_scales = nullptr);
 
 } // namespace ninfer::rdna2::ops::qwen4

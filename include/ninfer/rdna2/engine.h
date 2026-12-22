@@ -15,7 +15,11 @@ struct EngineOptions {
     std::filesystem::path model_path; // direct GGUF path (no .ninfer conversion prerequisite)
     LinearPolicy linear_policy = LinearPolicy::A16Only;
     int max_context = 4096;
-    int prefill_chunk = 512;
+    // Prefill chunk. Each architecture caps it (qwen4exp 1024, most others 64-512).
+    // Measured on Qwen3.8-Flash-Next (RX 6700 XT, host-streamed experts): a 2048-token
+    // prompt prefills at 199 tok/s with chunk 1024 vs 60 tok/s with 512 (3.3x - each
+    // expert read serves twice the tokens), decode unchanged, and 2048 adds nothing.
+    int prefill_chunk = 1024;
     int lanes_per_row = 16; // 8 or 16, compile-time-stable row reduction width
     // Opt-in lossless greedy context-lookup speculative decoding: maximum draft tokens
     // verified per step (0 disables; 1..8 enabled). Default off preserves eager decode.
@@ -46,6 +50,13 @@ struct EngineOptions {
     // round leading draft probability (<=0 disables the relative-drop check). Default 0.75
     // rejected every low-confidence verification row on the measured 3x8 Laguna workload.
     float dflash_multi_min_rel_prob = 0.75f;
+    // Runtime requantization of dense weights to a smaller stored format at load time
+    // (0 = off, the default; the as-stored contract is otherwise preserved). 4, 8 and 16
+    // select the target width (4 -> Q4_0, 8 -> Q8_0, 16 -> F16); a tensor is converted only
+    // when its stored format is larger than the target. Lossy and opt-in: Q4_0 targets
+    // measure 6-8% RMS on random data, and the value of 2 (Q2_0) is rejected until its
+    // encoder exists. Other values throw.
+    int requant_bits = 0;
     // Bounded device VRAM weight-tile cache for the streaming GGUF runtime (MiB). 0 selects the
     // automatic budget (device total minus a 2 GiB workspace/driver reserve); pinned dense weights
     // and a heat-aware routed-expert pool share this fixed budget. The rest streams through a
@@ -89,6 +100,10 @@ struct GenerationOptions {
     std::string system_prompt;
     // Empty uses the tokenizer's release EOS (<|im_end|>) plus <|endoftext|>.
     std::vector<int> stop_token_ids;
+    // Ids-only callers (benchmarks, token-level tools) can skip the UTF-8 text
+    // reconstruction of GenerationResult::text, which throws when arbitrary token
+    // sequences do not form valid UTF-8.
+    bool skip_text_decode = false;
 };
 
 struct GenerationResult {

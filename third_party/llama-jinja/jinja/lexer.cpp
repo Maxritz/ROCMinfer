@@ -2,12 +2,40 @@
 #include "runtime.h"
 
 #include <cctype>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
 #include <vector>
 
 namespace jinja {
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Append a Unicode code point as UTF-8 (Python-style \xHH / \uHHHH / \UHHHHHHHH
+// and octal escapes inside string literals; chat templates use "\x00" tokens).
+static void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out += static_cast<char>(cp);
+    } else if (cp <= 0x7FFu) {
+        out += static_cast<char>(0xC0u | (cp >> 6));
+        out += static_cast<char>(0x80u | (cp & 0x3Fu));
+    } else if (cp <= 0xFFFFu) {
+        out += static_cast<char>(0xE0u | (cp >> 12));
+        out += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        out += static_cast<char>(0x80u | (cp & 0x3Fu));
+    } else if (cp <= 0x10FFFFu) {
+        out += static_cast<char>(0xF0u | (cp >> 18));
+        out += static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+        out += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        out += static_cast<char>(0x80u | (cp & 0x3Fu));
+    }
+}
 
 static void string_lstrip(std::string& s, const char* chars) {
     size_t start = s.find_first_not_of(chars);
@@ -67,6 +95,36 @@ lexer_result lexer::tokenize(const std::string& source) {
                 if (pos >= src.size()) {
                     throw lexer_exception("unexpected end of input after escape character", source,
                                           pos);
+                }
+                // Python-style numeric escapes: \xHH, \uHHHH, \UHHHHHHHH, \NNN.
+                const char esc = src[pos];
+                if (esc == 'x' || esc == 'u' || esc == 'U') {
+                    const int digits = (esc == 'x') ? 2 : (esc == 'u' ? 4 : 8);
+                    if (pos + static_cast<size_t>(digits) >= src.size()) {
+                        throw lexer_exception("incomplete numeric escape sequence", source, pos);
+                    }
+                    std::uint32_t cp = 0;
+                    for (int i = 0; i < digits; ++i) {
+                        const int hv = hex_digit(src[pos + 1 + i]);
+                        if (hv < 0) {
+                            throw lexer_exception("invalid numeric escape sequence", source, pos);
+                        }
+                        cp = (cp << 4) | static_cast<std::uint32_t>(hv);
+                    }
+                    pos += 1 + static_cast<size_t>(digits);
+                    append_utf8_codepoint(str, cp);
+                    continue;
+                }
+                if (esc >= '0' && esc <= '7') {
+                    std::uint32_t cp = 0;
+                    int n = 0;
+                    while (n < 3 && pos < src.size() && src[pos] >= '0' && src[pos] <= '7') {
+                        cp = (cp << 3) | static_cast<std::uint32_t>(src[pos] - '0');
+                        ++pos;
+                        ++n;
+                    }
+                    append_utf8_codepoint(str, cp);
+                    continue;
                 }
                 // add escaped char
                 char escaped_char = src[pos++];

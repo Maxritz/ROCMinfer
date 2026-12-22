@@ -55,19 +55,25 @@ void kv_finalize_rot(const float* kconv, const float* vconv, int tokens, int kv_
                      int head_dim, float qk_clip, float v_eps, std::uint8_t* k_cache,
                      std::uint8_t* v_cache, int ring_slots, int pos0, int k_bits, int v_bits,
                      hipStream_t stream);
+// KIVI preparation: applies the same K L2 clip / V RMSNorm and the Hadamard rotation in
+// place on [tokens][kv_heads*head_dim] rows; the caller then stores them with
+// ops::ggml::kv_store_kivi (per-channel K over 32-token groups, per-token V groups).
+void kv_prepare_kivi(float* k, float* v, int tokens, int kv_heads, int head_dim,
+                     float qk_clip, float v_eps, hipStream_t stream);
 // Relative-bias attention over the sliding window or full history, with per-head sinks and
 // optional sigmoid gate multiplication. Output FP32 [tokens][q_heads*head_dim].
 void attention_f32(const float* q, const float* r, const float* table, const float* sinks,
                    const std::uint16_t* k_cache, const std::uint16_t* v_cache, const float* gate,
                    float* out, int tokens, int q_heads, int kv_heads, int head_dim, int rel,
                    int extent, int window, int ring_slots, int pos0, bool sliding, float scale,
-                   hipStream_t stream);
+                   hipStream_t stream, float* split_state = nullptr, int split_chunks = 0);
 void attention_rot_f32(int k_bits, int v_bits, const float* q, const float* r,
                        const float* table, const float* sinks, const std::uint8_t* k_cache,
                        const std::uint8_t* v_cache, const float* gate, float* out, int tokens,
                        int q_heads, int kv_heads, int head_dim, int rel, int extent, int window,
                        int ring_slots, int pos0, bool sliding, float scale,
-                       hipStream_t stream);
+                       hipStream_t stream, float* split_state = nullptr,
+                       int split_chunks = 0);
 // Inkling router: sigmoid scores, selection by prob + bias, weights = prob/(sum+1e-20) *
 // scale * down_scale[e], pair_scale = gate_up_scale[e] (optional scale tensors).
 void route_f32(const float* logits, const float* bias, const float* gu_scale,

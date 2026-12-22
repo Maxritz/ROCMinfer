@@ -24,4 +24,7 @@ inline constexpr std::string_view kLagunaSplitPattern =
 inline constexpr std::string_view kDeepseek3Pattern =
     R"ds3(\p{N}{1,3}|[\x{4e00}-\x{9fff}\x{3040}-\x{30ff}]+|[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)ds3";
 
+inline constexpr std::string_view kFlintSplitPattern =
+    R"flint(\p{N}{1,3}|[\x{4e00}-\x{9fff}\x{3040}-\x{30ff}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)flint";
+
 } // namespace ninfer::text

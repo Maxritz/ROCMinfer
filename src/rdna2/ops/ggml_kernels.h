@@ -9,10 +9,13 @@ namespace ninfer::rdna2::ops::ggml {
 // matrices are FP32 token-major [tokens][width]; weights are the stored ggml blocks.
 
 // out[t * out_stride + r] = dot(dequant(w[r]), x[row_ids ? row_ids[t] : t]).
-// w holds `rows` contiguous rows of width `k` in format `type`.
+// w holds `rows` contiguous rows of width `k` in format `type`. When splitk_scratch is
+// non-null, launches whose row/token grid leaves most CUs idle are split along K and
+// reduced deterministically; the scratch holds up to 8 * grid tiles * 2048 floats.
 void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const float* x,
                 int tokens, int out_stride, float* out, hipStream_t stream,
-                const int* x_row_ids = nullptr);
+                const int* x_row_ids = nullptr, float* splitk_scratch = nullptr,
+                std::uint64_t splitk_floats = 0);
 
 // Decode `rows` contiguous rows of `row_elems` elements from `src_dev` to FP32.
 void dequant_rows_f32(std::uint32_t type, const void* src_dev, int rows, int row_elems,
@@ -20,6 +23,28 @@ void dequant_rows_f32(std::uint32_t type, const void* src_dev, int rows, int row
 
 void rmsnorm_f32(const float* x, const float* weight, float eps, int tokens, int width,
                  float* out, hipStream_t stream, int row_stride = 0);
+// Fused RMSNorm + per-column scale + scalar scale (out = ((x*inv*w)*col_scale)*scalar).
+void rmsnorm_scale_cols_f32(const float* x, const float* weight, float eps,
+                            const float* col_scale, float scalar, int tokens, int width,
+                            float* out, hipStream_t stream, int row_stride = 0);
+// residual += rmsnorm(x, weight) in one launch.
+void rmsnorm_add_inplace_f32(const float* x, const float* weight, float eps,
+                             float* residual, int tokens, int width, hipStream_t stream,
+                             int row_stride = 0);
+// out = rmsnorm(a + b, weight) in one launch.
+void add_rmsnorm_f32(const float* a, const float* b, const float* weight, float eps,
+                     int tokens, int width, float* out, hipStream_t stream,
+                     int row_stride = 0);
+// Two independent RMSNorms in one launch (grid.y selects the pair element).
+void rmsnorm_pair_f32(const float* x0, const float* w0, float* out0, const float* x1,
+                      const float* w1, float* out1, float eps, int tokens, int width,
+                      hipStream_t stream, int row_stride = 0);
+// x[i] = (x[i] + src[i]) * s in one launch.
+void add_scale_inplace_f32(float* x, const float* src, int n, float s, hipStream_t stream);
+// Single-launch non-interleaved RoPE for Q and K sharing one cos/sin table per token.
+void rope_qk_f32(float* q, float* k, int q_heads, int kv_heads, int tokens, int pos0,
+                 int head_dim, const float* inv_freq, hipStream_t stream,
+                 float rope_scale = 1.0f);
 // DFlash encoder preparation: input is [aux][row_stride_rows][width] (aux-major captured
 // target hidden states); sanitize non-finite values (NaN->0, +/-inf->+/-65504), RMS-normalize
 // each (aux, token) feature over `width`, multiply by per-aux weights [aux][width], and write
@@ -27,10 +52,50 @@ void rmsnorm_f32(const float* x, const float* weight, float eps, int tokens, int
 void rmsnorm_aux_pack_f32(const float* features, const float* aux_weights, float eps,
                           int tokens, int row_stride_rows, int aux_count, int width,
                           float* out, hipStream_t stream);
+// Copy one row of a device tensor selected by a device-resident row id (chained decode).
+void copy_row_by_id_u8(const std::uint8_t* src, const int* row_id_dev, int rows_total,
+                       std::uint64_t row_bytes, std::uint8_t* dst, hipStream_t stream);
 void copy_f32(const float* src, float* dst, int n, hipStream_t stream);
 // Per-head RMSNorm with one shared weight vector of `head_dim` (Qwen3 QK norm).
 void rmsnorm_heads_f32(float* x, const float* weight, float eps, int tokens, int heads,
                        int head_dim, hipStream_t stream);
+// Fused Q/K/V per-head RMSNorm (one launch; V has no weight). Falls back internally
+// to three rmsnorm_heads_f32 launches for unsupported head_dim values.
+void rmsnorm_qkv_heads_f32(float* q, float* k, float* v, const float* q_weight,
+                           const float* k_weight, float eps, int tokens, int q_heads,
+                           int kv_heads, int head_dim, hipStream_t stream);
+// Gemma 4 per-layer input embedding preparation (E2B/E4B/assistant): raw [tokens, layers*per]
+// and projected hidden [tokens, layers*per] -> out [layers, tokens, per]. Returns the per-layer
+// input after scaled raw embeddings plus normalized weighted projection.
+void gemma4_ple_prepare_f32(const float* raw, const float* proj, const float* norm_w,
+                            float* out, int tokens, int layers, int per, float proj_eps,
+                            float raw_scale, float norm_scale, hipStream_t stream);
+// Gemma4 block tail in one launch: post1 = rmsnorm(dense_out)*w1,
+// post2 = rmsnorm(moe_out)*w2, proj = rmsnorm(post1+post2)*post_norm,
+// x = (x + proj) * layer_scale. Returns false when width is not a supported
+// multiple of 256 (caller must use the individual ops).
+bool gemma4_post_norms_f32(const float* dense_out, const float* w1, const float* moe_out,
+                           const float* w2, const float* post_norm, float eps,
+                           float layer_scale, float* x, int tokens, int width,
+                           hipStream_t stream, const float* next_weight = nullptr,
+                           float* next_norm = nullptr);
+// Fused MoE pre-norm + int8 activation quantization: norm_out = rmsnorm(x, weight),
+// xq/sx/sumq = quantize_x_i8(norm_out) with the same per-32 block rounding as the
+// separate ops. Returns false for widths outside the fixed 256-thread templates.
+bool rmsnorm_quantize_i8_f32(const float* x, const float* weight, float eps, int tokens,
+                             int width, float* norm_out, std::int8_t* xq, float* sx,
+                             std::int32_t* sumq, hipStream_t stream);
+// Fused attention residual + FFN pre-norm: x += rmsnorm(proj, post_weight), then
+// norm_out = rmsnorm(x, ffn_weight). Same FP32 order as the two separate launches.
+bool rmsnorm_add_then_norm_f32(const float* proj, const float* post_weight, float eps,
+                               float* x, const float* ffn_weight, float* norm_out,
+                               int tokens, int width, hipStream_t stream);
+// Fused Q/K/V RMSNorm + RoPE (Q/K) for Gemma4 attention: computes sin/cos once per token
+// block in shared memory and keeps normalized Q/K values in registers for the rotation.
+void gemma4_qkv_norm_rope_f32(float* q, float* k, float* v, const float* q_weight,
+                              const float* k_weight, const float* inv_freq, float eps,
+                              int tokens, int pos0, int q_heads, int kv_heads, int head_dim,
+                              hipStream_t stream);
 void add_inplace_f32(float* dst, const float* src, int n, hipStream_t stream);
 void add_bias_rows_f32(float* x, const float* bias, int tokens, int width,
                        hipStream_t stream);
@@ -38,6 +103,13 @@ void silu_mul_f32(const float* gate, const float* up, int n, float* out, hipStre
                   float gate_clamp = 0.0f, float up_clamp = 0.0f);
 void relu2_mul_f32(const float* gate, const float* up, int n, float* out,
                    hipStream_t stream);
+// GeGLU (Gemma 4): out[i] = gelu_tanh(gate[i]) * up[i]; out may alias gate.
+void gelu_tanh_mul_f32(const float* gate, const float* up, int n, float* out,
+                       hipStream_t stream);
+void scale_inplace_f32(float* x, int n, float s, hipStream_t stream);
+void scale_cols_f32(float* x, const float* scale, int rows, int width, hipStream_t stream);
+// Logit soft cap (Gemma 4): x[i] = cap * tanh(x[i] / cap) in place.
+void softcap_f32(float* x, int n, float cap, hipStream_t stream);
 void rope_f32(float* x, const int* positions, int tokens, int heads, int head_dim,
               int rope_start, int rope_dim, const float* inv_freq, bool interleaved,
               hipStream_t stream, int token_stride = 0, int head_stride = 0,
@@ -68,7 +140,26 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
                        const std::uint16_t* v_cache, int tokens, int pos0, int max_context,
                        int q_heads, int kv_heads, int head_dim, float* out,
                        hipStream_t stream, float score_scale = 0.0f, int window = 0,
-                       int cache_rows = 0);
+                       int cache_rows = 0, float* split_state = nullptr,
+                       int split_chunks = 0);
+// Host-staged BF16 GQA attention: accumulate a chunk [chunk_pos0, chunk_pos0 + chunk_rows)
+// of a BF16 K/V staging buffer into per-(token, query head, warp) online-softmax state (same
+// row order as attention_gqa_f32), then finalize all chunks into out.
+void attention_gqa_bf16_stream_chunk_f32(
+    const float* q, const std::uint16_t* k_stage, const std::uint16_t* v_stage, int tokens,
+    int q_pos0, int chunk_pos0, int chunk_rows, int q_heads, int kv_heads, int head_dim,
+    float* state_m, float* state_l, float* state_acc, bool reset, hipStream_t stream,
+    float score_scale = 0.0f);
+void attention_gqa_bf16_stream_finalize_f32(
+    const float* state_m, const float* state_l, const float* state_acc, int tokens,
+    int q_heads, int head_dim, float* out, hipStream_t stream);
+// Same causal GQA attention with one learned sink logit per query head included in the
+// softmax denominator without a value (Flint).
+void attention_gqa_sink_f32(const float* q, const std::uint16_t* k_cache,
+                            const std::uint16_t* v_cache, int tokens, int pos0,
+                            int max_context, int q_heads, int kv_heads, int head_dim,
+                            const float* sinks, float* out, hipStream_t stream,
+                            float score_scale = 0.0f, int window = 0, int cache_rows = 0);
 // Opt-in int8 KV cache: per-(token, kv_head) symmetric int8 K/V plus FP32 scales stored in
 // the aligned tail of each cache buffer (which must be at least data + scales bytes).
 void kv_store_int8(std::uint8_t* k_cache, std::uint8_t* v_cache, const float* k,
@@ -98,6 +189,33 @@ void attention_gqa_int8_f32(const float* q, const std::uint8_t* k_cache,
 // Data and scales live in the same k_cache/v_cache buffers; allocate each with
 // kv_rot_bytes(rows, kv_heads, head_dim, bits).
 std::size_t kv_rot_bytes(int rows, int kv_heads, int head_dim, int bits);
+
+// KIVI 2-bit KV codec (per-channel K over 32-token groups, per-token V, 32-token
+// FP32 residual window). Flat cache; the two caches have independent layouts.
+std::size_t kv_kivi_k_bytes(int rows, int kv_heads, int head_dim);
+std::size_t kv_kivi_v_bytes(int rows, int kv_heads, int head_dim);
+// 1-bit V tier of K2V1 (one uint32 per 32-value group, same scale/zero pairs).
+std::size_t kv_kivi_v1_bytes(int rows, int kv_heads, int head_dim);
+void kv_store_kivi(std::uint8_t* k_cache, std::uint8_t* v_cache, const float* k,
+                   const float* v, int tokens, int pos0, int kv_heads, int head_dim,
+                   int rows, int v_bits, hipStream_t stream);
+void kv_dequant_kivi(const std::uint8_t* k_cache, const std::uint8_t* v_cache, float* k_out,
+                     float* v_out, int pos, int kv_heads, int head_dim, int rows,
+                     int v_bits, hipStream_t stream);
+void kv_dequant_kivi_bf16(const std::uint8_t* k_cache, const std::uint8_t* v_cache,
+                          std::uint16_t* k_out, std::uint16_t* v_out, int pos, int kv_heads,
+                          int head_dim, int rows, int v_bits, hipStream_t stream);
+void attention_gqa_kivi_f32(const float* q, const std::uint8_t* k_cache,
+                            const std::uint8_t* v_cache, std::uint16_t* k_stage,
+                            std::uint16_t* v_stage, int tokens, int pos0, int q_heads,
+                            int kv_heads, int head_dim, float* out, hipStream_t stream,
+                            float score_scale, int window, int rows, int v_bits);
+// Packed-cache KIVI attention: decodes the 2-bit codes in place, no staging buffer.
+void attention_gqa_kivi_packed_f32(const float* q, const std::uint8_t* k_cache,
+                                   const std::uint8_t* v_cache, int tokens, int pos0,
+                                   int max_context, int q_heads, int kv_heads, int head_dim,
+                                   float* out, hipStream_t stream, float score_scale,
+                                   int window, int cache_rows, int v_bits);
 std::size_t kv_rot4_bytes(int rows, int kv_heads, int head_dim);
 void kv_store_rot(int k_bits, int v_bits, std::uint8_t* k_cache, std::uint8_t* v_cache,
                   const float* k, const float* v, int tokens, int pos0, int kv_heads,
@@ -107,7 +225,8 @@ void attention_gqa_rot_f32(int k_bits, int v_bits, const float* q,
                            const std::uint8_t* k_cache, const std::uint8_t* v_cache,
                            int tokens, int pos0, int max_context, int q_heads, int kv_heads,
                            int head_dim, float* out, hipStream_t stream,
-                           float score_scale = 0.0f, int window = 0, int cache_rows = 0);
+                           float score_scale = 0.0f, int window = 0, int cache_rows = 0,
+                           float* split_state = nullptr, int split_chunks = 0);
 // Host-streamed ROT attention (k/v bits 2/4/8, including 4/8 and 8/4 hybrids). The staging
 // caches hold `stage_rows` rows in the flat ROT layout; a chunk starts at `chunk_pos0` and
 // covers `chunk_rows` rows of history. state_m/state_l are [tokens][q_heads][4] per-warp
@@ -121,7 +240,19 @@ void attention_gqa_rot_stream_chunk_f32(
     float score_scale = 0.0f);
 void attention_gqa_rot_stream_finalize_f32(const float* state_m, const float* state_l,
                                            const float* state_acc, int tokens, int q_heads,
-                                           int head_dim, float* out, hipStream_t stream);
+                                           int head_dim, float* out, hipStream_t stream,
+                                           bool rotate = true);
+// Host KIVI tier for the host-backed KV path (layout from kivi_layout.cuh): copy newly
+// stored staging rows into the flat host cache and stage a history chunk back.
+// stage_rows and max_context must be multiples of the 32-token group.
+void kv_kivi_store_host(std::uint8_t* host_k, std::uint8_t* host_v,
+                        const std::uint8_t* stg_k, const std::uint8_t* stg_v,
+                        int stage_rows, int max_context, int kv_heads, int head_dim,
+                        int tokens, int pos0, int v_bits, hipStream_t stream);
+void kv_kivi_stage_host(std::uint8_t* stg_k, std::uint8_t* stg_v,
+                        const std::uint8_t* host_k, const std::uint8_t* host_v,
+                        int stage_rows, int max_context, int kv_heads, int head_dim,
+                        int pos0, int rows, int v_bits, hipStream_t stream);
 void kv_store_rot4(std::uint8_t* k_cache, std::uint8_t* v_cache, const float* k,
                    const float* v, int tokens, int pos0, int kv_heads, int head_dim,
                    int max_context, hipStream_t stream, int cache_rows = 0);
@@ -209,6 +340,9 @@ bool fused_moe_supported(std::uint32_t type);
 bool fused_moe_gate_up_silu_f32(std::uint32_t type, const void* gate_w, const void* up_w,
                                 int rows, int k, const float* x, int tokens, int out_stride,
                                 float* out, const int* x_row_ids, hipStream_t stream);
+bool fused_moe_gate_up_geglu_f32(std::uint32_t type, const void* gate_w, const void* up_w,
+                                 int rows, int k, const float* x, int tokens, int out_stride,
+                                 float* out, const int* x_row_ids, hipStream_t stream);
 bool fused_moe_down_scatter_f32(std::uint32_t type, const void* w, int rows, int k,
                                 const float* x, int tokens, int out_stride, float* out,
                                 const std::int32_t* token_ids, const float* weights,
@@ -225,8 +359,22 @@ bool grouped_moe_gate_up_silu_f32(std::uint32_t type, const void* const* gate_pt
                                   const float* x, int x_tokens, int max_count,
                                   const int* x_row_ids, int out_stride, float* out,
                                   hipStream_t stream);
+// Gemma 4 variant: out = gelu_tanh(gate) * up (standard tanh GeGLU).
+bool grouped_moe_gate_up_geglu_f32(std::uint32_t type, const void* const* gate_ptrs,
+                                   const void* const* up_ptrs, const int* counts,
+                                   const int* slot_offsets, int n_experts, int rows, int k,
+                                   const float* x, int x_tokens, int max_count,
+                                   const int* x_row_ids, int out_stride, float* out,
+                                   hipStream_t stream);
 // DeepSeek-V4.1 variant: BF16-rounds gate/up, clamps gate to <= limit, clamps up to
 // [-limit, limit], and BF16-rounds the activation product.
+bool grouped_moe_gate_up_situ_f32(std::uint32_t type, const void* const* gate_ptrs,
+                                  const void* const* up_ptrs, const int* counts,
+                                  const int* slot_offsets, int n_experts, int rows, int k,
+                                  const float* x, int x_tokens, int max_count,
+                                  const int* x_row_ids, int out_stride, float* out,
+                                  const float* pair_scale, float gate_cap, float up_cap,
+                                  hipStream_t stream);
 bool grouped_moe_gate_up_clamped_f32(std::uint32_t type, const void* const* gate_ptrs,
                                      const void* const* up_ptrs, const int* counts,
                                      const int* slot_offsets, int n_experts, int rows, int k,
@@ -240,13 +388,20 @@ bool grouped_moe_down_f32(std::uint32_t type, const void* const* w_ptrs, const i
 void grouped_moe_reduce_f32(const float* partial, const float* weights,
                             const int* token_routes, int tokens, int top_k, int width,
                             float* out, hipStream_t stream);
+void moe_group_routes_f32(
+    const int* route_ids, const float* route_w, const float* expert_scale, float weight_scale,
+    const std::uint64_t* slot_table, std::uint64_t off_gate, std::uint64_t off_up,
+    std::uint64_t off_down, int experts, int jobs, int topk, std::uint64_t* wg,
+    std::uint64_t* wu, std::uint64_t* wd, float* grouped_w, int* grouped_token,
+    int* token_routes, int* counts, int* offsets, hipStream_t stream);
+
 void moe_build_device_jobs_f32(const int* route_ids, const float* route_w,
                                const std::uint64_t* slot_table, std::uint64_t off_gate,
                                std::uint64_t off_up, std::uint64_t off_down,
-                               float weight_scale, int jobs, int topk, std::uint64_t* wg,
-                               std::uint64_t* wu, std::uint64_t* wd, float* weighted_w,
-                               int* counts, int* offsets, int* token_routes, int* row_ids,
-                               hipStream_t stream);
+                               float weight_scale, const float* expert_scale, int jobs, int topk,
+                               std::uint64_t* wg, std::uint64_t* wu, std::uint64_t* wd,
+                               float* weighted_w, int* counts, int* offsets, int* token_routes,
+                               int* row_ids, hipStream_t stream);
 void gather_rows_f32(const float* src, const std::int32_t* row_ids, int count, int width,
                      float* dst, hipStream_t stream);
 
@@ -272,6 +427,11 @@ void matmul_q8_0_i8_x2_f32(const void* w_dev, int rows, int k, const std::int8_t
                            int tokens, int out_stride, float* out, hipStream_t stream);
 
 bool ggml_i8_type_supported(std::uint32_t type);
+bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
+                         const std::int8_t* xq0, const std::int8_t* xq1, const float* sx0,
+                         const float* sx1, const std::int32_t* sumq0,
+                         const std::int32_t* sumq1, int tokens, int out_stride, float* out,
+                         hipStream_t stream);
 bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate_ptrs,
                                      const void* const* up_ptrs, const int* counts,
                                      const int* slot_offsets, int n_experts, int rows, int k,
@@ -282,8 +442,21 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
 bool grouped_moe_down_i8_f32(std::uint32_t type, const void* const* w_ptrs, const int* counts,
                              const int* slot_offsets, int n_experts, int rows, int k,
                              const std::int8_t* xq, const float* sx, const std::int32_t* sumq,
-                             int max_count, float* out, int out_stride, hipStream_t stream);
+                             int max_count, float* out, int out_stride, hipStream_t stream,
+                             bool loop_tiles = false);
 bool grouped_moe_gate_up_silu_i8_x2_f32(
+    std::uint32_t type, const void* const* gate_ptrs, const void* const* up_ptrs,
+    const int* counts, const int* slot_offsets, int n_experts, int rows, int k,
+    const std::int8_t* xq0, const std::int8_t* xq1, const float* sx0, const float* sx1,
+    const std::int32_t* sumq0, const std::int32_t* sumq1, int x_tokens, int max_count,
+    const int* x_row_ids, int out_stride, float* out, hipStream_t stream);
+bool grouped_moe_gate_up_geglu_i8_f32(
+    std::uint32_t type, const void* const* gate_ptrs, const void* const* up_ptrs,
+    const int* counts, const int* slot_offsets, int n_experts, int rows, int k,
+    const std::int8_t* xq, const float* sx, const std::int32_t* sumq, int x_tokens,
+    int max_count, const int* x_row_ids, int out_stride, float* out, hipStream_t stream,
+    bool loop_tiles = false);
+bool grouped_moe_gate_up_geglu_i8_x2_f32(
     std::uint32_t type, const void* const* gate_ptrs, const void* const* up_ptrs,
     const int* counts, const int* slot_offsets, int n_experts, int rows, int k,
     const std::int8_t* xq0, const std::int8_t* xq1, const float* sx0, const float* sx1,

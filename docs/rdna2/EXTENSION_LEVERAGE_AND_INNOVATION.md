@@ -556,7 +556,7 @@ correctness check.
      or synchronized (tested on WDDM: flag stays 0 before sync, visible after
      sync, even with `hipHostMallocCoherent`). Large BAR therefore does not
      replace DMA overlap or host-flag signaling in this runtime.
-   - **Runtime size-reduction experiment (opt-in `NINFER_RDNA2_REQUANT_DENSE_Q4=1`)**:
+   - **Runtime size-reduction experiment (opt-in `-RQ 4` / `--requant 4` / `EngineOptions::requant_bits`, formerly `NINFER_RDNA2_REQUANT_DENSE_Q4=1`)**:
      pinning converts large Q8_0 dense tensors (attention Q/K/V/O, output head,
      shared experts, dense layer 0 FFN) to Q4_0 on the fly with the existing
      Q4_0 kernels; router and attn-gate stay Q8_0 so top-k is unchanged, and
@@ -603,7 +603,7 @@ correctness check.
   (lazy per-slot allocation; 6382/12032 slots touched over 3 runs), RX 6700 XT:
   run1 cold prefill 6.8 s (~6.4 tok/s), decode 1.76 s for 9 output tokens (hit
   stop); run2 warm prefill 1.28 s (~34.3 tok/s), decode 0.46 s (19.5 tok/s),
-  identical IDs. With the lossy dense-Q4_0 requant experiment (`REQUANT_DENSE_Q4=1`):
+  identical IDs. With the lossy dense-Q4_0 requant experiment (`-RQ 4`):
   pinned 2113 MiB + 3916 slots, run2 warm prefill 1.20 s (~36.3 tok/s), decode
   0.424 s (~21.2 tok/s), same IDs/text; default remains lossless Q8_0.
   `test_laguna_ops` and format/grouped tests pass.

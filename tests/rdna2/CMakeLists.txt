@@ -8,6 +8,26 @@ ninfer_rdna2_internal_includes(ninfer_rdna2_probe_io)
 target_link_libraries(ninfer_rdna2_probe_io PRIVATE ninfer::rdna2_hip)
 ninfer_rdna2_stage_runtime(ninfer_rdna2_probe_io)
 
+# Host-only ceiling probe: DRAM streaming bandwidth and AVX2 dot throughput.
+add_executable(ninfer_rdna2_probe_cpu probe_cpu.cpp)
+ninfer_rdna2_internal_includes(ninfer_rdna2_probe_cpu)
+
+# DirectStorage batched-read probe. DSTORAGE_ROOT points at an extracted
+# Microsoft.Direct3D.DirectStorage NuGet package (native/include, native/lib/x64,
+# native/bin/x64); without it the probe is not built.
+set(DSTORAGE_ROOT "" CACHE PATH "Extracted Microsoft.Direct3D.DirectStorage package root")
+if(WIN32 AND DSTORAGE_ROOT AND EXISTS "${DSTORAGE_ROOT}/native/include/dstorage.h")
+    add_executable(ninfer_rdna2_probe_ds probe_ds.cpp)
+    target_include_directories(ninfer_rdna2_probe_ds PRIVATE "${DSTORAGE_ROOT}/native/include")
+    target_link_libraries(ninfer_rdna2_probe_ds PRIVATE
+        "${DSTORAGE_ROOT}/native/lib/x64/dstorage.lib")
+    add_custom_command(TARGET ninfer_rdna2_probe_ds POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${DSTORAGE_ROOT}/native/bin/x64/dstorage.dll"
+            "${DSTORAGE_ROOT}/native/bin/x64/dstoragecore.dll"
+            "$<TARGET_FILE_DIR:ninfer_rdna2_probe_ds>")
+endif()
+
 add_executable(ninfer_rdna2_g0_probe probe_g0.hip)
 ninfer_rdna2_internal_includes(ninfer_rdna2_g0_probe)
 target_link_libraries(ninfer_rdna2_g0_probe PRIVATE ninfer::rdna2_hip)
@@ -27,6 +47,14 @@ if(TARGET ninfer_rdna2_engine)
   target_link_libraries(ninfer_rdna2_test_ops PRIVATE ninfer_rdna2_engine ninfer::rdna2_hip)
   ninfer_rdna2_stage_runtime(ninfer_rdna2_test_ops)
   add_test(NAME ninfer_rdna2_test_ops COMMAND ninfer_rdna2_test_ops)
+endif()
+
+if(TARGET ninfer_rdna2_engine)
+  add_executable(ninfer_rdna2_test_families test_families.cpp)
+  ninfer_rdna2_internal_includes(ninfer_rdna2_test_families)
+  target_link_libraries(ninfer_rdna2_test_families PRIVATE ninfer_rdna2_engine ninfer::rdna2_hip)
+  ninfer_rdna2_stage_runtime(ninfer_rdna2_test_families)
+  add_test(NAME ninfer_rdna2_test_families COMMAND ninfer_rdna2_test_families)
 endif()
 
 if(TARGET ninfer_rdna2_engine)
@@ -149,6 +177,13 @@ if(TARGET ninfer_rdna2_engine)
   ninfer_rdna2_internal_includes(ninfer_rdna2_bench_a8)
   target_link_libraries(ninfer_rdna2_bench_a8 PRIVATE ninfer_rdna2_engine ninfer::rdna2_hip)
   ninfer_rdna2_stage_runtime(ninfer_rdna2_bench_a8)
+endif()
+
+if(TARGET ninfer_rdna2_engine)
+  add_executable(ninfer_rdna2_bench_i8 bench_i8.cpp)
+  ninfer_rdna2_internal_includes(ninfer_rdna2_bench_i8)
+  target_link_libraries(ninfer_rdna2_bench_i8 PRIVATE ninfer_rdna2_engine ninfer::rdna2_hip)
+  ninfer_rdna2_stage_runtime(ninfer_rdna2_bench_i8)
 endif()
 
 if(TARGET ninfer_rdna2_engine)

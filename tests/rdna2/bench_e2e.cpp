@@ -31,10 +31,11 @@ int main(int argc, char** argv) {
         int decode_n = 32;
         int repeats = 5;
         int warmup = 1;
+        std::vector<int> seed_ids;
         EngineOptions opt;
         opt.model_path = model_path;
         opt.max_context = 4096;
-        opt.prefill_chunk = 512;
+        opt.prefill_chunk = 1024;
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
             auto next_int = [&]() { return std::atoi(argv[++i]); };
@@ -45,7 +46,21 @@ int main(int argc, char** argv) {
             else if (a == "--repeats" && i + 1 < argc) repeats = next_int();
             else if (a == "--warmup" && i + 1 < argc) warmup = next_int();
             else if (a == "--lanes" && i + 1 < argc) opt.lanes_per_row = next_int();
+            else if (a == "--vram-mib" && i + 1 < argc) opt.vram_weight_cache_mib = std::uint64_t(next_int());
+            else if (a == "--host-mib" && i + 1 < argc) opt.host_expert_cache_mib = std::uint64_t(next_int());
+            else if (a == "--seed" && i + 1 < argc) {
+                std::string list = argv[++i];
+                seed_ids.clear();
+                std::size_t pos = 0;
+                while (pos < list.size()) {
+                    const std::size_t comma = list.find(',', pos);
+                    seed_ids.push_back(std::atoi(list.substr(pos, comma - pos).c_str()));
+                    pos = comma == std::string::npos ? list.size() : comma + 1;
+                }
+            }
             else if (a == "--a8") opt.linear_policy = LinearPolicy::AllowA8;
+            else if (a == "--requant" && i + 1 < argc) opt.requant_bits = next_int();
+            else if (a == "--lookup" && i + 1 < argc) opt.lookup_draft_tokens = next_int();
             else if (a == "--trace" && i + 1 < argc) {
                 opt.trace.enabled = true;
                 opt.trace.path = argv[++i];
@@ -54,14 +69,17 @@ int main(int argc, char** argv) {
         }
         if (prompt_n <= 0 || prompt_n > opt.max_context - decode_n - 1 || repeats <= 0)
             throw std::invalid_argument("invalid benchmark geometry");
-        const int vocab_seed[] = {9419, 11, 1814, 0, 353, 2688, 264, 220};
+        const std::vector<int> vocab_seed = seed_ids.empty()
+                                                ? std::vector<int>{9419, 11, 1814, 0, 353, 2688, 264, 220}
+                                                : seed_ids;
         std::vector<int> prompt(static_cast<std::size_t>(prompt_n));
         for (int i = 0; i < prompt_n; ++i)
-            prompt[static_cast<std::size_t>(i)] = vocab_seed[i % 8];
+            prompt[static_cast<std::size_t>(i)] = vocab_seed[i % vocab_seed.size()];
         GenerationOptions go;
         go.max_new_tokens = decode_n;
         go.use_chat_template = false;
         go.stop_token_ids = {-1};
+        go.skip_text_decode = true;
 
         const auto t_construct0 = std::chrono::steady_clock::now();
         Rdna2Engine engine(opt);

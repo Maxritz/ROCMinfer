@@ -43,6 +43,9 @@ private:
     std::vector<int> encode_spm(std::string_view text) const;
     std::vector<int> encode_spm_plain(std::string_view text) const;
     std::string decode_spm(const std::vector<int>& ids, bool skip_special) const;
+    std::vector<int> encode_gemma4(std::string_view text) const;
+    void encode_gemma4_chunk(const std::string& chunk, std::vector<int>& out) const;
+    std::string decode_gemma4(const std::vector<int>& ids, bool skip_special) const;
 
     std::string tokenizer_json_;
     std::string tokenizer_config_json_;
@@ -67,6 +70,16 @@ private:
     std::unordered_map<std::string, int> spm_token_to_id_;
     std::array<int, 256> spm_byte_to_id_{};
     std::vector<std::pair<std::string, int>> spm_added_;
+
+    // Gemma 4 ("gemma4") BPE with SPM-style U+2581 spaces and <0xXX> byte fallback.
+    bool gemma4_ = false;
+    int g4_unk_id_ = 3;
+    std::vector<std::string> g4_tokens_;
+    std::vector<std::uint64_t> g4_types_;
+    std::unordered_map<std::string, int> g4_vocab_;
+    std::unordered_map<std::string, int> g4_rank_; // left '\0' right -> merge rank
+    std::array<int, 256> g4_byte_to_id_{};
+    std::vector<std::pair<std::string, int>> g4_added_;
 };
 
 } // namespace ninfer::rdna2::text

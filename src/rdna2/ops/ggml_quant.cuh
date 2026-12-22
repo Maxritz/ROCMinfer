@@ -193,6 +193,14 @@ __device__ __forceinline__ void decode_nvfp4_half(const std::uint8_t* blk64, int
         }
     }
 }
+// Decode one value (j in [0,64)) of a 64-value NVFP4 block {d[4], qs[32]}.
+__device__ __forceinline__ float decode_nvfp4_value(const std::uint8_t* blk64, int j) {
+    const int sub = j >> 4;
+    const float d = nvfp4_ue4m3(blk64[sub]);
+    const int jj = j & 15;
+    const unsigned b = blk64[4 + sub * 8 + (jj & 7)];
+    return nvfp4_e2m1((jj < 8) ? (b & 15u) : (b >> 4)) * d;
+}
 
 // ROCmFPX / ROCmFP4 block-32 formats: unsigned E4M3 scale at half scale (0x7f is
 // invalid and decodes to zero), integer codebooks.
@@ -422,18 +430,8 @@ __device__ __forceinline__ int decode256_index(int owner, int j) {
         const int il = owner >> 3;
         const int ir = owner & 7;
         return 64 * il + 4 * ir + ((j < 4) ? j : (32 + j - 4));
-    } else if constexpr (Type == kQ5_K) {
-        const int half = j >> 2;
-        const int q = j & 3;
-        const int tid = half * 32 + owner;
-        const int il = tid >> 4;
-        const int ir = tid & 15;
-        const int base = 64 * il + 2 * ir;
-        return base + (q < 2 ? q : (30 + q));
-    } else if constexpr (Type == kQ6_K) {
-        const int ip = j >> 2;
-        const int q = j & 3;
-        return 128 * ip + owner + 32 * q;
+    } else if constexpr (Type == kQ5_K || Type == kQ6_K) {
+        return 8 * owner + j;
     } else if constexpr (Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ1_M) {
         const int il = owner >> 3;
         const int ib = owner & 7;
@@ -820,68 +818,64 @@ __device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, flo
             idx[j + 4] = base + 32 + j;
         }
     } else if constexpr (Type == kQ5_K) {
+        // Lane l owns the eight consecutive values [8*l, 8*l+8), all inside one 32-value
+        // scale block (j = l >> 2, group g = l & 3): one 6-bit scale/min pair per lane and
+        // contiguous 8-byte storage slices (no scattered half-nibble gathers).
         const std::uint32_t d2w = detail::load_bytes<std::uint32_t>(blk);
         const float dall = dev::fp16_to_f32(std::uint16_t(d2w & 0xFFFFu));
         const float dmin = dev::fp16_to_f32(std::uint16_t(d2w >> 16));
-        const std::uint32_t w0 = detail::load_bytes<std::uint32_t>(blk + 4);
-        const std::uint32_t w1 = detail::load_bytes<std::uint32_t>(blk + 8);
-        const std::uint32_t w2 = detail::load_bytes<std::uint32_t>(blk + 12);
+        const int j = lane >> 2;
+        const int g = lane & 3;
+        const int jj = j & 3;
+        const std::uint8_t* qp = blk + 4;
+        const int qlo = int(qp[jj]);
+        const int qmid = int(qp[4 + jj]);
+        const int qhi = int(qp[8 + jj]);
+        // Branchless unified k4 scale/min decode: upper half (j>=4) pulls its low four
+        // bits from qhi and its top two bits from qlo/qmid shifted by 6.
+        const int u = j >> 2;
+        const int mask = 63 - 60 * u;
+        const int sh6 = 6 * u;
+        const int sh4 = 4 * u;
+        const int sc = (((qlo >> sh6) & mask) << sh4) | ((qhi & 15) * u);
+        const int mn = (((qmid >> sh6) & mask) << sh4) | (((qhi >> 4) & 15) * u);
+        const float wscale = dall * float(sc);
+        const float wbias = -(dmin * float(mn));
+        const std::uint64_t ql =
+            detail::load_bytes<std::uint64_t>(blk + 48 + 32 * (j >> 1) + 8 * g);
+        const std::uint64_t qh = detail::load_bytes<std::uint64_t>(blk + 16 + 8 * g);
+        const std::uint64_t nib =
+            ((j & 1) ? (ql >> 4) : ql) & 0x0F0F0F0F0F0F0F0FULL;
+        const std::uint64_t codes =
+            nib | (((qh >> j) & 0x0101010101010101ULL) << 4);
 #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const int tid = half * 32 + lane; // 0..63
-            const int il = tid >> 4;          // 0..3
-            const int ir = tid & 15;          // 0..15
-            const int base = 64 * il + 2 * ir;
-            int sc0, m0, sc1, m1;
-            detail::k_scale_min6(w0, w1, w2, il, sc0, m0, sc1, m1);
-            const float d1 = dall * float(sc0), mm1 = dmin * float(m0);
-            const float d2 = dall * float(sc1), mm2 = dmin * float(m1);
-            const std::uint16_t ql16 =
-                detail::load_bytes<std::uint16_t>(blk + 48 + 32 * il + 2 * ir);
-            const std::uint16_t qh16 =
-                detail::load_bytes<std::uint16_t>(blk + 16 + 2 * ir);
-            const int bit = 2 * il;
-            const int qh0 = int((qh16 >> bit) & 1) << 4;
-            const int qh1 = int((qh16 >> (bit + 8)) & 1) << 4;
-            const int qh2 = int((qh16 >> (bit + 1)) & 1) << 4;
-            const int qh3 = int((qh16 >> (bit + 9)) & 1) << 4;
-            const int o = half * 4;
-            idx[o + 0] = base + 0;
-            idx[o + 1] = base + 1;
-            idx[o + 2] = base + 32;
-            idx[o + 3] = base + 33;
-            v[o + 0] = d1 * float((ql16 & 0xF) + qh0) - mm1;
-            v[o + 1] = d1 * float(((ql16 >> 8) & 0xF) + qh1) - mm1;
-            v[o + 2] = d2 * float(((ql16 >> 4) & 0xF) + qh2) - mm2;
-            v[o + 3] = d2 * float(((ql16 >> 12) & 0xF) + qh3) - mm2;
+        for (int t = 0; t < 8; ++t) {
+            const int code = int((codes >> (8 * t)) & 0xFFu);
+            idx[t] = 8 * lane + t;
+            v[t] = fmaf(wscale, float(code), wbias);
         }
     } else if constexpr (Type == kQ6_K) {
-        const std::uint8_t* ql = blk;
-        const std::uint8_t* qh = blk + 128;
-        const std::int8_t* scales = reinterpret_cast<const std::int8_t*>(blk + 192);
-        const float d = detail::half_at(blk + 208);
+        // Lane l owns the eight consecutive values [8*l, 8*l+8), all sharing one int8
+        // 16-value scale (grp = l >> 1), stored as contiguous ql/qh byte slices.
+        const int ip = lane >> 4;
+        const int q = (lane >> 2) & 3;
+        const int j0 = 8 * (lane & 7);
+        const std::uint64_t ql =
+            detail::load_bytes<std::uint64_t>(blk + 64 * ip + j0);
+        const std::uint64_t qh = detail::load_bytes<std::uint64_t>(
+            blk + 128 + 32 * ip + 8 * (lane & 3));
+        const std::uint64_t nib =
+            ((lane & 8) ? (ql >> 4) : ql) & 0x0F0F0F0F0F0F0F0FULL;
+        const std::uint64_t codes =
+            nib | (((qh >> (2 * q)) & 0x0303030303030303ULL) << 4);
+        const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
+        const float ds = detail::half_at(blk + 208) * float(int(scales[lane >> 1]));
+        const float bias = -32.0f * ds;
 #pragma unroll
-        for (int ip = 0; ip < 2; ++ip) {
-            const int il = lane;
-            const int is = 8 * ip + (il >> 4);
-            const std::uint8_t* qlp = ql + 64 * ip + il;
-            const int qhv = qh[32 * ip + il];
-            const int o = ip * 4;
-            const int base = 128 * ip + il;
-            idx[o + 0] = base + 0;
-            idx[o + 1] = base + 32;
-            idx[o + 2] = base + 64;
-            idx[o + 3] = base + 96;
-            const int q0 = qlp[0];
-            const int q1 = qlp[32];
-            v[o + 0] = d * float(scales[is + 0]) *
-                       float(int((q0 & 0xF) | (((qhv >> 0) & 3) << 4)) - 32);
-            v[o + 1] = d * float(scales[is + 2]) *
-                       float(int((q1 & 0xF) | (((qhv >> 2) & 3) << 4)) - 32);
-            v[o + 2] = d * float(scales[is + 4]) *
-                       float(int((q0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32);
-            v[o + 3] = d * float(scales[is + 6]) *
-                       float(int((q1 >> 4) | (((qhv >> 6) & 3) << 4)) - 32);
+        for (int t = 0; t < 8; ++t) {
+            const int code = int((codes >> (8 * t)) & 0xFFu);
+            idx[t] = 8 * lane + t;
+            v[t] = fmaf(ds, float(code), bias);
         }
     } else if constexpr (Type == kQ2_K || Type == kQ3_K || Type == kIQ3_XXS ||
                          Type == kIQ1_S || Type == kIQ3_S || Type == kIQ2_S ||
@@ -979,27 +973,12 @@ __device__ __forceinline__ void load_x8(const float* xr, int lane, float (&x)[8]
         const float4 b = *reinterpret_cast<const float4*>(xr + base + 32);
         x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
         x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
-    } else if constexpr (Type == kQ5_K) {
-        const int il0 = lane >> 4;
-        const int ir = lane & 15;
-        const int base0 = 64 * il0 + 2 * ir;
-        const int base1 = 64 * (2 + il0) + 2 * ir;
-        const float2 a = *reinterpret_cast<const float2*>(xr + base0);
-        const float2 b = *reinterpret_cast<const float2*>(xr + base0 + 32);
-        const float2 c = *reinterpret_cast<const float2*>(xr + base1);
-        const float2 d = *reinterpret_cast<const float2*>(xr + base1 + 32);
-        x[0] = a.x; x[1] = a.y; x[2] = b.x; x[3] = b.y;
-        x[4] = c.x; x[5] = c.y; x[6] = d.x; x[7] = d.y;
-    } else if constexpr (Type == kQ6_K) {
-        const int il = lane;
-        x[0] = xr[il + 0];
-        x[1] = xr[il + 32];
-        x[2] = xr[il + 64];
-        x[3] = xr[il + 96];
-        x[4] = xr[il + 128];
-        x[5] = xr[il + 160];
-        x[6] = xr[il + 192];
-        x[7] = xr[il + 224];
+    } else if constexpr (Type == kQ5_K || Type == kQ6_K) {
+        const int base = 8 * lane;
+        const float4 a = *reinterpret_cast<const float4*>(xr + base);
+        const float4 b = *reinterpret_cast<const float4*>(xr + base + 4);
+        x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+        x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
     } else if constexpr (Type == kQ2_K || Type == kQ3_K || Type == kIQ3_XXS ||
                          Type == kIQ1_S || Type == kIQ3_S || Type == kIQ2_S ||
                          Type == kIQ4_XS || Type == kTQ1_0 || Type == kTQ2_0) {
@@ -1035,20 +1014,12 @@ __device__ __forceinline__ void load_x8_padded(const float* sx, int lane, float 
         const float4 b = *reinterpret_cast<const float4*>(sx + (b0 + 1) * 36 + off);
         x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
         x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
-    } else if constexpr (Type == kQ5_K) {
-        const int il0 = lane >> 4;
-        const int ir = lane & 15;
-        const int off = 2 * ir;
-        const float2 a = *reinterpret_cast<const float2*>(sx + (2 * il0) * 36 + off);
-        const float2 b = *reinterpret_cast<const float2*>(sx + (2 * il0 + 1) * 36 + off);
-        const float2 c = *reinterpret_cast<const float2*>(sx + (4 + 2 * il0) * 36 + off);
-        const float2 d = *reinterpret_cast<const float2*>(sx + (5 + 2 * il0) * 36 + off);
-        x[0] = a.x; x[1] = a.y; x[2] = b.x; x[3] = b.y;
-        x[4] = c.x; x[5] = c.y; x[6] = d.x; x[7] = d.y;
-    } else if constexpr (Type == kQ6_K) {
-        const int il = lane;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) x[j] = sx[j * 36 + il];
+    } else if constexpr (Type == kQ5_K || Type == kQ6_K) {
+        const int base = (lane >> 2) * 36 + 8 * (lane & 3);
+        const float4 a = *reinterpret_cast<const float4*>(sx + base);
+        const float4 b = *reinterpret_cast<const float4*>(sx + base + 4);
+        x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+        x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
     } else if constexpr (Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ1_M) {
         const int il = lane >> 3;
         const int ib = lane & 7;

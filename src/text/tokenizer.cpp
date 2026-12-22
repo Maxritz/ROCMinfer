@@ -59,7 +59,8 @@ BpePipeline parse_pipeline(const Json& root, const Json& model) {
         const auto pattern = split["pattern"].value("Regex", std::string{});
         require(pattern == kQwenSplitPattern || pattern == kLetterDigit3Pattern ||
                     pattern == kO200kSplitPattern || pattern == kDeepseekLlmPattern ||
-                    pattern == kDeepseek3Pattern || pattern == kLagunaSplitPattern,
+                    pattern == kDeepseek3Pattern || pattern == kLagunaSplitPattern ||
+                    pattern == kFlintSplitPattern,
                 "pre_tokenizer.Split.pattern");
         if (pattern == kQwenSplitPattern) {
             pipeline.split = BpeSplit::LetterMarkDigit1;
@@ -71,6 +72,8 @@ BpePipeline parse_pipeline(const Json& root, const Json& model) {
             pipeline.split = BpeSplit::DeepseekLlm;
         } else if (pattern == kLagunaSplitPattern) {
             pipeline.split = BpeSplit::Laguna;
+        } else if (pattern == kFlintSplitPattern) {
+            pipeline.split = BpeSplit::Flint;
         } else {
             pipeline.split = BpeSplit::Deepseek3;
         }
@@ -899,6 +902,30 @@ std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t beg
         return word_end_deepseek3(text, begin);
     case BpeSplit::Laguna:
         return word_end<BpeSplit::Laguna>(text, begin);
+    case BpeSplit::Flint: {
+        const uni::CodepointSpan first = input_codepoint_at(text, begin);
+        const std::size_t after_first = begin + first.length;
+        const std::int32_t cp = first.value;
+        if (uni::is_number(cp)) {
+            std::size_t end = after_first;
+            for (int count = 1; count < 3 && end < text.size(); ++count) {
+                const auto v = input_codepoint_at(text, end);
+                if (!uni::is_number(v.value)) break;
+                end += v.length;
+            }
+            return end;
+        }
+        if (is_cjk_ds3(cp)) {
+            std::size_t end = after_first;
+            while (end < text.size()) {
+                const auto v = input_codepoint_at(text, end);
+                if (!is_cjk_ds3(v.value)) break;
+                end += v.length;
+            }
+            return end;
+        }
+        return word_end_o200k(text, begin);
+    }
     }
     return begin + 1;
 }

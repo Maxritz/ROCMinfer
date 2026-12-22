@@ -45,6 +45,7 @@ add_library(ninfer_rdna2_engine SHARED
   ops/inkling2_ops.hip
   ops/dflash2_ops.hip
   ops/ds4_mtp_ops.hip
+  ops/hy4_ops.hip
   runtime/engine.cpp
   runtime/gguf_runtime.cpp)
 ninfer_rdna2_internal_includes(ninfer_rdna2_engine)

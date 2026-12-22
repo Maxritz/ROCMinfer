@@ -65,7 +65,8 @@ enum class BpeSplit : std::uint8_t {
     O200k,
     DeepseekLlm,
     Deepseek3,
-    Laguna
+    Laguna,
+    Flint
 };
 
 struct BpePipeline {

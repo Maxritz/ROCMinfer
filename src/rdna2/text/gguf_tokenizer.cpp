@@ -5,7 +5,9 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
+#include <limits>
 #include <queue>
 #include <stdexcept>
 #include <unordered_map>
@@ -90,17 +92,58 @@ struct SpmSymbol {
 
 GgufTokenizer::GgufTokenizer(const artifact::GgufFile& gguf) {
     const auto& model = gguf.value("tokenizer.ggml.model").require_string("tokenizer.ggml.model");
-    if (model != "gpt2" && model != "llama")
+    if (model != "gpt2" && model != "llama" && model != "gemma4")
         throw GgufError("unsupported GGUF tokenizer model '" + model + "' (expected gpt2)");
     const bool is_spm = model == "llama";
     const auto& tokens =
         gguf.value("tokenizer.ggml.tokens").require_strings("tokenizer.ggml.tokens");
     vocab_size_ = tokens.size();
     if (vocab_size_ == 0) throw GgufError("tokenizer has no tokens");
-    const auto& types =
-        gguf.value("tokenizer.ggml.token_type").require_ints("tokenizer.ggml.token_type");
-    if (types.size() != tokens.size())
-        throw GgufError("token count and token type count differ");
+    // llama.cpp and some GGUF converters omit tokenizer.ggml.token_type; derive the special
+    // control/byte rows from the token strings (matching Gemma 4's exported vocabulary) so
+    // draft models converted without it still load and tokenize.
+    std::vector<std::uint64_t> synthesized_types;
+    const std::vector<std::uint64_t>* types_ptr = nullptr;
+    if (gguf.contains("tokenizer.ggml.token_type")) {
+        types_ptr = &gguf.value("tokenizer.ggml.token_type")
+                         .require_ints("tokenizer.ggml.token_type");
+        if (types_ptr->size() != tokens.size())
+            throw GgufError("token count and token type count differ");
+    } else {
+        auto hex_char = [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                   (c >= 'A' && c <= 'F');
+        };
+        synthesized_types.assign(tokens.size(), 1u);
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            const std::string& t = tokens[i];
+            if (t.size() == 6 && t[0] == '<' && t[1] == '0' && t[2] == 'x' &&
+                t[5] == '>' && hex_char(t[3]) && hex_char(t[4])) {
+                synthesized_types[i] = 6;
+                continue;
+            }
+            if (model == "gemma4") {
+                if (t == "<pad>" || t == "<bos>" || t == "<unk>" || t == "<mask>" ||
+                    t == "<|tool>" || t == "<tool|>" || t == "<|think|>" ||
+                    t == "<|turn>" || t == "<turn|>" || t == "<|image>" ||
+                    t == "<|audio>" || t == "<|image|>" || t == "<|audio|>" ||
+                    t == "<image|>" || t == "<audio|>" || t == "<|video|>") {
+                    synthesized_types[i] = 3;
+                } else if (t == "<|tool_call>" || t == "<tool_call|>" ||
+                           t == "<|tool_response>" || t == "<tool_response|>" ||
+                           t == "<|\"|>" || t == "<|channel>" || t == "<channel|>") {
+                    synthesized_types[i] = 4;
+                }
+            } else if (t == "<unk>") {
+                synthesized_types[i] = 2;
+            } else if (t == "<pad>" || t == "<bos>" || t == "<eos>" || t == "<mask>" ||
+                       (t.size() > 3 && t.front() == '<' && t.back() == '>')) {
+                synthesized_types[i] = 3;
+            }
+        }
+        types_ptr = &synthesized_types;
+    }
+    const auto& types = *types_ptr;
     if (gguf.contains("tokenizer.chat_template")) {
         chat_template_ = gguf.value("tokenizer.chat_template")
                              .require_string("tokenizer.chat_template");
@@ -143,6 +186,47 @@ GgufTokenizer::GgufTokenizer(const artifact::GgufFile& gguf) {
     while (public_count > 0 && types[public_count - 1] == 5) --public_count;
     if (public_count == 0) throw GgufError("tokenizer has no public tokens");
     public_tokens_ = public_count;
+
+    if (model == "gemma4") {
+        gemma4_ = true;
+        g4_tokens_ = tokens;
+        g4_types_ = types;
+        g4_unk_id_ = optional_id("tokenizer.ggml.unknown_token_id", 3);
+        g4_byte_to_id_.fill(-1);
+        g4_vocab_.reserve(tokens.size() * 2);
+        g4_added_.reserve(64);
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            g4_vocab_.emplace(tokens[i], static_cast<int>(i));
+            const int b = parse_hex_byte(tokens[i]);
+            if (b >= 0 && g4_byte_to_id_[static_cast<std::size_t>(b)] < 0)
+                g4_byte_to_id_[static_cast<std::size_t>(b)] = static_cast<int>(i);
+            const std::uint64_t ty = i < g4_types_.size() ? g4_types_[i] : 1;
+            if (ty == 3 || ty == 4) g4_added_.emplace_back(tokens[i], static_cast<int>(i));
+        }
+        std::sort(g4_added_.begin(), g4_added_.end(), [](const auto& a, const auto& b) {
+            if (a.first.size() != b.first.size()) return a.first.size() > b.first.size();
+            return a.second < b.second;
+        });
+        const auto& merges =
+            gguf.value("tokenizer.ggml.merges").require_strings("tokenizer.ggml.merges");
+        g4_rank_.reserve(merges.size() * 2);
+        for (std::size_t i = 0; i < merges.size(); ++i) {
+            const std::string& w = merges[i];
+            const std::size_t sep = w.size() > 1 ? w.find(' ', 1) : std::string::npos;
+            std::string key;
+            if (sep == std::string::npos) {
+                key = w;
+                key.push_back('\0');
+            } else {
+                key.reserve(w.size());
+                key.append(w, 0, sep);
+                key.push_back('\0');
+                key.append(w, sep + 1, std::string::npos);
+            }
+            g4_rank_.emplace(std::move(key), static_cast<int>(i));
+        }
+        return;
+    }
 
     if (is_spm) {
         spm_ = true;
@@ -210,6 +294,8 @@ GgufTokenizer::GgufTokenizer(const artifact::GgufFile& gguf) {
     } else if (pre == "glm4" || pre == "llama-bpe" || pre == "smollm" || pre == "minicpm5" ||
                pre == "k2-horizon") {
         split_pattern = ::ninfer::text::kLetterDigit3Pattern;
+    } else if (pre == "flint") {
+        split_pattern = ::ninfer::text::kFlintSplitPattern;
     } else if (pre == "default") {
         split_pattern = ::ninfer::text::kLetterDigit3Pattern;
     } else {
@@ -474,12 +560,141 @@ std::string GgufTokenizer::decode_spm(const std::vector<int>& ids, bool skip_spe
     return out;
 }
 
+void GgufTokenizer::encode_gemma4_chunk(const std::string& chunk,
+                                        std::vector<int>& out) const {
+    if (chunk.empty()) return;
+    constexpr std::string_view kSpace = "\xE2\x96\x81";
+    if (chunk.find_first_not_of('\n') == std::string::npos) {
+        const auto it = g4_vocab_.find(chunk);
+        if (it != g4_vocab_.end() && static_cast<std::size_t>(it->second) < public_tokens_) {
+            out.push_back(it->second);
+            return;
+        }
+    }
+    std::vector<std::string> syms;
+    syms.reserve(chunk.size());
+    for (std::size_t i = 0; i < chunk.size();) {
+        const std::size_t len = std::min<std::size_t>(
+            utf8_char_len(static_cast<unsigned char>(chunk[i])), chunk.size() - i);
+        syms.emplace_back(chunk.substr(i, len));
+        i += len;
+    }
+    while (syms.size() > 1) {
+        int best_rank = std::numeric_limits<int>::max();
+        std::size_t best_i = 0;
+        bool found = false;
+        std::string key;
+        for (std::size_t i = 0; i + 1 < syms.size(); ++i) {
+            key.clear();
+            key.reserve(syms[i].size() + 1 + syms[i + 1].size());
+            key += syms[i];
+            key.push_back('\0');
+            key += syms[i + 1];
+            const auto it = g4_rank_.find(key);
+            if (it != g4_rank_.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_i = i;
+                found = true;
+            }
+        }
+        if (!found) break;
+        syms[best_i] += syms[best_i + 1];
+        syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_i + 1));
+    }
+    for (const std::string& s : syms) {
+        const auto it = g4_vocab_.find(s);
+        if (it != g4_vocab_.end() && static_cast<std::size_t>(it->second) < public_tokens_) {
+            out.push_back(it->second);
+            continue;
+        }
+        for (const unsigned char c : s) {
+            const int b = g4_byte_to_id_[static_cast<std::size_t>(c)];
+            out.push_back(b >= 0 ? b : g4_unk_id_);
+        }
+    }
+    (void)kSpace;
+}
+
+std::vector<int> GgufTokenizer::encode_gemma4(std::string_view text) const {
+    constexpr std::string_view kSpace = "\xE2\x96\x81";
+    std::vector<int> out;
+    auto match_added = [&](std::size_t pos) -> const std::pair<std::string, int>* {
+        for (const auto& tok : g4_added_) {
+            if (tok.first.empty() || tok.first.size() > text.size() - pos) continue;
+            if (text.compare(pos, tok.first.size(), tok.first) == 0) return &tok;
+        }
+        return nullptr;
+    };
+    std::size_t i = 0;
+    while (i < text.size()) {
+        if (const auto* hit = match_added(i); hit) {
+            out.push_back(hit->second);
+            i += hit->first.size();
+            continue;
+        }
+        std::size_t j = i + 1;
+        while (j < text.size() && match_added(j) == nullptr) ++j;
+        std::string seg;
+        seg.reserve((j - i) * 3);
+        for (std::size_t p = i; p < j; ++p) {
+            if (text[p] == ' ') seg += kSpace;
+            else seg.push_back(text[p]);
+        }
+        std::size_t p = 0;
+        while (p < seg.size()) {
+            const bool nl = seg[p] == '\n';
+            std::size_t q = p + 1;
+            while (q < seg.size() && (seg[q] == '\n') == nl) ++q;
+            encode_gemma4_chunk(seg.substr(p, q - p), out);
+            p = q;
+        }
+        i = j;
+    }
+    return out;
+}
+
+std::string GgufTokenizer::decode_gemma4(const std::vector<int>& ids, bool skip_special) const {
+    constexpr std::string_view kSpace = "\xE2\x96\x81";
+    std::string out;
+    for (const int id : ids) {
+        if (id < 0 || static_cast<std::size_t>(id) >= g4_tokens_.size()) continue;
+        const std::uint64_t ty =
+            static_cast<std::size_t>(id) < g4_types_.size() ? g4_types_[static_cast<std::size_t>(id)] : 1;
+        if (ty == 3 || ty == 4) {
+            if (skip_special) continue;
+            out += g4_tokens_[static_cast<std::size_t>(id)];
+            continue;
+        }
+        const std::string& tok = g4_tokens_[static_cast<std::size_t>(id)];
+        const int byte_value = parse_hex_byte(tok);
+        if (byte_value >= 0 &&
+            g4_byte_to_id_[static_cast<std::size_t>(byte_value)] == id) {
+            out.push_back(static_cast<char>(byte_value));
+            continue;
+        }
+        std::size_t pos = 0;
+        while (pos < tok.size()) {
+            const std::size_t hit = tok.find(kSpace, pos);
+            if (hit == std::string::npos) {
+                out.append(tok, pos, std::string::npos);
+                break;
+            }
+            out.append(tok, pos, hit - pos);
+            out.push_back(' ');
+            pos = hit + kSpace.size();
+        }
+    }
+    return out;
+}
+
 std::vector<int> GgufTokenizer::encode(std::string_view text) const {
+    if (gemma4_) return encode_gemma4(text);
     if (spm_) return encode_spm(text);
     return tokenizer_->encode(text);
 }
 
 std::string GgufTokenizer::decode(const std::vector<int>& ids, bool skip_special) const {
+    if (gemma4_) return decode_gemma4(ids, skip_special);
     if (spm_) return decode_spm(ids, skip_special);
     ninfer::text::DecodeOptions opt;
     opt.skip_special_tokens = skip_special;

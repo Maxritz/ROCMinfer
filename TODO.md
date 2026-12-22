@@ -1,0 +1,657 @@
+# TODO and unimplemented reference register
+
+Last updated: 2026-12-22. This file is the working register for the RDNA2/HIP
+engine in this tree. It separates what shipped and was verified from papers,
+model families and product surfaces that are still missing, partially
+implemented, or deliberately rejected.
+
+## 1. Implemented and verified in this pass
+
+### Gemma 4 text family (GGUF `gemma4`)
+
+- **Runtime** (`src/rdna2/runtime/gguf_runtime.cpp`):
+  - `init_gemma4`, `gemma4_forward_chunk`, `gemma4_logits_rows`, startup
+    report, context-state budget estimate, routing profile/cache
+    configuration and reset-state coverage.
+  - Per-layer head geometry from `gemma4.attention.head_count_kv` (array or
+    scalar), `key_length` / `key_length_swa`, `sliding_window_pattern`, and
+    RoPE frequencies (`rope.freq_base` / `rope.freq_base_swa`, optional
+    `rope_freqs.weight` proportional scaling). Dense (`enable_moe_block=false`)
+    and MoE geometries both accepted.
+  - Sliding-window ring KV caches (`round_up(window + chunk, 256)` rows) and
+    linear full-attention KV caches; BF16 default, opt-in INT8, generic
+    ROT2/ROT4/ROT8, K4V8/K8V4, NVFP4, FlagRot, FlagRot-QW, SAW-INT4, QJL,
+    KVLinC and KVLinC-QJL device KV (KVLINC modes allocate flat caches for
+    sliding layers too, with the window applied by the attention kernel);
+    `NINFER_RDNA2_KV_HOST=1` moves full-layer BF16 KV to pageable host memory
+    while sliding rings stay in VRAM (quantized + KV_HOST is rejected
+    explicitly).
+  - Attention: K=V full layers derive V from K, Q/K/V per-head RMS norms
+    (unweighted V), proportional RoPE, GQA attention (prefill tiled kernel /
+    fixed decode kernel). The runtime fuses Q/K/V head norms + Q/K RoPE in new
+    `gemma4_qkv_norm_rope_f32` (one sin/cos table per token block in shared
+    memory; Q/K stay in registers between norm and rotation).
+  - MLP/MoE: GeGLU dense MLP, softmax top-k routed MoE with per-expert output
+    scales and combined `ffn_gate_up_exps.weight`, sandwich norms, per-layer
+    output scale, tied output head and logit soft cap. New
+    `gemma4_post_norms_f32` fuses post-FFN dense/moe RMSNorm pair, add+RMSNorm
+    and layer-scale residual update into one launch (falls back to the three
+    individual ops for non-multiple-of-256 widths).
+  - Ops added in this pass: `rmsnorm_kernel_fixed<ITERS>` /
+    `rmsnorm_heads_kernel_fixed<R>`, fixed-width `attention_gqa_kernel_fixed<D>`,
+    fused `rmsnorm_scale_cols_f32`, `rmsnorm_add_inplace_f32`,
+    `add_rmsnorm_f32`, `rmsnorm_pair_f32`, `add_scale_inplace_f32`,
+    `rope_qk_f32`, `gemma4_post_norms_f32`, `gemma4_qkv_norm_rope_f32`, and
+    templated `route_topk_kernel<kMaxLocal>`. Decode Q5_K/Q6_K `decode256` /
+    `load_x8` / `load_x8_padded` use lane-owned contiguous values with one
+    scale block per lane and branchless 6-bit scale/min extraction.
+  - A8/DOT4 opt-in path: dense `matmul_i8_tiled64_kernel<Type,TOKS>` with
+    64x64 (256 threads) and new Q5_K 64x128 (512 threads, two row-group/token
+    mapping) prefill tiles; grouped MoE i8 decode/grouped kernels and tiled
+    prefill kernels for IQ2_XS gate/up (GeGLU) and IQ4_NL down; IQ3_XXS still
+    uses the fallback `grouped_moe_gate_up_geglu_r2_kernel`.
+- **Tokenizers** (`src/rdna2/text/gguf_tokenizer.{h,cpp}`):
+  - `tokenizer.ggml.model=gemma4`: U+2581 space escaping, newline chunks,
+    merge-rank BPE, `<0xXX>` byte fallback, control/added-token matching and
+    decoding, `<bos>`/`<eos>`/`<pad>`/`<unk>` handling.
+- **Verification**:
+  - Synthetic 4-layer MoE (sliding+full, Q8_0, 4 experts top-2): greedy
+    `12 12 26 26` matches independent FP64 reference; first top-1
+    `2.8380` vs `2.839584` (BF16 KV); synthetic dense `12 12 12 12`;
+    chunked prefill matches; `test_families` PASS. `test_gguf_formats`
+    includes `gemma4 fused norm/scale/rope ops PASS`, now also checking
+    `gemma4_post_norms_f32` and `gemma4_qkv_norm_rope_f32` against the
+    unfused sequences for D=256/512 and widths 1024/2816.
+  - Real `E:\gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf` (declared 262,144):
+    final warm prefill 614 tokens **1,533 tok/s** (0.4005 s; runs 1533.13/
+    1532.45/1532.38 s, cold-start first run 0.667 s / 920.3; earlier pass
+    0.4058 s / 1,513; `MAX_CONTEXT=2048`, `CHUNK=1024`, `DOT4=1`), output
+    `1509`; warm decode `Hello`/9 output tokens **~127.8 tool / ~113.6
+    decode-steps tok/s** median across 8 warm runs (range 127.2-128.2 tool;
+    70.2-70.7 ms per 8 steps), output ids `9259 236888 2088 740 564 1601 611
+    3124 236881`; all changes preserved these ids. Final traced decode:
+    8.066 ms/step device, 635 kernels/step (dense Q5_K multirow 2.770 ms +
+    decode 1.102 ms, MoE gate/up 1.028 ms, MoE down 0.893 ms, dense gate/up
+    fused 0.770 ms, Q8_0 0.578 ms, F32 router 0.133 ms, route_topk 0.131 ms,
+    post_norms 0.116 ms, attention 0.107 ms, qkv_norm_rope 0.102 ms, rest
+    ~0.35 ms). Retained decode optimizations since section 9: fused A/B/C
+    (`gemma4_post_norms` next-layer attn-norm precompute, `rmsnorm_add_then_norm`,
+    `rmsnorm_quantize_i8` MoE prequant; opt-out `NO_FUSE_A/B/C`), IQ3_XXS i8
+    fast path, IQ2_XS precomputed mask table, RPW=2 grouped gate/up (2 rows/
+    warp), shape-specific `matmul_decode_multirow_kernel` dispatch (Q5_K
+    k=2816 rows=4096 RW2 / rows>=16384 RW3; Q6_K k=2816 rows=2048 RW2 /
+    k=8192 rows=2816 RW3), and K-quant x-staging removal (E1). Rejected:
+    IQ2_XS paired-block prefetch and sign-mask arithmetic, multirow global
+    dispatch / RW3-4 / per-warp 2-3 row variants, NWARPS 4/16/32, RPW 3/4
+    grouped gate/up, dense gate/up RPW2, matmul_decode preload removal, and
+    128-thread Block256 decode.
+  - 1,215-token chunked prompt (`CHUNK=1024`): device KV 1.079 s / 1,126
+    tok/s, host KV at 262,144 1.116 s / 1,088 tok/s, both output
+    `1509 5724`.
+  - All 13 KV modes (`off`, `rot2`, `rot4`, `rot8`, `k4v8`, `k8v4`, `nvfp4`,
+    `flagrot`, `flagrot-qw`, `saw-int4`, `qjl`, `kvlinc`, `kvlinc-qjl`) plus
+    `KV_INT8=1` load/generate `9259` at 4096; at 262,144 INT8/ROT2/ROT4/NVFP4/QJL
+    also load/generate `9259` (KV bytes 2.92 GB INT8, 0.90 GB ROT2, 1.63 GB
+    ROT4/NVFP4, 1.82 GB QJL).
+  - `KV_HOST=1`: 614-token prompt at 262,144 = 0.4131 s / **1,486 tok/s**
+    (warm rerun), at 1,048,576 override = 0.4137 s / **1,484 tok/s**, both
+    output `1509`; earlier-pass host values 0.4182 s / 1,468 and 0.4189 s /
+    1,466; explicit `HOST_CACHE_MIB=16000/30000/40000` at 1M report configured
+    `host_cache_budget_cfg_mib=0/9520/19520` after the 20,480 MiB host-KV
+    reserve (weights fit VRAM; host cache slots=0).
+  - Real `D:\gemma-4-26B_q4_0-it.gguf` and `D:\gemma-4-31B_q4_0-it.gguf`
+    load/answer `9259` at declared 262,144 with `KV_HOST=1`; 26B at 262,144 on
+    a 1,215-token prompt outputs `1509 5724` (prefill 17.42 s, wall 20.0 s);
+    31B short prompt outputs `9259` (prefill 3.88 s, wall 30.4 s, weights
+    streamed). Both also tested at 4096 / 1024 earlier.
+- **Pending / gaps**: real-model Assistant MTP drafter, DFlash/DSpark
+  drafters, vision tower, Gemma 4 E2B/E4B/12B unified architecture; host-KV is
+  BF16-only and long-context host-KV decode re-streams history per token;
+  KVLINC needs flat caches; 31B long prompts stream dense weights per forward
+  pass; performance goal >2500 prefill / >140 decode steps not reached
+  (current 1,533 prefill / ~127.8 tool, ~113.6 steps decode; 400 ms warm
+  prefill includes dense i8 ~149 ms: Q5_K ~95, Q6_K ~38, Q8_0 ~18; MoE
+  gate/up ~128 ms tiled IQ2_XS + one IQ3_XXS layer now on i8 tiled path;
+  MoE down ~66 ms; attention ~28 ms; other ~22 ms; decode device 8.066 ms/
+  step + launch gaps/host ~0.7-0.9 ms: dense Q5_K/Q6_K 3.872, dense gate/up
+  0.770, MoE gate/up 1.028, MoE down 0.893, Q8_0 0.579, rest ~0.92). MoE
+  gate/up remains ~240-272 GB/s vs 379 GB/s raw VRAM read and 635 launches/
+  step remain overhead; `NINFER_RDNA2_MOE_K` lossy top-k cap applies here;
+  default off/lossless.
+
+### Flint text family (GGUF `flint`)
+
+- **Runtime** (`src/rdna2/runtime/gguf_runtime.cpp`):
+  - `init_flint`, `flint_forward_chunk`, `flint_logits_rows`, startup report,
+    context-state budget estimate, routing profile/cache configuration and
+    reset-state coverage.
+  - GQA attention with per-head QK RMS norms, per-head learned attention
+    sinks (`attn_sinks.weight`), optional sliding-window mask
+    (`sliding_window_pattern`) and independent no-RoPE/RoPE layers
+    (`rope_pattern`, NeoX RoPE on `schema` d/2 pairs when enabled).
+  - Leading dense SwiGLU blocks (`leading_dense_block_count`) followed by
+    sigmoid top-k routed MoE (separate `ffn_gate_exps.weight`,
+    `ffn_up_exps.weight`, `ffn_down_exps.weight` banks, normalized top-k
+    weights, no per-expert scale because converter requires scale 1.0) plus
+    always-on shared SwiGLU expert. BF16/F32 router supported.
+  - Final RMS norm and untied `output.weight` (fallback to tied token table
+    only if absent).
+- **Tokenizer**: `tokenizer.ggml.pre=flint` split pattern added
+  (`kFlintSplitPattern`, `BpeSplit::Flint`; digit-3 grouping, CJK runs,
+  O200k-style words/punctuation/spaces).
+- **Ops**: `attention_gqa_sink_f32` native 32-lane kernel over BF16 K/V caches
+  with one sink logit per query head in the softmax denominator (no value row),
+  supporting causal full attention and ring/cache-rows sliding windows.
+- **Verification**:
+  - Synthetic 3-layer (1 dense full no-rope, 1 MoE sliding + RoPE, 1 MoE full
+    no-rope, 4 experts top-2, Q8_0, BF16 router, sliding window 4): greedy
+    `29 29 29 29` matches independent FP64 reference; top-5 matches; chunked
+    prefill matches; `test_families` PASS.
+  - Real `E:\flint-q4_1.gguf` (24.96 GB, declared 262,144) loads and
+    generates `150006` (`Hello`, 1 output) at 2,048, 8,192, 16,384, 32,768,
+    65,536, 131,072 and declared **262,144** context. At 262,144:
+    `kv_bytes=7,571,243,008`, workspace `32,401,408`,
+    `vram_weight_cache_mib=4108` (auto cache shrinks to fit 12 GB), warm
+    prefill 0.676 s (~4.4 tok/s, weights streamed/OS cache warm), wall 2.36 s.
+    At 2,048: `kv_bytes=113,770,496`, cache 10,196 MiB, cold prefill 1.37 s,
+    2 output tokens 0.35 s.
+- **Pending / gaps**: real `Flint-UD-Q4_K_XL` not separately present;
+  tool-call/typed-decision output parsing, KV quantization/paging/host-backed
+  KV, context lookup drafting, serving.
+
+### Hy4-Flash text family (GGUF `hy_v4_flash`)
+
+- **Runtime** (`src/rdna2/runtime/gguf_runtime.cpp`, `src/rdna2/ops/hy4_kernels.h`,
+  `src/rdna2/ops/hy4_ops.hip`):
+  - `init_hy4`, `hy4_forward_chunk`, `hy4_logits_rows`, startup report,
+    context-state budget estimate (BF16 latent KV + pooled/tail indexer and
+    score/pick workspace growth), routing profile/cache configuration and
+    reset-state coverage.
+  - 4-stream identity hyper-connections: unweighted flat RMS + learned
+    pre/post sigmoid gates (`hc_*_fn.weight`, base/scale, epsilon/magnitude),
+    weighted collapse into attention/FFN inputs, residual post update, and a
+    learned output-stream collapse (`output_hc_fn/base/scale`) before the final
+    RMSNorm and untied head.
+  - Hybrid absorbed gated MLA: `q_a` (RMS norm) + `q_b` with interleaved
+    partial RoPE on the last `rope_dim` dims, per-head `k_b` absorption of
+    `q_nope` (batched `mla_absorb_wk_f32` when `attn_k_b` is pinned, scalar
+    per-head fallback otherwise), `kv_a_mqa` latent + `kv_a_norm` + RoPE `k_pe`
+    stored in a BF16 single cache `[kv_lora_rank + qk_rope_head_dim]` per
+    position, learned per-head attention sinks, absorbed-value attention
+    (`V = kv latent`), per-head `v_b` projection (batched `mla_v_batched_f32`
+    when pinned, scalar fallback), sigmoid output gate, `attn_output` +
+    sandwich RMSNorm. Sliding-window layers use a ring cache of
+    `round_up(window + chunk, 256)` rows capped at `max_context`; sparse layers
+    store flat full-context latent rows in VRAM, or in pageable host memory
+    with `NINFER_RDNA2_KV_HOST=1`.
+  - Host-backed Hy4 sparse KV (`NINFER_RDNA2_KV_HOST=1`): sparse-layer BF16
+    latent rows live in pageable host memory (`hy4_host_kv_bytes`; ~13.5 GiB
+    for 12 sparse layers at real 1M geometry), SWA layers keep VRAM rings.
+    Each sparse layer/chunk converts new rows on device, appends them to the
+    host store, stages only early causal rows + unique selected complete
+    `kpool` blocks + per-token tail rows into a reusable device staging cache,
+    rewrites picks to staged block bases, and runs
+    `mla_attention_staged_f32`. Automatic VRAM reserve excludes sparse KV and
+    includes staging buffers; configured host-cache budget subtracts
+    `hy4_host_kv_bytes` (reported as `host_cache_budget_cfg_mib`). This path
+    syncs once per sparse layer per chunk; async overlapped staging remains
+    pending.
+  - Compressed k-pool indexer on sparse layers: `idx_q_b` from normalized
+    `q_a` with partial RoPE, RMSNormed `idx_k`, compressor value/gate
+    projections, per-dim kpool softmax pooling with `comp_ape`, compressor
+    RMSNorm + interleaved partial RoPE at `block*kpool`, persistent per-block
+    pooled F32 cache, per-token kpool tail ring, ReLU dot + per-head weight
+    scores (pooled row loaded once per warp and reused across indexer heads),
+    radix top-`n_picks` block selection (stable lower-index ties), and
+    sparse attention over selected complete blocks plus the query's incomplete
+    tail (`kpool_select_tail`).
+  - Engram blocks on the configured layers: GGUF token-map 2/3-gram hash row
+    ids, `per_layer_token_embd.weight` Q4_0/IQ4_NL/Q8_0 table lookup via
+    `lookup_rows_dequant`, per-head lookup RMSNorm, `engram_kv` projection +
+    bias, RMS key/value gate and `pre_gamma`/`hc_scale` residual update,
+    invalid-token gating; token history is retained across chunks.
+  - FFN: leading dense SwiGLU layers, then latent MoE layers with sigmoid
+    router scores sorted by score+`exp_probs_b.bias` (top-k renormalized and
+    scaled by `expert_weights_scale`), `ffn_routed_down` -> latent
+    clamped-SwiGLU experts (`swiglu_clamped_f32`, per-layer
+    `swiglu_clamp_exp`) -> `ffn_routed_up` + always-on shared SwiGLU expert,
+    then sandwich RMSNorm + iHC post. Optional `NINFER_RDNA2_MOE_K` override
+    applies here and to all routed MoE families.
+  - Tensor-shape acceptance covers 3D per-head/expert tensors and flattened 2D
+    equivalents; vectors may be F32/BF16/F16. Engram table may live in a
+    split shard; `hy_v4_flash` is single-sequence and context-memory limited
+    by BF16 KV + F32 pooled cache growth.
+- **Verification (RX 6700 XT, `smoke` binary; synthetic `hy4_tiny.gguf`,
+  3 layers = 2 sparse + 1 SWA, H=256, 4 experts top-2, 4 Engram columns,
+  window 16, indexer kpool=4 top-k=8, Q8_0 matrices/BF16 head, Engram Q4_0
+  table, SPM test tokenizer, vs independent FP64 reference
+  `infer-all-RDNA/tools/reference/hy4_flash.py` and a BF16-KV-rounded copy of it)**:
+  - Prompt `ab` (ids [3,4]): greedy `3 407 335 493` matches FP64 reference;
+    first top-5 `3(1.0182) 414(0.8865) 345(0.7943) 303(0.7897) 407(0.7575)`
+    vs FP64 `3(1.014727) 414(0.885703) 345(0.795216) 303(0.793302)
+    407(0.753315)`.
+  - Prompt `ababab`: output `329 393 401 369` for both `CHUNK=2` and
+    `CHUNK=8`; with BF16-rounded KV the reference top-5 at the sparse-selected
+    position is exactly `369(0.7983) 114(0.7891) 319(0.7753) 311(0.7685)
+    151(0.7647)` (FP64 reference differs because the small top margins flip;
+    BF16 parity identifies cache rounding as the cause).
+  - 24-token prompt (`ab` ×12) crossing the 16-token SWA window: greedy
+    `355 96 122`; top-5 `355(0.8648) 206(0.7958) 445(0.7628) 211(0.7437)
+    181(0.7036)` vs BF16 reference `355(0.8632) 206(0.7917) 445(0.7567)
+    211(0.7467) ...`.
+  - `max_context=4096`, `CHUNK=8`, `RUNS=2`: both runs give `3 407`;
+    automatic VRAM reserve reports `10222 MiB` (2 MiB context growth reserved).
+  - Declared 1,048,576 context (`max_context=1048576`, 32-token prompt,
+    `CHUNK=8`, 4 outputs), normal vs `NINFER_RDNA2_KV_HOST=1`: both output
+    `303 398 430 101` with identical top-5 logits (`diff_count=0`); normal
+    `kv_bytes=402,702,336`, auto cache 10,728 MiB; host `kv_bytes=49,152`,
+    `workspace_bytes=159,770,848`, `hy4_host_kv_bytes=402,653,184`, auto cache
+    11,112 MiB (384 MiB VRAM freed). Host mode `hy4_host_calls` exercised
+    block/tail staging. Explicit host-cache budgets with FORCE_HOST_CACHE and
+    384 MiB synthetic host KV: auto/16000/30000/40000 MiB report configured
+    budgets 30336/15616/29616/39616 MiB (slot cap 8 because synthetic expert
+    set fits all 8 experts).
+  - Pinned batched MLA path counters on 3 layers × 2 forwards:
+    `hy4_q_fast=6 hy4_v_fast=6`, slow fallbacks 0.
+  - Permanent oracle checks added to `ninfer_rdna2_test_families.exe`
+    (16 checks: iHC gates/collapse/post, clamped SwiGLU, Engram lookup/apply,
+    MLA ring-window, sparse-pick and host-staged attention, batched Q8 V
+    projection, indexer tail latest-token write, pool+RoPE, scores, top-k
+    select); all PASS, max_abs <= 3.19e-7 for non-batched oracles, batched Q8 V
+    2.415e-05, exact 0 tail latest checks.
+- **Not yet verified against real Hy4-Flash weights**: no Hy4 GGUF on E:/C:;
+  the recommended `Hy4-flash-dondon-Q2_K_M` + Engram release is ~56 GB + 36 GB
+  and downloads are slow. Real tokenizer pre-tokenizer metadata/dialect,
+  full-model load/prefill/decode/score, real BF16 output head, and large
+  context behavior remain pending. No quantized or paged KV codecs for Hy4
+  (host-backed BF16 only); host staging syncs per sparse layer per chunk;
+  indexer selection is a portable radix kernel; unpinned MLA projections use
+  scalar per-head linear launches; no serving, multi-sequence/speculative
+  drafting, or tensor parallelism.
+
+### Inkling2 LooM opt-in loop-invariant memory (paper arXiv:2611.06835v1)
+
+- **Paper**: LooM: Loop-Invariant Memory for Causal Encoder–Decoder Language
+  Models, [HTML](https://arxiv.org/html/2611.06835v1).
+- **Runtime** (`src/rdna2/runtime/gguf_runtime.cpp`): opt-in
+  `NINFER_RDNA2_INK_LOOM=1` implements LooM's publish-once KV sharing for
+  looped `inkling2_loop` (Inkling2: 24 layers, 48 visits, loop 6..18 x3).
+  Each `InklingVisit` gets `kv_owner` (cache-owning visit) and `kv_write`
+  (whether the visit still computes K/V into that cache); only cache-owning
+  visits allocate K/V caches. On read-only visits the forward skips K/V
+  projections, K/V convolutions, `kv_finalize_*`, and K/V history commits,
+  computes only the Q path (plus the single control/norm when messages are
+  active), runs attention against the owner visit's cache/ring, and retains
+  attention output/post-conv/FFN and DSpark taps. `estimate_context_state`
+  counts each layer once when LooM is active, `reset_state` skips shared
+  visits, and startup reports `ink_loom=1`.
+  - `NINFER_RDNA2_INK_LOOM_MODE` selects the cache-grouping research
+    variants (3 loop passes; `write` = pass still writes the shared cache,
+    last writer wins): `publish` (default; paper semantics, groups
+    `[0,0,0]`, only pass 0 writes), `pair_first` (`[0,0,1]`), `pair_last`
+    (`[0,1,1]`), `pair_outer` (`[0,1,0]`), `overwrite` (`[0,0,0]`, all
+    write), `mid` (`[0,0,0]`, passes 0-1 write, pass 2 reads).
+  - `NINFER_RDNA2_INK_LOOM_LAYERS` filters `all` (default), `swa`, `full`
+    or a comma list of core layer ids (e.g. `11,17`).
+- **Kernel oracle** (`test_inkling2_loom_publish_once` in
+  `tests/rdna2/test_gguf_formats.cpp`): for `f16_full`, `f16_sliding` and
+  `rot4_full`, verifies owner K/V bytes untouched by the shared pass
+  (`untouched=1`), shared-cache copy output bit-exact (`copy_diff=0`), and
+  output changes when the owner cache is overwritten (`alt_diff=1.53`,
+  `0.667`, `1.77` at magnitude `1.46`, `0.519`, `1.02`; PASS).
+- **Real e2e** (`E:\Inkling-2-Mini-UD-Q2_K_XL.gguf`, High performance):
+  - 1K BF16 cat prompt 48 tokens: default `kv_bytes=242,221,056`, prefill
+    1.02922 s / 22.35 tok/s, decode 3.09975 s / 15.49 tok/s; LooM
+    `ink_loom=1 kv_bytes=141,557,760`, prefill 0.994663 s / 23.12 tok/s,
+    decode 2.87736 s / 16.68 tok/s. Text coherent but ids diverge from
+    default after ~12 tokens (48/48 ids differ on this prompt): the existing
+    checkpoint was trained with per-visit KV, so publish-once sharing is
+    **approximate, not lossless**, on it.
+  - 262K BF16: default `kv_bytes=8,809,086,976`, cache 3,078 MiB, prefill
+    1.43222 s / 16.06 tok/s, decode 0.222363 s / 17.99 tok/s, ids `200001
+    200008 371 150409` (`The user`); LooM `kv_bytes=4,424,990,720`, cache
+    7,163 MiB, prefill 1.24395 s / 18.49 tok/s, decode 0.190369 s / 21.01
+    tok/s, same ids/text.
+  - 1M ROT4: default `kv_bytes=9,754,705,920`, cache 2,038 MiB, host cache
+    budget 7,529 MiB, prefill 1.37253 s / 16.76 tok/s, decode 0.268737 s /
+    14.88 tok/s; LooM `kv_bytes=4,897,800,192`, cache 6,643 MiB, prefill
+    1.25128 s / 18.38 tok/s, decode 0.203615 s / 19.64 tok/s; both ids
+    `200001 200008 371 150409` (`The user`).
+  - Chunked prompt (192 tokens, `CHUNK=64`, 1K BF16): default prefill
+    3.10421 s / 61.85 tok/s, decode 0.505954 s (text `The user has pasted
+    a`); LooM prefill 2.68909 s / 71.40 tok/s, decode 0.471178 s (text `The
+    user is asking me to`; coherent divergence, cross-chunk persistence
+    works).
+  - LooM + DSpark `MTP_TOKENS=1` 1K BF16: `ink_ds_active=1`,
+    `ink_ds_vram_mib=525`, `kv_bytes=141,557,760`, 16 tokens decode 0.749924
+    s / 21.34 tok/s, ids match LooM without DSpark first 16.
+  - LooM 1K ROT4: `kv_bytes=69,206,016`, 16 tokens decode 0.938749 s /
+    17.04 tok/s, ids match LooM BF16 first 16.
+- **NLL research pass (2026-12-22; 85-token prose prompt, `MAX_CONTEXT` 1024
+  and 262,144, `CHUNK=64`, BF16 KV unless noted, 84 scored positions via
+  `score_tokens(first_target=1)`; new `NINFER_RDNA2_SCORE_ONLY=1` smoke mode
+  prints `mean_nll`/`sum_nll`)**:
+  | Configuration | mean NLL | Delta vs default | KV at 1K / 262K |
+  |---|---:|---:|---:|
+  | default | 2.35785 | - | 242 MB / 8.81 GB |
+  | ROT4 KV, no LooM | 2.38984 | +0.032 | 97.5 MB / 2.51 GB |
+  | LooM `mid` | 2.48388 | +0.126 | 141.6 MB / 4.42 GB |
+  | LooM `pair_first` | 2.50279 | +0.145 | 191.9 MB / 6.62 GB |
+  | LooM `pair_last` | 2.52114 | +0.163 | 191.9 MB |
+  | LooM `overwrite` | 2.81818 | +0.460 | 141.6 MB |
+  | LooM `pair_outer` | 2.87366 | +0.516 | 191.9 MB |
+  | LooM `publish` | 3.03709 | +0.679 | 141.6 MB / 4.42 GB |
+  | LooM `publish`, SWA core layers only | 2.82171 | +0.464 | 158.3 MB |
+  | LooM `publish`, full core layers only | 2.58334 | +0.225 | 225.4 MB |
+  | LooM `publish`, ROT4 | 3.05432 | +0.696 | - |
+  | LooM `publish`, single layer (per-layer sweep 6..17) | 2.37731 (layer 15) to 2.54328 (layer 11) | +0.019 to +0.185 | - |
+
+  All NLL values are identical at 1K and 262K context (sharing does not
+  depend on context length); memory scales as expected. `mid` and `publish`
+  produced the same greedy ids as default on a short `Hello`/8-token
+  generation while NLL still shows degradation, so matching ids is not
+  evidence of losslessness. **Conclusion**: the quality loss is inherent to
+  sharing KV across passes on a checkpoint trained with per-visit KV, not a
+  kernel bug; the paper's fix is training with Random-Depth over
+  publish-once paths (§3.3) plus static path search (§3.4), which an
+  inference engine cannot reproduce. On this checkpoint KV quantization
+  (ROT4: +0.032 NLL, 2.5 GB at 262K) dominates every LooM variant on both
+  quality and memory, so LooM is kept opt-in for looped checkpoints trained
+  with publish-once semantics, not as a memory strategy for this one.
+- **Scope / gaps**: cache sharing only (`publish` plus approximation modes).
+  Not implemented: LooM random-depth/static path search and skipped-layer
+  publication reuse, learned planner, grouped memory design, SWA
+  replay-based prefill optimization. No LooM-trained checkpoint exists
+  locally, so real LooM quality/perplexity cannot be measured; default
+  remains off to preserve as-stored per-visit KV semantics.
+
+## 2. Papers and references not implemented (or only partially implemented)
+
+Status key: **NI** = not implemented; **P** = partial (some runtime piece
+exists, listed gap remains); **R** = rejected or not applicable under the
+as-stored/lossless-default contract; **EV** = evaluated only, no runtime code.
+
+### 2.1 Quantization, ternary weights and low-bit GEMM
+
+| Paper / reference | Link | Proposal | Status / remaining gap |
+|---|---|---|---|
+| The Era of 1-bit LLMs | [2402.17764](https://arxiv.org/abs/2402.17764) | Ternary BitNet training recipe | **P**: ternary PTQ1_0/PQ2_0/TQ artifact decode exists; training/int8-activation recipe not implemented |
+| BitNet b1.58 2B4T Technical Report | [2504.12285](https://arxiv.org/abs/2504.12285) | Native ternary 2B model recipe | **NI**: only inference over published BitNet GGUFs; no training/activation recipe |
+| bitnet.cpp | [2502.11880](https://arxiv.org/abs/2502.11880) | Ternary LUT GEMM, I2_S | **P**: PTQ1_0 LUT decode implemented; bitnet.cpp I2_S kernel/routes not |
+| T-MAC | [2407.00088](https://arxiv.org/abs/2407.00088) | CPU LUT-centric low-bit mpGEMM | **NI**: no CPU T-MAC/AVX2 LUT kernel in RDNA2 tree |
+| LUT-GEMM | [2206.09557](https://arxiv.org/abs/2206.09557) | Weight-only LUT GEMM | **NI** |
+| MARLIN | [2408.11743](https://arxiv.org/abs/2408.11743) | Async weight-only low-bit GEMV/GEMM | **NI**: RDNA2 uses its own A16/A8/SIMT routes |
+| QuIP# | [2402.04396](https://arxiv.org/abs/2402.04396) | Hadamard incoherence/lattice codebooks | **NI**: rotation comes from artifacts, no QuIP# codebook code |
+| QuaRot | [2404.00456](https://arxiv.org/abs/2404.00456) | Hadamard rotations for 4-bit inference | **NI** |
+| SpinQuant | [2405.16406](https://arxiv.org/abs/2405.16406) | Learned rotations | **NI** |
+| FlatQuant | [2410.09426](https://arxiv.org/abs/2410.09426) | Learnable affine transforms | **NI** |
+| Massive Activations in LLMs | [2402.17762](https://arxiv.org/abs/2402.17762) | Outlier/attention-sink analysis | **EV/NI**: informed A16 range tests; no runtime method |
+| SmoothQuant | [2211.10438](https://arxiv.org/abs/2211.10438) | Per-channel activation smoothing | **NI**: A8 route uses per-slice FP32 scale, not SmoothQuant |
+| Pretraining LLMs with NVFP4 | [2509.25149](https://arxiv.org/abs/2509.25149) | NVFP4 training format | **P**: NVFP4 decode (E2M1/E4M3) implemented for weights/KV; training method not |
+
+### 2.2 Attention, KV cache and long context
+
+| Paper / reference | Link | Proposal | Status / remaining gap |
+|---|---|---|---|
+| FlashAttention | [2205.14135](https://arxiv.org/abs/2205.14135) | IO-aware tiled online-softmax attention | **P**: native tiled prefill/decode GQA attention exists; training/backward and full original feature set not |
+| FlashAttention-2 | [2307.08691](https://arxiv.org/abs/2307.08691) | Better work partitioning | **P**: some tiling/occupancy work; not full FA2 split/partition schedule |
+| GQA | [2305.13245](https://arxiv.org/abs/2305.13245) | Grouped-query KV sharing | Implemented in native kernels (not remaining); listed for provenance |
+| FlashDecoding++ | [2311.01282](https://arxiv.org/abs/2311.01282) | Split-KV decode blocks + softmax schedules | **P**: multi-CTA split-KV with merge implemented for the ROT formats (`attention_gqa_rot_split_kernel` + `attention_gqa_rot_split_finalize_kernel`, optional `split_state`/`split_chunks` on `attention_gqa_rot_f32`, wired for Gemma4 with a runtime workspace and `NINFER_RDNA2_NO_SPLIT_KV` toggle). Oracle `kv_rot4 split_kv max_abs=1.49e-08 PASS`; 31K-context Gemma4 decode 32.28/32.29 -> 46.04/46.24 tok/s (+42.8%), identical ids. Remaining: split variants for KIVI/Inkling2/other cache formats and the softmax schedule variants BF16 default path split (`attention_gqa_bf16_split_kernel`, oracle `kv_bf16 split_kv max_abs=2.42e-08 PASS`): 31K decode 36.03/35.67 -> 47.61/54.84 tok/s across two pairs, identical ids KIVI packed split variant (`attention_gqa_kivi_split_kernel`, oracle `kivi split_kv max_abs=1.86e-08 PASS`): 31K decode 25.01 -> 47.16 tok/s, identical ids Inkling2 ROT split (`attention_rot_split_kernel` + finalize, `ink_split_state` workspace, `NINFER_RDNA2_NO_SPLIT_KV`): oracle `inkling2_split k4 v4 / k8 v8 chunks=4 diff=4.66e-08 / 5.22e-08 PASS`; 8K-context Inkling-2-Mini decode 9.22 -> 15.12 tok/s (+64%), identical ids. Inkling2 F16 default split (`attention_split_kernel` + finalize on `attention_f32`): oracle `f16 chunks=4 diff=2.24e-07 PASS`; 8K decode 9.22 -> 15.18 tok/s (+64.6%), identical ids. llama.cpp's HIP FA uses the same split+reduce structure while its CPU FA does not split |
+| PagedAttention / vLLM | [2309.06180](https://arxiv.org/abs/2309.06180) | Block-paged KV and sharing | **P**: 4 KiB paged/slab/evict pools for Laguna/Qwen4(ROT); no prefix sharing/continuous batching; new families not paged. Multi-sequence scaling measured on Qwen3.8-Flash-Next (`bench_multi_seq_engine`, 3 sequences, 8 new tokens, 1024 ctx): 1.48 tok/s aggregate vs 4.47 tok/s running the sequences sequentially - the multi-seq path is 3x slower, it does not amortize expert reads across sequences |
+| KIVI | [2402.02750](https://arxiv.org/abs/2402.02750) | Asymmetric per-channel K / per-token V 2-bit KV | **P**: implemented for both attention families. Generic ROT path (`NINFER_RDNA2_KV_ROT_MODE=kivi`, sentinels K=130/V=131; packed-cache `attention_gqa_kivi_kernel`, ring rows for sliding-window layers) and Inkling2 (`kv_prepare_kivi` + `kv_store_kivi` + `inkling2::attention_rot_f32` 130/131). Oracles: generic `kivi_kv ... attn=0 packed=2.88e-07 PASS` (packed vs independent host softmax), Inkling2 `inkling2_kivi_kv full max_abs=0.139 / sliding 0.3218 PASS` vs BF16, suite 283/0. Real models: Gemma4 and Qwen3.5 generate the same ids as BF16 KV (`818 5279 529 7001 563 5213 50429 84750` / `760 6511 ... 279`), Gemma4 KV 346 MB -> 101 MB at 4096, prefix restore ids match; Inkling2 NLL 1.17402 vs 1.16982 default MXFP8 and 1.16466 rot8 (34 scored tokens). Remaining combinations reject kivi explicitly: KV_HOST, paged KV K2V1 1-bit V tier (`NINFER_RDNA2_KV_ROT_MODE=kivi-k2v1`, V sentinel 132, generic + Inkling2): oracle `v1=0 packed_v1=3.85e-07 PASS`, Gemma4 ids match BF16, Inkling2 NLL 1.2625 vs 1.17402 (2-bit V) and 1.16982 (default MXFP8) QSA sparse selection (qwen4exp) now supports kivi in `qsa_sparse_attention_rot_f32`: oracle `qsa_kivi / qsa_kivi_v1 max_abs=0 PASS` against the dense KIVI kernel (host-softmax verified). E2E A/B at pruning context (Qwen3.8-Flash-Next REAP-320, `NINFER_RDNA2_QSA_BUDGET_BLOCKS=64`, 1024 prompt, 256 decode): prefill 111.9 vs 35.5 tok/s (kivi 3.2x faster - smaller cache), decode 6.79 vs 22.9 tok/s (kivi 3.4x slower - packed reads cost more ALU per byte), ids diverge after 4 tokens (the baseline degenerates into a prompt loop with this synthetic seed, so greedy ids give no quality verdict) KV_HOST (host-backed KV) now supports kivi via `kv_kivi_store_host`/`kv_kivi_stage_host` (ring range copies in `kivi_layout.cuh` offsets): oracle `kv_host_kivi 130/131 & 130/132 cache_bytes kdiff=0 vdiff=0 streamed host parity max_abs=0 slice_abs=0 PASS`; K2-Horizon e2e (512 prompt, 16 decode) prefill 140.1 vs 152.2 tok/s and decode 6.41 vs 9.16 tok/s for rot8 (ids differ - 2-bit V is lossy). Remaining KIVI combination: none at the ops level - paged KV is wired (`kv_store_paged_kivi_f32` + KIVI branches in `attention_gqa_paged_rot_kernel` and `qsa_sparse_attention_paged_rot_kernel`, per-layer window/group-scale side buffers): oracle `qwen4_paged_kivi tpp=10 max_abs=0 PASS`; Qwen3.8-Flash-Next paged warm A/B: decode 25.1/24.9 vs rot4 34.7/34.0 tok/s (1.37x slower), prefill 149 vs 162 tok/s. The earlier 2.5x gap was first-touch cost - traced device ops, host time, idle time, syncs and the store (0.006 ms/call) all measure equal within 2%, so the residual is the packed-read ALU |
+| KVQuant | [2401.18079](https://arxiv.org/abs/2401.18079) | Per-channel/pre-RoPE low-bit KV, outlier isolation | **NI** |
+| QServe | [2405.04532](https://arxiv.org/abs/2405.04532) | W4A8KV4, progressive group quantization | **NI** |
+| RotateKV | [2501.16383](https://arxiv.org/abs/2501.16383) | Adaptive outlier-aware rotations | **NI** |
+| PolarQuant | [2502.02617](https://arxiv.org/abs/2502.02617) | Polar-transformed KV quantization | **NI** |
+| SageAttention / SageAttention2 | [2410.02367](https://arxiv.org/abs/2410.02367), [2411.10958](https://arxiv.org/abs/2411.10958) | Attention-specific quantized Q/K smoothing | **NI**: no scaled-FP16 QK smoothing route; FP32 oracle path remains |
+| InfiniGen | [2406.19707](https://arxiv.org/abs/2406.19707) | Dynamic essential-KV prefetch/selection | **R/NI**: token selection is lossy relative to full KV and cannot be default |
+| MFlashKV | [2612.09588](https://arxiv.org/abs/2612.09588) | SSD-backed sparse KV lookahead on Linux RDMA/NVMe | **R/EV**: Windows/WDDM/gfx1031 does not provide Linux XIO/RDMA; only paged-pool concepts reused |
+| FlagRot (ROT/HAV/FlagRot-QW codec reference) | [2611.03992](https://arxiv.org/abs/2611.03992) | Selective per-32 Hadamard flags in scale sign bits | **P**: fixed Hadamard ROT4/NVFP4/FlagRot codecs exist flat; adaptive FlagRot selection/quality gate on Qwen4 not implemented; paged FlagRot rejected |
+| TurboQuant / QJL codec reference | ICLR 2026 / KVLinC refs | Polar + 1-bit QJL residual estimate | **P**: flat QJL/KVLinC-QJL codecs implemented; paged variants rejected; no fused 3-bit TQ codec |
+| Paged INT8 / NVFP4 / FlagRot / QJL / SAW / KVLinC | internal codec extension | Paged non-ROT KV | **R/NI**: paged KV only supports ROT 2/4/8 and hybrids; INT8/NVFP4/FlagRot/QJL/SAW/KVLinC paged paths remain rejected |
+| LooM: Loop-Invariant Memory for Causal Encoder–Decoder Language Models | [2611.06835v1](https://arxiv.org/html/2611.06835v1) | Publish loop-invariant KV once per layer; later loop passes reuse it (plus path search/planner/SWA replay in paper) | **P**: opt-in `NINFER_RDNA2_INK_LOOM=1` KV sharing in `inkling2_loop` with `kv_owner`/`kv_write`, owner-only caches, skipped K/V ops/history on read-only passes, `INK_LOOM_MODE` variants (`publish` paper default, `pair_first`, `pair_last`, `pair_outer`, `overwrite`, `mid`) and `INK_LOOM_LAYERS` filters; kernel oracle and real e2e (1K/262K/1M, chunked, DSpark) verified. NLL pass: `publish` +0.679, best `mid` +0.126, ROT4 KV +0.032 with less memory - approximate on the per-visit-KV checkpoint (not lossless), default off; docs TODO section 1. Remaining NI: random-depth/static path search, skipped-layer publication reuse, learned planner, grouped memory, SWA replay prefill |
+| Multi-vector/decoupled KV codecs beyond as-stored | internal | — | See `KV_LINCS`/`MTP_AND_CACHE` notes; only stored GGUF blocks accepted |
+
+### 2.3 GDN / linear attention recurrence
+
+| Paper / reference | Link | Proposal | Status / remaining gap |
+|---|---|---|---|
+| Gated Linear Attention (GLA) | [2312.06635](https://arxiv.org/abs/2312.06635) | Chunkwise parallel gated linear attention | **NI**: Qwen3.5 GDN uses exact token recurrence, not chunkwise GLA |
+| Mamba-2 / SSD | [2405.21060](https://arxiv.org/abs/2405.21060) | SSD block/chunk algorithm | **NI** (no Mamba2/SSD kernels; GDN formula implemented directly) |
+| Parallelizing Linear Transformers with Delta Rule | [2406.06484](https://arxiv.org/abs/2406.06484) | WY/chunkwise DeltaNet | **NI**: no chunk-parallel prefill; token-sequential fused GDN path only |
+| Gated Delta Networks | [2412.06464](https://arxiv.org/abs/2412.06464) | GDN recurrence and chunkwise form | **P**: exact recurrence/state update implemented; chunkwise parallel training/prefill algorithm not |
+| Persistent-State Dataflow Accelerator for Linear Attention | [2603.05931](https://arxiv.org/abs/2603.05931) | FPGA persistent-state decode | **R/NI**: different hardware; kernel motivation only |
+| FlashQLA | [2611.32039](https://arxiv.org/abs/2611.32039) | Context-parallel GDN boundaries | **NI**: single-GPU RDNA2 tree has no context parallelism |
+| SPARE | [2611.07552](https://arxiv.org/abs/2611.07552) | PCA recurrent-state compression | **R/NI**: state truncation changes semantics; no profile |
+| SpecLA | [2607.16673](https://arxiv.org/abs/2607.16673) | Stateful speculative verification for linear attention | **NI**: no factorized accepted-state recovery; GDN rollback snapshots only |
+| Twig | [2608.01651](https://arxiv.org/abs/2608.01651) | Tree speculative decoding for hybrid models | **NI**: linear MTP/DSpark verification only; no tree verification |
+
+### 2.4 MoE inference, expert caching and CPU-GPU/disk streaming
+
+| Paper / reference | Link | Proposal | Status / remaining gap |
+|---|---|---|---|
+| Switch Transformers | [2101.03961](https://arxiv.org/abs/2101.03961) | Top-k routed MoE | Architectural reference (routed/shared expert math supported); not a runtime feature |
+| DeepSeekMoE | [2401.06066](https://arxiv.org/abs/2401.06066) | Fine-grained routed + shared experts | Supported model-math reference; not a distinct runtime algorithm |
+| Sparsely-Gated MoE (Shazeer et al.) | [1701.06538](https://arxiv.org/abs/1701.06538) | Noisy top-k gating + load balancing | Architectural reference (top-k routed and shared expert math supported); training-side noisy gating/balancing not implemented |
+| Conditional Memory via Scalable Lookup (Engram) | [2601.07372](https://arxiv.org/abs/2601.07372) | O(1) N-gram lookup as a complementary sparsity axis | **P**: Engram lookup implemented for `hy_v4_flash` (2/3-gram hash token map, per-layer table lookup, RMS key/value gate, residual update) and n-gram/PLE tables for Qwen4; remaining: deadline-based table tiers, learned MoE/Engram allocation (training-side) |
+| Placing LLM Lookup Tables by Per-Layer Prefetch Deadlines (SlackTier) | [2611.13413](https://arxiv.org/abs/2611.13413) | Tier Engram tables by per-layer prefetch deadline; issue all lookups at step start; split a small GPU row cache across layers | **NI/EV**: Engram/PLE rows are read per layer on demand through the weight cache; no step-start batched lookup issue, per-layer deadline model or split GPU row cache. Measured on Qwen3.8-Flash-Next decode (`NINFER_RDNA2_SECTION_TIMER=1`): the whole PLE section (table lookup included) is 0.07 ms/token of ~90, so the tiering has no headroom on this workload |
+| DeepSeek-V3 Technical Report | [2412.19437](https://arxiv.org/abs/2412.19437) | MLA, auxiliary-loss-free routing, MTP | **P**: latent MLA/compressed KV and MTP companion paths for DeepSeek4/41; no DeepSeek-V3 model runtime, no auxiliary-free balancing training |
+| Pre-gated MoE | [2308.12066](https://arxiv.org/abs/2308.12066) | Move next-block gating into current block | **R/NI**: requires model retraining/weight changes |
+| PowerInfer | [2312.12456](https://arxiv.org/abs/2312.12456) | Hot/cold neuron CPU-GPU split | **P**: AVX2 host expert dots + routed SwiGLU kernel exist in `src/rdna2/ops/ggml_host.h`; no hot/cold split or runtime CPU share |
+| Fast Inference of MoE with Offloading | [2312.17238](https://arxiv.org/abs/2312.17238) | LRU expert cache + speculative prefetch | **P**: heat-decayed expert cache and prefetch ring exist; no learned/LRU-only policy or speculative prefetch default |
+| MoE-Infinity | [2401.14361](https://arxiv.org/abs/2401.14361) | Request-level activation expert prefetch | **P**: `prefetch_active_experts` issues async expert prefetch at 9 call sites (Inkling2/Qwen3.5/Gemma4/K2/DeepSeek/Flint paths); cross-request activation prefetch and its scheduler not |
+| Fiddler | [2402.07033](https://arxiv.org/abs/2402.07033) | CPU/GPU per-expert orchestration + CPU kernels | **P**: AVX2 host dots + routed SwiGLU in `src/rdna2/ops/ggml_host.h` (Q4_K/Q5_K/Q6_K 5.4x/4.7x/10.2x, MXFP4 109x over scalar - 4.97 vs 0.045 G MAC/s, oracles PASS); CPU share wired end to end in the Qwen3.5 MoE path (`NINFER_RDNA2_CPU_SHARE`, route partition + worker pool + H2D merge, ids identical). 2 GiB VRAM cache A/B: GPU-only 20.43 tok/s vs share 10/25/50 = 18.40/18.00/16.52 tok/s - still not competitive on this RX 6700 XT + Zen 3 (the PCIe MXFP4 copy is cheaper than host dots), opt-in only; the AVX2 MXFP4 dot lifted the share from 1.03 tok/s |
+| KTransformers | DOI 10.1145/3731569.3764843 | AMX CPU experts, async scheduling, Expert Deferral | **P**: AVX2 host expert dots + CPU expert share exist (see Fiddler); the reference kt-kernel stack uses AMX/AVX512/AVX2 CPU experts with NUMA-aware scheduling and a 3-layer GPU-CPU-Disk prefix cache over ROCm/CUDA; AMX, their scheduler and Expert Deferral (rejected as lossy) not |
+| TwinCore | [2612.28716](https://arxiv.org/abs/2612.28716) | Native-exact heterogeneous CPU-GPU serving: AVX2 lanes mirroring Tensor Core arithmetic, one shared host/GPU weight layout, eligibility gate, in-place GPU recovery | **P**: CPU expert share exists with the host tier in the GPU slot layout (5.4x AVX2 Q4_K dots, MXFP4 109x, opt-in - measured 16.5-18.4 vs 20.43 tok/s GPU-only); bit-for-bit CPU/GPU equality, the eligibility gate and in-place recovery not |
+| Not All Models Suit Expert Offloading | [2505.16056](https://arxiv.org/abs/2505.16056) | Local routing consistency (SRP/SCH metrics); cache ~2x active experts suffices | **EV/P**: heat-decayed expert cache and routing profile exist (host cache +13% measured); SRP/SCH measurement not implemented, cache sizing still heuristic |
+| How Flexible Is MoE Routing? | [2612.28906](https://arxiv.org/abs/2612.28906) | Feasibility/complexity of route changes under TV tolerance; memory floor for replicated experts | **EV**: theory preprint, no runtime method adopted; a TV-tolerance filter is a candidate for conservative route prediction |
+| ExpertFlow | [2410.17954](https://arxiv.org/abs/2410.17954) | Learned routing predictor, token reorder | **NI** |
+| AdapMoE | [2408.10284](https://arxiv.org/abs/2408.10284) | Sensitivity-based gating | **R/NI**: changes output semantics |
+| HOBBIT | [2411.01433](https://arxiv.org/abs/2411.01433) | Mixed-precision cache-miss substitution | **R/NI**: requires alternate precision representations; as-stored contract forbids default |
+| DAOP | [2501.10375](https://arxiv.org/abs/2501.10375) | Scenario-aware CPU precomputation | **NI** |
+| In-depth Analysis on Caching/Pre-fetching in MoE | [2511.05814](https://arxiv.org/abs/2511.05814) | LFU vs LRU trace study | **P**: decayed-heat cache exists; trace replay/learned policy harness not |
+| SpecMD | [2602.03921](https://arxiv.org/abs/2602.03921) | Least-Stale eviction | **P/!**: Least-Stale (LRU) eviction implemented as `NINFER_RDNA2_EXPERT_POLICY=lru`; measured 29.56/29.54 vs 29.65/29.74 tok/s for the heat policy on Qwen3.8-Flash-Next (decode 64) - no change, heat stays the default |
+| FlashMoE | [2601.17063](https://arxiv.org/abs/2601.17063) | ML/adaptive SSD replacement | **NI** |
+| Specter / MoE-SpeQ | [2511.14102](https://arxiv.org/abs/2511.14102) | Quantized draft lookahead for expert movement | **NI**: no lookahead expert buffer; Qwen4 MTP default off |
+| Bevy | [2611.04794](https://arxiv.org/abs/2611.04794) | Concurrent-request runahead/prefetch | **NI**: runtime is single-request except limited Laguna/Qwen4 multi-seq paths |
+| FreeToken | [2608.16157](https://arxiv.org/abs/2608.16157) | Adaptive CPU/GPU/cache mapping | **EV/NI**: Basalt-style cost idea referenced; no adaptive placement controller |
+| ZipMoE | [2601.21198](https://arxiv.org/abs/2601.21198) | Lossless compression + cache affinity | **R/NI**: repacking/compression outside direct GGUF-as-stored contract |
+| APRO-MoE | [2612.16084](https://arxiv.org/abs/2612.16084) | Base precision + SSD refinement bytes | **R/NI**: nested representations not supported |
+| Edge0 | [2609.18063](https://arxiv.org/abs/2609.18063) | Trained prerouter / SSD streaming | **R/NI**: model-release-specific head; Edge0 model family also missing |
+| Capacity-Law Serving of a 235B MoE | [2612.15529](https://arxiv.org/abs/2612.15529) | Trace/union-demand bounds for SSD | **EV**: informs cache sizing/expectations; no runtime implementation |
+| Dynamic Expert Quantization | [2511.15015](https://arxiv.org/abs/2511.15015) | Runtime per-expert bit allocation | **R/NI**: requires multiple stored precisions |
+| EAQuant | [2506.13329](https://arxiv.org/abs/2506.13329) | Conversion-side MoE PTQ | **NI** (conversion tooling not part of RDNA2 runtime) |
+| MoTE | [2506.14435](https://arxiv.org/abs/2506.14435) | Ternary routed experts | **NI** (conversion-side) |
+| ProQuant | [2610.30779](https://arxiv.org/abs/2610.30779) | Prune/prioritize mixed precision | **NI** (conversion-side) |
+| MoE-Gen | [2503.09716](https://arxiv.org/abs/2503.09716) | Token accumulation/batching | **NI**: single-request streaming runtime |
+| Static Batching of Irregular Workloads on GPUs | [2501.16103](https://arxiv.org/abs/2501.16103) | Device-built grouped task tables | **P**: `moe_build_device_jobs_f32` device job table exists for DeepSeek2-style grouped routing and now Inkling2 (grouped gate/up/down/reduce over Q2_0 and NVFP4 block-64 expert weights, oracle-verified); not universal across all runtimes |
+| GC-MoE | [2611.04222](https://arxiv.org/abs/2611.04222) | CUDA Green Contexts expert-parallel dispatch | **R**: CUDA-only/Blackwell/Hopper FP8-FP4, no RDNA2 analog |
+| HybriMoE | [2504.05897](https://arxiv.org/abs/2504.05897) | Hybrid CPU-GPU MoE scheduling/cache | **NI**: no CPU expert scheduler |
+| PreScope / LayerScope | [2509.23638](https://arxiv.org/abs/2509.23638) | Predictive MoE scheduling | **NI** |
+| SSD-LLaMA | [2609.18110](https://arxiv.org/abs/2609.18110) | SSD-native trillion-param MoE | **NI/EV**: Linux/SSD architecture; not ported |
+| PagedMoE | [2611.03173](https://arxiv.org/abs/2611.03173) | Cross-precision expert caching | **R/NI**: multiple precisions not stored |
+| CECAR | [2611.20119](https://arxiv.org/abs/2611.20119) | Cache/expert co-aware routing | **NI** |
+| OD-MoE | [2512.03927](https://arxiv.org/abs/2512.03927) | Offloading/decoding MoE scheduling | **NI** |
+| PACER | [2612.02987](https://arxiv.org/abs/2612.02987) | HBF-hardware MoE | **R/NI**: HBF memory not present |
+| ExpertFetch | [2612.27039](https://arxiv.org/abs/2612.27039) | On-chip L2 caching unit simulation | **NI** |
+| Tideway | [2611.14848](https://arxiv.org/abs/2611.14848) | 3-tier expert storage, heat/pin policies | **P**: 3-tier VRAM/RAM/disk store, heat quotas, pinned host slabs, per-layer host quotas exist; cross-request dedup pools, variable per-phase tensor layouts/repacking not |
+| Speculating Experts | [2603.19289](https://arxiv.org/abs/2603.19289) | Cross-layer route predictor + async VRAM prefetch | **Opt-in/disabled**: `NINFER_RDNA2_VRAM_PREFETCH=1` implemented; measured regression (28.58 vs 32.56 tool tok/s warm) and default off |
+| MoEpic | [2509.08342](https://arxiv.org/abs/2509.08342) | Vertical expert split / device staging | **EV/NI**: vertical split deferred; host/ReBAR direct read measured same 27.1 GB/s as DMA, PCIe-bound |
+| Seppia | [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia) | 3-tier cache + spec verification + codecs | **P**: cache/heat/pin and DFlash/MTP opt-in capabilities exist; remaining DFlash2/Suffix drafter for Qwen4/Inkling2, CUDA Mega-Graph, W4A8/int8 KV default, host-pinned PLE table not ported |
+| Strata | [Niko1221/Strata](https://github.com/Niko1221/Strata) | n-gram hash, expert cache, CPU miss share | **P**: n-gram/context lookup and heat cache exist; CPU miss-share/AVX2 pool and Strata server not ported |
+| Basalt | [jesdga95/basalt](https://github.com/jesdga95/basalt) | 3-tier cache, per-layer quotas, pinned slabs, prefetch, WDDM lessons | **P**: per-layer VRAM/host quotas, decayed heat, protected pins, lazy pinned 16-slot host slabs, overlapped-read prefetch ring, WDDM lessons implemented; CPU expert share/AVX2 kernels, IOCP/direct-read tuning, cross-request borrowing/dedup, `.basalt` format and route-tail skip not |
+| LookAtMyQuant | [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant), [Qwen4-35B-A3B 3.5-10.6GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB) | KL-measured trellis quantization compiler + flash-split runtime (hot weights resident, cold experts via `os.pread` LRU), two-tier K2V1 KV, prompt prefix cache, paged continuous batching (2.4 MoE inference, expert caching and CPU-GPU/disk streaming) | **P/EV**: heat-decayed expert cache with disk streaming, host-backed/paged KV, streaming n-gram/PLE tables, exact multi-entry prefix cache and split-KV decode reductions now exist. README review (2026-12-22): their runtime keeps sliding-window KV as small FP16 rings, global KV at q8_0/q4_0, and moves cells past a VRAM limit to pinned host memory (we have rings + host KV); K2V1 is a 2-bit K / 1-bit V tier (our KIVI is 2/2 - a 1-bit V mode is the concrete gap); they fuse chunked Gated DeltaNet prefill kernels (16-37% prefill on Qwen3.8-27B; our GDN is token-sequential) and split long-span attention decoding 32/64-way (our split-KV is up to 8-way on the ROT/BF16 paths); Turbo4 does 4-bit speculative decoding with dynamic beam trees and exact suffix lookup (we have linear chains only); hot-bucket PLE pinning, 16-way parallel table reads and paged continuous batching not ported. Trellis formats (`rtr1-4`, `lm4-8`) and packed HF checkpoints are conversion-side / not GGUF as-stored, so the model itself is EV methods-only |
+| DeepSeek-V4.1-Flash report | [2609.19969](https://arxiv.org/abs/2609.19969) | Compressed latent/indexer KV, SWA bounded replay, DSpark, mHC | **P**: cross-layer KV/index reuse, compressed caches, SWA bounded replay (`NINFER_RDNA2_DS41_REPLAY=1`) implemented; full DSpark Markov/multi-stage drafter, Single-Pass mHC, encoder SWA replay, prefix cache of replay state, overlapped Engram reads not |
+- **Veltra public reference** (`MrRetslav/veltra-public`, CPU engine): opt-in lossy MoE top-k cap added as
+  `NINFER_RDNA2_MOE_K` (renormalized top-k; default off). Method map: APEX
+  router-mass renormalization (`rc3_nrm`) NI (lossy), screened output head NI,
+  EAGLE-3 drafter + Q4 tree verification NI (MTP/DSpark/DFlash verification
+  exists), hybrid prefix state snapshots now P (Gemma4/Qwen3.5/Qwen4/Inkling2
+  prefix cache), CPU AVX2 expert pool NI, continuous batching NI, int8 KV and
+  chunked DeltaNet prefill already exist. Their measured non-wins (sub-4-bit
+  requantization, router-threshold pruning) match ours.
+  CPU-only benchmarks (docs/BENCHMARKS.md, Ryzen 9 3900, 8-12 threads):
+  Qwen3.6-35B-A3B pp512 155.69 / decode 44.74 tok/s (top-8 + MTP) against
+  llama.cpp 98.24 / 12.44; Qwen3-30B-A3B decode 19.5/18.6/17.3 tok/s default at
+  8 threads; Qwen4 19.98 tok/s at 9 threads. Implication for us: RDNA2
+  Qwen3.5-35B-A3B decode at 4K is ~18.4 tok/s, barely above a 9-12-thread CPU
+  engine, so expert delivery rather than math is the bottleneck. The shared CPU
+  routed-SwiGLU kernels for the exact Qwen3.5 geometry (h2048_i512_e256_k8
+  q4_q6/q4_q5) already exist under src/ops/moe/routed_swiglu/cpu, so the CPU
+  expert share is the highest-value MoE port.
+  Measured own CPU ceiling (`probe_cpu`, Ryzen 5 5600X 6C/12T, DDR4): RAM
+  streaming 29.0/39.1/40.1/35.8 GB/s at 1/2/4/12 threads; AVX2 K-quant dots
+  6.15/12.5/24.9/29.5 GMAC/s. That gives ~10 tok/s for a 3B-active model
+  (MAC-bound) and ~5 tok/s for Qwen3.8-Flash-Next (8.1 GB/token, bandwidth-bound)
+  - Veltra's 20.2/38.5 sits 2-4x above us on the same class mainly because
+  their benchmark runs 9 pinned threads on a 12-core 3900 while we have 6
+  physical cores: 20.2 tok/s on A3B needs ~53-60 GMAC/s, i.e. ~6 GMAC/s per
+  thread, matching our measured 6.15 single-thread. Per-core the AVX2 dots
+  already match; with 6 cores our CPU would be MAC-bound at ~37 GMAC/s (~12
+  tok/s for A3B) while their 9 threads are DRAM-bound at ~30 GB/s. The GPU path
+  (37.3) stays ahead of all of it.
+  MTP on Qwen3.8-Flash-Next measured neutral within run noise (38.33/38.43 tok/s
+  at 2/3 draft tokens vs 35.8-38.5 plain), consistent with the head cost per
+  draft token.
+  Cross-engine check on the same model class (measured 2026-12-23): our GPU engine
+  on Qwen3.5-35B-A3B does 37.3 tok/s decode / 264 tok/s prefill, against Veltra's
+  CPU Qwen4-35B-A3B 20.2 plain and 38.5 with EAGLE-3 speculation - so plain GPU
+  decode already beats plain CPU decode 1.85x, and their speculative 38.5 only
+  matches it. The transferable Veltra win is therefore the tree/batched
+  speculative verifier (1.9x over their bandwidth bound), not CPU execution:
+  CPU-only for our 8.1 GB/token active set would be ~5 tok/s from RAM bandwidth
+  alone. Sub-4-bit requantization also became compute-bound and lost acceptance
+  on their Zen 2, matching our -RQ caution.
+
+### 2.5 Speculative decoding and drafting
+
+| Paper / reference | Link | Proposal | Status / remaining gap |
+|---|---|---|---|
+| Fast Inference from Transformers via Speculative Decoding | [2211.17192](https://arxiv.org/abs/2211.17192) | Draft-then-verify lossless acceptance | **P**: target verification of MTP/DSpark/DFlash drafts implemented; sampled rejection-sampling path not universal |
+| Medusa | [2401.10774](https://arxiv.org/abs/2401.10774) | Multiple decoding heads | **NI** |
+| EAGLE-3 | [2503.01840](https://arxiv.org/abs/2503.01840) | Feature-level drafting head | **NI**: only artifact-supplied MTP/DSpark/DFlash companions; no EAGLE-3 loader/tree |
+| Multi-token Prediction | [2404.19737](https://arxiv.org/abs/2404.19737) | MTP objective | **P**: MTP heads supported when artifact carries them (Qwen35/4/DeepSeek4 preview); no MTP training/conversion-side producer |
+| REST | [2311.08252](https://arxiv.org/abs/2311.08252) | Retrieval-based suffix drafting | **P**: context lookup/multi-token drafts exist; full retrieval index/suffix data structure not |
+| SSSD | [2411.05894](https://arxiv.org/abs/2411.05894) | N-gram speculative decoding | **P**: context lookup exists; hardware-adaptive depth/tree policy not |
+| Cacheback | [2511.21699](https://arxiv.org/abs/2511.21699) | LRU n-gram cache drafts | **NI** |
+| Goose | [2604.02047](https://arxiv.org/abs/2604.02047) | Anisotropic speculation trees | **NI**: linear chains only; GDN state recovery for trees not |
+| Speculative Decoding: Performance or Illusion? | [2601.11580](https://arxiv.org/abs/2601.11580) | Workload acceptance/verification study | **EV**: used for opt-in/default-off discipline; no code |
+| STAND | [2506.04708](https://arxiv.org/abs/2506.04708) | Stochastic adaptive n-gram drafting | **NI** |
+| DSpine drafter (Tencent) | [WaveCut/Qwen3.8-27B-DSpine](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-all) | Standalone drafter artifact | **NI** in RDNA2 tree |
+| DMTP drafter / Qwen4 DFlash2 / Gemma4 DFlash-DSpark | artifact references | Companion drafters for Qwen4/Gemma4 | **NI**: Qwen4 embedded MTP only; no Qwen4 DFlash2/DMTP, no Gemma4 assistant/DFlash/DSpark |
+
+### 2.6 Systems, scheduling and measurement papers
+
+| Paper / reference | Link | Proposal | Status / remaining gap |
+|---|---|---|---|
+| FlexGen | [2303.06865](https://arxiv.org/abs/2303.06865) | Cost-model placement/batching/offload | **P**: 3-tier weight/KV offload exists; offline placement search and batching not |
+| LLM in a flash | [2312.11514](https://arxiv.org/abs/2312.11514) | Flash-backed inference, large aligned reads | **P**: whole-expert grouped reads and bounded staging exist; no window/skip activation (lossy), IOCP/O_DIRECT tuning not complete |
+| Sarathi-Serve | [2403.02310](https://arxiv.org/abs/2403.02310) | Chunked prefill + stall-free batching | **P**: `prefill_chunk` exists and its default is now the qwen4exp cap (1024): Qwen3.8-Flash-Next 2048-token prefill 59.6 -> 199.0 tok/s (3.3x), decode unchanged; mixed prefill/decode serving scheduler not |
+| SGLang / RadixAttention | [2312.07104](https://arxiv.org/abs/2312.07104) | Radix prefix cache | **P**: multi-entry exact prefix cache (`NINFER_RDNA2_PREFIX_CACHE`, 4 LRU entries, longest full-prefix match) for Gemma4/Qwen3.5/Qwen4/Inkling2 with measured 40-671x full-hit and 4.6-21.7x partial-hit prefill reuse; radix node sharing/dedup of stored state and a serving scheduler not (opaque state snapshots are per entry) |
+| Dissecting CPU-GPU Unified Physical Memory on AMD MI300A | [2508.12743](https://arxiv.org/abs/2508.12743) | MI300A UPM/coherence study | **R/EV**: APU/CDNA, not gfx1031 |
+| Microbenchmark-Driven Analytical Performance Modeling | [2605.04178](https://arxiv.org/abs/2605.04178) | Calibrated analytical roofline | **EV/NI**: probes exist; analytical model not adopted |
+| Stream-K | [2301.03598](https://arxiv.org/abs/2301.03598) | Work-balanced GEMM decomposition | **NI** |
+| Taming Bitwise Behavior in GPU Kernels with Tensor Core | [2609.11356](https://arxiv.org/abs/2609.11356) | Reduction-order invariance checks | **P**: fixed-order routes/oracle tests exist; no static bitwise checker |
+| God Does Not Play Dice: Batch Invariance | [2610.36623](https://arxiv.org/abs/2610.36623) | Batch-invariance kernel audit | **P**: `test_batch_invariance` audits GQA attention (BF16/ROT4/KIVI), the KIVI store under two chunkings, RMSNorm rows, dense Q4_K matmul and grouped MoE gate/up (cross-expert independence) at 64 tokens: ROT4, KIVI store, RMSNorm, matmul and grouped MoE bitwise; BF16 attention 1.79e-07 (prefill/tile kernel switch at batch >= 8); KIVI attention 0.373 (2-bit window/finalize boundary depends on total stored rows - inherent to the residual window); GDN multi-token vs per-token is covered by `qwen4 gdn_conv/gdn_recurrent multi-token` PASS |
+| ROCm Compute Profiler RDNA Roofline | [docs](https://rocm.docs.amd.com/projects/rocprofiler-compute/en/develop/conceptual/rdna/roofline.html) | Cache/traffic measurement caveats | Methodology reference only |
+| AMD Instinct LLM inference benchmark | [2603.10031](https://arxiv.org/abs/2603.10031) | MI325X architecture-aware benchmark | **R/EV**: datacenter CDNA findings not authoritative for gfx1031 |
+
+### 2.7 JEPA / representation-learning papers (reviewed, not applicable as engine code)
+
+| Paper / reference | Link | Status / reason |
+|---|---|---|
+| INTACT | [2607.26056v2](https://arxiv.org/abs/2607.26056) | **NI/R**: PyTorch training/control code; only direct-vs-guarded verification gating inspired the opt-in DS4 MTP min-prob/accept gate |
+| SADL | [2611.21596](https://arxiv.org/abs/2611.21596) | **NI/R**: training-side regularizer |
+| LeJEPA | [2511.08544](https://arxiv.org/abs/2511.08544) | **NI/R**: representation training method (SIGReg) |
+| LeWorldModel | [2603.19312](https://arxiv.org/abs/2603.19312) | **NI/R**: pixel JEPA world-model training |
+| V-JEPA 2 | [2506.09985](https://arxiv.org/abs/2506.09985) | **NI/R**: video SSL / robot planner, unrelated to token inference |
+| Platonic representations | [2610.39302](https://arxiv.org/abs/2610.39302) | **NI/R**: representation theory |
+| LeVJEPA scaling laws | [2612.06223](https://arxiv.org/abs/2612.06223) | **NI/R**: video JEPA scaling laws |
+| Chen, Why JEPA and LeJEPA Can Fail | [2612.26987](https://arxiv.org/abs/2612.26987) | **EV**: reinforces target argmax as only acceptance oracle |
+| 360°-JEPA | [2612.22573](https://arxiv.org/abs/2612.22573) | **NI/R**: panoramic video representation training |
+
+## 3. Pending model support
+
+### 3.1 Missing model families
+
+| Family | Reference | Pending items |
+|---|---|---|
+| **Gemma 4** (`Gemma4ForCausalLM` text) | `infer-all-RDNA/docs/gemma4.md`, `tools/reference/gemma4.py` | **Text engine implemented and real-artifact verified** (26B-A4B UD-Q2_K_XL and Q4_0, 31B Q4_0 at declared 262,144; full KV mode matrix, host KV up to 1M override, fused ops; final 1,533 prefill / ~127.8 tool (~113.6 steps) decode on 26B Q2_K_XL). Pending: companion **Gemma 4 Assistant MTP** drafter; DFlash/DSpark drafters for 31B; **vision tower** (27-layer ViT + projection + media tokens); Gemma 4 E2B/E4B/12B `gemma4_unified` (per-layer input embeddings, shared KV layers, audio/vision unified, 12B geometry); value-only full-KV layout; quantized/host-backed KV combinations; chat/tool-call output parsing, serving, multi-sequence/prefix cache, tensor/pipeline parallelism; performance targets |
+| **Flint** (`FlintForCausalLM`, 39.8B MoE, 49 layers) | `infer-all-RDNA/docs/flint.md`, `src/models/flint` | **Text engine + `flint` BPE pre-tokenizer implemented and real `E:\flint-q4_1.gguf` verified at contexts through declared 262,144** (`Hello` -> `150006`, KV 7.57 GB at 262K). Pending: real `Flint-UD-Q4_K_XL.gguf` (23.4 GB) artifact; tokenizer exactness/generated text quality; chat/tool-call output parsing (GLM-4.7 style, typed decisions), reasoning/template edge cases; KV dtype/host-backed KV; context lookup drafting; serving/multi-seq/prefix cache; tensor/pipeline parallelism |
+| **Hy4-Flash** (`HYV4FlashForCausalLM`, 125B total / 13B active, 42 layers) | `infer-all-RDNA/docs/hy4-flash.md`, `src/models/hy4_flash` | **Text GGUF engine now implemented (synthetic verified)** in `hy_v4_flash`: 4-stream iHC + output collapse, hybrid absorbed gated MLA with sinks (SWA ring + sparse), compressed k-pool indexer, leading dense + latent clamped-SwiGLU MoE + shared expert, Engram hash/table/gate, BF16 latent KV with opt-in host-backed sparse KV (`NINFER_RDNA2_KV_HOST=1`), batched pinned MLA and optimized indexer scoring. Pending: real `Hy4-flash-dondon-Q2_K_M` (56 GB) + Engram table (36 GB) load/prefill/decode/score and real tokenizer/dialect validation; quantized/paged KV codecs and async overlapped host staging (current sparse host path syncs per layer/chunk); Engram table residency tiers; GPU-optimized unpinned projections and faster/async indexer selection; context cache/prefix reuse; fixed-budget Latent MoE overlays; serving/TP/pipeline; real artifact absent on E:/C: |
+| **Dense Qwen4** (`Qwen4ForCausalLM`) | `infer-all-RDNA/docs/qwen4-dense.md`, `src/models/qwen4_exp` | Same GDN + sparse-QSA blocks as Qwen4exp with SwiGLU MLP in every layer and MTP dense MLP, no MoE, no PLE/ngram table; geometries 2560/5120 hidden, hc rank 320/640, 24Q/2 or 4KV ×256, GDN 16 key/48 value heads ×128, indexer 4×128, intermediate multiple of 256; source is safetensors conversion path, no public checkpoint (synthetic only); real artifact absent |
+| **Edge0-145B / Edge0-120B** (latent MoE `Qwen4Exp` variant) | `infer-all-RDNA/docs/edge0.md`, `tools/convert/edge0.py` | 8-group latent experts (width 1792 for 145B, 1280 for 120B) between group encoders/decoders; Q8_0/Q4_0 encoder/decoder matrices; NVFP4 or Q3_K/IQ4_NL experts with per-expert FP32 multipliers or per-layer column scales; n-gram table FP8/IQ4_NL; MTP block; vision tower; converted `.ninfer` packs not readable in RDNA2 tree (GGUF only), release folders absent |
+| **Dexter-1 0.8B** (`DexterPolicy`, Steelman Labs VLA) | `infer-all-RDNA/docs/dexter.md`, `src/models/dexter` | Action-model forward pass (mouse cursor rows/buttons, no text generation); BF16 and INT8 per-64 weights/activations with INT8-row activation rounding; image/patch embedding, vision tower, cursor history; prefix reuse of cached image embeddings/KV/recurrent state bit-for-bit; `ActionEngine` route (`include/ninfer/action.h`); WebSocket protocol version 106 msgpack + `POST /v1/step` HTTP JSON/msgpack + session endpoints; no artifact on disk, no serving/vision stack in RDNA2 tree |
+| **GLM-5.3-Flash** (`GLM5Next` upstream catalog) | upstream README/model catalog | Model architecture/runtime not implemented in RDNA2 tree and artifact absent locally; add as explicit family after reference implementation exists in `ninfer-all-RDNA`/artifacts available |
+| **Qwen3.8-27B / Qwen3.6-27B dense catalog entries** | `docs/models.md` | `Qwen3.8-27B` dense (groupwise-int/nvfp4) reports in reference catalog; RDNA2 tree has not verified a 27B dense artifact (only 2B `qwen35` dense path verified); requires real artifact + geometry check, DSpine/DFlash2/MTP drafting, vision if present |
+
+### 3.2 Pending per-model items for models already loading in RDNA2
+
+- **Qwen3.8-Flash-Next (`qwen4exp`)**: real MTP/DFlash2 companion attach and quality/perf validation on 1M artifact; MTP default remains off; no `qwen4` latest looped variants; prefix caching; vision tower absent; serving absent; paged KV only ROT (INT8/NVFP4/FlagRot/QJL/SAW/KVLinC paged rejected); CPU expert share absent.
+- **Qwen4-35B-A3B (`qwen4exp`)**: MTP drafting remains slower than plain decode on this card (default off); no Qwen4 DFlash2/DMTP companions; Qwen4 sparse QSA supports all flat codecs and ROT-paged, but paged INT8/NVFP4/FlagRot/QJL/SAW/KVLinC remain rejected; vision absent; multi-sequence path limited (no continuous batching/serving); real loop adapter support absent.
+- **Qwen3.5-35B / Tiel-Coder / Ornith (Qwen35-MoE)**: MTP companion/embedded nextn loads, but gains are modest and k>=2 often slower; Ornith DFlash2 companion loads opt-in but is slower than off for short prompts; full-layer MTP head streaming for larger embedded heads not implemented; vision absent; no serving.
+- **Qwen3-Coder-53B / K2-Horizon / Laguna / Inkling2 / DeepSeek-V4 / DeepSeek-V4.1 / GLM-4.7 / DeepSeek-Coder-V2**: KV modes remain opt-in and paged coverage is limited; host-backed KV streaming works only `k2-horizon`/`qwen3moe`; Inkling2 DSpark host-KV at 1M is ~4 GiB extra host RAM and long-active-context draft attention is PCIe-bound; Inkling2 LooM opt-in (`INK_LOOM=1`, modes `publish`/`mid`/`pair_*`/`overwrite`, per-layer filter) reduces unique layer caches but is approximate on the existing per-visit-KV checkpoint (NLL +0.126 best `mid`, +0.679 `publish`; ROT4 KV quantization is better on both quality and memory) and lacks path search/planner/SWA replay; DeepSeek-V4 preview MTP only first draft accepted and neutral/slower; DS4.1 replay is opt-in approximate at boundary; vision towers/vision/model-specific tool-call dialects/serving/TP/pipeline all absent in RDNA2 tree.
+- **TQ1/TQ2 artifacts** (`E:/qwen-tq1*.gguf`, `qwen-tq2-fixed.gguf`): codec kernels pass oracle tests, but those on-disk artifacts are misquantized or missing tokenizer metadata (`diagnose-6700xt.m` §2.5); fix artifacts or regenerate, do not weaken loader.
+- **All models**: `.ninfer` v3/v4 artifacts, HTTP/OpenAI/Anthropic/WebSocket serving, structured output, tool-calling output parsers, vision/video, tensor parallelism, pipeline stages, distributed multi-GPU, and CPU expert share remain missing.
+
+### 3.3 Pending per-model items for models not yet implemented
+
+- **Gemma 4 26B-A4B / 31B** (text validated on real 26B Q2_K_XL/Q4_0 and 31B Q4_0 GGUFs at declared 262,144, KV quant matrix and host KV tested; final 26B Q2_K_XL 1,533 prefill / ~127.8 tool decode): pending Google Assistant MTP (`gemma4-assistant` GGUF) drafter; Gemma 4 DFlash/DSpark drafters; vision mmproj tower (`gemma4v`, 16 heads × 72, patch 16, pooling, soft tokens); tool-call dialect `<|tool_call>call:NAME{...}<tool_call|>` response parsing; thinking channel; quantized KV + host KV combinations; long-context host-KV decode speed; TP expert/weight split; performance targets.
+- **Gemma 4 E2B / E4B / 12B (`gemma4_unified`)**: per-layer input embeddings (`hidden_size_per_layer_input`, `embedding_length_per_layer_input`, per-layer token tables, per-layer projection/norm/scales), shared-KV layers (`num_kv_shared_layers`, `kv_shared_layer_index`), `Gemma4UnifiedForConditionalGeneration` config and audio/vision unified components; not supported by reference NInfer converter either (`tools/convert/gemma4.py` refuses per-layer embeddings/shared KV), so this is a separate expansion.
+- **Flint** (real `E:\flint-q4_1.gguf` validated through declared 262,144): exact `flint` pre-tokenizer conformance on whitespace/punctuation edge cases; GLM-style `<tool_call>` parser, typed decisions, reasoning closing; KV dtype/paging/host-backed KV; DSpine/context lookup; multi-seq/serving/TP; real `Flint-UD-Q4_K_XL` artifact.
+- **Hy4-Flash** (text added): real artifact validation (tokenizer metadata/dialect, real load/prefill/decode/score); quantized/paged KV codecs (host-backed BF16 exists); async overlapped host staging; Engram table residency modes (`disk`/`ram`/`ram-hot` separate table); prefix cache/context reuse; packed/grouped unpinned MLA projections and faster indexer selection; fixed-budget Latent MoE; serving/multi-seq/TP; real Engram token map hash checks.
+- **Dense Qwen4**: everything in §3.1, including dense-MLP MTP block, no-PLE config validation, `qwen4_dense` synthetic checkpoints; no public weights.
+- **Edge0**: everything in §3.1, including 8-group latent expert/encoder/decoder loading, per-layer column scaling, FP8 n-gram table, vision, MTP, and `.ninfer`/pack conversion or a GGUF artifact pipeline.
+- **Dexter-1**: everything in §3.1, including action protocol server and bit-exact cached prefix state reuse.
+- **DSpine / DMTP / Qwen4 DFlash2 / Gemma 4 drafters**: companion artifact loaders, inference kernels and acceptance gates not implemented in RDNA2 tree.
+
+## 4. Pending platform / optimization work
+
+### 4.1 Performance and architecture backlog
+
+- **Runtime requantization switch (`-RQ`/`--requant`/`requant_bits`)**: opt-in lossy re-encode of pinned dense tensors into a smaller stored format at load time (codec matrix in `src/rdna2/ops/ggml_requant.h`: F32/F16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K decode, F16/Q8_0/Q4_0 encode; virtual-tensor resolution in `linear()`; enabled at the qwen4 dense pin sites). Measured on Qwen3.8-Flash-Next (2 repeats): prefill 122.8 -> 143.1 tok/s (+16.5%), decode 35.5 -> 37.2 tok/s (+4.9%, within run noise), ids identical. Full chunk (2048-token prompt, warm): baseline 269.8 -> 327.7 tok/s with -RQ 4 + MOE_K=6 (+21%). `-RQ 2` (Q2_0) is rejected until its encoder exists; expert-tensor requantization is the next step. Codec oracle: `test_requant_codecs` in `test_gguf_formats` (K-quant decoders match the dot references, all pairs within measured RMS bounds).
+- **Dense GGUF GEMM split-K for under-filled grids**: `matmul_f32` gained optional `splitk_scratch`/`splitk_floats`; when the tile grid (rows/64 x tokens/32) leaves most CUs idle, the tile4s GEMM launches a K-split z dimension and `matmul_splitk_reduce_kernel` sums the partials in fixed ascending order (deterministic and batch-invariant, unlike atomic float adds). Runtime scratch `gemm_split_ws` (8 MiB, accounted in the qwen4 workspace). Measured on Qwen3.8-Flash-Next (RX 6700 XT, 32-token prompt, 8 decode, median of 5): **prefill 80.6 -> 121.0 tok/s (1.50x)**, decode 36.2 -> 35.8 unchanged within noise (decode uses the decode kernels); the worst shape Q5_K 320x10240 went **3.0 -> 20.4 GB/s per launch (5.9x)**, Q8_0 640x2560 8.5 -> 31.8, F16 128x2560 2.5 -> 17.7, F32 320x2560 22.7 -> 107; shapes whose grid already fills the card are flat and F32 4x10240 gained nothing (x staging dominates at 4 rows). Greedy ids identical to the pre-split run. Oracle: `test_splitk_matmul` (split vs unsplit within 1e-3 for q8_0/q4_k/q5_k/q6_k, q8_0 against an independent double-precision host oracle 2.74e-05, one-float scratch guard bitwise). Next: the same split for the full-chunk 64x128/8x128 tile kernels, which serve long prompts - **measured 2026-12-23 and rejected**: in the clean 2048-token prefill trace the under-filled tile64x128 launches (40-79 blocks) total only 246.7 ms of that kernel's 2195.5 ms (a 4-way split could save ~100-120 ms, ~2% of prefill; the scratch for 40+ blocks x 4 splits x 8192 floats would also exceed the 8 MiB workspace at the top of the range) and tile8_128's under-filled launches total 9.4 ms. The well-filled 64x128 launches (1948.8 ms) are not helped by split-K at all - their limit is the inner loop, not grid fill.
+- **Eliminate per-layer MoE routing readback stalls**: Inkling2's MoE now runs device-side end to end (`moe_group_routes_f32`/`moe_build_device_jobs_f32` + grouped gate/up/down/reduce; no route D2H on the device path; warm prefill 226.8 tok/s, decode 32.9 tok/s, ids match the host path), with the host loop kept as fallback when a layer's experts are not fully VRAM-resident. Qwen/Qwen3.5/DeepSeek/K2/Laguna/DeepSeek4 paths still copy route ids/weights D2H and synchronize each layer (or equivalent); the same device route/job pattern is the next port. This is the largest structural decode gap on Qwen3.8-Flash-Next (measured ~8.8 ms/step idle). Full-chunk prefill evidence 2026-12-23 (2048-token prompt, clean single-run trace): device span 9.97 s = 5.61 s kernels + **4.36 s idle**, and **99.4% of the idle (4.33 s) sits immediately before `qwen4.moe_gate_up_silu` kernels** (647 launches, max gap 63.3 ms); `qsa_attention` has ~0 gap. Host submit cost is only 331 ms total, so it is not launch overhead - it is the per-layer `stream.synchronize()` after the route D2H (gguf_runtime.cpp:16562-16566) plus the just-in-time expert loads that follow it on the main stream. Isolation runs: `--host-mib 24000` idle 4.24 s (no change), `NINFER_RDNA2_COPY_STREAM=1` idle 3.76 s but kernel time rose enough that the total span got worse; neither knob fixes it. The fix is the Inkling2 device-side route/job pattern, or prefetching the next layer's expert set on the copy stream while the current layer computes (all experts are active in prefill, so the routing need not be known in advance).
+- **CPU expert compute share on AVX2** (Fiddler/KTransformers/Basalt/Veltra ideas): AVX2 host Q4_K/Q5_K/Q6_K dots and a routed SwiGLU kernel exist in `src/rdna2/ops/ggml_host.h` (oracle-verified, 5.5x over scalar) and the Qwen3.5 MoE path has an opt-in share (`NINFER_RDNA2_CPU_SHARE`, ids identical to GPU-only). Measured on the RX 6700 XT + Zen 3 with MXFP4 experts: 1.03 vs 20.43 tok/s at share 50 (2 GiB VRAM cache) - the PCIe copy it replaces is far cheaper than scalar host dots, so it stays opt-in. Re-measured 2026-12-23 on Qwen3.5-35B-A3B (Q4_K experts, default caches): share 0/50/100 = 37.33/36.31/37.28 tok/s, ids identical - neutral at best, since the GPU is bandwidth-bound and 10 CPU threads add at most ~30 GMAC/s to a ~140 GMAC/s pipeline. Needed to use idle CPU bandwidth alongside GPU/PCIe for host/disk expert misses on machines with a stronger CPU relative to the bus.
+- **Disk/IO path**: use Windows overlapped I/O with IOCP/queue-depth>1, aligned direct/cached read policy, and buffer reuse instead of one `CreateEvent`/blocking `ReadFile` per extent in `MappedFile::read_at`; evaluate large-page pinning and slab sizing; preserve WDDM-safe fences. DirectStorage 1.3.0 and 1.4.0-preview1 (latest, `dstorage/ds14`) evaluated with `probe_ds` (SATA SSD model shard): its I/O bypasses the OS page cache, so it stays at raw-disk speed (0.29 GB/s vs 14.4 GB/s cached for the same extents), and even with `ForceFileBuffering` it reaches 7.7 vs 13.9 GB/s for plain cached reads - rejected. Queue depth still matters on cold reads (4 overlapped threads 18.5 vs 8.95 GB/s in `probe_io`), so overlapped/IOCP reads that keep OS-cache buffering are the remaining lever.
+- **Lossy opt-in MoE top-k reduction** (Veltra `--moe-k`): implemented as
+  `NINFER_RDNA2_MOE_K` for Qwen4exp, Qwen35-MoE, Qwen3-MoE, Laguna, K2,
+  DeepSeek2, DeepSeek4, DeepSeek4.1, Inkling2, Gemma4, Flint and Hy4-Flash
+  (min(top-k, env), renormalized weights, default off/lossless; Qwen4-35B
+  measured 52.86 -> 54.95 -> 56.52 tool tok/s at off/k=6/k=4 with output
+  divergence at token 7/5). Qwen3.8-Flash-Next (32-token prompt, 2 repeats):
+  decode 38.2 -> 41.7 -> 42.8 tok/s and prefill 115.9 -> 150.2 -> 161.2 at
+  off/k=6/k=4, ids identical at k=6 and divergent at k=4. Combined with
+  `-RQ 4`: prefill 175.0 tok/s (+51% over native; each knob alone 143.1/150.2)
+  while decode 39.6 stays within run noise of the individual results. Remaining:
+  perplexity/quality gates and top-k routing-bias interactions.
+- **Screened output head** (Veltra `--screen-head`): 2-bit/4-bit candidate screen + exact int8/F32 re-rank not implemented.
+- **Speculative drafting improvements**: adaptive draft depth/confidence gating; tree verification (`SpecLA`/`Twig`/`Goose`); smaller/faster standalone drafters (DSpine, EAGLE-3, DSpark full stages); current Qwen4 MTP/DFlash2/DS4 preview MTP often neutral/slower; Ornith DFlash2 slower on short prompts; default remains off. Qwen3.8-Flash-Next measured 2026-12-23: lookup drafting 2/4 tokens = 37.1/41.2 tok/s vs ~38 plain (lossless, ids identical - no multiplier on this prompt), MTP 2/3 = 38.33/38.43 (neutral); the draft cost per token is what has to fall before speculation pays.
+- **Hybrid model prefix cache** (Qwen3.5/Qwen3.6/Qwen3.8/Qwen4/Inkling2/Flint/DeepSeek): snapshots of GDN conv/recurrent state + KV ring for repeated prompts/sessions (Veltra reports 10x prefill reduction on similar workloads). **Gemma4, Qwen3.5 and Inkling2 done, opt-in** (`NINFER_RDNA2_PREFIX_CACHE=1`): multi-entry (4, LRU) exact prompt prefix cache over the per-layer KV or conv/recurrent state buffers plus the next token; an entry is only restored when its full token prefix matches (`prefix_lookup`), since a snapshot is valid only at exactly its captured length. Full-hit warm prefill on the 613-737-token prompt: Gemma4 **0.965 s -> 0.0239 s (40x)**, Qwen3.5-35B-A3B **1.133 s -> 0.0174 s (65x)**, Inkling2 **3.252 s -> 0.0279 s (~117x)**, Qwen4-35B-A3B **9.192 s -> 0.0137 s (~671x; cold run vs warm run in one process, weight-warming not separated)**, ids identical to cold runs. Partial-prefix regression (`NINFER_RDNA2_PREFIX_TEST=1` in `test_smoke`, raw prompt, hit asserted): Qwen3.5 **1.081 s -> 0.0498 s (21.7x)** and Inkling2 **0.4155 s -> 0.0908 s (4.6x)**, ids identical. An earlier version restored at the token LCP instead of the entry length and produced wrong ids on Qwen3.5 (`4639 11316 369 264` vs `4639 43117 279 11088`); fixed. Remaining: other state families, and a radix tree over shared prefixes.
+- **KV paged/quantized coverage**: add paged INT8, NVFP4, FlagRot/FlagRot-QW, QJL, SAW, KVLinC (`tpp` layouts, page store/load kernels, estimators, tests); add KV codecs for Gemma4/Flint/Hy4/Edge0/Dexter as their families land (Hy4 host-backed BF16 sparse KV now exists).
+- **Prefill chunk caps raised across families** (`chunk_capacity` clamps in `init_*`; output ids verified identical at each chunk size on the `Hello`/8-token prompt): Qwen3.5-35B **283.9 -> 500.9 -> 589.0 tok/s** (614-token prompt, warm, chunk 64/512/1024), K2-Horizon **111.5 -> 219.0 -> 264.1**, Flint **132.1 -> 221.8 -> 250.0**; Laguna, DeepSeek-V4-Flash, DeepSeek-V4.1-Flash and synthetic Hy4 verified at chunk 512 (ids match chunk 64) and stay at 512; Gemma 4 already 1024. Inkling2 detail below.
+- **Inkling2 prefill chunk cap raised 64 -> 1024** (`chunk_capacity` clamp in `init_inkling2`; `arch_chunk_cap` estimate kept separate): same 737-token prompt, warm prefill **102.0 -> 162.9 -> 175.0 -> 194.4 tok/s** at effective chunk 64/256/512/1024 on RX 6700 XT, output ids identical at chunk 64 vs 1024 (`Hello`/8: `200001 200008 371 150409 150239 150330 196980 32269`), 262K context loads and runs (`kv_bytes=8,882,487,296`). RDNA2 reasoning: on a 12 GB card the MoE is weight-streaming bound, so larger chunks amortize each expert's weight read over more rows (4 rows/expert at chunk 64 vs 32 at 512). Still behind llama.cpp ROCm (865 tok/s pp512) because the Inkling2 MoE stays a host-driven per-expert loop with a route D2H sync per visit (traced 100-token prefill: device busy only 14% of wall, 97% of device time in two per-expert matmul kernels); next step is device-side grouped MoE.
+- **Inkling2 MoE moved to the device grouped path** (`moe_group_routes_f32`/`moe_build_device_jobs_f32` + grouped gate/up/down/reduce through `run_grouped_moe_device`, all 128 experts preloaded per layer, host loop kept as fallback): warm prefill **194.4 -> 226.8 tok/s**, decode **18.7 -> 32.9 tok/s** on the same card, output ids identical to the host path (`Hello`/32 ids match). Required new grouped kernels for the artifact's block-64 expert types: Q2_0 (`IsBlock64`) and NVFP4 (`decode_nvfp4_value`), both oracle-verified against host FP64 dot products over the exactly dequantized stored weights (`grouped_moe_q2_0 gate 6.7e-08 down 1.6e-08`, `grouped_moe_nvfp4 gate 7.3e-4 down 1.6e-2`, full `test_gguf_formats` 280 PASS / 0 FAIL). Per-visit device MoE is still ~1.4 TFLOP/s effective; the remaining gap to llama.cpp is GEMM efficiency, not launches. NT sweep on the block-64 down path (same 737-token prompt): NT=8 baseline Q2_0 60.3 / NVFP4 74.4 ms per visit; **NT=16 accepted** (NVFP4 69.8 ms, warm prefill 226.8 -> 239.6 tok/s); **NT=32 rejected** (warm prefill 203.2 tok/s, Q2_0 72.2 / NVFP4 79.3 ms); **shared-scale decode rejected** (Q2_0 62.9 ms scalar / 74.5 ms float2 vs 60.7 baseline); **4-block register blocking rejected** (Q2_0 64.0 -> 74.9 ms); **decode GEMV down rejected** (8 rows/warp, ids match, decode 28.3 vs 32.7 tok/s). **int8/dot4 down re-evaluated and not implemented**: the i8 grouped path supports only 8 types (`ggml_i8_type_supported`); Q2_0 could be added exactly (uniform 2-bit codes) but NVFP4 cannot (non-linear E2M1 codebook, int8 dot would be approximate), so it would cover at most the Q2_0 layers, and DOT4 is already a measured non-win here (Inkling ~no change, K2 219 -> 133.8 tok/s). On Qwen3.8-Flash-Next at full chunk (2048-token prompt, warm, 2 repeats) DOT4=1 + FORCE_MOE_I8=1 is the opposite: prefill 269.8 -> 365.4 tok/s (+35%), ids identical on the measured decode; the i8 activation path is approximate, so it stays opt-in pending longer-generation id checks. -RQ 4 + MOE_K=6 on the same workload: 327.7 tok/s (+21%; the short-prompt gain was +51%, so the knobs lose relative value as context grows). Seven grouped-down variants measured against one accepted (NT=16): the kernel needs a ground-up MMQ-style implementation, not another micro-variant. Per-visit `MOE_DEBUG` times drift ~5% between sessions; only NT=16 reproduced a gain across runs. Hardware ceiling check: at ~13.1 TF FP32 peak, llama.cpp's 865 tok/s already implies ~5-6 TF, so 4x prefill (>21 TF) is above peak and unreachable for this model on this card; 2x decode (126 tok/s) remains plausible.
+- **Inkling2 host grouped fallback** (`run_grouped_moe_layer` with the situ activation) for layers that are not fully VRAM-resident: batches only the active experts, pins each batch and streams the rest. At 262K context (`kv_bytes=8,966,373,376`): warm prefill **118.2 -> 161.6 tok/s (1.37x)**, same output id. At 1K with the device path forced off: **167.1 -> 204.3 tok/s**, ids identical to the device path. The device grouped path remains first choice when a layer fits.
+- **Kernel/runtime optimization** (measured 2026-12-22 on Gemma 4 26B Q2_K_XL: final 1,533 tok/s warm prefill, ~127.8 tool / ~113.6 steps decode, 8-run range 127.2-128.2; traced 8.066 ms/step device, 635 kernels/step): dense Q5_K tile 64x128 added (Q6_K/Q8_0 still 64x64; their 64x128 variant measured slower), grouped MoE i8 tiled kernels exist for IQ2_XS/IQ3_XXS gate/up and IQ4_NL down (IQ3_XXS fast path now used), fused GEMM+GeGLU decode/grouped MoE paths, fused A/B/C (`gemma4_post_norms_f32` next-norm precompute, `rmsnorm_add_then_norm_f32`, `rmsnorm_quantize_i8_f32`), `gemma4_qkv_norm_rope_f32`, fixed-width RMSNorm/head-norm/attention/route-topk kernels, IQ2_XS precomputed mask table, RPW=2 grouped gate/up, shape-specific multirow decode dispatch, and K-quant x-staging removal (E1). Remaining bottlenecks: instruction-issue / LDS-latency limited dot4 inner loops and decode MoE gate/up bandwidth (~240-272 vs 379 GB/s raw; MoE gate/up 1.028 ms/step, down 0.893 ms; dense Q5/Q6 3.872 ms; dense gate/up 0.770 ms), attention ~28 ms prefill, 635 kernels/step decode launch gaps (~0.6-0.9 us/kernel plus amortized chain sync) and ~0.93 ms/step non-matmul decode; 512-thread row-half MoE tiles, launch_bounds/register-cap variants, multirow global/RW3-4/2-3 row-per-warp, NWARPS 4/16/32, RPW 3/4 and dense RPW2 variants were slower and reverted; Hy4-Flash async/overlapped host KV staging + batched unpinned MLA + faster indexer selection + fused Engram still pending (pinned batched absorption/V and pooled-row reuse implemented); graph replay/WDDM event reduction; quantize fusion into producers (30+30 quantize launches/step); zero per-chunk allocations; batch-invariance audit.
+- **Host RAM dense support for >VRAM dense models** (e.g., Gemma 4 31B ~17.8 GB on 12 GB card): current dense fallback streams tiles through a small VRAM ring from `MappedFile`/OS cache; a host-resident dense tier or pinned subset would be needed to keep throughput practical.
+- **Vision/media pipelines** for all families with vision components; prefix media cache; video; audio (Gemma 4 E-series unified).
+- **Measurement/verification**: real-artifact Gemma 4 (26B Q2_K_XL/Q4_0, 31B Q4_0) and Flint load/benchmark/long-context tests completed (26B/31B at declared 262,144 host KV; Q2_K_XL up to 1,048,576 override; Flint through 262,144); benchmark-6700xt.m/diagnose-6700xt.m updated with measured numbers and rejected experiments; preserve PTQ1 gate `-6.73554707 -12.9865961`, `next_after_three=0`.
+
+### 4.2 Product surfaces missing from RDNA2 tree
+
+- `.ninfer` v3/v4 package reader and all `.ninfer`-only artifacts (official NInfer Qwen3.6/3.8/27B, Edge0 packs, Dexter packs, GLM-5.3-Flash, official Qwen4-35B-A3B, etc.). Only direct GGUF files load today.
+- OpenAI/Anthropic-compatible HTTP serving, WebSocket Dexter protocol, streaming, tools/structured-output parsers, reasoning-channel handling, request scheduler/multi-sequence continuous batching, prefix/context cache.
+- Tensor parallelism, expert parallelism across GPUs, pipeline stages, distributed multi-GPU/RDMA.
+- CPU expert share and host-cache budget tuning beyond the measured 16/30/40 GiB tests; explicit `--expert-residency host|disk` policy surface (current RDNA2 runtime uses automatic VRAM/RAM/disk tiers with environment knobs).
+- Loop adapters (`--loop-adapter` overlays for Qwen3.8/Qwen4/DeepSeek-V4.1) and their LoopCD-Hidden math.
+
+## 5. Next implementation order
+
+1. Remaining real-artifact verification: Hy4-Flash (weights + Engram table) on RX 6700 XT (Gemma 4 26B Q2_K_XL/Q4_0, 31B Q4_0 and Flint q4_1_real artifacts are now validated through declared context with outputs/NLL-compatible parity recorded in `benchmark-6700xt.m`/`diagnose-6700xt.m`/README; add logit/NLL scoring where reference files permit); verify real Flint UD-Q4_K_XL.
+2. Gemma 4 remaining components with artifacts available: Assistant MTP drafter, vision tower, KV codecs/paged KV, tool-call/thinking parser. Flint: tool-call/typed-decision parser, KV codecs, real tokenizer conformance. Hy4-Flash: tokenizer dialect/large-context KV (BF16/paged/host-backed), batched MLA/indexer kernels, Engram residency tiers, prefix cache/serving.
+3. Remove Qwen/Qwen3.5/DeepSeek per-layer route D2H sync via device routing/job tables and add optional host/disk CPU expert share (AVX2) with oracle gates.
+4. Extend the opt-in MoE top-k cap to remaining models and add screened-head
+   option with quality gates and Veltra-style prefix state snapshots for
+   hybrid models.
+5. Implement dense Qwen4 next (reuse Qwen4exp GDN/QSA blocks with dense SwiGLU MLP and no PLE, synthetic reference parity), then Edge0, Dexter-1 and the missing serving/vision/TP/platform surfaces. Hy4-Flash text runtime is now implemented and synthetic-verified; its real artifact/KV/serving work is in item 1/2 and §3.1.

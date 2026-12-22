@@ -6,12 +6,15 @@
 #include "rdna2/artifact/mapped_file.h"
 #include "rdna2/core/hip_check.h"
 #include "rdna2/ops/ggml_kernels.h"
+#include "rdna2/ops/ggml_host.h"
+#include "rdna2/ops/ggml_requant.h"
 #include "rdna2/ops/ds41_kernels.h"
 #include "rdna2/ops/qwen4_kernels.h"
 #include "rdna2/ops/extra_kernels.h"
 #include "rdna2/ops/inkling2_kernels.h"
 #include "rdna2/ops/dflash2_kernels.h"
 #include "rdna2/ops/ds4_mtp_kernels.h"
+#include "rdna2/ops/hy4_kernels.h"
 
 #include "nlohmann/json.hpp"
 
@@ -46,6 +49,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <functional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -64,13 +68,29 @@ constexpr std::size_t kSlotBytes = 1u << 20; // 1 MiB weight tiles
 constexpr std::size_t kRowStageBytes = 16u << 20;
 constexpr int kMaxExpertsForRoute = 512;
 
+// Opt-in lossy MoE expert-count cap (Veltra-style --moe-k analog): if
+// NINFER_RDNA2_MOE_K is set to a positive value smaller than the artifact's
+// top-k, route only that many highest-probability experts and renormalize
+// their weights in the existing top-k kernels. Unset/0/larger keeps the
+// artifact's lossless selection.
+int moe_topk_override(int top_k) {
+    const char* s = std::getenv("NINFER_RDNA2_MOE_K");
+    if (!s || !*s) return top_k;
+    char* end = nullptr;
+    const long k = std::strtol(s, &end, 10);
+    if (end == s || k <= 0) return top_k;
+    return std::min<int>(top_k, static_cast<int>(k));
+}
+
 bool q4_rot_bits_paged_ok(int kb, int vb) {
     return (kb == 2 && vb == 2) ||
-           ((kb == 4 || kb == 8) && (vb == 4 || vb == 8));
+           ((kb == 4 || kb == 8) && (vb == 4 || vb == 8)) ||
+           (kb == 130 && (vb == 131 || vb == 132));
 }
 
 std::uint64_t q4_paged_rot_slot_bytes_fn(int kh, int hd, int kb, int vb) {
     if (kh <= 0 || hd <= 0 || (hd % 32) != 0 || hd > 512) return 0;
+    if (kb == 130) return std::uint64_t(ops::qwen4::qsa_paged_kivi_slot_bytes(kh, hd, vb == 132 ? 1 : 2));
     auto bits_ok = [](int b) { return b == 2 || b == 4 || b == 8; };
     if (!bits_ok(kb) || !bits_ok(vb)) return 0;
     const std::uint64_t R = static_cast<std::uint64_t>(hd / 32);
@@ -222,6 +242,91 @@ TensorMeta meta_of(const GgufTensor& t) {
 }
 
 // ---------------------------------------------------------------------------
+// Minimal persistent worker pool for the CPU expert share: the calling thread
+// participates, workers are statically partitioned per dispatch, and `worker` indexes
+// per-thread scratch so tasks never race on shared accumulators.
+// ---------------------------------------------------------------------------
+class CpuPool {
+public:
+    explicit CpuPool(int workers) {
+        workers_.reserve(static_cast<std::size_t>(std::max(0, workers)));
+        for (int i = 0; i < workers; ++i) workers_.emplace_back([this, i] { worker_loop(i + 1); });
+    }
+    CpuPool(const CpuPool&) = delete;
+    CpuPool& operator=(const CpuPool&) = delete;
+    ~CpuPool() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) t.join();
+    }
+    [[nodiscard]] int threads() const { return static_cast<int>(workers_.size()) + 1; }
+
+    // Runs fn(task, worker) for every task in [0, n); blocks until all tasks finish.
+    template <typename Fn>
+    void run(int n, Fn&& fn) {
+        if (n <= 0) return;
+        const int use = std::min(threads(), n);
+        if (use <= 1) {
+            for (int i = 0; i < n; ++i) fn(i, 0);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            job_ = [&fn](int i, int w) { fn(i, w); };
+            n_ = n;
+            use_ = use;
+            pending_ = use - 1;
+            ++gen_;
+        }
+        cv_.notify_all();
+        for (int i = 0; i < n; i += use) fn(i, 0);
+        std::unique_lock<std::mutex> lk(m_);
+        done_cv_.wait(lk, [this] { return pending_ == 0; });
+    }
+
+private:
+    void worker_loop(int index) {
+        std::uint64_t seen = 0;
+        for (;;) {
+            std::function<void(int, int)> job;
+            int n = 0, use = 0;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                if (stop_) return;
+                seen = gen_;
+                job = job_;
+                n = n_;
+                use = use_;
+            }
+            for (int i = index; i < n; i += use) job(i, index);
+            if (index < use) {
+                std::lock_guard<std::mutex> lk(m_);
+                if (--pending_ == 0) done_cv_.notify_all();
+            }
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex m_;
+    std::condition_variable cv_, done_cv_;
+    std::function<void(int, int)> job_;
+    std::uint64_t gen_ = 0;
+    int n_ = 0, use_ = 0, pending_ = 0;
+    bool stop_ = false;
+};
+
+// One routed expert-route scheduled on the CPU by the expert share.
+struct CpuMoeRoute {
+    int expert;
+    int token;
+    float coeff;
+};
+
+// ---------------------------------------------------------------------------
 // Bounded streaming weight cache (whole-expert slots + pinned dense weights):
 //   VRAM  - exact-byte pinned dense tensors (one contiguous block each) and fixed-stride
 //           whole-expert slots partitioned across layers by decayed routing heat/profile counts;
@@ -256,7 +361,14 @@ public:
 
     WeightCache(const WeightCache&) = delete;
     WeightCache& operator=(const WeightCache&) = delete;
-    ~WeightCache() { stop_prefetch_workers(); }
+    ~WeightCache() {
+        stop_prefetch_workers();
+        // In-flight H2D copies on the copy stream read pinned host memory owned by this
+        // cache: drain them before the host tier is freed.
+        if (copy_stream_) {
+            try { copy_stream_->synchronize(); } catch (...) {}
+        }
+    }
 
     [[nodiscard]] std::size_t slot_count() const noexcept { return expert_slots_; }
     [[nodiscard]] std::size_t pinned_count() const noexcept {
@@ -364,8 +476,16 @@ public:
 
     // Pin a dense tensor with an exact contiguous allocation. Token embeddings and PLE/Engram
     // tables are read as rows through host_ptr and are never passed here.
-    bool pin_tensor(const GgufTensor& t) {
+    bool pin_tensor(const GgufTensor& t, bool allow_requant = false) {
         if (t.nbytes == 0) return true;
+        if (allow_requant && requant_bits_ > 0 &&
+            requant_virtual_.find(tensor_key(t)) == requant_virtual_.end()) {
+            GgufTensor virt;
+            if (pin_requant(t, virt)) {
+                requant_virtual_[tensor_key(t)] = virt;
+                return true;
+            }
+        }
         const std::uint64_t tkey = tensor_key(t);
         if (pinned_tensors_.find(tkey) != pinned_tensors_.end()) return true;
         const std::uint64_t need = align_up(t.nbytes, 256);
@@ -397,25 +517,38 @@ public:
         return true;
     }
 
-    [[nodiscard]] const void* pinned_tensor_ptr(const GgufTensor& t) const {
-        const auto it = pinned_tensors_.find(tensor_key(t));
-        if (it == pinned_tensors_.end() || it->second.nbytes != t.nbytes) return nullptr;
-        return it->second.ptr;
+    // Runtime requantization (`-RQ`/EngineOptions::requant_bits): decode the stored blocks
+    // of `src` on the host and pin the re-encoded blocks in the target format instead of the
+    // original bytes. The result is a virtual tensor registered under a synthetic key
+    // (file_offset high bit) so the normal pinned lookup resolves it; linear() swaps it in
+    // for the stored tensor. Lossy and opt-in; never grows a tensor.
+    void set_requant_bits(int bits) { requant_bits_ = bits; }
+    [[nodiscard]] int requant_bits() const noexcept { return requant_bits_; }
+    [[nodiscard]] const GgufTensor* requant_virtual_of(const GgufTensor& t) const {
+        if (requant_bits_ <= 0) return nullptr;
+        const auto it = requant_virtual_.find(tensor_key(t));
+        return it == requant_virtual_.end() ? nullptr : &it->second;
     }
 
-    // Experiment: runtime dense Q8_0 -> Q4_0 requantization while pinning a tensor.
-    // Blocks stay 32-wide; each block picks its 4-bit scale from the signed Q8 delta and
-    // packs the nearest -7..7 code around the zero point. Output is a virtual tensor with a
-    // synthetic file_offset key so the normal pinned lookup path resolves the compact VRAM
-    // block and every existing Q4_0 kernel consumes it unchanged.
-    bool pin_requant_q4_0_from_q8_0(const GgufTensor& src, GgufTensor& virt) {
-        if (src.type != 8 || src.nbytes == 0 || src.nbytes % 34 != 0) return false;
-        const std::uint64_t blocks = src.nbytes / 34;
-        const std::uint64_t out_nbytes = blocks * 18;
-        virt = src;
-        virt.type = 2; // Q4_0
-        virt.nbytes = out_nbytes;
-        virt.file_offset = src.file_offset | (1ull << 63);
+    bool pin_requant(const GgufTensor& src, GgufTensor& virt) {
+        using namespace ops::host;
+        const std::uint32_t dst_type = requant_bits_ == 2   ? 10u
+                                      : requant_bits_ == 3   ? 11u
+                                      : requant_bits_ == 4   ? 2u
+                                      : requant_bits_ == 5   ? 13u
+                                      : requant_bits_ == 6   ? 14u
+                                      : requant_bits_ == 8   ? 8u
+                                      : requant_bits_ == 16  ? 1u
+                                                             : 0xffffffffu;
+        if (dst_type == 0xffffffffu || requant_block_elems(src.type) == 0) return false;
+        std::uint64_t elems = 1;
+        for (const std::uint64_t d : src.dims) elems *= d;
+        const std::uint64_t in_nbytes = requant_row_bytes(src.type, elems);
+        const std::uint64_t out_nbytes = requant_row_bytes(dst_type, elems);
+        // Only whole blocks, only when it actually shrinks: never upquantize or waste pins.
+        if (in_nbytes == 0 || out_nbytes == 0 || in_nbytes != src.nbytes ||
+            out_nbytes >= src.nbytes)
+            return false;
         const std::uint64_t need = align_up(out_nbytes, 256);
         const std::uint64_t off = align_up(pinned_cursor_, 256);
         if (off + need > pinned_limit_) {
@@ -423,54 +556,43 @@ public:
             return false;
         }
         std::uint8_t* dst = static_cast<std::uint8_t*>(pool_.data()) + off;
-        constexpr std::uint64_t kChunkBlocks = 262144;
-        std::vector<std::uint8_t> inbuf(static_cast<std::size_t>(kChunkBlocks * 34));
-        PinnedBuffer outbuf = PinnedBuffer::allocate(static_cast<std::size_t>(kChunkBlocks * 18), 0);
-        for (std::uint64_t b0 = 0; b0 < blocks; b0 += kChunkBlocks) {
-            const std::uint64_t nb = std::min(kChunkBlocks, blocks - b0);
-            files_.read_at(src.part, src.file_offset + b0 * 34, inbuf.data(),
-                           static_cast<std::size_t>(nb * 34));
-            auto* out = static_cast<std::uint8_t*>(outbuf.data());
-            for (std::uint64_t i = 0; i < nb; ++i) {
-                const std::uint8_t* ib = inbuf.data() + i * 34;
-                std::uint16_t dh = 0;
-                std::memcpy(&dh, ib, 2);
-                const float d = host_half_to_float(dh);
-                const auto* q = reinterpret_cast<const std::int8_t*>(ib + 2);
-                int maxabs = 0;
-                for (int j = 0; j < 32; ++j) {
-                    const int v = q[j];
-                    const int a = v < 0 ? -v : v;
-                    if (a > maxabs) maxabs = a;
-                }
-                float d4 = 0.0f;
-                std::uint8_t nib[32];
-                if (maxabs == 0) {
-                    for (int j = 0; j < 32; ++j) nib[j] = 8;
-                } else {
-                    d4 = d * static_cast<float>(maxabs) / 7.0f;
-                    const float scale = 7.0f / static_cast<float>(maxabs);
-                    for (int j = 0; j < 32; ++j) {
-                        int v = static_cast<int>(std::lrintf(static_cast<float>(q[j]) * scale)) + 8;
-                        v = std::clamp(v, 0, 15);
-                        nib[j] = static_cast<std::uint8_t>(v);
-                    }
-                }
-                const std::uint16_t d4h = host_float_to_half(d4);
-                std::memcpy(out + i * 18, &d4h, 2);
-                std::uint8_t* oq = out + i * 18 + 2;
-                for (int j = 0; j < 16; ++j)
-                    oq[j] = static_cast<std::uint8_t>((nib[j] & 15u) | ((nib[j + 16] & 15u) << 4));
-            }
-            NINFER_HIP_CHECK(hipMemcpyAsync(dst + b0 * 18, outbuf.data(),
-                                            static_cast<std::size_t>(nb * 18),
+        const std::uint64_t chunk_elems = 8192; // multiple of every supported block size
+        const int sbe = requant_block_elems(src.type), sbb = requant_block_bytes(src.type);
+        const int dbe = requant_block_elems(dst_type), dbb = requant_block_bytes(dst_type);
+        std::vector<std::uint8_t> inbuf(static_cast<std::size_t>(chunk_elems / std::uint64_t(sbe) *
+                                                               std::uint64_t(sbb)));
+        PinnedBuffer outbuf = PinnedBuffer::allocate(
+            static_cast<std::size_t>(chunk_elems / std::uint64_t(dbe) * std::uint64_t(dbb)), 0);
+        std::uint64_t done = 0;
+        while (done < elems) {
+            const std::uint64_t n = std::min(chunk_elems, elems - done);
+            const std::uint64_t in_off = done / std::uint64_t(sbe) * std::uint64_t(sbb);
+            const std::uint64_t out_off = done / std::uint64_t(dbe) * std::uint64_t(dbb);
+            const std::uint64_t in_len = n / std::uint64_t(sbe) * std::uint64_t(sbb);
+            const std::uint64_t out_len = n / std::uint64_t(dbe) * std::uint64_t(dbb);
+            files_.read_at(src.part, src.file_offset + in_off, inbuf.data(), in_len);
+            if (!requant_blocks(src.type, dst_type, inbuf.data(),
+                                static_cast<std::uint8_t*>(outbuf.data()), n))
+                return false;
+            NINFER_HIP_CHECK(hipMemcpyAsync(dst + out_off, outbuf.data(), out_len,
                                             hipMemcpyHostToDevice, stream_.handle()));
             stream_.synchronize();
+            done += n;
         }
+        virt = src;
+        virt.type = dst_type;
+        virt.nbytes = out_nbytes;
+        virt.file_offset = src.file_offset | (1ull << 63);
         pinned_tensors_.emplace(tensor_key(virt), PinnedEntry{out_nbytes, dst});
         pinned_cursor_ = off + need;
         pinned_bytes_ += out_nbytes;
         return true;
+    }
+
+    [[nodiscard]] const void* pinned_tensor_ptr(const GgufTensor& t) const {
+        const auto it = pinned_tensors_.find(tensor_key(t));
+        if (it == pinned_tensors_.end() || it->second.nbytes != t.nbytes) return nullptr;
+        return it->second.ptr;
     }
 
     void rebuild_protected_pins(bool prefer_combined) {
@@ -825,6 +947,9 @@ public:
                              host_quota_[li], host_map_[li].size());
             }
         }
+        if (const char* pol = std::getenv("NINFER_RDNA2_EXPERT_POLICY"))
+            expert_lru_ = std::string(pol) == "lru";
+        copy_stream_enabled_ = std::getenv("NINFER_RDNA2_COPY_STREAM") != nullptr;
         configured_ = true;
     }
 
@@ -832,6 +957,34 @@ public:
         if (layer < 0 || expert < 0 || std::size_t(layer) >= host_map_.size()) return false;
         if (std::size_t(expert) >= host_map_[std::size_t(layer)].size()) return false;
         return host_map_[std::size_t(layer)][std::size_t(expert)] >= 0;
+    }
+
+    // True when the expert already occupies a VRAM slot (no copy needed).
+    [[nodiscard]] bool vram_has(int layer, int expert) const {
+        if (layer < 0 || std::size_t(layer) >= vram_map_.size()) return false;
+        const auto& m = vram_map_[std::size_t(layer)];
+        return expert >= 0 && std::size_t(expert) < m.size() && m[std::size_t(expert)] >= 0;
+    }
+
+    // Pinned host copy of one expert's gate/up/down planes for the CPU share. Returns the
+    // slot base and each plane's offset and byte size inside it; nullptr when the expert is
+    // not host-resident or the layer uses the combined gate_up bank layout.
+    const std::uint8_t* host_expert_planes(int layer, int expert, std::uint64_t& gate_off,
+                                          std::uint64_t& up_off, std::uint64_t& down_off,
+                                          std::uint64_t& gate_bytes, std::uint64_t& up_bytes,
+                                          std::uint64_t& down_bytes) {
+        if (layer < 0 || std::size_t(layer) >= layers_ || expert < 0) return nullptr;
+        const LayerConfig& c = layer_cfg_[std::size_t(layer)];
+        if (c.two_bank || expert >= c.experts) return nullptr;
+        const int hs = host_find(layer, expert);
+        if (hs < 0) return nullptr;
+        gate_off = c.off[0];
+        up_off = c.off[1];
+        down_off = c.off[2];
+        gate_bytes = c.bpe[0];
+        up_bytes = c.bpe[1];
+        down_bytes = c.bpe[2];
+        return host_slot_ptr(static_cast<std::size_t>(hs), layer);
     }
 
     // Returns a device pointer to `bytes` at tensor offset `offset`. Routed experts resolve
@@ -1446,7 +1599,9 @@ private:
         const std::size_t count = host_range_count(layer);
         for (std::size_t i = 0; i < count; ++i) {
             const std::size_t s = start + i;
-            if (!host_valid_[s] && (s >= host_reserved_.size() || !host_reserved_[s]))
+            if (!host_valid_[s] && (s >= host_reserved_.size() || !host_reserved_[s]) &&
+                (s >= host_copy_event_.size() || !host_copy_event_[s] ||
+                 host_copy_event_[s]->ready()))
                 return static_cast<int>(s);
         }
         return -1;
@@ -1474,6 +1629,9 @@ private:
             }
         }
         if (victim == kNoSlot) return -1;
+        // The victim's pinned bytes may still be read by an in-flight H2D copy.
+        if (victim < host_copy_event_.size() && host_copy_event_[victim])
+            host_copy_event_[victim]->synchronize();
         const int old_l = host_layer_[victim];
         const int old_e = host_expert_[victim];
         if (old_l >= 0 && old_e >= 0 && std::size_t(old_l) < host_map_.size() &&
@@ -1817,12 +1975,52 @@ private:
         staging_pending_[s] = true;
     }
 
+    void ensure_copy_pipeline() {
+        if (copy_stream_) return;
+        copy_stream_ = device_->create_stream();
+        copy_guard_ = std::make_unique<Event>(*device_);
+        slot_copy_event_.resize(expert_slots_);
+        host_copy_event_.resize(host_slots_);
+    }
+
+    // Expert H2D on the dedicated copy stream. All copies of one layer share a guard
+    // recorded on the compute stream (so a copy can never overwrite a slot an earlier
+    // kernel still reads), which lets them pipeline on the copy engine - each copy is
+    // ~0.2 ms of latency, not bandwidth - and overlap with the layer's kernels. The
+    // compute stream waits only on the slot it consumes next.
+    void pipelined_copy(int layer, std::size_t vram_slot, const void* src,
+                        std::size_t host_slot, std::uint64_t copy_bytes) {
+        ensure_copy_pipeline();
+        if (copy_guard_layer_ != layer) {
+            copy_guard_->record(stream_);
+            copy_stream_->wait_event(*copy_guard_);
+            copy_guard_layer_ = layer;
+        }
+        NINFER_HIP_CHECK(hipMemcpyAsync(slot_ptr(layer, vram_slot), src,
+                                        static_cast<std::size_t>(copy_bytes),
+                                        hipMemcpyHostToDevice, copy_stream_->handle()));
+        auto& ev = slot_copy_event_[vram_slot];
+        if (!ev) ev = std::make_unique<Event>(*device_);
+        ev->record(*copy_stream_);
+        if (host_slot < host_copy_event_.size()) {
+            auto& hev = host_copy_event_[host_slot];
+            if (!hev) hev = std::make_unique<Event>(*device_);
+            hev->record(*copy_stream_);
+        }
+        stream_.wait_event(*ev);
+    }
+
     void copy_host_to_vram(int layer, std::size_t vram_slot, std::size_t host_slot) {
         const std::uint64_t copy_bytes = layer_slot_bytes_[static_cast<std::size_t>(layer)];
-        NINFER_HIP_CHECK(hipMemcpyAsync(slot_ptr(layer, vram_slot),
-                                        host_slot_ptr(host_slot, layer),
-                                        static_cast<std::size_t>(copy_bytes),
-                                        hipMemcpyHostToDevice, stream_.handle()));
+        if (copy_stream_enabled_) {
+            pipelined_copy(layer, vram_slot, host_slot_ptr(host_slot, layer), host_slot,
+                           copy_bytes);
+        } else {
+            NINFER_HIP_CHECK(hipMemcpyAsync(slot_ptr(layer, vram_slot),
+                                            host_slot_ptr(host_slot, layer),
+                                            static_cast<std::size_t>(copy_bytes),
+                                            hipMemcpyHostToDevice, stream_.handle()));
+        }
         if (trace_ && trace_->enabled()) trace_->note_transfer("H2D", copy_bytes);
         upload_bytes_ += copy_bytes;
     }
@@ -1854,7 +2052,9 @@ private:
                 if (vram_pin_[s] > 0) continue;
                 const int ol = vram_layer_[s];
                 const int oe = vram_expert_[s];
-                const float h = heat_of(ol >= 0 && oe >= 0 ? ((ol << 10) | oe) : -1);
+                // Least-Stale eviction (SpecMD) when selected: constant heat makes the
+                // stamp tie-break a pure LRU over the slots.
+                const float h = expert_lru_ ? 0.0f : heat_of(ol >= 0 && oe >= 0 ? ((ol << 10) | oe) : -1);
                 if (victim == kNoSlot || h < best_heat ||
                     (h == best_heat && vram_stamp_[s] < best_stamp)) {
                     victim = s;
@@ -1889,7 +2089,9 @@ private:
             if (vram_pin_[s] > 0) continue;
             const int oe = vram_expert_[s];
             if (oe >= 0 && expert_protected(layer, oe)) continue;
-            const float h = heat_of(oe >= 0 ? ((layer << 10) | oe) : -1);
+            // Least-Stale eviction (SpecMD) when selected: constant heat makes the
+            // stamp tie-break a pure LRU over the slots.
+            const float h = expert_lru_ ? 0.0f : heat_of(oe >= 0 ? ((layer << 10) | oe) : -1);
             if (victim == kNoSlot || h < best_heat ||
                 (h == best_heat && vram_stamp_[s] < best_stamp)) {
                 victim = s;
@@ -2065,6 +2267,7 @@ private:
     RouteCounts profile_counts_;
     RouteCounts decode_profile_counts_;
     bool configured_ = false;
+    bool expert_lru_ = false; // NINFER_RDNA2_EXPERT_POLICY=lru evicts least-stale
     bool dense_pin_failed_ = false;
 
     std::uint64_t budget_bytes_ = 0;
@@ -2083,6 +2286,8 @@ private:
     std::size_t expert_slots_ = 0;
     DeviceBuffer pool_;
     std::unordered_map<std::uint64_t, PinnedEntry> pinned_tensors_;
+    int requant_bits_ = 0;
+    std::map<std::uint64_t, GgufTensor> requant_virtual_;
 
     std::size_t dense_ring_slots_ = 0;
     std::vector<std::uint64_t> dense_keys_;
@@ -2155,6 +2360,18 @@ private:
     std::uint64_t host_hits_ = 0;
     std::uint64_t host_misses_ = 0;
     std::uint64_t host_expert_hits_ = 0;
+    // Pipelined expert H2D: a dedicated copy stream, one guard event per layer (recorded
+    // on the compute stream so a copy can never overwrite a slot an earlier kernel still
+    // reads), and per-slot completion events the compute stream waits on.
+    std::unique_ptr<Stream> copy_stream_;
+    std::unique_ptr<Event> copy_guard_;
+    int copy_guard_layer_ = -1;
+    std::vector<std::unique_ptr<Event>> slot_copy_event_;
+    std::vector<std::unique_ptr<Event>> host_copy_event_;
+    // Opt-in (NINFER_RDNA2_COPY_STREAM=1): measured 20.8 vs 29.7 tok/s on Qwen3.8-Flash-Next,
+    // because concurrent streams do not overlap on this machine (probe_h2d), so the extra
+    // event traffic only costs.
+    bool copy_stream_enabled_ = false;
     std::uint64_t host_read_bytes_ = 0;
     std::uint64_t prefetch_launched_ = 0;
     std::uint64_t prefetch_consumed_ = 0;
@@ -2249,6 +2466,8 @@ struct Qwen4Layer {
     const GgufTensor* idx_k_proj = nullptr;
     DeviceBuffer q_norm_dev, k_norm_dev, idx_q_norm_dev, idx_k_norm_dev;
     DeviceBuffer k_cache, v_cache;
+    // Paged KIVI side buffers: FP32 residual window and 32-token K group scales.
+    DeviceBuffer kivi_k_window, kivi_v_window, kivi_k_group_scales;
     // MoE
     const GgufTensor* ffn_gate_inp = nullptr;
     const GgufTensor* shexp_gate_inp = nullptr;
@@ -2687,6 +2906,13 @@ struct InklingVisit {
     bool full = false;
     bool block_start = false;
     int kv_ring = 0;
+    // LooM KV sharing (NINFER_RDNA2_INK_LOOM=1): a core layer's loop passes may read the
+    // K/V cache of an earlier visit instead of keeping caches of their own.
+    // kv_owner is the index of the cache-owning visit, or -1 when this visit owns its cache.
+    // kv_write is false on reads-only visits (the paper's publish-once), true when the visit
+    // still computes K/V and overwrites the owner's entry (approximation modes).
+    int kv_owner = -1;
+    bool kv_write = true;
     DeviceBuffer k_cache, v_cache;
 };
 
@@ -2802,6 +3028,178 @@ struct DenseConfig {
     bool has_attn_sub_norm = false, has_ffn_sub_norm = false;
 };
 
+// Gemma 4 text (26B-A4B MoE and dense 31B): sliding-window/full attention with
+// per-layer head geometry, proportional RoPE on full layers, GeGLU dense MLP beside
+// softmax top-k routed experts, sandwich RMS norms and per-layer output scale.
+struct Gemma4Config {
+    int layers = 0, hidden = 0, inter = 0, heads = 0, vocab = 0, window = 0;
+    int expert_count = 0, top_k = 0, expert_ff = 0;
+    int head_dim_full = 0, head_dim_swa = 0;
+    int per_layer_dim = 0; // Gemma 4 E2B/E4B per-layer input embedding width (0 = none)
+    float eps = 1e-6f, rope_theta_full = 1e6f, rope_theta_swa = 1e4f, softcap = 0.0f;
+    bool moe = false;
+    std::vector<int> kv_heads; // per layer
+    std::vector<int> head_dim; // per layer
+    std::vector<char> full;    // 1 = full attention (K == V), 0 = sliding window
+};
+
+struct Gemma4Layer {
+    bool full = false;
+    int kv_heads = 0, head_dim = 0;
+    const GgufTensor* attn_norm = nullptr;
+    const GgufTensor* attn_q = nullptr;
+    const GgufTensor* attn_k = nullptr;
+    const GgufTensor* attn_v = nullptr;
+    const GgufTensor* attn_output = nullptr;
+    const GgufTensor* q_norm = nullptr;
+    const GgufTensor* k_norm = nullptr;
+    const GgufTensor* post_attention_norm = nullptr;
+    const GgufTensor* ffn_norm = nullptr;
+    const GgufTensor* post_ffw_norm = nullptr;
+    const GgufTensor* ffn_gate = nullptr;
+    const GgufTensor* ffn_up = nullptr;
+    const GgufTensor* ffn_down = nullptr;
+    const GgufTensor* post_ffw_norm_1 = nullptr;
+    const GgufTensor* post_ffw_norm_2 = nullptr;
+    const GgufTensor* pre_ffw_norm_2 = nullptr;
+    const GgufTensor* ffn_gate_inp = nullptr;
+    const GgufTensor* router_scale = nullptr;
+    const GgufTensor* ffn_gate_up_exps = nullptr;
+    const GgufTensor* ffn_down_exps = nullptr;
+    const GgufTensor* ple_inp_gate = nullptr;
+    const GgufTensor* ple_proj = nullptr;
+    const GgufTensor* ple_post_norm = nullptr;
+    DeviceBuffer ple_post_norm_dev;
+    DeviceBuffer attn_norm_dev, post_attn_norm_dev, ffn_norm_dev, post_ffw_norm_dev;
+    DeviceBuffer post_ffw_norm_1_dev, post_ffw_norm_2_dev, pre_ffw_norm_2_dev;
+    DeviceBuffer q_norm_dev, k_norm_dev, router_scale_dev;
+    float layer_scale = 1.0f;
+    std::vector<float> expert_scale;
+    DeviceBuffer k_cache, v_cache;
+    int cache_rows = 0; // ring rows for sliding layers, 0 (linear) for full layers
+    int host_kv_index = -1; // index into the host-backed full-attention KV store
+};
+
+// Flint text (FlintForCausalLM): GQA with per-head QK RMS norms and learned attention-sink
+// logits, sliding-window blocks with NeoX RoPE and full blocks without positional encoding,
+// leading dense SwiGLU blocks and sigmoid-routed top-k MoE with an always-on shared expert.
+struct FlintConfig {
+    int layers = 0, hidden = 0, inter = 0, heads = 0, kv_heads = 0, head_dim = 0;
+    int experts = 0, top_k = 0, expert_ff = 0, shared_ff = 0, dense_blocks = 0;
+    int window = 0, vocab = 0;
+    float eps = 1e-6f, rope_theta = 10000.0f;
+    std::vector<char> sliding; // 1 = sliding-window mask, 0 = full attention
+    std::vector<char> rope;    // 1 = apply RoPE, 0 = no positional encoding
+};
+
+struct FlintLayer {
+    const GgufTensor* attn_norm = nullptr;
+    const GgufTensor* attn_q = nullptr;
+    const GgufTensor* attn_k = nullptr;
+    const GgufTensor* attn_v = nullptr;
+    const GgufTensor* attn_output = nullptr;
+    const GgufTensor* q_norm = nullptr;
+    const GgufTensor* k_norm = nullptr;
+    const GgufTensor* sinks = nullptr;
+    const GgufTensor* ffn_norm = nullptr;
+    const GgufTensor* ffn_gate = nullptr;
+    const GgufTensor* ffn_up = nullptr;
+    const GgufTensor* ffn_down = nullptr;
+    const GgufTensor* ffn_gate_inp = nullptr;
+    const GgufTensor* ffn_gate_exps = nullptr;
+    const GgufTensor* ffn_up_exps = nullptr;
+    const GgufTensor* ffn_down_exps = nullptr;
+    const GgufTensor* ffn_gate_shexp = nullptr;
+    const GgufTensor* ffn_up_shexp = nullptr;
+    const GgufTensor* ffn_down_shexp = nullptr;
+    DeviceBuffer attn_norm_dev, ffn_norm_dev, q_norm_dev, k_norm_dev, sinks_dev;
+    DeviceBuffer k_cache, v_cache;
+    int cache_rows = 0;
+};
+
+// Hy4-Flash (hy_v4_flash): identity hyper-connections (4 parallel streams with learned
+// pre/post sigmoid gates and a learned output collapse), hybrid absorbed gated MLA with
+// learned attention sinks (sliding-window layers and sparse compressed k-pool indexer
+// layers), leading dense SwiGLU + latent clamped SwiGLU MoE, and optional Engram blocks
+// reading a shared per_layer_token_embd table.
+struct Hy4Config {
+    int layers = 0, hidden = 0, inter = 0, vocab = 0;
+    int hc_streams = 4;
+    float eps = 1e-5f, hc_eps = 1e-6f, hc_mag = 2.0f;
+    int kv_lora = 0, q_lora = 0, qk_dim = 0, qk_nope = 0, rope_dim = 0, v_dim = 0;
+    int window = 0;
+    float rope_theta = 10000000.0f, rope_theta_swa = 10000.0f;
+    int dense_layers = 0;
+    int experts = 0, top_k = 0, expert_ff = 0, expert_lat = 0, shared_count = 1;
+    int shared_ff = 0;
+    float routed_scale = 1.0f;
+    int idx_heads = 0, idx_dim = 0, idx_topk = 0, kpool = 0;
+    int n_picks = 0;
+    bool select_tail = true;
+    std::vector<int> heads;       // per layer
+    std::vector<char> swa;        // per layer: 1 sliding window, 0 sparse full
+    std::vector<float> swiglu_limits;
+    // Engram metadata
+    std::vector<int> engram_layers;
+    int engram_ngram = 0, engram_heads_per_ngram = 0, engram_head_dim = 0;
+    int engram_cols = 0, engram_pad_id = 0;
+    std::vector<std::uint64_t> engram_multipliers;
+    std::vector<std::uint64_t> engram_offsets;
+    std::vector<std::uint64_t> engram_vocab_sizes;
+    std::vector<int> engram_token_map;
+};
+
+struct Hy4Layer {
+    bool swa = false;
+    int heads = 0;
+    const GgufTensor* attn_q_a = nullptr;
+    const GgufTensor* attn_q_b = nullptr;
+    const GgufTensor* attn_kv_a_mqa = nullptr;
+    const GgufTensor* attn_k_b = nullptr;
+    const GgufTensor* attn_v_b = nullptr;
+    const GgufTensor* attn_gate = nullptr;
+    const GgufTensor* attn_output = nullptr;
+    const GgufTensor* attn_sinks = nullptr;
+    const GgufTensor* hc_attn_fn = nullptr;
+    const GgufTensor* hc_ffn_fn = nullptr;
+    DeviceBuffer attn_norm_dev, post_attn_norm_dev, ffn_norm_dev, post_ffw_norm_dev;
+    DeviceBuffer q_a_norm_dev, kv_a_norm_dev, sinks_dev;
+    DeviceBuffer hc_attn_base_dev, hc_attn_scale_dev, hc_ffn_base_dev, hc_ffn_scale_dev;
+    DeviceBuffer k_cache;
+    int cache_rows = 0;
+    // Indexer (sparse layers only)
+    const GgufTensor* idx_q_b = nullptr;
+    const GgufTensor* idx_k = nullptr;
+    const GgufTensor* idx_proj = nullptr;
+    const GgufTensor* idx_comp_value = nullptr;
+    const GgufTensor* idx_comp_gate = nullptr;
+    DeviceBuffer idx_k_norm_dev, idx_comp_norm_dev, idx_comp_ape_dev;
+    DeviceBuffer idx_pooled, idx_tail_iv, idx_tail_ig;
+    // Engram block (if layer is in engram_layers)
+    int engram_module = -1;
+    const GgufTensor* engram_kv = nullptr;
+    DeviceBuffer engram_kv_b_dev, engram_gate_dev, engram_lookup_norm_dev,
+        engram_pre_gamma_dev, engram_hc_scale_dev;
+    // Dense or latent MoE FFN
+    const GgufTensor* ffn_gate = nullptr;
+    const GgufTensor* ffn_up = nullptr;
+    const GgufTensor* ffn_down = nullptr;
+    const GgufTensor* ffn_gate_inp = nullptr;
+    const GgufTensor* router_bias = nullptr;
+    const GgufTensor* ffn_routed_down = nullptr;
+    const GgufTensor* ffn_routed_up = nullptr;
+    const GgufTensor* ffn_gate_exps = nullptr;
+    const GgufTensor* ffn_up_exps = nullptr;
+    const GgufTensor* ffn_down_exps = nullptr;
+    const GgufTensor* ffn_gate_shexp = nullptr;
+    const GgufTensor* ffn_up_shexp = nullptr;
+    const GgufTensor* ffn_down_shexp = nullptr;
+    DeviceBuffer router_bias_dev;
+    std::uint64_t gate_slice_bytes = 0, up_slice_bytes = 0, down_slice_bytes = 0;
+    int shared_ff = 0;
+    std::unique_ptr<std::uint16_t[]> host_kv;
+};
+
 // Host-backed flat ROT KV cache for dense GQA layers (k2-horizon, qwen3moe). Full-capacity
 // history lives in a lazily-committed pageable host allocation laid out like the flat device
 // ROT cache per layer; tokens are written through a small device staging cache, copied to host,
@@ -2846,6 +3244,11 @@ struct RotHostKv {
         k_bits = k_bits_;
         v_bits = v_bits_;
         stage_rows = stage_rows_;
+        if (k_bits == 130 && (v_bits == 131 || v_bits == 132)) {
+            // KIVI groups are 32 rows and its fixed FP32 window makes the per-row scratch
+            // estimate pessimistic; keep at least one full token batch resident.
+            stage_rows = std::max((stage_rows + 31) & ~31, (token_cap + 31) & ~31);
+        }
         if (layers <= 0 || kv_heads <= 0 || head_dim <= 0 || max_context <= 0 ||
             stage_rows <= 0 || token_cap <= 0 || q_heads <= 0)
             throw std::runtime_error("KV_HOST: invalid geometry");
@@ -2887,6 +3290,8 @@ struct RotHostKv {
         return state_m.bytes() + state_l.bytes() + state_acc.bytes();
     }
 
+    bool kivi() const { return k_bits == 130 && (v_bits == 131 || v_bits == 132); }
+
     void store_layer(int layer, const float* k, const float* v, int tokens, int pos0,
                      int q_heads, const float* q, Stream& stream, Trace* trace) {
         if (tokens <= 0) return;
@@ -2901,6 +3306,25 @@ struct RotHostKv {
                                 head_dim, stage_rows, stream.handle(), 0, q, q_heads);
         auto* hk = host.get() + std::size_t(layer) * (k_layer_bytes + v_layer_bytes);
         auto* hv = hk + k_layer_bytes;
+        const hipStream_t sh = stream.handle();
+        if (kivi()) {
+            ops::ggml::kv_kivi_store_host(hk, hv, stg_k, stg_v, stage_rows, max_context,
+                                          kv_heads, head_dim, tokens, pos0,
+                                          v_bits == 132 ? 1 : 2, sh);
+            const std::uint64_t win2 =
+                2ull * 32ull * std::uint64_t(kv_heads) * std::uint64_t(head_dim) * 4ull;
+            const std::uint64_t per_tok =
+                std::uint64_t(kv_heads) *
+                (std::uint64_t(head_dim / 4) * 2ull + std::uint64_t(head_dim / 32) * 8ull);
+            const std::uint64_t bytes =
+                win2 + std::uint64_t(tokens) * per_tok +
+                std::uint64_t((tokens + 31) / 32 + 1) * std::uint64_t(kv_heads) *
+                    std::uint64_t(head_dim) * 8ull;
+            d2h_bytes += bytes;
+            ++store_calls;
+            if (trace && trace->enabled()) trace->note_transfer("D2H", bytes);
+            return;
+        }
         const std::size_t tow = std::size_t(tokens) * std::size_t(kv_heads);
         const std::size_t kd = tow * k_data_head;
         const std::size_t ks = tow * k_scale_head;
@@ -2909,7 +3333,6 @@ struct RotHostKv {
         const std::size_t stg_k_data = std::size_t(stage_rows) * kv_heads * k_data_head;
         const std::size_t stg_v_data = std::size_t(stage_rows) * kv_heads * v_data_head;
         const std::size_t row_heads = std::size_t(pos0) * std::size_t(kv_heads);
-        const hipStream_t sh = stream.handle();
         NINFER_HIP_CHECK(hipMemcpyAsync(hk + row_heads * k_data_head, stg_k, kd,
                                         hipMemcpyDeviceToHost, sh));
         NINFER_HIP_CHECK(hipMemcpyAsync(hk + k_data_full + row_heads * k_scale_head,
@@ -2939,21 +3362,27 @@ struct RotHostKv {
         for (int s0 = 0; s0 < history; s0 += stage_rows) {
             const int nrows = std::min(stage_rows, history - s0);
             const std::size_t src = std::size_t(s0) * std::size_t(kv_heads);
-            const std::size_t kd = std::size_t(nrows) * kv_heads * k_data_head;
-            const std::size_t ks = std::size_t(nrows) * kv_heads * k_scale_head;
-            const std::size_t vd = std::size_t(nrows) * kv_heads * v_data_head;
-            const std::size_t vs = std::size_t(nrows) * kv_heads * v_scale_head;
-            NINFER_HIP_CHECK(hipMemcpyAsync(stg_k, hk + src * k_data_head, kd,
-                                            hipMemcpyHostToDevice, sh));
-            NINFER_HIP_CHECK(hipMemcpyAsync(stg_k + stg_k_data,
-                                            hk + k_data_full + src * k_scale_head, ks,
-                                            hipMemcpyHostToDevice, sh));
-            NINFER_HIP_CHECK(hipMemcpyAsync(stg_v, hv + src * v_data_head, vd,
-                                            hipMemcpyHostToDevice, sh));
-            NINFER_HIP_CHECK(hipMemcpyAsync(stg_v + stg_v_data,
-                                            hv + v_data_full + src * v_scale_head, vs,
-                                            hipMemcpyHostToDevice, sh));
-            h2d += kd + ks + vd + vs;
+            if (kivi()) {
+                ops::ggml::kv_kivi_stage_host(stg_k, stg_v, hk, hv, stage_rows, max_context,
+                                              kv_heads, head_dim, s0, nrows,
+                                              v_bits == 132 ? 1 : 2, sh);
+            } else {
+                const std::size_t kd = std::size_t(nrows) * kv_heads * k_data_head;
+                const std::size_t ks = std::size_t(nrows) * kv_heads * k_scale_head;
+                const std::size_t vd = std::size_t(nrows) * kv_heads * v_data_head;
+                const std::size_t vs = std::size_t(nrows) * kv_heads * v_scale_head;
+                NINFER_HIP_CHECK(hipMemcpyAsync(stg_k, hk + src * k_data_head, kd,
+                                                hipMemcpyHostToDevice, sh));
+                NINFER_HIP_CHECK(hipMemcpyAsync(stg_k + stg_k_data,
+                                                hk + k_data_full + src * k_scale_head, ks,
+                                                hipMemcpyHostToDevice, sh));
+                NINFER_HIP_CHECK(hipMemcpyAsync(stg_v, hv + src * v_data_head, vd,
+                                                hipMemcpyHostToDevice, sh));
+                NINFER_HIP_CHECK(hipMemcpyAsync(stg_v + stg_v_data,
+                                                hv + v_data_full + src * v_scale_head, vs,
+                                                hipMemcpyHostToDevice, sh));
+                h2d += kd + ks + vd + vs;
+            }
             ops::ggml::attention_gqa_rot_stream_chunk_f32(
                 k_bits, v_bits, q, stg_k, stg_v, stage_rows, tokens, pos0, s0, nrows, q_heads,
                 kv_heads, head_dim, state_m.as<float>(), state_l.as<float>(),
@@ -2961,7 +3390,159 @@ struct RotHostKv {
         }
         ops::ggml::attention_gqa_rot_stream_finalize_f32(
             state_m.as<float>(), state_l.as<float>(), state_acc.as<float>(), tokens, q_heads,
-            head_dim, out, sh);
+            head_dim, out, sh, !kivi());
+        h2d_bytes += h2d;
+        ++attention_calls;
+        if (trace && trace->enabled() && h2d) trace->note_transfer("H2D", h2d);
+    }
+};
+
+// Host-backed BF16 KV cache for Gemma 4 full-attention layers (opt-in NINFER_RDNA2_KV_HOST=1).
+// Full-context K/V rows live in pageable host memory per layer; a bounded device staging
+// buffer receives each history chunk and the streaming attention accumulates exactly the
+// same per-warp online-softmax order as the flat BF16 kernel.
+struct Bf16HostKv {
+    int max_context = 0;
+    int stage_rows = 0;
+    int token_cap = 0;
+    int q_heads = 0;
+    int host_layers = 0;
+    int max_kv_heads = 0;
+    int max_head_dim = 0;
+    std::vector<int> kv_heads;
+    std::vector<int> head_dim;
+    std::vector<std::size_t> k_off, v_off, k_bytes, v_bytes;
+    std::size_t total_host_bytes = 0;
+    std::unique_ptr<std::uint8_t[]> host;
+    DeviceBuffer stage_k, stage_v, state_m, state_l, state_acc;
+    std::uint64_t h2d_bytes = 0;
+    std::uint64_t d2h_bytes = 0;
+    std::uint64_t store_calls = 0;
+    std::uint64_t attention_calls = 0;
+
+    void init(const Device&, Stream&, const std::vector<int>& kv_heads_, const std::vector<int>& dims_,
+              int max_context_, int stage_rows_, int token_cap_, int q_heads_) {
+        kv_heads = kv_heads_;
+        head_dim = dims_;
+        max_context = max_context_;
+        q_heads = q_heads_;
+        token_cap = token_cap_;
+        host_layers = static_cast<int>(kv_heads.size());
+        if (host_layers <= 0 || head_dim.size() != kv_heads.size() || max_context <= 0 ||
+            stage_rows_ <= 0 || token_cap <= 0 || q_heads <= 0)
+            throw std::runtime_error("Gemma4 KV_HOST: invalid geometry");
+        stage_rows = (stage_rows_ + 3) & ~3;
+        if ((stage_rows & 3) != 0 || stage_rows < 4)
+            throw std::runtime_error("Gemma4 KV_HOST: invalid stage rows");
+        k_off.resize(static_cast<std::size_t>(host_layers));
+        v_off.resize(static_cast<std::size_t>(host_layers));
+        k_bytes.resize(static_cast<std::size_t>(host_layers));
+        v_bytes.resize(static_cast<std::size_t>(host_layers));
+        std::size_t cursor = 0;
+        for (int i = 0; i < host_layers; ++i) {
+            const int kh = kv_heads[static_cast<std::size_t>(i)];
+            const int d = head_dim[static_cast<std::size_t>(i)];
+            if (kh <= 0 || d <= 0 || (d & 31) != 0 || d > 512)
+                throw std::runtime_error("Gemma4 KV_HOST: invalid layer geometry");
+            max_kv_heads = std::max(max_kv_heads, kh);
+            max_head_dim = std::max(max_head_dim, d);
+            const std::size_t bytes =
+                std::size_t(max_context) * std::size_t(kh) * std::size_t(d) * 2u;
+            k_off[static_cast<std::size_t>(i)] = cursor;
+            k_bytes[static_cast<std::size_t>(i)] = bytes;
+            cursor += bytes;
+            v_off[static_cast<std::size_t>(i)] = cursor;
+            v_bytes[static_cast<std::size_t>(i)] = bytes;
+            cursor += bytes;
+        }
+        total_host_bytes = cursor;
+        host.reset(new (std::nothrow) std::uint8_t[total_host_bytes]);
+        if (!host)
+            throw std::runtime_error("Gemma4 KV_HOST: cannot reserve " +
+                                     std::to_string(total_host_bytes >> 20) +
+                                     " MiB host KV cache");
+        const std::size_t stage_bytes = std::size_t(stage_rows) *
+                                        std::size_t(max_kv_heads) *
+                                        std::size_t(max_head_dim) * 2u;
+        stage_k = DeviceBuffer::allocate(stage_bytes, "gemma4_host_stage_k");
+        stage_v = DeviceBuffer::allocate(stage_bytes, "gemma4_host_stage_v");
+        const std::size_t warp_state =
+            std::size_t(token_cap) * std::size_t(q_heads) * 4u;
+        state_m = DeviceBuffer::allocate(warp_state * 4u, "gemma4_host_state_m");
+        state_l = DeviceBuffer::allocate(warp_state * 4u, "gemma4_host_state_l");
+        state_acc = DeviceBuffer::allocate(warp_state * std::size_t(max_head_dim) * 4u,
+                                           "gemma4_host_state_acc");
+    }
+
+    [[nodiscard]] std::size_t vram_bytes() const noexcept {
+        return stage_k.bytes() + stage_v.bytes() + state_m.bytes() + state_l.bytes() +
+               state_acc.bytes();
+    }
+
+    void store_layer(int layer, const float* k, const float* v, int tokens, int pos0,
+                     Stream& stream, Trace* trace) {
+        if (tokens <= 0) return;
+        if (layer < 0 || layer >= host_layers)
+            throw std::runtime_error("Gemma4 KV_HOST: layer out of range");
+        if (tokens > stage_rows)
+            throw std::runtime_error("Gemma4 KV_HOST: token batch exceeds staging rows");
+        if (pos0 < 0 || pos0 + tokens > max_context)
+            throw std::runtime_error("Gemma4 KV_HOST: position exceeds max_context");
+        const int kh = kv_heads[static_cast<std::size_t>(layer)];
+        const int d = head_dim[static_cast<std::size_t>(layer)];
+        const hipStream_t sh = stream.handle();
+        ops::ggml::kv_store_bf16(stage_k.as<std::uint16_t>(), stage_v.as<std::uint16_t>(), k,
+                                 v, tokens, 0, kh, d, tokens, sh, 0);
+        const std::size_t copy_bytes =
+            std::size_t(tokens) * std::size_t(kh) * std::size_t(d) * 2u;
+        const std::size_t dst_off =
+            std::size_t(pos0) * std::size_t(kh) * std::size_t(d) * 2u;
+        std::uint8_t* hk = host.get() + k_off[static_cast<std::size_t>(layer)] + dst_off;
+        std::uint8_t* hv = host.get() + v_off[static_cast<std::size_t>(layer)] + dst_off;
+        NINFER_HIP_CHECK(hipMemcpyAsync(hk, stage_k.data(), copy_bytes,
+                                        hipMemcpyDeviceToHost, sh));
+        NINFER_HIP_CHECK(hipMemcpyAsync(hv, stage_v.data(), copy_bytes,
+                                        hipMemcpyDeviceToHost, sh));
+        d2h_bytes += 2u * copy_bytes;
+        ++store_calls;
+        if (trace && trace->enabled()) trace->note_transfer("D2H", 2u * copy_bytes);
+    }
+
+    void attention_layer(int layer, const float* q, int tokens, int pos0, int q_heads_,
+                         float* out, Stream& stream, Trace* trace) {
+        if (tokens <= 0) return;
+        if (layer < 0 || layer >= host_layers)
+            throw std::runtime_error("Gemma4 KV_HOST: layer out of range");
+        if (q_heads_ != q_heads || tokens > token_cap)
+            throw std::runtime_error("Gemma4 KV_HOST: attention shape mismatch");
+        if (pos0 < 0 || pos0 + tokens > max_context)
+            throw std::runtime_error("Gemma4 KV_HOST: position exceeds max_context");
+        const int kh = kv_heads[static_cast<std::size_t>(layer)];
+        const int d = head_dim[static_cast<std::size_t>(layer)];
+        const hipStream_t sh = stream.handle();
+        const int history = pos0 + tokens;
+        std::uint64_t h2d = 0;
+        const std::uint8_t* hk = host.get() + k_off[static_cast<std::size_t>(layer)];
+        const std::uint8_t* hv = host.get() + v_off[static_cast<std::size_t>(layer)];
+        for (int s0 = 0; s0 < history; s0 += stage_rows) {
+            const int nrows = std::min(stage_rows, history - s0);
+            const std::size_t copy_bytes =
+                std::size_t(nrows) * std::size_t(kh) * std::size_t(d) * 2u;
+            const std::size_t src_off =
+                std::size_t(s0) * std::size_t(kh) * std::size_t(d) * 2u;
+            NINFER_HIP_CHECK(hipMemcpyAsync(stage_k.data(), hk + src_off, copy_bytes,
+                                            hipMemcpyHostToDevice, sh));
+            NINFER_HIP_CHECK(hipMemcpyAsync(stage_v.data(), hv + src_off, copy_bytes,
+                                            hipMemcpyHostToDevice, sh));
+            h2d += 2u * copy_bytes;
+            ops::ggml::attention_gqa_bf16_stream_chunk_f32(
+                q, stage_k.as<std::uint16_t>(), stage_v.as<std::uint16_t>(), tokens, pos0, s0,
+                nrows, q_heads, kh, d, state_m.as<float>(), state_l.as<float>(),
+                state_acc.as<float>(), s0 == 0, sh, 1.0f);
+        }
+        ops::ggml::attention_gqa_bf16_stream_finalize_f32(
+            state_m.as<float>(), state_l.as<float>(), state_acc.as<float>(), tokens, q_heads, d,
+            out, sh);
         h2d_bytes += h2d;
         ++attention_calls;
         if (trace && trace->enabled() && h2d) trace->note_transfer("H2D", h2d);
@@ -3011,8 +3592,6 @@ struct GenericRuntime::Impl {
     std::uint64_t prof_spec_batches = 0;
     std::uint64_t prof_spec_verified = 0;
     std::uint64_t prof_spec_accepted = 0;
-    bool requant_dense_q4_ = false;
-    std::vector<std::unique_ptr<GgufTensor>> lag_requant_tensors_;
 
     // DFlash drafter (Laguna target). Metadata is parsed before the target WeightCache is
     // created so its exact VRAM footprint is subtracted from the target cache budget; weights
@@ -3057,14 +3636,11 @@ struct GenericRuntime::Impl {
     }
 
     const GgufTensor* lag_quant_or_pin(const GgufTensor* src) {
-        if (!requant_dense_q4_ || !src || src->type != 8 ||
-            src->name == "token_embd.weight")
-            return src;
-        auto virt = std::make_unique<GgufTensor>();
-        if (!cache->pin_requant_q4_0_from_q8_0(*src, *virt)) return src;
-        const GgufTensor* ptr = virt.get();
-        lag_requant_tensors_.push_back(std::move(virt));
-        return ptr;
+        if (!src || src->name == "token_embd.weight") return src;
+        if (cache->requant_bits() > 0 && cache->pin_tensor(*src, true)) {
+            if (const GgufTensor* virt = cache->requant_virtual_of(*src)) return virt;
+        }
+        return src;
     }
 
     void prepare_dflash() {
@@ -4114,6 +4690,94 @@ struct GenericRuntime::Impl {
     int moe_dev_layers = 0, moe_dev_experts = 0, moe_dev_topk = 0, moe_dev_max_routes = 0;
     std::vector<unsigned char> moe_layer_dev_ready;
 
+    // Gemma 4 (gemma4)
+    Gemma4Config gemma4;
+    std::vector<Gemma4Layer> gemma4_layers;
+    const GgufTensor* gemma4_tok_embd = nullptr;
+    const GgufTensor* gemma4_output = nullptr;
+    const GgufTensor* gemma4_ple_tok = nullptr;
+    const GgufTensor* gemma4_ple_model_proj = nullptr;
+    const GgufTensor* gemma4_ple_proj_norm = nullptr;
+    DeviceBuffer gemma4_output_norm_dev, gemma4_freq_swa_dev, gemma4_freq_full_dev;
+    DeviceBuffer gemma4_ones_head_dev, gemma4_ple_proj_norm_dev;
+    DeviceBuffer g4_ple_raw, g4_ple_proj, g4_ple_buf, g4_ple_gate;
+    DeviceBuffer g4_embed_row, g4_chain_ids_dev;
+    PinnedBuffer g4_chain_ids_pin;
+    bool g4_chain_enabled = false;
+    DeviceBuffer g4_q, g4_k, g4_v, g4_attn_out, g4_proj, g4_dense_out, g4_moe_out, g4_post1,
+        g4_post2, g4_norm, g4_router_in, g4_router_logits, g4_gate_buf, g4_up_buf, g4_down_buf;
+    DeviceBuffer g4_route_ids_dev, g4_route_weights_dev, g4_group_ids_dev, g4_group_weights_dev,
+        g4_token_routes_dev, g4_expert_scale_dev;
+    PinnedBuffer g4_route_ids_pin, g4_route_weights_pin, g4_group_ids_pin, g4_group_weights_pin,
+        g4_token_routes_pin;
+
+    // Flint (flint)
+    FlintConfig flint;
+    std::vector<FlintLayer> flint_layers;
+    const GgufTensor* flint_tok_embd = nullptr;
+    const GgufTensor* flint_output = nullptr;
+    DeviceBuffer flint_output_norm_dev, flint_freq_dev, flint_zero_bias_dev;
+    DeviceBuffer f_q, f_k, f_v, f_attn_out, f_proj, f_moe_out, f_norm, f_router_logits,
+        f_gate_buf, f_up_buf, f_down_buf;
+    DeviceBuffer f_route_ids_dev, f_route_weights_dev, f_group_ids_dev, f_group_weights_dev;
+    PinnedBuffer f_route_ids_pin, f_route_weights_pin, f_group_ids_pin, f_group_weights_pin;
+
+    // Hy4-Flash (hy_v4_flash)
+    Hy4Config hy4;
+    std::vector<Hy4Layer> hy4_layers;
+    const GgufTensor* hy4_tok_embd = nullptr;
+    const GgufTensor* hy4_output = nullptr;
+    const GgufTensor* hy4_output_hc_fn = nullptr;
+    const GgufTensor* hy4_engram_table = nullptr;
+    DeviceBuffer hy4_output_norm_dev, hy4_hc_head_base_dev, hy4_hc_head_scale_dev,
+        hy4_freq_swa_dev, hy4_freq_sparse_dev, hy4_ones_flat_dev;
+    DeviceBuffer hy4_h, hy4_stream_norm, hy4_mix, hy4_pre, hy4_post, hy4_cur, hy4_qr, hy4_q,
+        hy4_qn, hy4_qabs, hy4_kv, hy4_latent, hy4_latent_t, hy4_attn, hy4_gate, hy4_proj,
+        hy4_ffn_out, hy4_moe_out, hy4_dense_gate, hy4_dense_up, hy4_dense_down,
+        hy4_expert_gate, hy4_expert_up, hy4_expert_down, hy4_moe_lat, hy4_routed_in,
+        hy4_router_logits;
+    DeviceBuffer hy4_route_ids_dev, hy4_route_weights_dev, hy4_group_ids_dev,
+        hy4_group_weights_dev;
+    PinnedBuffer hy4_route_ids_pin, hy4_route_weights_pin, hy4_group_ids_pin,
+        hy4_group_weights_pin;
+    DeviceBuffer hy4_en_rows, hy4_en_flat, hy4_en_valid_dev, hy4_en_kv;
+    PinnedBuffer hy4_en_valid_pin;
+    DeviceBuffer hy4_idx_ik, hy4_idx_iv, hy4_idx_ig, hy4_idx_iq, hy4_idx_iweights,
+        hy4_idx_scores, hy4_idx_picks;
+    DeviceBuffer hy4_stage_cache, hy4_newkv_dev, hy4_stage_picks_dev;
+    PinnedBuffer hy4_stage_pin, hy4_newkv_pin, hy4_pick_pin;
+    std::vector<std::int32_t> hy4_stage_picks_host;
+    std::uint64_t hy4_stage_rows_cap = 0;
+    std::uint64_t hy4_host_kv_bytes = 0;
+    std::uint64_t gemma4_host_kv_bytes = 0;
+    Bf16HostKv gemma4_host_kv;
+    // Multi-entry exact prompt prefix cache: the per-layer KV or recurrent/conv state
+    // buffers plus the next token fully describe the state after prefill, so a repeated
+    // prompt prefix can be restored and skipped. Entries are kept most-recently-used first
+    // by stamp; a snapshot over 1 GiB (large contexts) is kept alone.
+    struct PromptPrefixSnapshot {
+        std::vector<int> ids;
+        std::vector<std::vector<std::uint8_t>> data;
+        int next = -1;
+        bool valid = false;
+        std::uint64_t stamp = 0;
+    };
+    static constexpr std::size_t kPrefixEntries = 4;
+    std::vector<PromptPrefixSnapshot> prefix_snaps;
+    std::uint64_t prefix_clock = 0;
+    int gemma4_kv_quant = 0; // 0 BF16, 1 int8, 2 generic ROT/NVFP4/FlagRot family
+    DeviceBuffer attn_split_state; // split-KV decode workspace (FlashDecoding++)
+    // Deterministic split-K partials for dense GGUF GEMMs (matmul_f32): 8 splits of a
+    // 40-block grid = 8 * 40 * 2048 floats = 2.5 MiB, allocated once for all families.
+    DeviceBuffer gemm_split_ws;
+    bool gemma4_host_kv_active = false;
+    std::uint64_t hy4_host_h2d_bytes = 0, hy4_host_d2h_bytes = 0, hy4_host_calls = 0;
+    std::uint64_t hy4_q_fast = 0, hy4_q_slow = 0, hy4_v_fast = 0, hy4_v_slow = 0;
+    int hy4_max_heads = 0;
+    int hy4_max_inter = 0;
+    int hy4_scores_stride = 1;
+    std::vector<int> hy4_history;
+
     // Dense Llama / Qwen2 / BitNet
     DenseConfig dense;
     std::vector<DenseLayer> dense_layers;
@@ -4150,6 +4814,18 @@ struct GenericRuntime::Impl {
     DeviceBuffer q35m_qg, q35m_q, q35m_gate, q35m_k_raw, q35m_v_raw, q35m_attn_out;
     DeviceBuffer q35m_qkvz, q35m_ba, q35m_gated, q35m_gate_buf, q35m_up_buf, q35m_down_buf;
     DeviceBuffer q35m_shexp_out, q35m_shexp_gate;
+    // CPU expert share (NINFER_RDNA2_CPU_SHARE): pool, pinned norm staging and worker scratch.
+    std::unique_ptr<CpuPool> cpu_pool;
+    PinnedBuffer q35m_cpu_norm_pin;
+    std::size_t q35m_cpu_norm_cap = 0;
+    DeviceBuffer q35m_cpu_out_dev;
+    std::size_t q35m_cpu_out_cap = 0;
+    std::vector<float> q35m_cpu_out_host;
+    std::vector<float> q35m_cpu_worker_out;
+    std::vector<float> q35m_cpu_worker_act;
+    std::size_t q35m_cpu_worker_out_elems = 0;
+    std::size_t q35m_cpu_worker_act_elems = 0;
+    std::unique_ptr<Event> q35m_cpu_norm_event;
     // Standalone qwen35moe-mtp.gguf head (resident drafter, opt-in with NINFER_RDNA2_MTP_FILE).
     struct Q35MtPTensor {
         GgufTensor meta;
@@ -4330,6 +5006,7 @@ struct GenericRuntime::Impl {
 
     // Host-backed ROT KV (opt-in NINFER_RDNA2_KV_HOST): dense GQA histories in host RAM.
     bool kv_host_env = false;
+    std::uint64_t host_budget_configured_bytes = 0;
     int kv_host_scratch_mib = 64;
     int k2_host_stage_rows = 0;
     int q3_host_stage_rows = 0;
@@ -4355,6 +5032,18 @@ struct GenericRuntime::Impl {
     DeviceBuffer k2_gate_buf, k2_up_buf, k2_down_buf;
 
     // Inkling 2
+    bool ink_loom = false;
+    std::string ink_loom_mode = "publish";
+    std::string ink_loom_layers = "all";
+    std::vector<int> ink_loom_layer_set;
+    bool ink_loom_layer_enabled(int layer, bool full) const {
+        if (ink_loom_layers == "all") return true;
+        if (ink_loom_layers == "swa") return !full;
+        if (ink_loom_layers == "full") return full;
+        for (int l : ink_loom_layer_set)
+            if (l == layer) return true;
+        return false;
+    }
     InklingConfig ink;
     std::vector<InklingLayer> ink_layers;
     std::vector<InklingVisit> ink_visits;
@@ -4369,8 +5058,9 @@ struct GenericRuntime::Impl {
         ink_ffn_conv, ink_router_logits, ink_route_ids_dev, ink_route_weights_dev,
         ink_pair_scale_dev, ink_group_ids_dev, ink_group_w_dev, ink_gu_buf, ink_act_buf,
         ink_down_buf, ink_mix_attn, ink_mix_ffn, ink_msg, ink_ctrl_concat, ink_ctrl_h,
-        ink_ctrl_gain, ink_ctrl_forget, ink_ctrl_out;
+        ink_ctrl_gain, ink_ctrl_forget, ink_ctrl_out, ink_split_state;
     DeviceBuffer ink_norm[3];
+    DeviceBuffer ink_group_act, ink_group_partial;
     PinnedBuffer ink_route_ids_pin, ink_route_weights_pin, ink_pair_scale_pin;
 
     // Inkling 2 DSpark companion drafter (opt-in, resident): three dense layers over target
@@ -4551,6 +5241,9 @@ struct GenericRuntime::Impl {
         return ranges;
     }
     int q4_kv_tpp = 2;
+    // Host-side per-section accounting for the layer loop (NINFER_RDNA2_SECTION_TIMER=1).
+    double sec_attn_ms = 0, sec_moe_ms = 0, sec_ple_ms = 0, sec_hc_ms = 0;
+    std::chrono::steady_clock::time_point sec_last = std::chrono::steady_clock::now();
     std::vector<std::vector<std::uint64_t>> q4_paged_host;
     std::vector<DeviceBuffer> q4_paged_dev;
     std::vector<PinnedBuffer> q4_paged_pin;
@@ -4615,6 +5308,7 @@ struct GenericRuntime::Impl {
         : options(std::move(opts)), device(dev), stream(st), trace(tr), gguf(g),
           files(gguf.part_paths()), tokenizer(gguf) {
         arch = gguf.value("general.architecture").require_string("general.architecture");
+        gemm_split_ws = DeviceBuffer::allocate(std::size_t(8) << 20, "gemm_split_ws");
         if (arch == "qwen35moe" && gguf.contains("qwen35moe.block_count") &&
             gguf.contains("qwen35moe.nextn_predict_layers")) {
             const auto block_count =
@@ -4741,6 +5435,12 @@ struct GenericRuntime::Impl {
                 } else if (m == "kvlinc-qjl" || m == "kvlincqjl") {
                     generic_rot_k_bits = 129;
                     generic_rot_v_bits = 128;
+                } else if (m == "kivi") {
+                    generic_rot_k_bits = 130;
+                    generic_rot_v_bits = 131;
+                } else if (m == "kivi-k2v1" || m == "kivi2v1") {
+                    generic_rot_k_bits = 130;
+                    generic_rot_v_bits = 132;
                 } else if (m == "off" || m == "0") {
                     generic_rot_k_bits = 0;
                     generic_rot_v_bits = 0;
@@ -4753,6 +5453,40 @@ struct GenericRuntime::Impl {
         }
         chunk_capacity = std::min(options.max_context, options.prefill_chunk);
         max_context = options.max_context;
+        if (const char* lv = std::getenv("NINFER_RDNA2_INK_LOOM"))
+            ink_loom = *lv && std::string(lv) != "0";
+        if (const char* lm = std::getenv("NINFER_RDNA2_INK_LOOM_MODE")) {
+            ink_loom_mode = lm;
+            static const char* kModes[] = {"publish", "pair_first", "pair_last", "pair_outer",
+                                           "overwrite", "mid"};
+            bool known = false;
+            for (const char* m : kModes)
+                if (ink_loom_mode == m) known = true;
+            if (!known)
+                throw std::runtime_error("unknown NINFER_RDNA2_INK_LOOM_MODE=" + ink_loom_mode);
+        }
+        if (const char* ll = std::getenv("NINFER_RDNA2_INK_LOOM_LAYERS")) {
+            ink_loom_layers = ll;
+            if (ink_loom_layers != "all" && ink_loom_layers != "swa" &&
+                ink_loom_layers != "full") {
+                ink_loom_layer_set.clear();
+                std::size_t pos = 0;
+                while (pos < ink_loom_layers.size()) {
+                    const std::size_t comma = ink_loom_layers.find(',', pos);
+                    const std::string part = ink_loom_layers.substr(
+                        pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    if (part.empty())
+                        throw std::runtime_error("empty layer id in NINFER_RDNA2_INK_LOOM_LAYERS");
+                    for (const char ch : part)
+                        if (ch < '0' || ch > '9')
+                            throw std::runtime_error(
+                                "unknown NINFER_RDNA2_INK_LOOM_LAYERS=" + ink_loom_layers);
+                    ink_loom_layer_set.push_back(std::stoi(part));
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            }
+        }
         if (!options.dflash_model_path.empty()) {
             if (arch != "laguna")
                 throw std::runtime_error("DFlash draft model is only supported for laguna");
@@ -4810,15 +5544,88 @@ struct GenericRuntime::Impl {
             kv_host_env = hv && *hv && std::string(hv) != "0";
             if (const char* sbuf = std::getenv("NINFER_RDNA2_KV_HOST_SCRATCH_MIB"))
                 if (*sbuf) kv_host_scratch_mib = std::atoi(sbuf);
-            if (kv_host_env) {
+            if (kv_host_env && arch == "hy_v4_flash") {
+                // Hy4-Flash's 12 sparse MLA layers would need ~14.5 GB of BF16 latent KV at
+                // 1M context; keep those rows in pageable host memory and stage only the
+                // selected blocks per chunk (SWA layers stay in their small VRAM rings).
+                const std::uint64_t layers = get_meta_u64("hy_v4_flash.block_count");
+                const std::uint64_t rope =
+                    get_meta_u64("hy_v4_flash.rope.dimension_count", 64);
+                const std::uint64_t kv_lora =
+                    get_meta_u64("hy_v4_flash.attention.kv_lora_rank", 512);
+                const std::uint64_t abs_d = kv_lora + rope;
+                std::uint64_t sparse_layers = 0;
+                if (gguf.contains("hy_v4_flash.attention.sliding_window_pattern")) {
+                    const auto& pat =
+                        gguf.value("hy_v4_flash.attention.sliding_window_pattern");
+                    for (std::uint64_t l = 0; l < layers; ++l) {
+                        bool sliding = false;
+                        if (!pat.bools.empty() && l < pat.bools.size())
+                            sliding = pat.bools[static_cast<std::size_t>(l)] != 0;
+                        else if (!pat.ints.empty() && l < pat.ints.size())
+                            sliding = pat.ints[static_cast<std::size_t>(l)] != 0;
+                        if (!sliding) ++sparse_layers;
+                    }
+                } else {
+                    sparse_layers = layers;
+                }
+                if (layers == 0 || abs_d == 0)
+                    throw std::runtime_error("KV_HOST: cannot determine Hy4 KV geometry");
+                const std::uint64_t bytes =
+                    sparse_layers * static_cast<std::uint64_t>(max_context) * abs_d * 2ull;
+                hy4_host_kv_bytes = bytes;
+            } else if (kv_host_env && arch == "gemma4") {
+                // Gemma 4 full-attention layers keep BF16 K/V in pageable host memory; SWA
+                // rings stay in VRAM. The host cost is subtracted from the expert host cache.
+                const std::uint64_t layers = get_meta_u64("gemma4.block_count");
+                const std::uint64_t d_full =
+                    get_meta_u64("gemma4.attention.key_length",
+                                 get_meta_u64("gemma4.attention.key_length_swa", 0));
+                std::vector<std::uint64_t> kv_arr;
+                if (gguf.contains("gemma4.attention.head_count_kv")) {
+                    const auto& kvv = gguf.value("gemma4.attention.head_count_kv");
+                    if (kvv.type == artifact::GgufValueType::Array) kv_arr = kvv.ints;
+                    else if (kvv.is_integer())
+                        kv_arr.assign(static_cast<std::size_t>(layers),
+                                      kvv.require_u64("gemma4.attention.head_count_kv"));
+                }
+                const std::uint64_t kh_scalar =
+                    get_meta_u64("gemma4.attention.head_count_kv", 1);
+                std::vector<std::uint8_t> slide(static_cast<std::size_t>(layers), 0);
+                if (gguf.contains("gemma4.attention.sliding_window_pattern")) {
+                    const auto& pat = gguf.value("gemma4.attention.sliding_window_pattern");
+                    for (std::size_t l = 0; l < pat.bools.size() && l < slide.size(); ++l)
+                        slide[l] = pat.bools[l] != 0 ? 1 : 0;
+                }
+                if (layers == 0 || d_full == 0)
+                    throw std::runtime_error("KV_HOST: cannot determine Gemma4 KV geometry");
+                std::uint64_t bytes = 0;
+                for (std::uint64_t l = 0; l < layers; ++l) {
+                    const bool full = slide[static_cast<std::size_t>(l)] == 0;
+                    if (!full) continue;
+                    const std::uint64_t kh = l < kv_arr.size() ? kv_arr[static_cast<std::size_t>(l)]
+                                                               : kh_scalar;
+                    if (kh == 0) throw std::runtime_error("KV_HOST: invalid Gemma4 kv_heads");
+                    bytes += static_cast<std::uint64_t>(max_context) * kh * d_full * 4ull;
+                }
+                gemma4_host_kv_bytes = bytes;
+            } else if (kv_host_env) {
                 if (arch != "k2-horizon" && arch != "qwen3moe")
                     throw std::runtime_error(
-                        "NINFER_RDNA2_KV_HOST supports k2-horizon and qwen3moe only");
+                        "NINFER_RDNA2_KV_HOST supports k2-horizon, qwen3moe and hy_v4_flash "
+                        "only");
                 const auto simple_bits = [](int b) { return b == 2 || b == 4 || b == 8; };
-                if (!generic_kv_rot4 || !simple_bits(generic_rot_k_bits) ||
-                    !simple_bits(generic_rot_v_bits))
+                const bool kivi_mode = generic_rot_k_bits == 130 &&
+                                       (generic_rot_v_bits == 131 || generic_rot_v_bits == 132);
+                if (!generic_kv_rot4 ||
+                    (!kivi_mode &&
+                     (!simple_bits(generic_rot_k_bits) || !simple_bits(generic_rot_v_bits))))
                     throw std::runtime_error(
-                        "NINFER_RDNA2_KV_HOST requires KV_ROT_MODE rot2/rot4/rot8/k4v8/k8v4");
+                        "NINFER_RDNA2_KV_HOST requires KV_ROT_MODE "
+                        "rot2/rot4/rot8/k4v8/k8v4/kivi/kivi-k2v1");
+                if (kivi_mode && (max_context % 32) != 0)
+                    throw std::runtime_error(
+                        "NINFER_RDNA2_KV_HOST with kivi requires max_context % 32 == 0");
                 if (kv_host_scratch_mib < 4) kv_host_scratch_mib = 4;
                 if (kv_host_scratch_mib > 1024) kv_host_scratch_mib = 1024;
                 const std::string prefix = arch + ".";
@@ -4877,6 +5684,155 @@ struct GenericRuntime::Impl {
                     if (d.size() >= 2 && kh > 0) hd = d[1] / kh;
                 }
                 return layers * flat(ctx, std::max<std::uint64_t>(kh, 1), hd);
+            }
+            if (a == "gemma4") {
+                const std::uint64_t layers = get_meta_u64("gemma4.block_count");
+                const std::uint64_t window = get_meta_u64("gemma4.attention.sliding_window", 0);
+                const std::uint64_t d_swa =
+                    get_meta_u64("gemma4.attention.key_length_swa",
+                                 get_meta_u64("gemma4.attention.key_length", 0));
+                const std::uint64_t d_full = get_meta_u64("gemma4.attention.key_length", d_swa);
+                std::vector<std::uint64_t> kv_arr;
+                if (gguf.contains("gemma4.attention.head_count_kv")) {
+                    const auto& kvv = gguf.value("gemma4.attention.head_count_kv");
+                    if (kvv.type == artifact::GgufValueType::Array)
+                        kv_arr = kvv.ints;
+                    else
+                        kv_arr.assign(static_cast<std::size_t>(layers),
+                                      kvv.is_integer() ? kvv.require_u64("gemma4.attention.head_count_kv")
+                                                       : 1ull);
+                }
+                const std::uint64_t kh_scalar =
+                    get_meta_u64("gemma4.attention.head_count_kv", 1);
+                std::vector<std::uint8_t> slide(static_cast<std::size_t>(layers), 0);
+                if (gguf.contains("gemma4.attention.sliding_window_pattern")) {
+                    const auto& pat = gguf.value("gemma4.attention.sliding_window_pattern");
+                    if (!pat.bools.empty()) {
+                        for (std::size_t l = 0; l < pat.bools.size() && l < slide.size(); ++l)
+                            slide[l] = pat.bools[l];
+                    } else if (!pat.ints.empty()) {
+                        for (std::size_t l = 0; l < pat.ints.size() && l < slide.size(); ++l)
+                            slide[l] = pat.ints[l] != 0 ? 1 : 0;
+                    }
+                }
+                const std::uint64_t ring = ((window + chunk + 255ull) / 256ull) * 256ull;
+                std::uint64_t total = 0;
+                std::uint64_t max_full_kh = 0;
+                bool has_full = false;
+                for (std::uint64_t l = 0; l < layers; ++l) {
+                    const bool full = !slide[static_cast<std::size_t>(l)];
+                    const std::uint64_t kh = l < kv_arr.size() ? kv_arr[static_cast<std::size_t>(l)]
+                                                               : kh_scalar;
+                    const std::uint64_t d = full ? d_full : d_swa;
+                    if (full && kv_host_env) {
+                        has_full = true;
+                        max_full_kh = std::max(max_full_kh, kh);
+                        continue;
+                    }
+                    const std::uint64_t rows = full ? ctx : std::min(ctx, ring);
+                    total += rows * kh * d * 4ull; // BF16 K and V
+                }
+                if (has_full && kv_host_env) {
+                    const std::uint64_t heads =
+                        get_meta_u64("gemma4.attention.head_count", 16);
+                    const std::uint64_t token_cap = std::min<std::uint64_t>(
+                        std::max<std::uint64_t>(chunk, 8), 64);
+                    const std::uint64_t stage_rows =
+                        ((std::min<std::uint64_t>(ctx, 4096) + 3ull) / 4ull) * 4ull;
+                    // Device staging K/V plus per-warp online-softmax state.
+                    total += stage_rows * max_full_kh * d_full * 4ull;
+                    total += token_cap * heads * 4ull * (8ull + d_full * 4ull);
+                }
+                return total;
+            }
+            if (a == "hy_v4_flash") {
+                const std::uint64_t layers = get_meta_u64("hy_v4_flash.block_count");
+                const std::uint64_t rope = get_meta_u64("hy_v4_flash.rope.dimension_count", 64);
+                const std::uint64_t kv_lora =
+                    get_meta_u64("hy_v4_flash.attention.kv_lora_rank", 512);
+                const std::uint64_t abs_d = kv_lora + rope;
+                const std::uint64_t window =
+                    get_meta_u64("hy_v4_flash.attention.sliding_window", 512);
+                std::vector<std::uint8_t> swa(static_cast<std::size_t>(layers), 0);
+                if (gguf.contains("hy_v4_flash.attention.sliding_window_pattern")) {
+                    const auto& pat =
+                        gguf.value("hy_v4_flash.attention.sliding_window_pattern");
+                    if (!pat.bools.empty()) {
+                        for (std::size_t l = 0; l < pat.bools.size() && l < swa.size(); ++l)
+                            swa[l] = pat.bools[l] ? 1 : 0;
+                    } else if (!pat.ints.empty()) {
+                        for (std::size_t l = 0; l < pat.ints.size() && l < swa.size(); ++l)
+                            swa[l] = pat.ints[l] != 0 ? 1 : 0;
+                    }
+                }
+                const std::uint64_t ring = ((window + chunk + 255ull) / 256ull) * 256ull;
+                const bool host_kv = kv_host_env;
+                std::uint64_t total = 0;
+                std::uint64_t sparse_layers = 0;
+                for (std::uint64_t l = 0; l < layers; ++l) {
+                    const bool sliding = swa[static_cast<std::size_t>(l)] != 0;
+                    if (sliding) {
+                        const std::uint64_t rows = std::min(ctx, ring);
+                        total += rows * abs_d * 2ull; // SWA BF16 ring cache
+                    } else {
+                        ++sparse_layers;
+                        if (!host_kv) total += ctx * abs_d * 2ull;
+                    }
+                }
+                if (sparse_layers > 0) {
+                    const std::uint64_t idim =
+                        get_meta_u64("hy_v4_flash.attention.indexer.key_length", 128);
+                    const std::uint64_t kpool =
+                        get_meta_u64("hy_v4_flash.attention.indexer.kpool", 4);
+                    const std::uint64_t itop =
+                        get_meta_u64("hy_v4_flash.attention.indexer.top_k", 2048);
+                    const bool tail =
+                        !gguf.contains("hy_v4_flash.attention.indexer.kpool_select_tail") ||
+                        gguf.value("hy_v4_flash.attention.indexer.kpool_select_tail")
+                            .require_bool("hy_v4_flash.attention.indexer.kpool_select_tail");
+                    const std::uint64_t picks =
+                        std::max<std::uint64_t>(1, itop / kpool - (tail ? 1 : 0));
+                    const std::uint64_t Tc = std::max<std::uint64_t>(chunk, 8);
+                    const std::uint64_t stride = std::max<std::uint64_t>(1, ctx / kpool + 1);
+                    total += sparse_layers *
+                             ((ctx / kpool + 2) * idim * 4ull + 2 * kpool * idim * 4ull);
+                    total += Tc * stride * 4ull + Tc * picks * 4ull;
+                    if (host_kv) {
+                        const std::uint64_t stage_rows =
+                            (picks + 1) * kpool + Tc * picks * kpool +
+                            (tail ? Tc * kpool : 0);
+                        total += stage_rows * abs_d * 2ull + Tc * abs_d * 2ull +
+                                 Tc * picks * 4ull;
+                    }
+                }
+                return total;
+            }
+            if (a == "flint") {
+                const std::uint64_t layers = get_meta_u64("flint.block_count");
+                const std::uint64_t kh = get_meta_u64("flint.attention.head_count_kv", 1);
+                const std::uint64_t d =
+                    get_meta_u64("flint.attention.key_length",
+                                 get_meta_u64("flint.attention.value_length", 0));
+                const std::uint64_t window = get_meta_u64("flint.attention.sliding_window", 0);
+                std::vector<std::uint8_t> slide(static_cast<std::size_t>(layers), 0);
+                if (gguf.contains("flint.attention.sliding_window_pattern")) {
+                    const auto& pat = gguf.value("flint.attention.sliding_window_pattern");
+                    if (!pat.bools.empty()) {
+                        for (std::size_t l = 0; l < pat.bools.size() && l < slide.size(); ++l)
+                            slide[l] = pat.bools[l];
+                    } else if (!pat.ints.empty()) {
+                        for (std::size_t l = 0; l < pat.ints.size() && l < slide.size(); ++l)
+                            slide[l] = pat.ints[l] != 0 ? 1 : 0;
+                    }
+                }
+                const std::uint64_t ring = ((window + chunk + 255ull) / 256ull) * 256ull;
+                std::uint64_t total = 0;
+                for (std::uint64_t l = 0; l < layers; ++l) {
+                    const bool sliding = slide[static_cast<std::size_t>(l)] != 0;
+                    const std::uint64_t rows = sliding ? std::min(ctx, ring) : ctx;
+                    total += rows * kh * d * 4ull; // BF16 K and V
+                }
+                return total;
             }
             if (a == "qwen4exp") {
                 const std::uint64_t block_count = get_meta_u64("qwen4exp.block_count");
@@ -5086,18 +6042,30 @@ struct GenericRuntime::Impl {
                 const std::uint64_t loop_end = get_meta_u64("inkling2_loop.loop.end", layers);
                 const std::uint64_t passes = get_meta_u64("inkling2_loop.loop.count", 1);
                 std::uint64_t full_visits = 0, sliding_visits = 0;
-                auto add_visit = [&](std::uint64_t l) {
+                auto add_visit_n = [&](std::uint64_t l, std::uint64_t n) {
                     if (l >= layers) return;
-                    if (pat.bools[static_cast<std::size_t>(l)] == 0) ++full_visits;
-                    else ++sliding_visits;
+                    if (pat.bools[static_cast<std::size_t>(l)] == 0)
+                        full_visits += n;
+                    else
+                        sliding_visits += n;
+                };
+                auto owners_for_core = [&](std::uint64_t l, bool full) -> std::uint64_t {
+                    if (passes <= 1 || !ink_loom) return passes;
+                    if (!ink_loom_layer_enabled(static_cast<int>(l), full)) return passes;
+                    if (ink_loom_mode == "publish" || ink_loom_mode == "overwrite" ||
+                        ink_loom_mode == "mid")
+                        return 1;
+                    if (ink_loom_mode == "pair_first" && passes >= 2) return passes - 1;
+                    return std::min<std::uint64_t>(passes, 2);
                 };
                 if (passes <= 1) {
-                    for (std::uint64_t l = 0; l < layers; ++l) add_visit(l);
+                    for (std::uint64_t l = 0; l < layers; ++l) add_visit_n(l, 1);
                 } else {
-                    for (std::uint64_t l = 0; l < loop_start; ++l) add_visit(l);
-                    for (std::uint64_t p = 0; p < passes; ++p)
-                        for (std::uint64_t l = loop_start; l < loop_end; ++l) add_visit(l);
-                    for (std::uint64_t l = loop_end; l < layers; ++l) add_visit(l);
+                    for (std::uint64_t l = 0; l < loop_start; ++l) add_visit_n(l, 1);
+                    for (std::uint64_t l = loop_start; l < loop_end; ++l)
+                        add_visit_n(l, owners_for_core(
+                                           l, pat.bools[static_cast<std::size_t>(l)] == 0));
+                    for (std::uint64_t l = loop_end; l < layers; ++l) add_visit_n(l, 1);
                 }
                 const std::uint64_t slide_rows =
                     std::min<std::uint64_t>(ctx, window + chunk);
@@ -5114,7 +6082,8 @@ struct GenericRuntime::Impl {
             const std::uint64_t cfg = static_cast<std::uint64_t>(std::max(1, options.prefill_chunk));
             if (a == "qwen4exp") return std::min<std::uint64_t>(cfg, 1024);
             if (a == "laguna" || a == "qwen35moe" || a == "qwen35" || a == "k2-horizon" ||
-                a == "deepseek4" || a == "deepseek41" || a == "inkling2_loop")
+                a == "deepseek4" || a == "deepseek41" || a == "inkling2_loop" ||
+                a == "gemma4" || a == "flint" || a == "hy_v4_flash")
                 return std::min<std::uint64_t>(cfg, 64);
             return cfg;
         };
@@ -5296,9 +6265,23 @@ struct GenericRuntime::Impl {
         if (ink_ds_host_kv_bytes > 0)
             host_budget = host_budget > ink_ds_host_kv_bytes ? host_budget - ink_ds_host_kv_bytes
                                                              : 0;
+        if (arch == "hy_v4_flash" && kv_host_env && hy4_host_kv_bytes > 0)
+            host_budget = host_budget > hy4_host_kv_bytes ? host_budget - hy4_host_kv_bytes : 0;
+        if (arch == "gemma4" && kv_host_env && gemma4_host_kv_bytes > 0)
+            host_budget = host_budget > gemma4_host_kv_bytes ? host_budget - gemma4_host_kv_bytes
+                                                              : 0;
         host_budget = (host_budget >> 12) << 12;
+        host_budget_configured_bytes = host_budget;
         cache = std::make_unique<WeightCache>(gguf, files, device, stream, budget, host_budget,
                                               &trace);
+        if (options.requant_bits != 0 && options.requant_bits != 2 &&
+            options.requant_bits != 3 && options.requant_bits != 4 &&
+            options.requant_bits != 5 && options.requant_bits != 6 &&
+            options.requant_bits != 8 && options.requant_bits != 16)
+            throw std::invalid_argument(
+                "requant_bits must be 0 (off), 2, 3, 4, 5, 6, 8 or 16; got " +
+                std::to_string(options.requant_bits));
+        cache->set_requant_bits(options.requant_bits);
 
         row_src = DeviceBuffer::allocate(kRowStageBytes, "row_stage_vram");
         row_pin = PinnedBuffer::allocate(kRowStageBytes, 0);
@@ -5377,6 +6360,18 @@ struct GenericRuntime::Impl {
             init_qwen4();
             plan_layers = q4.layers + (q4_mtp_active ? 1 : 0);
             plan_experts = q4.experts;
+        } else if (arch == "gemma4") {
+            init_gemma4();
+            plan_layers = gemma4.moe ? gemma4.layers : 0;
+            plan_experts = gemma4.expert_count;
+        } else if (arch == "flint") {
+            init_flint();
+            plan_layers = flint.experts > 0 ? flint.layers : 0;
+            plan_experts = flint.experts;
+        } else if (arch == "hy_v4_flash") {
+            init_hy4();
+            plan_layers = hy4.experts > 0 ? hy4.layers : 0;
+            plan_experts = hy4.experts;
         } else if (arch == "llama" || arch == "qwen2" || arch == "bitnet") {
             init_dense();
             plan_layers = 0;
@@ -5388,6 +6383,9 @@ struct GenericRuntime::Impl {
     }
 
     ~Impl() {
+        if (std::getenv("NINFER_RDNA2_SECTION_TIMER"))
+            std::fprintf(stderr, "[sections] attn=%.1f moe=%.1f ple=%.1f hc=%.1f ms\n",
+                         sec_attn_ms, sec_moe_ms, sec_ple_ms, sec_hc_ms);
         if (route_log) {
             std::fclose(route_log);
             route_log = nullptr;
@@ -5466,6 +6464,30 @@ struct GenericRuntime::Impl {
         stream.synchronize();
     }
 
+    std::vector<float> read_tensor_f32_host(const GgufTensor& t) const {
+        if (t.numel == 0 || t.numel > (1ull << 31)) return {};
+        const std::uint8_t* src = files.at(t.part, t.file_offset, t.nbytes);
+        std::vector<float> out(static_cast<std::size_t>(t.numel));
+        if (t.type == 0) {
+            std::memcpy(out.data(), src, out.size() * sizeof(float));
+        } else if (t.type == 1) {
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                std::uint16_t b;
+                std::memcpy(&b, src + 2 * i, 2);
+                out[i] = host_half_to_float(b);
+            }
+        } else if (t.type == 30) {
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                std::uint16_t b;
+                std::memcpy(&b, src + 2 * i, 2);
+                out[i] = host_bf16_to_float(b);
+            }
+        } else {
+            throw std::invalid_argument("tensor '" + t.name + "' is not F32/F16/BF16");
+        }
+        return out;
+    }
+
     // HF leaves an omitted RMSNorm weight at its initialization value of one.
     void fill_ones_to_device(int n, DeviceBuffer& dst) {
         if (n <= 0) throw std::invalid_argument("invalid norm length");
@@ -5481,9 +6503,13 @@ struct GenericRuntime::Impl {
 
     // Streaming matrix multiply: out[t, row] = W[row] . x[row_ids ? row_ids[t] : t].
     // W is tensor `t` at row slice [0, rows) starting at slice_byte_offset.
-    void linear(const GgufTensor& t, std::uint64_t slice_byte_offset, int rows, int k,
+    void linear(const GgufTensor& t_in, std::uint64_t slice_byte_offset, int rows, int k,
                 const float* x, int tokens, int out_stride, float* out, const int* x_row_ids,
                 bool want_pin, std::int32_t expert_key = -1) {
+        // Runtime requantization (`-RQ`): a pinned tensor may have been re-encoded into a
+        // smaller target format at pin time; consume the virtual tensor in its place.
+        const GgufTensor* virt = cache->requant_virtual_of(t_in);
+        const GgufTensor& t = virt ? *virt : t_in;
         const TensorMeta m = meta_of(t);
         if (static_cast<int>(t.dims[0]) != k)
             throw std::invalid_argument("linear '" + t.name + "': k mismatch");
@@ -5502,11 +6528,49 @@ struct GenericRuntime::Impl {
                                                       static_cast<std::uint32_t>(wbytes),
                                                       false, expert_key);
                        ops::ggml::matmul_f32(type, w, rows, k, x, tokens, out_stride, out,
-                                             stream.handle(), x_row_ids);
+                                             stream.handle(), x_row_ids, gemm_split_ws.as<float>(), gemm_split_ws.bytes() / 4);
                        return;
                    }
+                   const bool dense_i8 =
+                       x_row_ids == nullptr && tokens > 8 && i8_x_ok(tokens, k) &&
+                       std::getenv("NINFER_RDNA2_DOT4") != nullptr &&
+                       std::getenv("NINFER_RDNA2_NO_DENSE_A8") == nullptr &&
+                       ops::ggml::ggml_i8_type_supported(type);
+                   if (dense_i8) {
+                       if (a8_x2_enabled_) {
+                           ops::ggml::quantize_x_i8_x2_f32(
+                               x, tokens, k, i8_xq_dev.as<std::int8_t>(),
+                               i8_xq2_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
+                               i8_sx2_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(),
+                               i8_sumq2_dev.as<std::int32_t>(), stream.handle());
+                       } else {
+                           ops::ggml::quantize_x_i8_f32(
+                               x, tokens, k, i8_xq_dev.as<std::int8_t>(),
+                               i8_sx_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(),
+                               stream.handle());
+                       }
+                   }
+                   auto dense_i8_call = [&](const void* w, int tile_rows, int out_row,
+                                            float* dst) {
+                       const bool ok = ops::ggml::matmul_i8_dense_f32(
+                           type, w, tile_rows, k, i8_xq_dev.as<std::int8_t>(),
+                           a8_x2_enabled_ ? i8_xq2_dev.as<std::int8_t>() : nullptr,
+                           i8_sx_dev.as<float>(),
+                           a8_x2_enabled_ ? i8_sx2_dev.as<float>() : nullptr,
+                           i8_sumq_dev.as<std::int32_t>(),
+                           a8_x2_enabled_ ? i8_sumq2_dev.as<std::int32_t>() : nullptr, tokens,
+                           out_stride, dst, stream.handle());
+                       if (!ok)
+                           ops::ggml::matmul_f32(type, w, tile_rows, k, x, tokens, out_stride,
+                                                 dst, stream.handle(), x_row_ids, gemm_split_ws.as<float>(), gemm_split_ws.bytes() / 4);
+                       (void)out_row;
+                   };
                    if (const void* pinned = cache->pinned_tensor_ptr(t)) {
                        const void* w = static_cast<const std::uint8_t*>(pinned) + slice_byte_offset;
+                       if (dense_i8) {
+                           dense_i8_call(w, rows, 0, out);
+                           return;
+                       }
                        if (type == 8u && x_row_ids == nullptr && i8_x_ok(tokens, k) &&
                            std::getenv("NINFER_RDNA2_DOT4") != nullptr &&
                            std::getenv("NINFER_RDNA2_NO_DENSE_A8") == nullptr) {
@@ -5531,7 +6595,7 @@ struct GenericRuntime::Impl {
                                return;
                            }
                            if (tokens == 1 && fused_smem <= 32768 &&
-                               (rows <= 4096 || k <= 512)) {
+                               (rows <= 1024 || k <= 512)) {
                                ops::ggml::matmul_q8_0_i8_fused_t1_f32(
                                    w, rows, k, x, out, stream.handle());
                            } else {
@@ -5548,7 +6612,7 @@ struct GenericRuntime::Impl {
                            return;
                        }
                        ops::ggml::matmul_f32(type, w, rows, k, x, tokens, out_stride, out,
-                                             stream.handle(), x_row_ids);
+                                             stream.handle(), x_row_ids, gemm_split_ws.as<float>(), gemm_split_ws.bytes() / 4);
                        return;
                    }
                    for (std::uint64_t row0 = 0; row0 < static_cast<std::uint64_t>(rows);
@@ -5559,8 +6623,12 @@ struct GenericRuntime::Impl {
                            static_cast<std::uint32_t>(std::uint64_t(tile_rows) * m.row_bytes);
                        const void* w = cache->acquire(t, slice_byte_offset + row0 * m.row_bytes,
                                                       bytes, want_pin, expert_key);
-                       ops::ggml::matmul_f32(type, w, tile_rows, k, x, tokens, out_stride,
-                                             out + row0, stream.handle(), x_row_ids);
+                       if (dense_i8) {
+                           dense_i8_call(w, tile_rows, static_cast<int>(row0), out + row0);
+                       } else {
+                           ops::ggml::matmul_f32(type, w, tile_rows, k, x, tokens, out_stride,
+                                                 out + row0, stream.handle(), x_row_ids, gemm_split_ws.as<float>(), gemm_split_ws.bytes() / 4);
+                       }
                    }
                });
     }
@@ -6002,7 +7070,22 @@ struct GenericRuntime::Impl {
             experts > moe_dev_experts)
             return false;
         if (moe_layer_dev_ready[static_cast<std::size_t>(layer)]) return true;
-        if (!cache->expert_layer_device_ready(layer)) return false;
+        if (!cache->expert_layer_device_ready(layer)) {
+            if (std::getenv("NINFER_RDNA2_MOE_DEBUG")) {
+                int missing = -1, resident = 0;
+                for (int e = 0; e < experts; ++e) {
+                    if (cache->expert_vram_base(layer, e)) {
+                        ++resident;
+                    } else if (missing < 0) {
+                        missing = e;
+                    }
+                }
+                std::fprintf(stderr,
+                             "[moe-ready] layer=%d quota=%d experts=%d resident=%d first_missing=%d\n",
+                             layer, cache->vram_quota(layer), experts, resident, missing);
+            }
+            return false;
+        }
         const std::size_t stride = static_cast<std::size_t>(moe_dev_experts);
         auto* hp = static_cast<std::uint64_t*>(moe_slot_table_pin.data()) +
                    static_cast<std::size_t>(layer) * stride;
@@ -6026,15 +7109,46 @@ struct GenericRuntime::Impl {
         std::uint32_t up_type, std::uint32_t down_type, const char* type_name,
         const int* route_ids_dev, const float* route_w_dev, float weight_scale,
         const float* x_dev, float* gate_grouped_dev, float* down_partial_dev,
-        float* ffn_out_dev, const char* trace_gate_op, const char* trace_down_op) {
+        float* ffn_out_dev, const char* trace_gate_op, const char* trace_down_op,
+        const float* expert_scale_dev = nullptr, bool gate_up_combined = false,
+        int activation = 0, bool x_prequantized = false, const float* pair_scale = nullptr,
+        float gate_cap = 0.0f, float up_cap = 0.0f) {
         const int jobs = tokens * topk;
+        const auto reject = [&](const char* why) {
+            if (std::getenv("NINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr,
+                             "[moe-reject] layer=%d T=%d routes=%d why=%s gate_type=%u "
+                             "down_type=%u H=%d EF=%d max_routes=%d\n",
+                             layer, tokens, jobs, why, gate_type, down_type, H, EF,
+                             moe_route_max_routes);
+            return false;
+        };
         if (layer < 0 || layer >= moe_dev_layers || tokens <= 0 || topk <= 0 ||
             jobs > moe_dev_max_routes || E <= 0 || E > moe_dev_experts)
-            return false;
-        if (!moe_layer_device_ready(layer, E)) return false;
+            return reject("geometry");
+        if (!moe_layer_device_ready(layer, E)) return reject("not_ready");
         if (!grouped_moe_available(gate_t, down_t, gate_type, up_type, down_type, H, EF,
                                    std::size_t(jobs)))
+            return reject("not_available");
+        if (gate_up_combined &&
+            (gate_t.nbytes % (std::uint64_t(E) * 2ull) != 0 ||
+             up_t.nbytes != gate_t.nbytes))
+            return reject("combined_shape");
+        const std::uint64_t gate_slice =
+            gate_t.nbytes / std::uint64_t(E) / (gate_up_combined ? 2ull : 1ull);
+        const std::uint64_t up_slice =
+            gate_up_combined ? gate_slice : up_t.nbytes / std::uint64_t(E);
+        const std::uint64_t down_slice = down_t.nbytes / std::uint64_t(E);
+        if (gate_slice == 0 || up_slice == 0 || down_slice == 0 ||
+            gate_slice > 0x7FFFFFFFull || up_slice > 0x7FFFFFFFull ||
+            down_slice > 0x7FFFFFFFull)
             return false;
+        const std::uint64_t off_gate = gate_up_combined ? 0 : cache->expert_slice_offset(layer, 0);
+        const std::uint64_t off_up =
+            gate_up_combined ? gate_slice : cache->expert_slice_offset(layer, 1);
+        const std::uint64_t off_down =
+            gate_up_combined ? cache->expert_slice_offset(layer, 1)
+                             : cache->expert_slice_offset(layer, 2);
         const auto* slot_table =
             reinterpret_cast<const std::uint64_t*>(moe_slot_table_dev.data()) +
             static_cast<std::size_t>(layer) * static_cast<std::size_t>(moe_dev_experts);
@@ -6047,28 +7161,40 @@ struct GenericRuntime::Impl {
         auto* dev_offsets = moe_dev_offsets_dev.as<int>();
         auto* dev_token_routes = moe_dev_token_routes_dev.as<int>();
         auto* dev_row_ids = moe_dev_row_ids_dev.as<int>();
-        traced("moe.device_jobs", type_name, tokens, jobs, 0, 0ull,
-               std::uint64_t(jobs) * 24ull, std::uint64_t(jobs) * 36ull, 0.0, [&] {
-                   ops::ggml::moe_build_device_jobs_f32(
-                       route_ids_dev, route_w_dev, slot_table,
-                       cache->expert_slice_offset(layer, 0),
-                       cache->expert_slice_offset(layer, 1),
-                       cache->expert_slice_offset(layer, 2), weight_scale, jobs, topk,
-                       job_wg, job_wu, job_wd, job_w, dev_counts, dev_offsets,
-                       dev_token_routes, dev_row_ids, stream_h);
-               });
+        const bool grouped_routes = tokens > 8;
+        const int n_experts_launch = grouped_routes ? E : jobs;
+        const int max_count_launch = grouped_routes ? 48 : 1;
+        if (grouped_routes) {
+            traced("moe.group_routes", type_name, tokens, E, topk,
+                   std::uint64_t(jobs) * 12ull + std::uint64_t(E) * 32ull,
+                   std::uint64_t(jobs) * 20ull + std::uint64_t(E) * 40ull, 0.0, [&] {
+                       ops::ggml::moe_group_routes_f32(
+                           route_ids_dev, route_w_dev, expert_scale_dev, weight_scale,
+                           slot_table, off_gate, off_up, off_down, E, jobs, topk, job_wg,
+                           job_wu, job_wd, job_w, dev_row_ids, dev_token_routes, dev_counts,
+                           dev_offsets, stream_h);
+                   });
+        } else {
+            traced("moe.device_jobs", type_name, tokens, jobs, 0, 0ull,
+                   std::uint64_t(jobs) * 24ull, std::uint64_t(jobs) * 36ull, 0.0, [&] {
+                       ops::ggml::moe_build_device_jobs_f32(
+                           route_ids_dev, route_w_dev, slot_table, off_gate, off_up, off_down,
+                           weight_scale, expert_scale_dev, jobs, topk, job_wg, job_wu, job_wd,
+                           job_w, dev_counts, dev_offsets, dev_token_routes, dev_row_ids,
+                           stream_h);
+                   });
+        }
         const bool dot4_enabled = std::getenv("NINFER_RDNA2_DOT4") != nullptr &&
                                   moe_i8_enabled_;
         const bool use_i8_up =
+            (activation == 0 || activation == 2) &&
             dot4_enabled && ops::ggml::ggml_i8_type_supported(gate_type) &&
             i8_x_ok(tokens, H);
         const bool use_i8_down =
+            (activation == 0 || activation == 2) &&
             dot4_enabled && ops::ggml::ggml_i8_type_supported(down_type) &&
             i8_gate_ok(jobs, EF);
-        std::uint64_t gate_slice = gate_t.nbytes / std::uint64_t(E);
-        std::uint64_t up_slice = up_t.nbytes / std::uint64_t(E);
-        std::uint64_t down_slice = down_t.nbytes / std::uint64_t(E);
-        if (use_i8_up) {
+        if (use_i8_up && !x_prequantized) {
             traced("moe.quantize_x", type_name, tokens, H, 0, 0ull,
                    std::uint64_t(tokens) * H * 4ull,
                    std::uint64_t(tokens) * H + std::uint64_t(tokens) * (H / 32) * 8ull,
@@ -6095,28 +7221,58 @@ struct GenericRuntime::Impl {
                4.0 * double(jobs) * EF * H, [&] {
                    bool ok = false;
                    if (use_i8_up) {
-                       if (a8_x2_enabled_) {
+                       if (activation == 2) {
+                           if (a8_x2_enabled_) {
+                               ok = ops::ggml::grouped_moe_gate_up_geglu_i8_x2_f32(
+                                   gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
+                                   n_experts_launch, EF, H, i8_xq_dev.as<std::int8_t>(),
+                                   i8_xq2_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
+                                   i8_sx2_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(),
+                                   i8_sumq2_dev.as<std::int32_t>(), tokens, max_count_launch,
+                                   row_ids, EF, gate_grouped_dev, stream_h);
+                           } else {
+                               ok = ops::ggml::grouped_moe_gate_up_geglu_i8_f32(
+                                   gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
+                                   n_experts_launch, EF, H, i8_xq_dev.as<std::int8_t>(),
+                                   i8_sx_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(), tokens,
+                                   max_count_launch, row_ids, EF, gate_grouped_dev, stream_h,
+                                   grouped_routes);
+                           }
+                       } else if (a8_x2_enabled_) {
                            ok = ops::ggml::grouped_moe_gate_up_silu_i8_x2_f32(
-                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets, jobs,
-                               EF, H, i8_xq_dev.as<std::int8_t>(),
+                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
+                               n_experts_launch, EF, H, i8_xq_dev.as<std::int8_t>(),
                                i8_xq2_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
                                i8_sx2_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(),
-                               i8_sumq2_dev.as<std::int32_t>(), tokens, 1, row_ids, EF,
-                               gate_grouped_dev, stream_h);
+                               i8_sumq2_dev.as<std::int32_t>(), tokens, max_count_launch, row_ids,
+                               EF, gate_grouped_dev, stream_h);
                        } else {
                            ok = ops::ggml::grouped_moe_gate_up_silu_i8_f32(
-                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets, jobs,
-                               EF, H, i8_xq_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
-                               i8_sumq_dev.as<std::int32_t>(), tokens, 1, row_ids, EF,
-                               gate_grouped_dev, stream_h);
+                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
+                               n_experts_launch, EF, H, i8_xq_dev.as<std::int8_t>(),
+                               i8_sx_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(), tokens,
+                               max_count_launch, row_ids, EF, gate_grouped_dev, stream_h);
                        }
                    }
                    if (!ok) {
-                       ok = ops::ggml::grouped_moe_gate_up_silu_f32(
-                           gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets, jobs, EF,
-                           H, x_dev, tokens, 1, row_ids, EF, gate_grouped_dev, stream_h);
+                       if (activation == 2) {
+                           ok = ops::ggml::grouped_moe_gate_up_geglu_f32(
+                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
+                               n_experts_launch, EF, H, x_dev, tokens, max_count_launch, row_ids,
+                               EF, gate_grouped_dev, stream_h);
+                       } else if (activation == 3) {
+                           ok = ops::ggml::grouped_moe_gate_up_situ_f32(
+                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
+                               n_experts_launch, EF, H, x_dev, tokens, max_count_launch, row_ids,
+                               EF, gate_grouped_dev, pair_scale, gate_cap, up_cap, stream_h);
+                       } else {
+                           ok = ops::ggml::grouped_moe_gate_up_silu_f32(
+                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
+                               n_experts_launch, EF, H, x_dev, tokens, max_count_launch, row_ids,
+                               EF, gate_grouped_dev, stream_h);
+                       }
                    }
-                   if (!ok) throw std::runtime_error("grouped_moe_gate_up_silu failed");
+                   if (!ok) throw std::runtime_error("grouped_moe_gate_up failed");
                });
         bool i8_down_used = false;
         if (use_i8_down) {
@@ -6150,26 +7306,27 @@ struct GenericRuntime::Impl {
                    if (i8_down_used) {
                        if (a8_x2_enabled_) {
                            ok = ops::ggml::grouped_moe_down_i8_x2_f32(
-                               down_type, down_ptrs, dev_counts, dev_offsets, jobs, H, EF,
-                               i8_gate_xq_dev.as<std::int8_t>(),
+                               down_type, down_ptrs, dev_counts, dev_offsets,
+                               n_experts_launch, H, EF, i8_gate_xq_dev.as<std::int8_t>(),
                                i8_gate_xq2_dev.as<std::int8_t>(),
                                i8_gate_sx_dev.as<float>(), i8_gate_sx2_dev.as<float>(),
                                i8_gate_sumq_dev.as<std::int32_t>(),
-                               i8_gate_sumq2_dev.as<std::int32_t>(), 1, down_partial_dev,
-                               H, stream_h);
+                               i8_gate_sumq2_dev.as<std::int32_t>(), max_count_launch,
+                               down_partial_dev, H, stream_h);
                        } else {
                            ok = ops::ggml::grouped_moe_down_i8_f32(
-                               down_type, down_ptrs, dev_counts, dev_offsets, jobs, H, EF,
-                               i8_gate_xq_dev.as<std::int8_t>(),
+                               down_type, down_ptrs, dev_counts, dev_offsets,
+                               n_experts_launch, H, EF, i8_gate_xq_dev.as<std::int8_t>(),
                                i8_gate_sx_dev.as<float>(),
-                               i8_gate_sumq_dev.as<std::int32_t>(), 1, down_partial_dev, H,
-                               stream_h);
+                               i8_gate_sumq_dev.as<std::int32_t>(), max_count_launch,
+                               down_partial_dev, H, stream_h, grouped_routes);
                        }
                    }
                    if (!ok) {
                        ok = ops::ggml::grouped_moe_down_f32(
-                           down_type, down_ptrs, dev_counts, dev_offsets, jobs, H, EF,
-                           gate_grouped_dev, EF, down_partial_dev, H, 1, stream_h);
+                           down_type, down_ptrs, dev_counts, dev_offsets, n_experts_launch, H,
+                           EF, gate_grouped_dev, EF, down_partial_dev, H, max_count_launch,
+                           stream_h);
                    }
                    if (!ok) throw std::runtime_error("grouped_moe_down failed");
                });
@@ -6179,6 +7336,90 @@ struct GenericRuntime::Impl {
                                                      tokens, topk, H, ffn_out_dev, stream_h);
                });
         return true;
+    }
+
+    // CPU share of the routed MoE: computes the experts assigned to the CPU from their
+    // pinned host copies while the GPU runs the rest. norm_host is T x H, out_host is T x H
+    // (zeroed by the caller), routes carry (expert, token, coeff). Workers accumulate into
+    // private row buffers that are reduced afterwards, so tasks never race.
+    void run_cpu_moe_share(int layer, int T, int H, int EF, std::uint32_t gate_type,
+                           std::uint32_t down_type, const std::vector<CpuMoeRoute>& routes,
+                           const float* norm_host, float* out_host) {
+        if (routes.empty()) return;
+        if (!cpu_pool)
+            cpu_pool = std::make_unique<CpuPool>(
+                std::max(0, std::min(15, int(std::thread::hardware_concurrency()) - 1)));
+        const int threads = cpu_pool->threads();
+        const int chunk = std::min(T, 64);
+        const std::size_t worker_out =
+            std::size_t(threads) * std::size_t(chunk) * std::size_t(H);
+        if (q35m_cpu_worker_out_elems < worker_out) {
+            q35m_cpu_worker_out.assign(worker_out, 0.0f);
+            q35m_cpu_worker_out_elems = worker_out;
+        }
+        const std::size_t worker_act = std::size_t(threads) * std::size_t(EF);
+        if (q35m_cpu_worker_act_elems < worker_act) {
+            q35m_cpu_worker_act.assign(worker_act, 0.0f);
+            q35m_cpu_worker_act_elems = worker_act;
+        }
+        struct Planes {
+            const std::uint8_t* gate;
+            const std::uint8_t* up;
+            const std::uint8_t* down;
+        };
+        std::unordered_map<int, Planes> planes;
+        for (const auto& r : routes) {
+            if (planes.count(r.expert)) continue;
+            std::uint64_t go = 0, uo = 0, doff = 0, gb = 0, ub = 0, db = 0;
+            const std::uint8_t* base =
+                cache->host_expert_planes(layer, r.expert, go, uo, doff, gb, ub, db);
+            planes[r.expert] = base ? Planes{base + go, base + uo, base + doff}
+                                   : Planes{nullptr, nullptr, nullptr};
+        }
+        std::vector<const CpuMoeRoute*> sorted;
+        sorted.reserve(routes.size());
+        for (const auto& r : routes) sorted.push_back(&r);
+        std::sort(sorted.begin(), sorted.end(),
+                  [chunk](const CpuMoeRoute* a, const CpuMoeRoute* b) {
+                      return (a->token / chunk) < (b->token / chunk);
+                  });
+        std::size_t pos = 0;
+        while (pos < sorted.size()) {
+            const int chunk_idx = sorted[pos]->token / chunk;
+            const int t0 = chunk_idx * chunk;
+            const int nt = std::min(chunk, T - t0);
+            std::size_t end = pos;
+            while (end < sorted.size() && sorted[end]->token / chunk == chunk_idx) ++end;
+            std::fill(q35m_cpu_worker_out.begin(),
+                      q35m_cpu_worker_out.begin() + std::size_t(threads) * nt * H, 0.0f);
+            const std::size_t first = pos;
+            cpu_pool->run(int(end - pos), [&](int task, int worker) {
+                const CpuMoeRoute& r = *sorted[first + std::size_t(task)];
+                const Planes& pl = planes[r.expert];
+                if (!pl.gate || !pl.up || !pl.down) return;
+                const std::int32_t tok[1] = {r.token - t0};
+                const float co[1] = {r.coeff};
+                float* dst = q35m_cpu_worker_out.data() + std::size_t(worker) * nt * H;
+                float* act = q35m_cpu_worker_act.data() + std::size_t(worker) * EF;
+                ops::host::moe_swiglu_host_expert(
+                    gate_type, pl.gate, pl.up, down_type, pl.down, tok, co, 1,
+                    norm_host + std::size_t(t0) * H, H, EF, dst, act);
+            });
+            const int blocks = (H + 511) / 512;
+            cpu_pool->run(nt * blocks, [&](int task, int) {
+                const int lt = task / blocks;
+                const int h0 = (task % blocks) * 512;
+                const int h1 = std::min(H, h0 + 512);
+                float* dst = out_host + (std::size_t(t0) + lt) * H;
+                for (int h = h0; h < h1; ++h) {
+                    float s = 0.0f;
+                    for (int wk = 0; wk < threads; ++wk)
+                        s += q35m_cpu_worker_out[(std::size_t(wk) * nt + lt) * H + h];
+                    dst[h] += s;
+                }
+            });
+            pos = end;
+        }
     }
 
     bool grouped_moe_available(const GgufTensor& gate_t, const GgufTensor& down_t,
@@ -6207,7 +7448,9 @@ struct GenericRuntime::Impl {
         const int* counts, const int* offsets, const std::int32_t* grouped_ids,
         const float* grouped_w, const std::int32_t* token_routes, const float* x_dev,
         int x_tokens, float* gate_grouped_dev, float* down_partial_dev, float* ffn_out_dev,
-        const char* trace_gate_op, const char* trace_down_op, float swiglu_limit = 0.0f) {
+        const char* trace_gate_op, const char* trace_down_op, float swiglu_limit = 0.0f,
+        bool gate_up_combined = false, int activation = 0, const float* pair_scale = nullptr,
+        float gate_cap = 0.0f, float up_cap = 0.0f) {
         const std::size_t routes = std::size_t(T) * std::size_t(topk);
         if (routes == 0 || !counts || !offsets || !grouped_ids || !grouped_w || !token_routes ||
             E <= 0 || E > 512)
@@ -6215,13 +7458,22 @@ struct GenericRuntime::Impl {
         if (!grouped_moe_available(gate_t, down_t, gate_type, up_type, down_type, H, EF,
                                    routes))
             return false;
-        const std::uint64_t gate_slice = gate_t.nbytes / std::uint64_t(E);
-        const std::uint64_t up_slice = up_t.nbytes / std::uint64_t(E);
+        const std::uint64_t gate_up_slice =
+            gate_t.nbytes / std::uint64_t(E) / (gate_up_combined ? 2ull : 1ull);
+        const std::uint64_t gate_slice = gate_up_slice;
+        const std::uint64_t up_slice = gate_up_combined
+                                            ? gate_up_slice
+                                            : up_t.nbytes / std::uint64_t(E);
         const std::uint64_t down_slice = down_t.nbytes / std::uint64_t(E);
+        if (gate_up_combined &&
+            (gate_t.nbytes % (std::uint64_t(E) * 2ull) != 0 ||
+             up_t.nbytes != gate_t.nbytes))
+            return false;
         if (gate_slice == 0 || up_slice == 0 || down_slice == 0) return false;
         if (gate_slice > 0xFFFFFFFFull || up_slice > 0xFFFFFFFFull ||
             down_slice > 0xFFFFFFFFull)
             return false;
+        if (gate_up_combined && gate_up_slice * 2ull > 0xFFFFFFFFull) return false;
 
         constexpr int kStreamBatch = 64;
         const std::size_t meta_bytes = std::size_t(kStreamBatch) * (3 * 8 + 2 * 4);
@@ -6327,10 +7579,10 @@ struct GenericRuntime::Impl {
         const bool dot4_enabled = std::getenv("NINFER_RDNA2_DOT4") != nullptr &&
                                   moe_i8_enabled_;
         const bool use_i8_up =
-            swiglu_limit <= 0.0f && dot4_enabled &&
+            (activation == 0 || activation == 2) && swiglu_limit <= 0.0f && dot4_enabled &&
             ops::ggml::ggml_i8_type_supported(gate_type) && i8_x_ok(x_tokens, H);
         const bool use_i8_down =
-            swiglu_limit <= 0.0f && dot4_enabled &&
+            (activation == 0 || activation == 2) && swiglu_limit <= 0.0f && dot4_enabled &&
             ops::ggml::ggml_i8_type_supported(down_type) && i8_gate_ok(T * topk, EF);
         if (use_i8_up) {
             traced("moe.quantize_x", type_name, x_tokens, H, 0, 0ull,
@@ -6375,16 +7627,25 @@ struct GenericRuntime::Impl {
                 cache->note_expert(key, static_cast<float>(cnt));
                 record_route_count(layer, e, static_cast<std::uint32_t>(cnt));
                 const std::uint64_t eoff = std::uint64_t(e);
-                p_gate[i] = cache->acquire(
-                    gate_t, eoff * gate_slice, static_cast<std::uint32_t>(gate_slice), false,
-                    key);
-                p_up[i] = cache->acquire(
-                    up_t, eoff * up_slice, static_cast<std::uint32_t>(up_slice), false, key);
+                if (gate_up_combined) {
+                    const std::uint64_t comb = gate_up_slice * 2ull;
+                    const void* gu = cache->acquire(
+                        gate_t, eoff * comb, static_cast<std::uint32_t>(comb), false, key);
+                    p_gate[i] = gu;
+                    p_up[i] = static_cast<const std::uint8_t*>(gu) + gate_up_slice;
+                    gate_weight_bytes += comb;
+                } else {
+                    p_gate[i] = cache->acquire(
+                        gate_t, eoff * gate_slice, static_cast<std::uint32_t>(gate_slice), false,
+                        key);
+                    p_up[i] = cache->acquire(
+                        up_t, eoff * up_slice, static_cast<std::uint32_t>(up_slice), false, key);
+                    gate_weight_bytes += gate_slice + up_slice;
+                }
                 cache->pin_expert(key);
                 p_down[i] = cache->acquire(
                     down_t, eoff * down_slice, static_cast<std::uint32_t>(down_slice), false,
                     key);
-                gate_weight_bytes += gate_slice + up_slice;
                 down_weight_bytes += down_slice;
             }
             const std::uint8_t* dmeta = upload_meta(nb);
@@ -6406,7 +7667,25 @@ struct GenericRuntime::Impl {
                    4.0 * double(batch_routes) * EF * H, [&] {
                        bool ok = false;
                        if (use_i8_up) {
-                           if (a8_x2_enabled_) {
+                           if (activation == 2) {
+                               if (a8_x2_enabled_) {
+                                   ok = ops::ggml::grouped_moe_gate_up_geglu_i8_x2_f32(
+                                       gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb,
+                                       EF, H, i8_xq_dev.as<std::int8_t>(),
+                                       i8_xq2_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
+                                       i8_sx2_dev.as<float>(),
+                                       i8_sumq_dev.as<std::int32_t>(),
+                                       i8_sumq2_dev.as<std::int32_t>(), x_tokens, max_cnt,
+                                       x_row_ids_dev, EF, gate_grouped_dev, stream_h);
+                               } else {
+                                   ok = ops::ggml::grouped_moe_gate_up_geglu_i8_f32(
+                                       gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb,
+                                       EF, H, i8_xq_dev.as<std::int8_t>(),
+                                       i8_sx_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(),
+                                       x_tokens, max_cnt, x_row_ids_dev, EF,
+                                       gate_grouped_dev, stream_h);
+                               }
+                           } else if (a8_x2_enabled_) {
                                ok = ops::ggml::grouped_moe_gate_up_silu_i8_x2_f32(
                                    gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb,
                                    EF, H, i8_xq_dev.as<std::int8_t>(),
@@ -6425,11 +7704,21 @@ struct GenericRuntime::Impl {
                            }
                        }
                        if (!ok) {
-                           if (swiglu_limit > 0.0f) {
+                           if (activation == 2) {
+                               ok = ops::ggml::grouped_moe_gate_up_geglu_f32(
+                                   gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb, EF,
+                                   H, x_dev, x_tokens, max_cnt, x_row_ids_dev, EF,
+                                   gate_grouped_dev, stream_h);
+                           } else if (swiglu_limit > 0.0f || activation == 1) {
                                ok = ops::ggml::grouped_moe_gate_up_clamped_f32(
                                    gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb, EF,
                                    H, x_dev, x_tokens, max_cnt, x_row_ids_dev, EF,
                                    gate_grouped_dev, swiglu_limit, stream_h);
+                           } else if (activation == 3) {
+                               ok = ops::ggml::grouped_moe_gate_up_situ_f32(
+                                   gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb, EF,
+                                   H, x_dev, x_tokens, max_cnt, x_row_ids_dev, EF,
+                                   gate_grouped_dev, pair_scale, gate_cap, up_cap, stream_h);
                            } else {
                                ok = ops::ggml::grouped_moe_gate_up_silu_f32(
                                    gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb, EF,
@@ -7220,7 +8509,6 @@ struct GenericRuntime::Impl {
     }
 
     void init_laguna() {
-        requant_dense_q4_ = std::getenv("NINFER_RDNA2_REQUANT_DENSE_Q4") != nullptr;
         if (const char* rl = std::getenv("NINFER_RDNA2_ROUTE_LOG"))
             route_log = std::fopen(rl, "w");
         LagunaConfig& c = lag;
@@ -7236,6 +8524,7 @@ struct GenericRuntime::Impl {
             gguf.value("laguna.expert_count").require_u64("laguna.expert_count"));
         c.top_k = static_cast<int>(
             gguf.value("laguna.expert_used_count").require_u64("laguna.expert_used_count"));
+        c.top_k = moe_topk_override(c.top_k);
         c.expert_ff = static_cast<int>(
             gguf.value("laguna.expert_feed_forward_length")
                 .require_u64("laguna.expert_feed_forward_length"));
@@ -7382,7 +8671,7 @@ struct GenericRuntime::Impl {
         c.vocab = static_cast<int>(lag_tok_embd->dims[1]);
         copy_tensor_f32_to_device(*lag_output_norm, lag_output_norm_dev);
 
-        chunk_capacity = std::max(1, std::min(chunk_capacity, 64));
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 512));
         multi_prefill_batch_rows = 0;
         if (options.max_sequences > 1) {
             const int route_cap = std::max(1, 4096 / std::max(1, c.top_k));
@@ -8018,6 +9307,7 @@ struct GenericRuntime::Impl {
                           : q3.head_dim;
         q3.experts = static_cast<int>(gguf.value("qwen3moe.expert_count").require_u64("qwen3moe.expert_count"));
         q3.top_k = static_cast<int>(gguf.value("qwen3moe.expert_used_count").require_u64("qwen3moe.expert_used_count"));
+        q3.top_k = moe_topk_override(q3.top_k);
         q3.expert_ff = static_cast<int>(gguf.value("qwen3moe.expert_feed_forward_length").require_u64("qwen3moe.expert_feed_forward_length"));
         q3.eps = static_cast<float>(gguf.value("qwen3moe.attention.layer_norm_rms_epsilon").require_f64("qwen3moe.attention.layer_norm_rms_epsilon"));
         q3.rope_theta = static_cast<float>(gguf.value("qwen3moe.rope.freq_base").require_f64("qwen3moe.rope.freq_base"));
@@ -8193,6 +9483,7 @@ struct GenericRuntime::Impl {
             gguf.value("qwen35moe.expert_count").require_u64("qwen35moe.expert_count"));
         c.top_k = static_cast<int>(
             gguf.value("qwen35moe.expert_used_count").require_u64("qwen35moe.expert_used_count"));
+        c.top_k = moe_topk_override(c.top_k);
         c.expert_ff = static_cast<int>(gguf.value("qwen35moe.expert_feed_forward_length")
                                            .require_u64("qwen35moe.expert_feed_forward_length"));
         c.shared_ff = static_cast<int>(
@@ -8261,7 +9552,7 @@ struct GenericRuntime::Impl {
             upload_vector_f32(inv, inv_freq_dev, "inv_freq");
         }
 
-        chunk_capacity = std::max(1, std::min(chunk_capacity, 64));
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 1024));
         const std::size_t T =
             std::max<std::size_t>(static_cast<std::size_t>(chunk_capacity), 8u);
         const std::size_t H = static_cast<std::size_t>(c.hidden);
@@ -8530,7 +9821,7 @@ struct GenericRuntime::Impl {
             upload_vector_f32(inv, inv_freq_dev, "inv_freq");
         }
 
-        chunk_capacity = std::max(1, std::min(chunk_capacity, 64));
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 1024));
         const std::size_t T =
             std::max<std::size_t>(static_cast<std::size_t>(chunk_capacity), 8u);
         const std::size_t H = static_cast<std::size_t>(c.hidden);
@@ -8805,6 +10096,7 @@ struct GenericRuntime::Impl {
         c.eps = static_cast<float>(key_f64("attention.layer_norm_rms_epsilon"));
         c.experts = static_cast<int>(key_u64("expert_count"));
         c.top_k = static_cast<int>(key_u64("expert_used_count"));
+        c.top_k = moe_topk_override(c.top_k);
         c.expert_ff = static_cast<int>(key_u64("expert_feed_forward_length"));
         c.shared_ff = static_cast<int>(key_u64("expert_shared_feed_forward_length"));
         c.dense_lead = gguf.contains("k2-horizon.leading_dense_block_count")
@@ -8864,7 +10156,7 @@ struct GenericRuntime::Impl {
             stream.synchronize();
         }
 
-        chunk_capacity = std::max(1, std::min(chunk_capacity, 64));
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 1024));
         const std::size_t T = std::max<std::size_t>(static_cast<std::size_t>(chunk_capacity), 8u);
         const std::size_t H = static_cast<std::size_t>(c.hidden);
         const std::size_t Q = std::size_t(c.heads) * c.head_dim;
@@ -9410,6 +10702,7 @@ struct GenericRuntime::Impl {
         if (c.moe) {
             c.experts = static_cast<int>(gguf.value(a + ".expert_count").require_u64((a + ".expert_count").c_str()));
             c.top_k = static_cast<int>(gguf.value(a + ".expert_used_count").require_u64((a + ".expert_used_count").c_str()));
+        c.top_k = moe_topk_override(c.top_k);
             if (c.experts > 32 || c.top_k > 8)
                 throw std::runtime_error("dense: unsupported expert geometry");
         }
@@ -9765,6 +11058,2762 @@ struct GenericRuntime::Impl {
     }
     void dense_logits(const float* hidden_row) { dense_logits_rows(hidden_row, 1); }
 
+    // -----------------------------------------------------------------------
+    // Gemma 4 text: sliding/full GQA with per-layer geometry and K == V on full
+    // layers, proportional RoPE, sandwich RMS norms, GeGLU MLP, softmax top-k
+    // MoE with per-expert output scales, final logit soft cap and tied head.
+    // -----------------------------------------------------------------------
+    void init_gemma4() {
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 1024));
+        gemma4_kv_quant = generic_kv_rot4
+                              ? 2
+                              : (std::getenv("NINFER_RDNA2_KV_INT8") != nullptr ? 1 : 0);
+        if (kv_host_env && gemma4_kv_quant != 0)
+            throw std::runtime_error(
+                "gemma4: NINFER_RDNA2_KV_HOST currently backs BF16 KV only; unset the "
+                "KV_ROT_MODE/KV_INT8 selection");
+        Gemma4Config& c = gemma4;
+        auto req_u = [&](const char* key) -> std::uint64_t {
+            return gguf.value(key).require_u64(key);
+        };
+        auto opt_u = [&](const char* key, std::uint64_t fallback) -> std::uint64_t {
+            if (!gguf.contains(key)) return fallback;
+            const auto& v = gguf.value(key);
+            if (!v.is_integer()) return fallback;
+            return v.require_u64(key);
+        };
+        auto req_f = [&](const char* key) -> double {
+            return gguf.value(key).require_f64(key);
+        };
+        auto opt_f = [&](const char* key, double fallback) -> double {
+            if (!gguf.contains(key)) return fallback;
+            const auto& v = gguf.value(key);
+            if (!v.is_float()) return fallback;
+            return v.require_f64(key);
+        };
+        c.layers = static_cast<int>(req_u("gemma4.block_count"));
+        c.hidden = static_cast<int>(req_u("gemma4.embedding_length"));
+        c.inter = static_cast<int>(req_u("gemma4.feed_forward_length"));
+        c.heads = static_cast<int>(req_u("gemma4.attention.head_count"));
+        c.window = static_cast<int>(req_u("gemma4.attention.sliding_window"));
+        c.head_dim_full = static_cast<int>(req_u("gemma4.attention.key_length"));
+        c.head_dim_swa = static_cast<int>(
+            opt_u("gemma4.attention.key_length_swa", static_cast<std::uint64_t>(c.head_dim_full)));
+        const int value_full = static_cast<int>(
+            opt_u("gemma4.attention.value_length", static_cast<std::uint64_t>(c.head_dim_full)));
+        const int value_swa = static_cast<int>(
+            opt_u("gemma4.attention.value_length_swa", static_cast<std::uint64_t>(c.head_dim_swa)));
+        c.rope_theta_full = static_cast<float>(opt_f("gemma4.rope.freq_base", 1e6));
+        c.rope_theta_swa = static_cast<float>(opt_f("gemma4.rope.freq_base_swa", 1e4));
+        c.eps = static_cast<float>(req_f("gemma4.attention.layer_norm_rms_epsilon"));
+        c.softcap = static_cast<float>(opt_f("gemma4.final_logit_softcapping", 0.0));
+        c.per_layer_dim = static_cast<int>(
+            opt_u("gemma4.embedding_length_per_layer_input", 0));
+        if (c.per_layer_dim < 0 ||
+            c.per_layer_dim > std::numeric_limits<int>::max() / std::max(1, c.layers))
+            throw std::runtime_error("gemma4: invalid per-layer embedding geometry");
+        if (c.layers <= 0 || c.hidden <= 0 || c.inter <= 0 || c.heads <= 0 ||
+            c.window <= 0 || c.head_dim_full <= 0 || c.head_dim_swa <= 0 ||
+            c.head_dim_full > 512 || c.head_dim_swa > 512 || (c.head_dim_full & 1) != 0 ||
+            (c.head_dim_swa & 1) != 0 || c.head_dim_full != value_full ||
+            c.head_dim_swa != value_swa)
+            throw std::runtime_error("gemma4: unsupported geometry");
+
+        c.moe = gguf.contains("gemma4.expert_count") &&
+                gguf.value("gemma4.expert_count").require_u64("gemma4.expert_count") > 0;
+        if (c.moe) {
+            c.expert_count = static_cast<int>(req_u("gemma4.expert_count"));
+            c.top_k = static_cast<int>(req_u("gemma4.expert_used_count"));
+            c.top_k = moe_topk_override(c.top_k);
+            c.expert_ff = static_cast<int>(req_u("gemma4.expert_feed_forward_length"));
+            if (c.expert_count <= 0 || c.expert_count > 512 || c.top_k <= 0 ||
+                c.top_k > c.expert_count || c.top_k > 8 || c.expert_ff <= 0 ||
+                (c.expert_ff % 32) != 0)
+                throw std::runtime_error("gemma4: unsupported expert geometry");
+        } else {
+            c.expert_count = 0;
+            c.top_k = 0;
+            c.expert_ff = 0;
+        }
+        if (c.per_layer_dim > 0 &&
+            (c.moe || (c.per_layer_dim & 31) != 0 || c.per_layer_dim > 4096))
+            throw std::runtime_error("gemma4: unsupported per-layer embedding geometry");
+
+        c.kv_heads.assign(static_cast<std::size_t>(c.layers), 0);
+        if (gguf.contains("gemma4.attention.head_count_kv")) {
+            const auto& kvv = gguf.value("gemma4.attention.head_count_kv");
+            if (kvv.type == artifact::GgufValueType::Array) {
+                if (static_cast<int>(kvv.ints.size()) < c.layers)
+                    throw std::runtime_error("gemma4: head_count_kv array is short");
+                for (int l = 0; l < c.layers; ++l)
+                    c.kv_heads[static_cast<std::size_t>(l)] =
+                        static_cast<int>(kvv.ints[static_cast<std::size_t>(l)]);
+            } else {
+                const int kh = static_cast<int>(kvv.require_u64("gemma4.attention.head_count_kv"));
+                std::fill(c.kv_heads.begin(), c.kv_heads.end(), kh);
+            }
+        } else {
+            throw std::runtime_error("gemma4: missing attention.head_count_kv");
+        }
+        c.full.assign(static_cast<std::size_t>(c.layers), 0);
+        if (gguf.contains("gemma4.attention.sliding_window_pattern")) {
+            const auto& pat = gguf.value("gemma4.attention.sliding_window_pattern");
+            if (pat.type != artifact::GgufValueType::Array || pat.bools.empty() ||
+                static_cast<int>(pat.bools.size()) < c.layers)
+                throw std::runtime_error("gemma4: invalid sliding_window_pattern");
+            for (int l = 0; l < c.layers; ++l)
+                c.full[static_cast<std::size_t>(l)] =
+                    pat.bools[static_cast<std::size_t>(l)] == 0 ? 1 : 0; // false = full
+        } else {
+            for (int l = 0; l < c.layers; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                c.full[static_cast<std::size_t>(l)] =
+                    gguf.has_tensor(p + "attn_v.weight") ? 0 : 1;
+            }
+        }
+        c.head_dim.resize(static_cast<std::size_t>(c.layers));
+        for (int l = 0; l < c.layers; ++l) {
+            const bool full = c.full[static_cast<std::size_t>(l)] != 0;
+            c.head_dim[static_cast<std::size_t>(l)] = full ? c.head_dim_full : c.head_dim_swa;
+            const int kh = c.kv_heads[static_cast<std::size_t>(l)];
+            if (kh <= 0 || kh > c.heads || (c.heads % kh) != 0)
+                throw std::runtime_error("gemma4: unsupported per-layer KV head count");
+        }
+
+        gemma4_tok_embd = &tensor("token_embd.weight");
+        if (gemma4_tok_embd->dims.size() != 2 ||
+            gemma4_tok_embd->dims[0] != static_cast<std::uint64_t>(c.hidden))
+            throw std::runtime_error("gemma4: token_embd shape mismatch");
+        c.vocab = static_cast<int>(gemma4_tok_embd->dims[1]);
+        gemma4_output = gguf.has_tensor("output.weight") ? &tensor("output.weight")
+                                                        : gemma4_tok_embd;
+        if (gemma4_output->dims.size() != 2 ||
+            gemma4_output->dims[0] != static_cast<std::uint64_t>(c.hidden) ||
+            gemma4_output->dims[1] != static_cast<std::uint64_t>(c.vocab))
+            throw std::runtime_error("gemma4: output head shape mismatch");
+        copy_tensor_f32_to_device(tensor("output_norm.weight"), gemma4_output_norm_dev);
+
+        const int half_swa = c.head_dim_swa / 2;
+        const int half_full = c.head_dim_full / 2;
+        std::vector<float> inv_swa(static_cast<std::size_t>(half_swa));
+        for (int i = 0; i < half_swa; ++i)
+            inv_swa[static_cast<std::size_t>(i)] = static_cast<float>(
+                1.0 / std::pow(double(c.rope_theta_swa),
+                               2.0 * double(i) / double(c.head_dim_swa)));
+        std::vector<float> inv_full(static_cast<std::size_t>(half_full));
+        for (int i = 0; i < half_full; ++i)
+            inv_full[static_cast<std::size_t>(i)] = static_cast<float>(
+                1.0 / std::pow(double(c.rope_theta_full),
+                               2.0 * double(i) / double(c.head_dim_full)));
+        if (gguf.has_tensor("rope_freqs.weight")) {
+            const auto rf = read_tensor_f32_host(tensor("rope_freqs.weight"));
+            for (int i = 0; i < half_full && static_cast<std::size_t>(i) < rf.size(); ++i) {
+                const float f = rf[static_cast<std::size_t>(i)];
+                inv_full[static_cast<std::size_t>(i)] =
+                    f != 0.0f ? inv_full[static_cast<std::size_t>(i)] / f : 0.0f;
+            }
+        }
+        upload_vector_f32(inv_swa, gemma4_freq_swa_dev, "gemma4_inv_freq_swa");
+        upload_vector_f32(inv_full, gemma4_freq_full_dev, "gemma4_inv_freq_full");
+        {
+            const int ones_n = std::max({c.hidden, c.head_dim_full, c.head_dim_swa});
+            std::vector<float> ones(static_cast<std::size_t>(ones_n), 1.0f);
+            upload_vector_f32(ones, gemma4_ones_head_dev, "gemma4_ones");
+        }
+
+        auto check_vec = [&](const GgufTensor& t, std::uint64_t n) {
+            if (t.dims.size() != 1 || t.dims[0] != n)
+                throw std::runtime_error("gemma4: vector '" + t.name + "' shape mismatch");
+        };
+        auto check_mat = [&](const GgufTensor& t, std::uint64_t k, std::uint64_t rows) {
+            if (t.dims.size() != 2 || t.dims[0] != k || t.dims[1] != rows)
+                throw std::runtime_error("gemma4: matrix '" + t.name + "' shape mismatch");
+        };
+
+        const std::uint64_t H = static_cast<std::uint64_t>(c.hidden);
+        const std::uint64_t E = static_cast<std::uint64_t>(c.expert_count);
+        const std::uint64_t EF = static_cast<std::uint64_t>(c.expert_ff);
+        if (c.per_layer_dim > 0) {
+            const std::uint64_t per = static_cast<std::uint64_t>(c.per_layer_dim);
+            const std::uint64_t PL = static_cast<std::uint64_t>(c.layers) * per;
+            gemma4_ple_tok = &tensor("per_layer_token_embd.weight");
+            if (gemma4_ple_tok->dims.size() != 2 || gemma4_ple_tok->dims[0] != PL ||
+                gemma4_ple_tok->dims[1] != static_cast<std::uint64_t>(c.vocab))
+                throw std::runtime_error("gemma4: per_layer_token_embd shape mismatch");
+            gemma4_ple_model_proj = &tensor("per_layer_model_proj.weight");
+            check_mat(*gemma4_ple_model_proj, H, PL);
+            gemma4_ple_proj_norm = &tensor("per_layer_proj_norm.weight");
+            check_vec(*gemma4_ple_proj_norm, per);
+            copy_tensor_f32_to_device(*gemma4_ple_proj_norm, gemma4_ple_proj_norm_dev);
+        }
+        const int ring = ((c.window + chunk_capacity + 255) / 256) * 256;
+        gemma4_layers.resize(static_cast<std::size_t>(c.layers));
+        std::uint64_t kv_bytes = 0;
+        std::vector<int> host_kv_gh, host_kv_d;
+        for (int l = 0; l < c.layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            Gemma4Layer& w = gemma4_layers[static_cast<std::size_t>(l)];
+            w.full = c.full[static_cast<std::size_t>(l)] != 0;
+            w.kv_heads = c.kv_heads[static_cast<std::size_t>(l)];
+            w.head_dim = c.head_dim[static_cast<std::size_t>(l)];
+            const std::uint64_t d = static_cast<std::uint64_t>(w.head_dim);
+            const std::uint64_t kv = static_cast<std::uint64_t>(w.kv_heads);
+            const std::uint64_t q = static_cast<std::uint64_t>(c.heads) * d;
+
+            w.attn_norm = &tensor(p + "attn_norm.weight");
+            w.attn_q = &tensor(p + "attn_q.weight");
+            w.attn_k = &tensor(p + "attn_k.weight");
+            w.attn_v = gguf.has_tensor(p + "attn_v.weight") ? &tensor(p + "attn_v.weight")
+                                                           : nullptr;
+            if (!w.full && w.attn_v == nullptr)
+                throw std::runtime_error("gemma4: sliding layer is missing attn_v.weight");
+            w.attn_output = &tensor(p + "attn_output.weight");
+            w.q_norm = &tensor(p + "attn_q_norm.weight");
+            w.k_norm = &tensor(p + "attn_k_norm.weight");
+            w.post_attention_norm = &tensor(p + "post_attention_norm.weight");
+            w.ffn_norm = &tensor(p + "ffn_norm.weight");
+            w.post_ffw_norm = &tensor(p + "post_ffw_norm.weight");
+            w.ffn_gate = &tensor(p + "ffn_gate.weight");
+            w.ffn_up = &tensor(p + "ffn_up.weight");
+            w.ffn_down = &tensor(p + "ffn_down.weight");
+            if (c.per_layer_dim > 0) {
+                const std::uint64_t per = static_cast<std::uint64_t>(c.per_layer_dim);
+                w.ple_inp_gate = &tensor(p + "inp_gate.weight");
+                w.ple_proj = &tensor(p + "proj.weight");
+                w.ple_post_norm = &tensor(p + "post_norm.weight");
+                check_mat(*w.ple_inp_gate, H, per);
+                check_mat(*w.ple_proj, per, H);
+                check_vec(*w.ple_post_norm, H);
+                copy_tensor_f32_to_device(*w.ple_post_norm, w.ple_post_norm_dev);
+            }
+            check_vec(*w.attn_norm, H);
+            check_vec(*w.q_norm, d);
+            check_vec(*w.k_norm, d);
+            check_vec(*w.post_attention_norm, H);
+            check_vec(*w.ffn_norm, H);
+            check_vec(*w.post_ffw_norm, H);
+            check_mat(*w.attn_q, H, q);
+            check_mat(*w.attn_k, H, kv * d);
+            if (w.attn_v) check_mat(*w.attn_v, H, kv * d);
+            check_mat(*w.attn_output, q, H);
+            check_mat(*w.ffn_gate, H, static_cast<std::uint64_t>(c.inter));
+            check_mat(*w.ffn_up, H, static_cast<std::uint64_t>(c.inter));
+            check_mat(*w.ffn_down, static_cast<std::uint64_t>(c.inter), H);
+            copy_tensor_f32_to_device(*w.attn_norm, w.attn_norm_dev);
+            copy_tensor_f32_to_device(*w.post_attention_norm, w.post_attn_norm_dev);
+            copy_tensor_f32_to_device(*w.ffn_norm, w.ffn_norm_dev);
+            copy_tensor_f32_to_device(*w.post_ffw_norm, w.post_ffw_norm_dev);
+            copy_tensor_f32_to_device(*w.q_norm, w.q_norm_dev);
+            copy_tensor_f32_to_device(*w.k_norm, w.k_norm_dev);
+            w.layer_scale = 1.0f;
+            if (gguf.has_tensor(p + "layer_output_scale.weight")) {
+                const auto ls = read_tensor_f32_host(tensor(p + "layer_output_scale.weight"));
+                if (!ls.empty()) w.layer_scale = ls[0];
+            }
+            if (c.moe) {
+                w.post_ffw_norm_1 = &tensor(p + "post_ffw_norm_1.weight");
+                w.pre_ffw_norm_2 = &tensor(p + "pre_ffw_norm_2.weight");
+                w.post_ffw_norm_2 = &tensor(p + "post_ffw_norm_2.weight");
+                w.ffn_gate_inp = &tensor(p + "ffn_gate_inp.weight");
+                w.router_scale = &tensor(p + "ffn_gate_inp.scale");
+                w.ffn_gate_up_exps = &tensor(p + "ffn_gate_up_exps.weight");
+                w.ffn_down_exps = &tensor(p + "ffn_down_exps.weight");
+                check_vec(*w.post_ffw_norm_1, H);
+                check_vec(*w.pre_ffw_norm_2, H);
+                check_vec(*w.post_ffw_norm_2, H);
+                check_vec(*w.router_scale, H);
+                check_mat(*w.ffn_gate_inp, H, E);
+                if (w.ffn_gate_up_exps->dims.size() != 3 ||
+                    w.ffn_gate_up_exps->dims[0] != H ||
+                    w.ffn_gate_up_exps->dims[1] != 2 * EF ||
+                    w.ffn_gate_up_exps->dims[2] != E)
+                    throw std::runtime_error("gemma4: gate_up experts shape mismatch");
+                if (w.ffn_down_exps->dims.size() != 3 ||
+                    w.ffn_down_exps->dims[0] != EF || w.ffn_down_exps->dims[1] != H ||
+                    w.ffn_down_exps->dims[2] != E)
+                    throw std::runtime_error("gemma4: down experts shape mismatch");
+                copy_tensor_f32_to_device(*w.post_ffw_norm_1, w.post_ffw_norm_1_dev);
+                copy_tensor_f32_to_device(*w.pre_ffw_norm_2, w.pre_ffw_norm_2_dev);
+                copy_tensor_f32_to_device(*w.post_ffw_norm_2, w.post_ffw_norm_2_dev);
+                copy_tensor_f32_to_device(*w.router_scale, w.router_scale_dev);
+                w.expert_scale.assign(static_cast<std::size_t>(c.expert_count), 1.0f);
+                if (gguf.has_tensor(p + "ffn_down_exps.scale")) {
+                    const auto es = read_tensor_f32_host(tensor(p + "ffn_down_exps.scale"));
+                    for (std::size_t i = 0; i < es.size() && i < w.expert_scale.size(); ++i)
+                        w.expert_scale[i] = es[i];
+                }
+            }
+            if (w.full && kv_host_env && gemma4_kv_quant == 0) {
+                w.host_kv_index = static_cast<int>(host_kv_gh.size());
+                host_kv_gh.push_back(w.kv_heads);
+                host_kv_d.push_back(w.head_dim);
+                w.cache_rows = 0;
+                gemma4_host_kv_active = true;
+            } else {
+                // KVLINC (128/129-bit) stores absolute-position rows and its attention
+                // kernel applies the sliding window itself; ring buffers are unsupported.
+                const bool flat_kv = (generic_rot_k_bits == 128 || generic_rot_k_bits == 129 ||
+                                      generic_rot_v_bits == 128 || generic_rot_v_bits == 129);
+                const int rows = (w.full || flat_kv) ? max_context : std::min(max_context, ring);
+                const std::size_t rows_sz = rows > 0 ? static_cast<std::size_t>(rows) : 1;
+                auto cache_rows_for = [&]() { return (w.full || flat_kv) ? 0 : rows; };
+                if (gemma4_kv_quant == 1) {
+                    const std::size_t elems = rows_sz * static_cast<std::size_t>(w.kv_heads) *
+                                              static_cast<std::size_t>(w.head_dim);
+                    const std::size_t bytes = ((elems + 3ull) & ~3ull) +
+                                              rows_sz * static_cast<std::size_t>(w.kv_heads) * 4ull;
+                    w.k_cache = DeviceBuffer::allocate(bytes, "gemma4_k_cache");
+                    w.v_cache = DeviceBuffer::allocate(bytes, "gemma4_v_cache");
+                    w.k_cache.zero(stream);
+                    w.v_cache.zero(stream);
+                    w.cache_rows = cache_rows_for();
+                    kv_bytes += 2ull * bytes;
+                } else if (gemma4_kv_quant == 2) {
+                    const std::size_t kbytes = ops::ggml::kv_rot_bytes(
+                        rows, w.kv_heads, w.head_dim, generic_rot_k_bits);
+                    const std::size_t vbytes = ops::ggml::kv_rot_bytes(
+                        rows, w.kv_heads, w.head_dim, generic_rot_v_bits);
+                    w.k_cache = DeviceBuffer::allocate(kbytes, "gemma4_k_cache");
+                    w.v_cache = DeviceBuffer::allocate(vbytes, "gemma4_v_cache");
+                    w.k_cache.zero(stream);
+                    w.v_cache.zero(stream);
+                    w.cache_rows = cache_rows_for();
+                    kv_bytes += kbytes + vbytes;
+                } else {
+                    const std::size_t bytes = rows_sz * static_cast<std::size_t>(w.kv_heads) *
+                                              static_cast<std::size_t>(w.head_dim) * 2ull;
+                    w.k_cache = DeviceBuffer::allocate(bytes, "gemma4_k_cache");
+                    w.v_cache = DeviceBuffer::allocate(bytes, "gemma4_v_cache");
+                    w.k_cache.zero(stream);
+                    w.v_cache.zero(stream);
+                    w.cache_rows = cache_rows_for();
+                    kv_bytes += 2ull * bytes;
+                }
+            }
+        }
+        if (gemma4_host_kv_active) {
+            int stage_rows = std::min(max_context, 4096);
+            if (const char* sr = std::getenv("NINFER_RDNA2_KV_HOST_STAGE_ROWS"))
+                if (*sr) stage_rows = std::atoi(sr);
+            if (stage_rows < 4) stage_rows = 4;
+            if (stage_rows > max_context) stage_rows = max_context;
+            const int token_cap = std::max(1, std::min(chunk_capacity, max_context));
+            if (stage_rows < token_cap) stage_rows = token_cap;
+            gemma4_host_kv.init(device, stream, host_kv_gh, host_kv_d, max_context, stage_rows,
+                                token_cap, c.heads);
+            kv_bytes += gemma4_host_kv.vram_bytes();
+        }
+
+        const std::size_t Tc = static_cast<std::size_t>(std::max(chunk_capacity, 8));
+        const std::size_t Hc = static_cast<std::size_t>(c.hidden);
+        std::size_t q_dim_max = 0;
+        for (const auto& w : gemma4_layers)
+            q_dim_max = std::max(q_dim_max,
+                                 static_cast<std::size_t>(c.heads) * static_cast<std::size_t>(w.head_dim));
+        std::size_t kv_dim_max = 0;
+        for (const auto& w : gemma4_layers)
+            kv_dim_max = std::max(kv_dim_max,
+                                  static_cast<std::size_t>(w.kv_heads) * static_cast<std::size_t>(w.head_dim));
+        // Split-KV decode workspace: 8 token rows x 8 chunks x 4 warps of
+        // (m, l, acc[head_dim]) state for the widest head.
+        attn_split_state = DeviceBuffer::allocate(
+            std::size_t(8) * static_cast<std::size_t>(c.heads) * 8ull * 4ull *
+                std::size_t(512 + 2) * 4ull,
+            "attn_split_state");
+        const std::size_t routes = c.moe ? Tc * static_cast<std::size_t>(c.top_k) : 0;
+        const std::size_t gate_elems = std::max(
+            Tc * static_cast<std::size_t>(c.inter),
+            routes * static_cast<std::size_t>(std::max(1, c.expert_ff)));
+        const std::size_t down_rows = std::max(Tc, routes);
+        x_buf = DeviceBuffer::allocate(Tc * Hc * 4, "x_f32");
+        logits_buf = DeviceBuffer::allocate(std::size_t(8) * static_cast<std::size_t>(c.vocab) * 4,
+                                            "logits_f32");
+        g4_q = DeviceBuffer::allocate(Tc * q_dim_max * 4, "gemma4_q");
+        g4_k = DeviceBuffer::allocate(Tc * kv_dim_max * 4, "gemma4_k");
+        g4_v = DeviceBuffer::allocate(Tc * kv_dim_max * 4, "gemma4_v");
+        g4_attn_out = DeviceBuffer::allocate(Tc * q_dim_max * 4, "gemma4_attn_out");
+        g4_proj = DeviceBuffer::allocate(Tc * Hc * 4, "gemma4_proj");
+        g4_dense_out = DeviceBuffer::allocate(Tc * Hc * 4, "gemma4_dense_out");
+        g4_moe_out = DeviceBuffer::allocate(Tc * Hc * 4, "gemma4_moe_out");
+        g4_post1 = DeviceBuffer::allocate(Tc * Hc * 4, "gemma4_post1");
+        g4_post2 = DeviceBuffer::allocate(Tc * Hc * 4, "gemma4_post2");
+        g4_norm = DeviceBuffer::allocate(Tc * Hc * 4, "gemma4_norm");
+        g4_gate_buf = DeviceBuffer::allocate(gate_elems * 4, "gemma4_gate");
+        g4_up_buf = DeviceBuffer::allocate(gate_elems * 4, "gemma4_up");
+        g4_down_buf = DeviceBuffer::allocate(down_rows * Hc * 4, "gemma4_down");
+        if (c.per_layer_dim > 0) {
+            const std::size_t ple_elems =
+                Tc * static_cast<std::size_t>(c.layers) *
+                static_cast<std::size_t>(c.per_layer_dim);
+            g4_ple_raw = DeviceBuffer::allocate(ple_elems * 4, "gemma4_ple_raw");
+            g4_ple_proj = DeviceBuffer::allocate(ple_elems * 4, "gemma4_ple_proj");
+            g4_ple_buf = DeviceBuffer::allocate(ple_elems * 4, "gemma4_ple_buf");
+            g4_ple_gate = DeviceBuffer::allocate(
+                Tc * static_cast<std::size_t>(c.per_layer_dim) * 4, "gemma4_ple_gate");
+        }
+        {
+            const std::size_t embed_row_bytes = static_cast<std::size_t>(
+                std::max<std::uint64_t>(8, meta_of(*gemma4_tok_embd).row_bytes));
+            g4_embed_row = DeviceBuffer::allocate(embed_row_bytes, "gemma4_embed_row");
+            g4_chain_ids_dev =
+                DeviceBuffer::allocate(64 * sizeof(std::int32_t), "gemma4_chain_ids");
+            g4_chain_ids_pin = PinnedBuffer::allocate(64 * sizeof(std::int32_t), 0);
+        }
+        std::uint64_t workspace_bytes =
+            x_buf.bytes() + logits_buf.bytes() + g4_q.bytes() + g4_k.bytes() + g4_v.bytes() +
+            g4_attn_out.bytes() + g4_proj.bytes() + g4_dense_out.bytes() + g4_moe_out.bytes() +
+            g4_post1.bytes() + g4_post2.bytes() + g4_norm.bytes() + g4_gate_buf.bytes() +
+            g4_up_buf.bytes() + g4_down_buf.bytes() + g4_ple_raw.bytes() +
+            g4_ple_proj.bytes() + g4_ple_buf.bytes() + g4_ple_gate.bytes() +
+            g4_embed_row.bytes() + g4_chain_ids_dev.bytes() + row_src.bytes();
+        if (c.moe) {
+            g4_router_in = DeviceBuffer::allocate(Tc * Hc * 4, "gemma4_router_in");
+            g4_router_logits = DeviceBuffer::allocate(
+                Tc * static_cast<std::size_t>(c.expert_count) * 4, "gemma4_router_logits");
+            const std::size_t rb = std::max<std::size_t>(routes, 1) * 4;
+            g4_route_ids_dev = DeviceBuffer::allocate(rb, "gemma4_route_ids");
+            g4_route_weights_dev = DeviceBuffer::allocate(rb, "gemma4_route_weights");
+            g4_group_ids_dev = DeviceBuffer::allocate(rb, "gemma4_group_ids");
+            g4_group_weights_dev = DeviceBuffer::allocate(rb, "gemma4_group_weights");
+            g4_token_routes_dev = DeviceBuffer::allocate(rb, "gemma4_token_routes");
+            g4_route_ids_pin = PinnedBuffer::allocate(rb, 0);
+            g4_route_weights_pin = PinnedBuffer::allocate(rb, 0);
+            g4_group_ids_pin = PinnedBuffer::allocate(rb, 0);
+            g4_group_weights_pin = PinnedBuffer::allocate(rb, 0);
+            g4_token_routes_pin = PinnedBuffer::allocate(rb, 0);
+            workspace_bytes += g4_router_in.bytes() + g4_router_logits.bytes() +
+                               g4_route_ids_dev.bytes() + g4_route_weights_dev.bytes() +
+                               g4_group_ids_dev.bytes() + g4_group_weights_dev.bytes() +
+                               g4_token_routes_dev.bytes();
+            if (!std::getenv("NINFER_RDNA2_NO_GROUPED_MOE") &&
+                !std::getenv("NINFER_RDNA2_NO_FUSED_MOE")) {
+                configure_grouped_moe(routes);
+                workspace_bytes += std::size_t(kMoeMetaRing) * kMoeMetaSlotBytes +
+                                   moe_route_dev.bytes();
+                if (!std::getenv("NINFER_RDNA2_NO_DEV_ROUTE")) {
+                    configure_device_moe(c.layers, c.expert_count, c.top_k,
+                                         static_cast<int>(routes));
+                    workspace_bytes += moe_slot_table_dev.bytes() + moe_job_wg_dev.bytes() +
+                                       moe_job_wu_dev.bytes() + moe_job_wd_dev.bytes() +
+                                       moe_job_w_dev.bytes() + moe_dev_counts_dev.bytes() +
+                                       moe_dev_offsets_dev.bytes() +
+                                       moe_dev_token_routes_dev.bytes() +
+                                       moe_dev_row_ids_dev.bytes();
+                }
+                std::vector<float> scales(
+                    static_cast<std::size_t>(c.layers) * static_cast<std::size_t>(E), 1.0f);
+                for (int l = 0; l < c.layers; ++l) {
+                    const auto& w = gemma4_layers[static_cast<std::size_t>(l)];
+                    for (int e = 0; e < E && static_cast<std::size_t>(e) < w.expert_scale.size();
+                         ++e)
+                        scales[static_cast<std::size_t>(l) * std::size_t(E) +
+                               static_cast<std::size_t>(e)] = w.expert_scale[static_cast<std::size_t>(e)];
+                }
+                upload_vector_f32(scales, g4_expert_scale_dev, "gemma4_expert_scale");
+                workspace_bytes += g4_expert_scale_dev.bytes();
+            }
+        }
+        if (std::getenv("NINFER_RDNA2_DOT4") != nullptr &&
+            std::getenv("NINFER_RDNA2_NO_DENSE_A8") == nullptr) {
+            const int dense_k = std::max({c.hidden, c.inter, static_cast<int>(q_dim_max)});
+            const int gate_rows = std::max<int>(1, static_cast<int>(routes));
+            const int gate_k = std::max<int>(32, c.moe ? c.expert_ff : 32);
+            configure_quant_i8(static_cast<int>(Tc), dense_k, gate_rows, gate_k);
+            workspace_bytes += i8_xq_dev.bytes() + i8_sx_dev.bytes() + i8_sumq_dev.bytes() +
+                               i8_xq2_dev.bytes() + i8_sx2_dev.bytes() +
+                               i8_sumq2_dev.bytes() + i8_gate_xq_dev.bytes() +
+                               i8_gate_sx_dev.bytes() + i8_gate_sumq_dev.bytes() +
+                               i8_gate_xq2_dev.bytes() + i8_gate_sx2_dev.bytes() +
+                               i8_gate_sumq2_dev.bytes();
+        }
+        kv_bytes_total = kv_bytes;
+        workspace_bytes_total = workspace_bytes;
+        stream.synchronize();
+
+        cache->pin_tensor(*gemma4_output);
+        if (c.per_layer_dim > 0) {
+            cache->pin_tensor(*gemma4_ple_model_proj);
+            for (auto& w : gemma4_layers) {
+                cache->pin_tensor(*w.ple_inp_gate);
+                cache->pin_tensor(*w.ple_proj);
+            }
+        }
+        for (auto& w : gemma4_layers) {
+            cache->pin_tensor(*w.attn_q);
+            cache->pin_tensor(*w.attn_k);
+            if (w.attn_v) cache->pin_tensor(*w.attn_v);
+            cache->pin_tensor(*w.attn_output);
+            cache->pin_tensor(*w.ffn_gate);
+            cache->pin_tensor(*w.ffn_up);
+            cache->pin_tensor(*w.ffn_down);
+            if (c.moe) cache->pin_tensor(*w.ffn_gate_inp);
+        }
+        g4_chain_enabled = c.per_layer_dim == 0 && gemma4_tok_embd != nullptr &&
+                           cache->pinned_tensor_ptr(*gemma4_tok_embd) != nullptr;
+        if (c.moe) {
+            std::vector<WeightCache::ExpertLayerSpec> specs(static_cast<std::size_t>(c.layers));
+            for (int l = 0; l < c.layers; ++l) {
+                auto& w = gemma4_layers[static_cast<std::size_t>(l)];
+                specs[static_cast<std::size_t>(l)] = {
+                    c.expert_count, nullptr, nullptr, w.ffn_down_exps, w.ffn_gate_up_exps};
+            }
+            loaded_profile_ = load_route_profile(specs);
+            cache->configure_experts(specs, loaded_profile_ ? &*loaded_profile_ : nullptr,
+                                     loaded_decode_profile_ ? &*loaded_decode_profile_ : nullptr);
+            cache->preload_all_experts_vram();
+        } else {
+            cache->configure_experts({}, nullptr, nullptr);
+        }
+    }
+
+    // Prompt prefix caching is exact only when every piece of sequence state lives in
+    // per-layer device buffers and the position is supplied by the caller.
+    bool prefix_cache_ready() const {
+        if (arch == "gemma4") {
+            if (gemma4_layers.empty()) return false;
+            for (const auto& w : gemma4_layers)
+                if (w.host_kv_index >= 0) return false;
+            return true;
+        }
+        if (arch == "inkling2_loop") {
+            if (ink_visits.empty()) return false;
+            if (ink_ds_available && ink_ds_active) return false;
+            return true;
+        }
+        if (arch == "qwen4exp") {
+            if (q4_layers.empty() || q4_mtp_active) return false;
+            if (multi_seq_kv || kv_paged_env || std::getenv("NINFER_RDNA2_KV_HOST"))
+                return false;
+            return true;
+        }
+        if (arch != "qwen35moe" && arch != "qwen35") return false;
+        if (multi_seq_kv || kv_paged_env || std::getenv("NINFER_RDNA2_KV_HOST")) return false;
+        return arch == "qwen35moe" ? !q35m_layers.empty() : !q35d_layers.empty();
+    }
+
+    std::vector<DeviceBuffer*> prefix_state_buffers() {
+        std::vector<DeviceBuffer*> bufs;
+        if (arch == "gemma4") {
+            for (auto& w : gemma4_layers) {
+                bufs.push_back(&w.k_cache);
+                bufs.push_back(&w.v_cache);
+            }
+        } else if (arch == "qwen35moe") {
+            for (auto& w : q35m_layers) {
+                if (w.recurrent) {
+                    bufs.push_back(&w.conv_state);
+                    bufs.push_back(&w.recurrent_state);
+                } else {
+                    bufs.push_back(&w.k_cache);
+                    bufs.push_back(&w.v_cache);
+                }
+            }
+        } else if (arch == "qwen35") {
+            for (auto& w : q35d_layers) {
+                if (w.recurrent) {
+                    bufs.push_back(&w.conv_state);
+                    bufs.push_back(&w.recurrent_state);
+                } else {
+                    bufs.push_back(&w.k_cache);
+                    bufs.push_back(&w.v_cache);
+                }
+            }
+        } else if (arch == "inkling2_loop") {
+            for (auto& v : ink_visits) {
+                if (v.kv_owner >= 0) continue;
+                bufs.push_back(&v.k_cache);
+                bufs.push_back(&v.v_cache);
+            }
+            bufs.push_back(&ink_history);
+        } else if (arch == "qwen4exp") {
+            for (auto& w : q4_layers) {
+                bufs.push_back(&w.conv_state);
+                bufs.push_back(&w.recurrent_state);
+                bufs.push_back(&w.k_cache);
+                bufs.push_back(&w.v_cache);
+            }
+            bufs.push_back(&q4_ple_conv_state);
+        }
+        return bufs;
+    }
+
+    // Longest entry that is a full prefix of the new prompt. A snapshot is only valid at
+    // exactly the token prefix it was captured at, so an entry whose ids merely share a
+    // leading run with the prompt (a tokenizer boundary merge) cannot be used.
+    int prefix_lookup(const std::vector<int>& ids, int* hit) const {
+        int best = -1, best_n = 0;
+        for (std::size_t i = 0; i < prefix_snaps.size(); ++i) {
+            const PromptPrefixSnapshot& e = prefix_snaps[i];
+            if (!e.valid || e.ids.empty() ||
+                e.ids.size() > ids.size())
+                continue;
+            bool full = true;
+            for (std::size_t j = 0; j < e.ids.size(); ++j) {
+                if (ids[j] != e.ids[j]) {
+                    full = false;
+                    break;
+                }
+            }
+            if (!full) continue;
+            const int n = static_cast<int>(e.ids.size());
+            if (n > best_n ||
+                (n == best_n && best >= 0 && e.stamp > prefix_snaps[best].stamp)) {
+                best = static_cast<int>(i);
+                best_n = n;
+            }
+        }
+        if (hit) *hit = best_n;
+        return best;
+    }
+
+    void prefix_restore(int entry) {
+        if (entry < 0 || entry >= static_cast<int>(prefix_snaps.size())) return;
+        const PromptPrefixSnapshot& e = prefix_snaps[static_cast<std::size_t>(entry)];
+        const std::vector<DeviceBuffer*> bufs = prefix_state_buffers();
+        for (std::size_t i = 0; i < bufs.size(); ++i) {
+            DeviceBuffer& dst = *bufs[i];
+            const auto& src = e.data[i];
+            if (!dst.data() || src.empty()) continue;
+            NINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), src.data(), src.size(),
+                                            hipMemcpyHostToDevice, stream.handle()));
+        }
+        stream.synchronize();
+    }
+
+    void prefix_capture(const std::vector<int>& ids, int next) {
+        const std::vector<DeviceBuffer*> bufs = prefix_state_buffers();
+        PromptPrefixSnapshot entry;
+        entry.ids = ids;
+        entry.next = next;
+        entry.valid = true;
+        entry.stamp = ++prefix_clock;
+        entry.data.resize(bufs.size());
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < bufs.size(); ++i) {
+            DeviceBuffer& src = *bufs[i];
+            auto& dst = entry.data[i];
+            dst.resize(src.bytes());
+            if (!src.data() || dst.empty()) continue;
+            NINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), src.data(), dst.size(),
+                                            hipMemcpyDeviceToHost, stream.handle()));
+            bytes += dst.size();
+        }
+        stream.synchronize();
+        if (bytes > (1ull << 30)) prefix_snaps.clear();
+        for (std::size_t i = 0; i < prefix_snaps.size(); ++i) {
+            if (prefix_snaps[i].ids == ids) {
+                prefix_snaps[i] = std::move(entry);
+                return;
+            }
+        }
+        if (prefix_snaps.size() >= kPrefixEntries) {
+            std::size_t lru = 0;
+            for (std::size_t i = 1; i < prefix_snaps.size(); ++i)
+                if (prefix_snaps[i].stamp < prefix_snaps[lru].stamp) lru = i;
+            prefix_snaps.erase(prefix_snaps.begin() + static_cast<std::ptrdiff_t>(lru));
+        }
+        prefix_snaps.push_back(std::move(entry));
+    }
+
+    void gemma4_forward_chunk(const std::vector<int>& ids, int pos0,
+                              const int* token_id_dev = nullptr) {
+        const Gemma4Config& c = gemma4;
+        const int T = token_id_dev != nullptr ? 1 : static_cast<int>(ids.size());
+        if (T <= 0) return;
+        if (T > chunk_capacity || pos0 < 0 || pos0 + T > max_context)
+            throw std::runtime_error("gemma4: chunk exceeds max_context");
+        const int H = c.hidden;
+        const auto stream_h = stream.handle();
+        float* x = x_buf.as<float>();
+        float* norm = g4_norm.as<float>();
+        float* proj = g4_proj.as<float>();
+        float* dense_out = g4_dense_out.as<float>();
+        float* moe_out = g4_moe_out.as<float>();
+        float* post1 = g4_post1.as<float>();
+        float* post2 = g4_post2.as<float>();
+        float* q = g4_q.as<float>();
+        float* kb = g4_k.as<float>();
+        float* vb = g4_v.as<float>();
+        float* attn_out = g4_attn_out.as<float>();
+        float* gate_buf = g4_gate_buf.as<float>();
+        float* up_buf = g4_up_buf.as<float>();
+        float* down_buf = g4_down_buf.as<float>();
+        const float* ones = gemma4_ones_head_dev.as<float>();
+        const int E = c.expert_count;
+        const int topk = c.top_k;
+        const int EF = c.expert_ff;
+        const std::size_t routes = c.moe ? std::size_t(T) * std::size_t(topk) : 0;
+
+        if (token_id_dev != nullptr) {
+            if (c.per_layer_dim > 0 || !g4_chain_enabled)
+                throw std::runtime_error("gemma4: device-token decode unavailable");
+            const auto* base = static_cast<const std::uint8_t*>(
+                cache->pinned_tensor_ptr(*gemma4_tok_embd));
+            const std::uint64_t row_bytes = meta_of(*gemma4_tok_embd).row_bytes;
+            ops::ggml::copy_row_by_id_u8(base, token_id_dev, c.vocab, row_bytes,
+                                         g4_embed_row.as<std::uint8_t>(), stream_h);
+            ops::ggml::dequant_rows_f32(gemm_type_id(gemma4_tok_embd->type),
+                                        g4_embed_row.as<std::uint8_t>(), 1, H, x, stream_h);
+            ops::ggml::scale_inplace_f32(x, H, std::sqrt(static_cast<float>(H)), stream_h);
+        } else {
+            lookup_rows_dequant(*gemma4_tok_embd, ids, x);
+            NINFER_TRACE_CALL(
+                ops::ggml::scale_inplace_f32(x, T * H, std::sqrt(static_cast<float>(H)),
+                                             stream_h),
+                "ggml.scale_inplace", T, H, 0);
+            if (c.per_layer_dim > 0) {
+                const std::size_t ple_row = static_cast<std::size_t>(c.layers) *
+                                            static_cast<std::size_t>(c.per_layer_dim);
+                lookup_rows_dequant(*gemma4_ple_tok, ids, g4_ple_raw.as<float>());
+                linear(*gemma4_ple_model_proj, 0, static_cast<int>(ple_row), H, x, T,
+                       static_cast<int>(ple_row), g4_ple_proj.as<float>(), nullptr, true);
+                ops::ggml::gemma4_ple_prepare_f32(
+                    g4_ple_raw.as<float>(), g4_ple_proj.as<float>(),
+                    gemma4_ple_proj_norm_dev.as<float>(), g4_ple_buf.as<float>(), T, c.layers,
+                    c.per_layer_dim, c.eps * static_cast<float>(H),
+                    std::sqrt(static_cast<float>(c.per_layer_dim)) / std::sqrt(2.0f),
+                    1.0f / std::sqrt(2.0f), stream_h);
+            }
+        }
+
+        bool norm_precomputed = false;
+        for (int l = 0; l < c.layers; ++l) {
+            Gemma4Layer& w = gemma4_layers[static_cast<std::size_t>(l)];
+            const int d = w.head_dim;
+            const int kv = w.kv_heads;
+            const int Qd = c.heads * d;
+            const int KVd = kv * d;
+            const bool full = w.full;
+            const float* inv_freq = full ? gemma4_freq_full_dev.as<float>()
+                                         : gemma4_freq_swa_dev.as<float>();
+
+            // Attention.
+            if (!norm_precomputed)
+                NINFER_TRACE_CALL(
+                    ops::ggml::rmsnorm_f32(x, w.attn_norm_dev.as<float>(), c.eps, T, H, norm,
+                                           stream_h),
+                    "ggml.rmsnorm", T, H, H);
+            norm_precomputed = false;
+            linear(*w.attn_q, 0, Qd, H, norm, T, Qd, q, nullptr, true);
+            linear(*w.attn_k, 0, KVd, H, norm, T, KVd, kb, nullptr, true);
+            if (w.attn_v != nullptr) {
+                linear(*w.attn_v, 0, KVd, H, norm, T, KVd, vb, nullptr, true);
+            } else {
+                NINFER_TRACE_CALL(ops::ggml::copy_f32(kb, vb, T * KVd, stream_h),
+                                  "ggml.copy", T, KVd, 0);
+            }
+            NINFER_TRACE_CALL(
+                ops::ggml::gemma4_qkv_norm_rope_f32(
+                    q, kb, vb, w.q_norm_dev.as<float>(), w.k_norm_dev.as<float>(), inv_freq,
+                    c.eps, T, pos0, c.heads, kv, d, stream_h),
+                "gemma4.norm_rope", T, c.heads + 2 * kv, d);
+            if (w.host_kv_index >= 0) {
+                NINFER_TRACE_CALL(
+                    (gemma4_host_kv.store_layer(w.host_kv_index, kb, vb, T, pos0, stream,
+                                                &trace),
+                     gemma4_host_kv.attention_layer(w.host_kv_index, q, T, pos0, c.heads,
+                                                    attn_out, stream, &trace)),
+                    "gemma4.attention", T, c.heads, d);
+            } else if (gemma4_kv_quant == 1) {
+                auto* kc = w.k_cache.as<std::uint8_t>();
+                auto* vc = w.v_cache.as<std::uint8_t>();
+                NINFER_TRACE_CALL(
+                    (ops::ggml::kv_store_int8(kc, vc, kb, vb, T, pos0, kv, d, max_context,
+                                              stream_h, w.cache_rows),
+                     ops::ggml::attention_gqa_int8_f32(q, kc, vc, T, pos0, max_context,
+                                                       c.heads, kv, d, attn_out, stream_h,
+                                                       1.0f, full ? 0 : c.window,
+                                                       w.cache_rows)),
+                    "gemma4.attention", T, c.heads, d);
+            } else if (gemma4_kv_quant == 2) {
+                auto* kc = w.k_cache.as<std::uint8_t>();
+                auto* vc = w.v_cache.as<std::uint8_t>();
+                NINFER_TRACE_CALL(
+                    (ops::ggml::kv_store_rot(generic_rot_k_bits, generic_rot_v_bits, kc, vc,
+                                             kb, vb, T, pos0, kv, d, max_context, stream_h,
+                                             w.cache_rows, q, c.heads),
+                     ops::ggml::attention_gqa_rot_f32(
+                         generic_rot_k_bits, generic_rot_v_bits, q, kc, vc, T, pos0,
+                         max_context, c.heads, kv, d, attn_out, stream_h, 1.0f,
+                         full ? 0 : c.window, w.cache_rows, attn_split_state.as<float>(),
+                         std::getenv("NINFER_RDNA2_NO_SPLIT_KV") ? 0 : 8)),
+                    "gemma4.attention", T, c.heads, d);
+            } else {
+                auto* kc = w.k_cache.as<std::uint16_t>();
+                auto* vc = w.v_cache.as<std::uint16_t>();
+                NINFER_TRACE_CALL(
+                    (ops::ggml::kv_store_bf16(kc, vc, kb, vb, T, pos0, kv, d, max_context,
+                                              stream_h, w.cache_rows),
+                     ops::ggml::attention_gqa_f32(q, kc, vc, T, pos0, max_context, c.heads, kv,
+                                                  d, attn_out, stream_h, 1.0f,
+                                                  full ? 0 : c.window, w.cache_rows,
+                                                  attn_split_state.as<float>(),
+                                                  std::getenv("NINFER_RDNA2_NO_SPLIT_KV") ? 0 : 8)),
+                    "gemma4.attention", T, c.heads, d);
+            }
+            linear(*w.attn_output, 0, H, Qd, attn_out, T, H, proj, nullptr, true);
+            bool tail_norm_fused = false;
+            if (std::getenv("NINFER_RDNA2_NO_FUSE_B") == nullptr)
+                NINFER_TRACE_CALL(
+                    (tail_norm_fused = ops::ggml::rmsnorm_add_then_norm_f32(
+                         proj, w.post_attn_norm_dev.as<float>(), c.eps, x,
+                         w.ffn_norm_dev.as<float>(), norm, T, H, stream_h)),
+                    "gemma4.attn_residual", T, H, H);
+            if (!tail_norm_fused) {
+                NINFER_TRACE_CALL(
+                    ops::ggml::rmsnorm_add_inplace_f32(proj,
+                                                       w.post_attn_norm_dev.as<float>(), c.eps,
+                                                       x, T, H, stream_h),
+                    "gemma4.attn_residual", T, H, H);
+                // Dense GeGLU MLP.
+                NINFER_TRACE_CALL(
+                    ops::ggml::rmsnorm_f32(x, w.ffn_norm_dev.as<float>(), c.eps, T, H, norm,
+                                           stream_h),
+                    "ggml.rmsnorm", T, H, H);
+            }
+            bool fused_ffn = false;
+            if (T <= 8) {
+                const std::uint32_t gt = gemm_type_id(w.ffn_gate->type);
+                if (gt == gemm_type_id(w.ffn_up->type)) {
+                    const void* gptr = cache->pinned_tensor_ptr(*w.ffn_gate);
+                    const void* uptr = cache->pinned_tensor_ptr(*w.ffn_up);
+                    if (gptr && uptr)
+                        NINFER_TRACE_CALL(
+                            (fused_ffn = ops::ggml::fused_moe_gate_up_geglu_f32(
+                                 gt, gptr, uptr, c.inter, H, norm, T, c.inter, gate_buf,
+                                 nullptr, stream_h)),
+                            "gemma4.gate_up_geglu", T, c.inter, H);
+                }
+            }
+            if (!fused_ffn) {
+                linear(*w.ffn_gate, 0, c.inter, H, norm, T, c.inter, gate_buf, nullptr, true);
+                linear(*w.ffn_up, 0, c.inter, H, norm, T, c.inter, up_buf, nullptr, true);
+                NINFER_TRACE_CALL(
+                    ops::ggml::gelu_tanh_mul_f32(gate_buf, up_buf, T * c.inter, gate_buf,
+                                                 stream_h),
+                    "ggml.gelu_tanh_mul", T, c.inter, 0);
+            }
+            linear(*w.ffn_down, 0, H, c.inter, gate_buf, T, H, dense_out, nullptr, true);
+
+            if (c.moe) {
+                // Router: rms_norm(x) * router_scale / sqrt(H) @ router^T, softmax, top-k renorm.
+                NINFER_TRACE_CALL(
+                    ops::ggml::rmsnorm_scale_cols_f32(
+                        x, ones, c.eps, w.router_scale_dev.as<float>(),
+                        1.0f / std::sqrt(static_cast<float>(H)), T, H,
+                        g4_router_in.as<float>(), stream_h),
+                    "gemma4.router_prep", T, H, H);
+                linear(*w.ffn_gate_inp, 0, E, H, g4_router_in.as<float>(), T, E,
+                       g4_router_logits.as<float>(), nullptr, true);
+                NINFER_TRACE_CALL(
+                    ops::ggml::route_topk_f32(g4_router_logits.as<float>(), T, E, topk, true,
+                                              g4_route_ids_dev.as<std::int32_t>(),
+                                              g4_route_weights_dev.as<float>(), stream_h),
+                    "ggml.route_topk", T, E, 0);
+                const std::uint32_t gu_type = gemm_type_id(w.ffn_gate_up_exps->type);
+                const std::uint32_t down_type = gemm_type_id(w.ffn_down_exps->type);
+                bool dev_routed = false;
+                if (!std::getenv("NINFER_RDNA2_NO_DEV_ROUTE") &&
+                    moe_dev_layers == c.layers && moe_dev_experts == E &&
+                    static_cast<int>(routes) <= moe_dev_max_routes &&
+                    moe_layer_device_ready(l, E)) {
+                    bool prequant = false;
+                    if (std::getenv("NINFER_RDNA2_NO_FUSE_C") == nullptr &&
+                        !a8_x2_enabled_ &&
+                        std::getenv("NINFER_RDNA2_DOT4") != nullptr && moe_i8_enabled_ &&
+                        ops::ggml::ggml_i8_type_supported(gu_type) && i8_x_ok(T, H)) {
+                        NINFER_TRACE_CALL(
+                            (prequant = ops::ggml::rmsnorm_quantize_i8_f32(
+                                 x, w.pre_ffw_norm_2_dev.as<float>(), c.eps, T, H, norm,
+                                 i8_xq_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
+                                 i8_sumq_dev.as<std::int32_t>(), stream_h)),
+                            "gemma4.moe_norm_quant", T, H, H);
+                    }
+                    if (!prequant)
+                        NINFER_TRACE_CALL(
+                            ops::ggml::rmsnorm_f32(x, w.pre_ffw_norm_2_dev.as<float>(), c.eps,
+                                                   T, H, norm, stream_h),
+                            "ggml.rmsnorm", T, H, H);
+                    const float* scale_dev =
+                        g4_expert_scale_dev.as<float>() + std::size_t(l) * std::size_t(E);
+                    dev_routed = run_grouped_moe_device(
+                        l, T, E, H, EF, topk, *w.ffn_gate_up_exps, *w.ffn_gate_up_exps,
+                        *w.ffn_down_exps, gu_type, gu_type, down_type, "gemma4",
+                        g4_route_ids_dev.as<std::int32_t>(),
+                        g4_route_weights_dev.as<float>(), 1.0f, norm, gate_buf, down_buf,
+                        moe_out, "gemma4.moe_gate_up_geglu", "gemma4.moe_down", scale_dev,
+                        true, 2, prequant);
+                }
+                if (!dev_routed) {
+                const std::size_t rbytes = routes * 4;
+                NINFER_HIP_CHECK(hipMemcpyAsync(g4_route_ids_pin.data(),
+                                                g4_route_ids_dev.data(), rbytes,
+                                                hipMemcpyDeviceToHost, stream_h));
+                NINFER_HIP_CHECK(hipMemcpyAsync(g4_route_weights_pin.data(),
+                                                g4_route_weights_dev.data(), rbytes,
+                                                hipMemcpyDeviceToHost, stream_h));
+                stream.synchronize();
+                if (trace.enabled()) {
+                    trace.note_transfer("D2H", 2 * rbytes);
+                    trace.note_sync();
+                }
+                const auto* r_ids =
+                    static_cast<const std::int32_t*>(g4_route_ids_pin.data());
+                const auto* r_w = static_cast<const float*>(g4_route_weights_pin.data());
+                std::vector<int> counts(static_cast<std::size_t>(E), 0);
+                for (std::size_t i = 0; i < routes; ++i) {
+                    const int e = r_ids[i];
+                    if (e < 0 || e >= E)
+                        throw std::runtime_error("gemma4: route id out of range");
+                    ++counts[static_cast<std::size_t>(e)];
+                }
+                std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
+                for (int e = 0; e < E; ++e)
+                    offsets[static_cast<std::size_t>(e) + 1] =
+                        offsets[static_cast<std::size_t>(e)] +
+                        counts[static_cast<std::size_t>(e)];
+                std::vector<int> cursor(offsets.begin(), offsets.end() - 1);
+                auto* g_ids_host = static_cast<std::int32_t*>(g4_group_ids_pin.data());
+                auto* g_w_host = static_cast<float*>(g4_group_weights_pin.data());
+                auto* g_tr_host = static_cast<std::int32_t*>(g4_token_routes_pin.data());
+                for (int t = 0; t < T; ++t) {
+                    for (int j = 0; j < topk; ++j) {
+                        const std::size_t idx = std::size_t(t) * std::size_t(topk) +
+                                                std::size_t(j);
+                        const int e = r_ids[idx];
+                        const int slot = cursor[static_cast<std::size_t>(e)]++;
+                        g_ids_host[slot] = t;
+                        g_w_host[slot] =
+                            r_w[idx] * w.expert_scale[static_cast<std::size_t>(e)];
+                        g_tr_host[idx] = slot;
+                    }
+                }
+                NINFER_HIP_CHECK(hipMemcpyAsync(g4_group_ids_dev.data(), g_ids_host, rbytes,
+                                                hipMemcpyHostToDevice, stream_h));
+                NINFER_HIP_CHECK(hipMemcpyAsync(g4_group_weights_dev.data(), g_w_host, rbytes,
+                                                hipMemcpyHostToDevice, stream_h));
+                NINFER_HIP_CHECK(hipMemcpyAsync(g4_token_routes_dev.data(), g_tr_host, rbytes,
+                                                hipMemcpyHostToDevice, stream_h));
+                if (trace.enabled()) trace.note_transfer("H2D", 3 * rbytes);
+                prefetch_active_experts(l, counts);
+                NINFER_TRACE_CALL(
+                    ops::ggml::rmsnorm_f32(x, w.pre_ffw_norm_2_dev.as<float>(), c.eps, T, H,
+                                           norm, stream_h),
+                    "ggml.rmsnorm", T, H, H);
+                bool grouped_used = false;
+                if (moe_route_max_routes >= static_cast<int>(routes)) {
+                    grouped_used = run_grouped_moe_layer(
+                        l, T, topk, E, H, EF, *w.ffn_gate_up_exps, *w.ffn_gate_up_exps,
+                        *w.ffn_down_exps, gu_type, gu_type, down_type, "gemma4", counts.data(),
+                        offsets.data(), g_ids_host, g_w_host, g_tr_host, norm, T, gate_buf,
+                        down_buf, moe_out, "gemma4.moe_gate_up_geglu", "gemma4.moe_down",
+                        0.0f, true, 2);
+                }
+                if (!grouped_used) {
+                    NINFER_HIP_CHECK(
+                        hipMemsetAsync(moe_out, 0, std::size_t(T) * H * 4, stream_h));
+                    const std::uint64_t gu_row_bytes = meta_of(*w.ffn_gate_up_exps).row_bytes;
+                    const std::uint64_t down_row_bytes = meta_of(*w.ffn_down_exps).row_bytes;
+                    const std::uint64_t gu_slice = std::uint64_t(2 * EF) * gu_row_bytes;
+                    const std::uint64_t down_slice = std::uint64_t(H) * down_row_bytes;
+                    auto* g_ids_dev = g4_group_ids_dev.as<std::int32_t>();
+                    auto* g_w_dev = g4_group_weights_dev.as<float>();
+                    for (int e = 0; e < E; ++e) {
+                        const int cnt = counts[static_cast<std::size_t>(e)];
+                        if (cnt <= 0) continue;
+                        const int off = offsets[static_cast<std::size_t>(e)];
+                        const std::int32_t* ids_dev = g_ids_dev + off;
+                        const float* w_dev = g_w_dev + off;
+                        const std::int32_t expert_key = (l << 10) | e;
+                        cache->note_expert(expert_key, static_cast<float>(cnt));
+                        record_route_count(l, e, static_cast<std::uint32_t>(cnt));
+                        linear(*w.ffn_gate_up_exps, std::uint64_t(e) * gu_slice, EF, H, norm,
+                               cnt, EF, gate_buf, ids_dev, false, expert_key);
+                        linear(*w.ffn_gate_up_exps,
+                               std::uint64_t(e) * gu_slice +
+                                   std::uint64_t(EF) * gu_row_bytes,
+                               EF, H, norm, cnt, EF, up_buf, ids_dev, false, expert_key);
+                        ops::ggml::gelu_tanh_mul_f32(gate_buf, up_buf, cnt * EF, gate_buf,
+                                                     stream_h);
+                        linear(*w.ffn_down_exps, std::uint64_t(e) * down_slice, H, EF,
+                               gate_buf, cnt, H, down_buf, nullptr, false, expert_key);
+                        ops::ggml::moe_scatter_add_f32(moe_out, down_buf, ids_dev, w_dev, cnt,
+                                                       H, stream_h);
+                    }
+                }
+                }
+                bool post_fused = false;
+                const bool next_norm_from_post =
+                    l + 1 < c.layers && std::getenv("NINFER_RDNA2_NO_FUSE_A") == nullptr;
+                NINFER_TRACE_CALL(
+                    (post_fused = ops::ggml::gemma4_post_norms_f32(
+                         dense_out, w.post_ffw_norm_1_dev.as<float>(), moe_out,
+                         w.post_ffw_norm_2_dev.as<float>(), w.post_ffw_norm_dev.as<float>(),
+                         c.eps, w.layer_scale, x, T, H, stream_h,
+                         next_norm_from_post
+                             ? gemma4_layers[static_cast<std::size_t>(l + 1)]
+                                   .attn_norm_dev.as<float>()
+                             : nullptr,
+                         next_norm_from_post ? norm : nullptr)),
+                    "gemma4.post_norms", T, H, H);
+                if (post_fused && next_norm_from_post) norm_precomputed = true;
+                if (!post_fused) {
+                    NINFER_TRACE_CALL(
+                        (ops::ggml::rmsnorm_pair_f32(
+                             dense_out, w.post_ffw_norm_1_dev.as<float>(), post1, moe_out,
+                             w.post_ffw_norm_2_dev.as<float>(), post2, c.eps, T, H, stream_h),
+                         ops::ggml::add_rmsnorm_f32(post1, post2,
+                                                    w.post_ffw_norm_dev.as<float>(), c.eps, T, H,
+                                                    proj, stream_h)),
+                        "gemma4.post_norms", T, H, H);
+                    NINFER_TRACE_CALL(
+                        ops::ggml::add_scale_inplace_f32(x, proj, T * H, w.layer_scale, stream_h),
+                        "gemma4.layer_end", T, H, H);
+                }
+            } else {
+                NINFER_TRACE_CALL(
+                    ops::ggml::rmsnorm_f32(dense_out, w.post_ffw_norm_dev.as<float>(), c.eps, T,
+                                           H, proj, stream_h),
+                    "ggml.rmsnorm", T, H, H);
+                if (c.per_layer_dim > 0) {
+                    const int per = c.per_layer_dim;
+                    // Residual before the per-layer embedding update.
+                    NINFER_TRACE_CALL(
+                        ops::ggml::add_scale_inplace_f32(x, proj, T * H, 1.0f, stream_h),
+                        "gemma4.attn_residual", T, H, H);
+                    linear(*w.ple_inp_gate, 0, per, H, x, T, per,
+                           g4_ple_gate.as<float>(), nullptr, true);
+                    const float* ple_layer =
+                        g4_ple_buf.as<float>() + std::size_t(l) * std::size_t(T) * per;
+                    NINFER_TRACE_CALL(
+                        ops::ggml::gelu_tanh_mul_f32(g4_ple_gate.as<float>(), ple_layer,
+                                                     T * per, g4_ple_gate.as<float>(),
+                                                     stream_h),
+                        "ggml.gelu_tanh_mul", T, per, 0);
+                    linear(*w.ple_proj, 0, H, per, g4_ple_gate.as<float>(), T, H,
+                           g4_post1.as<float>(), nullptr, true);
+                    NINFER_TRACE_CALL(
+                        ops::ggml::rmsnorm_f32(g4_post1.as<float>(),
+                                               w.ple_post_norm_dev.as<float>(), c.eps, T, H,
+                                               proj, stream_h),
+                        "ggml.rmsnorm", T, H, H);
+                    NINFER_TRACE_CALL(
+                        ops::ggml::add_scale_inplace_f32(x, proj, T * H, w.layer_scale,
+                                                         stream_h),
+                        "gemma4.layer_end", T, H, H);
+                } else {
+                    NINFER_TRACE_CALL(
+                        ops::ggml::add_scale_inplace_f32(x, proj, T * H, w.layer_scale,
+                                                         stream_h),
+                        "gemma4.layer_end", T, H, H);
+                }
+            }
+        }
+    }
+
+    // Device-chained greedy decode: keep the next token id on the device between
+    // argmax and the next token's embedding gather, so one host sync covers `steps`
+    // decode steps. Each of the `steps` inputs is forwarded at pos0 + i and its next
+    // token argmax is written to chain slot i + 1; out_ids receives slots 1..steps.
+    void gemma4_chain_decode(int start_token, int pos0, int steps, std::int32_t* out_ids) {
+        if (!g4_chain_enabled || steps <= 0 || steps > 48 || pos0 < 0 ||
+            pos0 + steps > max_context)
+            throw std::runtime_error("gemma4: invalid device decode chain");
+        auto* cdev = g4_chain_ids_dev.as<std::int32_t>();
+        auto* pin = static_cast<std::int32_t*>(g4_chain_ids_pin.data());
+        pin[0] = start_token;
+        NINFER_HIP_CHECK(hipMemcpyAsync(cdev, pin, sizeof(std::int32_t),
+                                        hipMemcpyHostToDevice, stream.handle()));
+        const int valid = static_cast<int>(tokenizer.public_token_count());
+        static const std::vector<int> kEmptyIds;
+        const auto chain_t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < steps; ++i) {
+            gemma4_forward_chunk(kEmptyIds, pos0 + i, cdev + i);
+            gemma4_logits_rows(x_buf.as<float>(), 1);
+            ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, gemma4.vocab, valid,
+                                       cdev + i + 1, stream.handle());
+        }
+        const auto chain_t1 = std::chrono::steady_clock::now();
+        NINFER_HIP_CHECK(hipMemcpyAsync(
+            pin, cdev + 1, static_cast<std::size_t>(steps) * sizeof(std::int32_t),
+            hipMemcpyDeviceToHost, stream.handle()));
+        stream.synchronize();
+        const auto chain_t2 = std::chrono::steady_clock::now();
+        if (std::getenv("NINFER_RDNA2_CHAIN_STATS")) {
+            const double enq = std::chrono::duration<double>(chain_t1 - chain_t0).count();
+            const double tot = std::chrono::duration<double>(chain_t2 - chain_t0).count();
+            std::fprintf(stderr, "[chain] steps=%d enqueue_ms=%.4f wall_ms=%.4f per_step_ms=%.4f\n",
+                         steps, enq * 1e3, tot * 1e3, tot * 1e3 / steps);
+        }
+        for (int i = 0; i < steps; ++i) out_ids[i] = pin[i];
+    }
+
+    void gemma4_logits_rows(const float* hidden_rows, int rows) {
+        if (rows <= 0) return;
+        const Gemma4Config& c = gemma4;
+        auto* norm = g4_norm.as<float>();
+        NINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(hidden_rows, gemma4_output_norm_dev.as<float>(),
+                                                 c.eps, rows, c.hidden, norm, stream.handle()),
+                          "ggml.rmsnorm", rows, c.hidden, c.hidden);
+        linear(*gemma4_output, 0, c.vocab, c.hidden, norm, rows, c.vocab,
+               logits_buf.as<float>(), nullptr, true);
+        if (c.softcap > 0.0f)
+            ops::ggml::softcap_f32(logits_buf.as<float>(), rows * c.vocab, c.softcap,
+                                   stream.handle());
+    }
+
+    // -----------------------------------------------------------------------
+    // Flint text: GQA with QK RMS norms and per-head attention sinks, sliding
+    // window + RoPE only on the sliding blocks, dense SwiGLU leading blocks,
+    // sigmoid top-k MoE plus ungated shared expert, final norm and untied head.
+    // -----------------------------------------------------------------------
+    void init_flint() {
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 1024));
+        FlintConfig& c = flint;
+        auto req_u = [&](const char* key) -> std::uint64_t {
+            return gguf.value(key).require_u64(key);
+        };
+        auto opt_u = [&](const char* key, std::uint64_t fallback) -> std::uint64_t {
+            if (!gguf.contains(key)) return fallback;
+            const auto& v = gguf.value(key);
+            return v.is_integer() ? v.require_u64(key) : fallback;
+        };
+        auto req_f = [&](const char* key) -> double {
+            return gguf.value(key).require_f64(key);
+        };
+        auto opt_f = [&](const char* key, double fallback) -> double {
+            if (!gguf.contains(key)) return fallback;
+            const auto& v = gguf.value(key);
+            return v.is_float() ? v.require_f64(key) : fallback;
+        };
+        c.layers = static_cast<int>(req_u("flint.block_count"));
+        c.hidden = static_cast<int>(req_u("flint.embedding_length"));
+        c.inter = static_cast<int>(req_u("flint.feed_forward_length"));
+        c.heads = static_cast<int>(req_u("flint.attention.head_count"));
+        c.kv_heads = static_cast<int>(req_u("flint.attention.head_count_kv"));
+        c.head_dim = static_cast<int>(req_u("flint.attention.key_length"));
+        const int vdim = static_cast<int>(
+            opt_u("flint.attention.value_length", static_cast<std::uint64_t>(c.head_dim)));
+        c.window = static_cast<int>(req_u("flint.attention.sliding_window"));
+        c.rope_theta = static_cast<float>(opt_f("flint.rope.freq_base", 10000.0));
+        c.eps = static_cast<float>(req_f("flint.attention.layer_norm_rms_epsilon"));
+        c.experts = static_cast<int>(opt_u("flint.expert_count", 0));
+        c.top_k = static_cast<int>(opt_u("flint.expert_used_count", 0));
+        c.top_k = moe_topk_override(c.top_k);
+        c.expert_ff = static_cast<int>(opt_u("flint.expert_feed_forward_length", 0));
+        c.shared_ff = static_cast<int>(opt_u("flint.expert_shared_feed_forward_length", 0));
+        c.dense_blocks = static_cast<int>(opt_u("flint.leading_dense_block_count", 0));
+        if (c.layers <= 0 || c.hidden <= 0 || c.inter <= 0 || c.heads <= 0 ||
+            c.kv_heads <= 0 || (c.heads % c.kv_heads) != 0 || c.head_dim <= 0 ||
+            c.head_dim > 512 || (c.head_dim & 1) != 0 || c.head_dim != vdim ||
+            c.window <= 0 || c.dense_blocks < 0 || c.dense_blocks > c.layers ||
+            (c.dense_blocks < c.layers &&
+             (c.experts <= 0 || c.experts > 512 || c.top_k <= 0 || c.top_k > c.experts ||
+              c.top_k > 8 || c.expert_ff <= 0 || (c.expert_ff & 31) != 0 ||
+              c.shared_ff <= 0 || (c.shared_ff & 31) != 0)))
+            throw std::runtime_error("flint: unsupported geometry");
+        c.sliding.assign(static_cast<std::size_t>(c.layers), 0);
+        if (gguf.contains("flint.attention.sliding_window_pattern")) {
+            const auto& pat = gguf.value("flint.attention.sliding_window_pattern");
+            if (pat.type != artifact::GgufValueType::Array ||
+                static_cast<int>(pat.bools.size()) < c.layers)
+                throw std::runtime_error("flint: invalid sliding_window_pattern");
+            for (int l = 0; l < c.layers; ++l)
+                c.sliding[static_cast<std::size_t>(l)] =
+                    pat.bools[static_cast<std::size_t>(l)] != 0 ? 1 : 0;
+        }
+        c.rope.assign(static_cast<std::size_t>(c.layers), 0);
+        if (gguf.contains("flint.attention.rope_pattern")) {
+            const auto& pat = gguf.value("flint.attention.rope_pattern");
+            if (pat.type != artifact::GgufValueType::Array || pat.bools.empty() ||
+                static_cast<int>(pat.bools.size()) < c.layers)
+                throw std::runtime_error("flint: invalid rope_pattern");
+            for (int l = 0; l < c.layers; ++l)
+                c.rope[static_cast<std::size_t>(l)] =
+                    pat.bools[static_cast<std::size_t>(l)] != 0 ? 1 : 0;
+        } else {
+            for (int l = 0; l < c.layers; ++l)
+                c.rope[static_cast<std::size_t>(l)] =
+                    c.sliding[static_cast<std::size_t>(l)];
+        }
+
+        flint_tok_embd = &tensor("token_embd.weight");
+        if (flint_tok_embd->dims.size() != 2 ||
+            flint_tok_embd->dims[0] != static_cast<std::uint64_t>(c.hidden))
+            throw std::runtime_error("flint: token_embd shape mismatch");
+        c.vocab = static_cast<int>(flint_tok_embd->dims[1]);
+        flint_output = gguf.has_tensor("output.weight") ? &tensor("output.weight")
+                                                        : flint_tok_embd;
+        if (flint_output->dims.size() != 2 ||
+            flint_output->dims[0] != static_cast<std::uint64_t>(c.hidden) ||
+            flint_output->dims[1] != static_cast<std::uint64_t>(c.vocab))
+            throw std::runtime_error("flint: output shape mismatch");
+        copy_tensor_f32_to_device(tensor("output_norm.weight"), flint_output_norm_dev);
+
+        const int half = c.head_dim / 2;
+        std::vector<float> inv(static_cast<std::size_t>(half));
+        for (int i = 0; i < half; ++i)
+            inv[static_cast<std::size_t>(i)] = static_cast<float>(
+                1.0 / std::pow(double(c.rope_theta), 2.0 * double(i) / double(c.head_dim)));
+        upload_vector_f32(inv, flint_freq_dev, "flint_inv_freq");
+        {
+            const int n = std::max(1, c.experts);
+            std::vector<float> zero(static_cast<std::size_t>(n), 0.0f);
+            upload_vector_f32(zero, flint_zero_bias_dev, "flint_route_bias");
+        }
+
+        auto check_vec = [&](const GgufTensor& t, std::uint64_t n) {
+            if (t.dims.size() != 1 || t.dims[0] != n)
+                throw std::runtime_error("flint: vector '" + t.name + "' shape mismatch");
+        };
+        auto check_mat = [&](const GgufTensor& t, std::uint64_t k, std::uint64_t rows) {
+            if (t.dims.size() != 2 || t.dims[0] != k || t.dims[1] != rows)
+                throw std::runtime_error("flint: matrix '" + t.name + "' shape mismatch");
+        };
+
+        const std::uint64_t H = static_cast<std::uint64_t>(c.hidden);
+        const std::uint64_t Qd = static_cast<std::uint64_t>(c.heads) * c.head_dim;
+        const std::uint64_t KVd = static_cast<std::uint64_t>(c.kv_heads) * c.head_dim;
+        const std::uint64_t E = static_cast<std::uint64_t>(c.experts);
+        const std::uint64_t EF = static_cast<std::uint64_t>(c.expert_ff);
+        const std::uint64_t SF = static_cast<std::uint64_t>(c.shared_ff);
+        const int ring = ((c.window + chunk_capacity + 255) / 256) * 256;
+        flint_layers.resize(static_cast<std::size_t>(c.layers));
+        std::uint64_t kv_bytes = 0;
+        for (int l = 0; l < c.layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            FlintLayer& w = flint_layers[static_cast<std::size_t>(l)];
+            const bool dense = l < c.dense_blocks;
+            w.attn_norm = &tensor(p + "attn_norm.weight");
+            w.attn_q = &tensor(p + "attn_q.weight");
+            w.attn_k = &tensor(p + "attn_k.weight");
+            w.attn_v = &tensor(p + "attn_v.weight");
+            w.attn_output = &tensor(p + "attn_output.weight");
+            w.q_norm = &tensor(p + "attn_q_norm.weight");
+            w.k_norm = &tensor(p + "attn_k_norm.weight");
+            w.sinks = &tensor(p + "attn_sinks.weight");
+            w.ffn_norm = &tensor(p + "ffn_norm.weight");
+            check_vec(*w.attn_norm, H);
+            check_vec(*w.ffn_norm, H);
+            check_vec(*w.q_norm, c.head_dim);
+            check_vec(*w.k_norm, c.head_dim);
+            check_vec(*w.sinks, c.heads);
+            check_mat(*w.attn_q, H, Qd);
+            check_mat(*w.attn_k, H, KVd);
+            check_mat(*w.attn_v, H, KVd);
+            check_mat(*w.attn_output, Qd, H);
+            copy_tensor_f32_to_device(*w.attn_norm, w.attn_norm_dev);
+            copy_tensor_f32_to_device(*w.ffn_norm, w.ffn_norm_dev);
+            copy_tensor_f32_to_device(*w.q_norm, w.q_norm_dev);
+            copy_tensor_f32_to_device(*w.k_norm, w.k_norm_dev);
+            copy_tensor_f32_to_device(*w.sinks, w.sinks_dev);
+            if (dense) {
+                w.ffn_gate = &tensor(p + "ffn_gate.weight");
+                w.ffn_up = &tensor(p + "ffn_up.weight");
+                w.ffn_down = &tensor(p + "ffn_down.weight");
+                check_mat(*w.ffn_gate, H, static_cast<std::uint64_t>(c.inter));
+                check_mat(*w.ffn_up, H, static_cast<std::uint64_t>(c.inter));
+                check_mat(*w.ffn_down, static_cast<std::uint64_t>(c.inter), H);
+            } else {
+                w.ffn_gate_inp = &tensor(p + "ffn_gate_inp.weight");
+                w.ffn_gate_exps = &tensor(p + "ffn_gate_exps.weight");
+                w.ffn_up_exps = &tensor(p + "ffn_up_exps.weight");
+                w.ffn_down_exps = &tensor(p + "ffn_down_exps.weight");
+                w.ffn_gate_shexp = &tensor(p + "ffn_gate_shexp.weight");
+                w.ffn_up_shexp = &tensor(p + "ffn_up_shexp.weight");
+                w.ffn_down_shexp = &tensor(p + "ffn_down_shexp.weight");
+                check_mat(*w.ffn_gate_inp, H, E);
+                if (w.ffn_gate_exps->dims.size() != 3 ||
+                    w.ffn_gate_exps->dims[0] != H || w.ffn_gate_exps->dims[1] != EF ||
+                    w.ffn_gate_exps->dims[2] != E)
+                    throw std::runtime_error("flint: gate experts shape mismatch");
+                if (w.ffn_up_exps->dims.size() != 3 || w.ffn_up_exps->dims[0] != H ||
+                    w.ffn_up_exps->dims[1] != EF || w.ffn_up_exps->dims[2] != E)
+                    throw std::runtime_error("flint: up experts shape mismatch");
+                if (w.ffn_down_exps->dims.size() != 3 ||
+                    w.ffn_down_exps->dims[0] != EF || w.ffn_down_exps->dims[1] != H ||
+                    w.ffn_down_exps->dims[2] != E)
+                    throw std::runtime_error("flint: down experts shape mismatch");
+                check_mat(*w.ffn_gate_shexp, H, SF);
+                check_mat(*w.ffn_up_shexp, H, SF);
+                check_mat(*w.ffn_down_shexp, SF, H);
+            }
+            const bool sliding = c.sliding[static_cast<std::size_t>(l)] != 0;
+            const int rows = sliding ? std::min(max_context, ring) : max_context;
+            const std::size_t rows_sz = rows > 0 ? static_cast<std::size_t>(rows) : 1;
+            const std::size_t bytes = rows_sz * static_cast<std::size_t>(c.kv_heads) *
+                                      static_cast<std::size_t>(c.head_dim) * 2ull;
+            w.k_cache = DeviceBuffer::allocate(bytes, "flint_k_cache");
+            w.v_cache = DeviceBuffer::allocate(bytes, "flint_v_cache");
+            w.k_cache.zero(stream);
+            w.v_cache.zero(stream);
+            w.cache_rows = sliding ? rows : 0;
+            kv_bytes += 2ull * bytes;
+        }
+
+        const std::size_t Tc = static_cast<std::size_t>(std::max(chunk_capacity, 8));
+        const std::size_t Hc = static_cast<std::size_t>(c.hidden);
+        const std::size_t routes =
+            c.experts > 0 ? Tc * static_cast<std::size_t>(c.top_k) : 0;
+        const std::size_t gate_elems = std::max(
+            Tc * static_cast<std::size_t>(std::max(c.inter, c.shared_ff)),
+            routes * static_cast<std::size_t>(std::max(1, c.expert_ff)));
+        const std::size_t down_rows = std::max(Tc, routes);
+        x_buf = DeviceBuffer::allocate(Tc * Hc * 4, "x_f32");
+        logits_buf = DeviceBuffer::allocate(std::size_t(8) * static_cast<std::size_t>(c.vocab) * 4,
+                                            "logits_f32");
+        f_q = DeviceBuffer::allocate(Tc * static_cast<std::size_t>(Qd) * 4, "flint_q");
+        f_k = DeviceBuffer::allocate(Tc * static_cast<std::size_t>(KVd) * 4, "flint_k");
+        f_v = DeviceBuffer::allocate(Tc * static_cast<std::size_t>(KVd) * 4, "flint_v");
+        f_attn_out = DeviceBuffer::allocate(Tc * static_cast<std::size_t>(Qd) * 4, "flint_attn_out");
+        f_proj = DeviceBuffer::allocate(Tc * Hc * 4, "flint_proj");
+        f_moe_out = DeviceBuffer::allocate(Tc * Hc * 4, "flint_moe_out");
+        f_norm = DeviceBuffer::allocate(Tc * Hc * 4, "flint_norm");
+        f_gate_buf = DeviceBuffer::allocate(gate_elems * 4, "flint_gate");
+        f_up_buf = DeviceBuffer::allocate(gate_elems * 4, "flint_up");
+        f_down_buf = DeviceBuffer::allocate(down_rows * Hc * 4, "flint_down");
+        std::uint64_t workspace_bytes =
+            x_buf.bytes() + logits_buf.bytes() + f_q.bytes() + f_k.bytes() + f_v.bytes() +
+            f_attn_out.bytes() + f_proj.bytes() + f_moe_out.bytes() + f_norm.bytes() +
+            f_gate_buf.bytes() + f_up_buf.bytes() + f_down_buf.bytes() + row_src.bytes();
+        if (c.experts > 0 && c.dense_blocks < c.layers) {
+            const std::size_t rb = std::max<std::size_t>(routes, 1) * 4;
+            f_router_logits = DeviceBuffer::allocate(Tc * static_cast<std::size_t>(c.experts) * 4,
+                                                     "flint_router_logits");
+            f_route_ids_dev = DeviceBuffer::allocate(rb, "flint_route_ids");
+            f_route_weights_dev = DeviceBuffer::allocate(rb, "flint_route_weights");
+            f_group_ids_dev = DeviceBuffer::allocate(rb, "flint_group_ids");
+            f_group_weights_dev = DeviceBuffer::allocate(rb, "flint_group_weights");
+            f_route_ids_pin = PinnedBuffer::allocate(rb, 0);
+            f_route_weights_pin = PinnedBuffer::allocate(rb, 0);
+            f_group_ids_pin = PinnedBuffer::allocate(rb, 0);
+            f_group_weights_pin = PinnedBuffer::allocate(rb, 0);
+            workspace_bytes += f_router_logits.bytes() + f_route_ids_dev.bytes() +
+                               f_route_weights_dev.bytes() + f_group_ids_dev.bytes() +
+                               f_group_weights_dev.bytes();
+        }
+        kv_bytes_total = kv_bytes;
+        workspace_bytes_total = workspace_bytes;
+        stream.synchronize();
+
+        cache->pin_tensor(*flint_tok_embd);
+        if (flint_output != flint_tok_embd) cache->pin_tensor(*flint_output);
+        for (auto& w : flint_layers) {
+            cache->pin_tensor(*w.attn_q);
+            cache->pin_tensor(*w.attn_k);
+            cache->pin_tensor(*w.attn_v);
+            cache->pin_tensor(*w.attn_output);
+            if (w.ffn_gate) {
+                cache->pin_tensor(*w.ffn_gate);
+                cache->pin_tensor(*w.ffn_up);
+                cache->pin_tensor(*w.ffn_down);
+            } else {
+                cache->pin_tensor(*w.ffn_gate_inp);
+                cache->pin_tensor(*w.ffn_gate_shexp);
+                cache->pin_tensor(*w.ffn_up_shexp);
+                cache->pin_tensor(*w.ffn_down_shexp);
+            }
+        }
+        std::vector<WeightCache::ExpertLayerSpec> specs(static_cast<std::size_t>(c.layers));
+        const bool have_moe = c.experts > 0 && c.dense_blocks < c.layers;
+        if (have_moe) {
+            for (int l = c.dense_blocks; l < c.layers; ++l) {
+                auto& w = flint_layers[static_cast<std::size_t>(l)];
+                specs[static_cast<std::size_t>(l)] = {
+                    c.experts, w.ffn_gate_exps, w.ffn_up_exps, w.ffn_down_exps};
+            }
+            loaded_profile_ = load_route_profile(specs);
+            cache->configure_experts(specs, loaded_profile_ ? &*loaded_profile_ : nullptr,
+                                     loaded_decode_profile_ ? &*loaded_decode_profile_ : nullptr);
+        } else {
+            cache->configure_experts({}, nullptr, nullptr);
+        }
+    }
+
+    void init_hy4() {
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 512));
+        Hy4Config& c = hy4;
+        auto req_u = [&](const char* key) -> std::uint64_t {
+            return gguf.value(key).require_u64(key);
+        };
+        auto opt_u = [&](const char* key, std::uint64_t fallback) -> std::uint64_t {
+            if (!gguf.contains(key)) return fallback;
+            const auto& v = gguf.value(key);
+            return v.is_integer() ? v.require_u64(key) : fallback;
+        };
+        auto req_f = [&](const char* key) -> double {
+            return gguf.value(key).require_f64(key);
+        };
+        auto opt_f = [&](const char* key, double fallback) -> double {
+            if (!gguf.contains(key)) return fallback;
+            const auto& v = gguf.value(key);
+            return v.is_float() ? v.require_f64(key) : fallback;
+        };
+        auto opt_b = [&](const char* key, bool fallback) -> bool {
+            if (!gguf.contains(key)) return fallback;
+            const auto& v = gguf.value(key);
+            if (v.type == artifact::GgufValueType::Bool) return v.require_bool(key);
+            if (v.is_integer()) return v.require_u64(key) != 0;
+            return fallback;
+        };
+
+        c.layers = static_cast<int>(req_u("hy_v4_flash.block_count"));
+        c.hidden = static_cast<int>(req_u("hy_v4_flash.embedding_length"));
+        c.inter = static_cast<int>(req_u("hy_v4_flash.feed_forward_length"));
+        c.q_lora = static_cast<int>(req_u("hy_v4_flash.attention.q_lora_rank"));
+        c.kv_lora = static_cast<int>(req_u("hy_v4_flash.attention.kv_lora_rank"));
+        c.qk_dim = static_cast<int>(req_u("hy_v4_flash.attention.key_length_mla"));
+        c.rope_dim = static_cast<int>(req_u("hy_v4_flash.rope.dimension_count"));
+        c.qk_nope = c.qk_dim - c.rope_dim;
+        c.v_dim = static_cast<int>(req_u("hy_v4_flash.attention.value_length_mla"));
+        c.window = static_cast<int>(req_u("hy_v4_flash.attention.sliding_window"));
+        c.rope_theta = static_cast<float>(opt_f("hy_v4_flash.rope.freq_base", 10000000.0));
+        c.rope_theta_swa = static_cast<float>(opt_f("hy_v4_flash.rope.freq_base_swa", 10000.0));
+        c.eps = static_cast<float>(req_f("hy_v4_flash.attention.layer_norm_rms_epsilon"));
+        c.dense_layers = static_cast<int>(opt_u("hy_v4_flash.leading_dense_block_count", 0));
+        c.experts = static_cast<int>(opt_u("hy_v4_flash.expert_count", 0));
+        c.top_k = static_cast<int>(opt_u("hy_v4_flash.expert_used_count", 0));
+        c.top_k = moe_topk_override(c.top_k);
+        c.expert_ff = static_cast<int>(opt_u("hy_v4_flash.expert_feed_forward_length", 0));
+        c.shared_count = static_cast<int>(opt_u("hy_v4_flash.expert_shared_count", 1));
+        c.expert_lat = static_cast<int>(opt_u("hy_v4_flash.expert_latent_length", 0));
+        c.routed_scale = static_cast<float>(opt_f("hy_v4_flash.expert_weights_scale", 1.0));
+        c.hc_streams = static_cast<int>(opt_u("hy_v4_flash.hyper_connection.count", 4));
+        c.hc_eps = static_cast<float>(opt_f("hy_v4_flash.hyper_connection.epsilon", 1e-6));
+        c.hc_mag = static_cast<float>(opt_f("hy_v4_flash.hyper_connection.magnitude", 2.0));
+        c.idx_heads = static_cast<int>(opt_u("hy_v4_flash.attention.indexer.head_count", 0));
+        c.idx_dim = static_cast<int>(opt_u("hy_v4_flash.attention.indexer.key_length", 0));
+        c.idx_topk = static_cast<int>(opt_u("hy_v4_flash.attention.indexer.top_k", 0));
+        c.kpool = static_cast<int>(opt_u("hy_v4_flash.attention.indexer.kpool", 0));
+        c.select_tail = opt_b("hy_v4_flash.attention.indexer.kpool_select_tail", true);
+
+        c.heads.assign(static_cast<std::size_t>(c.layers), 0);
+        {
+            const auto& hv = gguf.value("hy_v4_flash.attention.head_count");
+            if (hv.type == artifact::GgufValueType::Array) {
+                const auto& ints = hv.require_ints("hy_v4_flash.attention.head_count");
+                if (static_cast<int>(ints.size()) < c.layers)
+                    throw std::runtime_error("hy4: attention.head_count shorter than layers");
+                for (int l = 0; l < c.layers; ++l)
+                    c.heads[static_cast<std::size_t>(l)] =
+                        static_cast<int>(ints[static_cast<std::size_t>(l)]);
+            } else if (hv.is_integer()) {
+                const int n = static_cast<int>(hv.require_u64("hy_v4_flash.attention.head_count"));
+                std::fill(c.heads.begin(), c.heads.end(), n);
+            } else {
+                throw std::runtime_error("hy4: invalid attention.head_count");
+            }
+        }
+        c.swa.assign(static_cast<std::size_t>(c.layers), 0);
+        {
+            const auto& pv =
+                gguf.value("hy_v4_flash.attention.sliding_window_pattern");
+            if (pv.type != artifact::GgufValueType::Array ||
+                static_cast<int>(pv.array_size()) < c.layers)
+                throw std::runtime_error("hy4: invalid sliding_window_pattern");
+            if (!pv.bools.empty()) {
+                for (int l = 0; l < c.layers; ++l)
+                    c.swa[static_cast<std::size_t>(l)] =
+                        pv.bools[static_cast<std::size_t>(l)] ? 1 : 0;
+            } else if (!pv.ints.empty()) {
+                for (int l = 0; l < c.layers; ++l)
+                    c.swa[static_cast<std::size_t>(l)] =
+                        pv.ints[static_cast<std::size_t>(l)] != 0 ? 1 : 0;
+            } else {
+                throw std::runtime_error("hy4: empty sliding_window_pattern");
+            }
+        }
+        c.swiglu_limits.assign(static_cast<std::size_t>(c.layers), 10.0f);
+        if (gguf.contains("hy_v4_flash.swiglu_clamp_exp")) {
+            const auto& v = gguf.value("hy_v4_flash.swiglu_clamp_exp");
+            if (v.type == artifact::GgufValueType::Array) {
+                if (v.array_size() == 1) {
+                    const float lim = !v.floats.empty()
+                                          ? static_cast<float>(v.floats[0])
+                                          : static_cast<float>(v.ints[0]);
+                    std::fill(c.swiglu_limits.begin(), c.swiglu_limits.end(), lim);
+                } else if (static_cast<int>(v.array_size()) >= c.layers) {
+                    for (int l = 0; l < c.layers; ++l)
+                        c.swiglu_limits[static_cast<std::size_t>(l)] =
+                            !v.floats.empty()
+                                ? static_cast<float>(v.floats[static_cast<std::size_t>(l)])
+                                : static_cast<float>(v.ints[static_cast<std::size_t>(l)]);
+                } else {
+                    throw std::runtime_error("hy4: invalid swiglu_clamp_exp");
+                }
+            } else if (v.is_float()) {
+                const float lim =
+                    static_cast<float>(v.require_f64("hy_v4_flash.swiglu_clamp_exp"));
+                std::fill(c.swiglu_limits.begin(), c.swiglu_limits.end(), lim);
+            } else if (v.is_integer()) {
+                const float lim = static_cast<float>(
+                    v.require_u64("hy_v4_flash.swiglu_clamp_exp"));
+                std::fill(c.swiglu_limits.begin(), c.swiglu_limits.end(), lim);
+            }
+        }
+
+        // Engram metadata.
+        c.engram_layers.clear();
+        if (gguf.contains("hy_v4_flash.ple.layers")) {
+            const auto& pv = gguf.value("hy_v4_flash.ple.layers");
+            if (pv.type == artifact::GgufValueType::Array) {
+                const auto& ints = pv.require_ints("hy_v4_flash.ple.layers");
+                for (std::uint64_t v : ints) {
+                    const int l = static_cast<int>(v);
+                    if (l < 0 || l >= c.layers)
+                        throw std::runtime_error("hy4: engram layer out of range");
+                    c.engram_layers.push_back(l);
+                }
+            } else {
+                throw std::runtime_error("hy4: invalid ple.layers");
+            }
+        }
+        if (!c.engram_layers.empty()) {
+            c.engram_ngram = static_cast<int>(req_u("hy_v4_flash.ple.ngram_size"));
+            c.engram_heads_per_ngram =
+                static_cast<int>(req_u("hy_v4_flash.ple.heads_per_ngram"));
+            c.engram_head_dim = static_cast<int>(
+                req_u("hy_v4_flash.embedding_length_per_layer_input"));
+            if (c.engram_ngram < 2 || c.engram_heads_per_ngram <= 0 || c.engram_head_dim <= 0)
+                throw std::runtime_error("hy4: invalid Engram geometry");
+            c.engram_cols = (c.engram_ngram - 1) * c.engram_heads_per_ngram;
+            auto read_u64_array = [&](const char* key, std::size_t expect)
+                -> std::vector<std::uint64_t> {
+                const auto& ints = gguf.value(key).require_ints(key);
+                if (ints.size() != expect)
+                    throw std::runtime_error(std::string("hy4: invalid ") + key + " size");
+                std::vector<std::uint64_t> out;
+                out.reserve(ints.size());
+                for (std::uint64_t v : ints) {
+                    if (v > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                        throw std::runtime_error(std::string("hy4: negative ") + key);
+                    out.push_back(v);
+                }
+                return out;
+            };
+            const std::size_t ne = c.engram_layers.size();
+            c.engram_multipliers = read_u64_array("hy_v4_flash.ple.layer_multipliers",
+                                                  ne * static_cast<std::size_t>(c.engram_ngram));
+            c.engram_offsets = read_u64_array("hy_v4_flash.ple.head_offsets",
+                                              ne * static_cast<std::size_t>(c.engram_cols));
+            c.engram_vocab_sizes = read_u64_array("hy_v4_flash.ple.head_vocab_sizes",
+                                                  ne * static_cast<std::size_t>(c.engram_cols));
+            const auto& tm = gguf.value("hy_v4_flash.engram.token_map")
+                                 .require_ints("hy_v4_flash.engram.token_map");
+            c.engram_token_map.resize(tm.size());
+            for (std::size_t i = 0; i < tm.size(); ++i)
+                c.engram_token_map[i] =
+                    static_cast<int>(static_cast<std::uint32_t>(tm[i]));
+        }
+
+        const int abs_dim = c.kv_lora + c.rope_dim;
+        bool any_sparse = false;
+        for (int l = 0; l < c.layers; ++l)
+            if (!c.swa[static_cast<std::size_t>(l)]) any_sparse = true;
+        if (c.layers <= 0 || c.hidden <= 0 || c.inter <= 0 || c.hc_streams <= 0 ||
+            c.hc_streams > 8 || c.q_lora <= 0 || c.kv_lora <= 0 || c.qk_dim <= 0 ||
+            c.rope_dim <= 0 || (c.rope_dim & 1) != 0 || c.qk_nope <= 0 || c.v_dim <= 0 ||
+            c.window <= 0 || c.dense_layers < 0 || c.dense_layers > c.layers ||
+            abs_dim > 640 || c.kv_lora > 640)
+            throw std::runtime_error("hy4: unsupported geometry");
+        for (int l = 0; l < c.layers; ++l)
+            if (c.heads[static_cast<std::size_t>(l)] <= 0)
+                throw std::runtime_error("hy4: invalid per-layer head count");
+        if (any_sparse) {
+            if (c.idx_heads <= 0 || c.idx_dim <= 0 || c.idx_topk <= 0 || c.kpool <= 0 ||
+                c.idx_dim > 512 || c.rope_dim > c.idx_dim || c.idx_topk < c.kpool)
+                throw std::runtime_error("hy4: unsupported indexer geometry");
+            if (c.idx_topk % c.kpool != 0)
+                throw std::runtime_error("hy4: indexer top_k must be a multiple of kpool");
+            c.n_picks = c.idx_topk / c.kpool - (c.select_tail ? 1 : 0);
+            if (c.n_picks <= 0) throw std::runtime_error("hy4: empty indexer picks");
+        }
+        const bool has_moe_part = c.layers > c.dense_layers;
+        if (has_moe_part) {
+            if (c.experts <= 0 || c.experts > 512 || c.top_k <= 0 || c.top_k > c.experts ||
+                c.top_k > 32 || c.expert_ff <= 0 || c.expert_lat <= 0 || c.shared_count != 1)
+                throw std::runtime_error("hy4: unsupported MoE geometry");
+        }
+        if (c.engram_cols > 0 && c.idx_dim > 0) {
+            // Engram and indexer are independent; nothing to do.
+        }
+        if (!c.engram_layers.empty() && !gguf.has_tensor("per_layer_token_embd.weight"))
+            throw std::runtime_error("hy4: missing per_layer_token_embd.weight");
+
+        hy4_tok_embd = &tensor("token_embd.weight");
+        if (hy4_tok_embd->dims.size() != 2 ||
+            hy4_tok_embd->dims[0] != static_cast<std::uint64_t>(c.hidden))
+            throw std::runtime_error("hy4: token_embd shape mismatch");
+        c.vocab = static_cast<int>(hy4_tok_embd->dims[1]);
+        hy4_output = gguf.has_tensor("output.weight") ? &tensor("output.weight")
+                                                      : hy4_tok_embd;
+        if (hy4_output->dims.size() != 2 ||
+            hy4_output->dims[0] != static_cast<std::uint64_t>(c.hidden) ||
+            hy4_output->dims[1] != static_cast<std::uint64_t>(c.vocab))
+            throw std::runtime_error("hy4: output shape mismatch");
+
+        auto check_flat = [&](const GgufTensor& t, std::uint64_t n) {
+            if (t.numel != n)
+                throw std::runtime_error("hy4: vector '" + t.name + "' length mismatch");
+        };
+        auto check_mat = [&](const GgufTensor& t, std::uint64_t k, std::uint64_t rows) {
+            if (t.dims.size() != 2 || t.dims[0] != k || t.dims[1] != rows)
+                throw std::runtime_error("hy4: matrix '" + t.name + "' shape mismatch");
+        };
+        auto check_experts = [&](const GgufTensor& t, std::uint64_t k, std::uint64_t rows,
+                                 std::uint64_t e) {
+            if (t.dims.empty() || t.dims[0] != k)
+                throw std::runtime_error("hy4: expert tensor '" + t.name + "' shape mismatch");
+            if (t.dims.size() == 3) {
+                if (t.dims[1] != rows || t.dims[2] != e)
+                    throw std::runtime_error("hy4: expert tensor '" + t.name +
+                                             "' shape mismatch");
+            } else if (t.dims.size() == 2) {
+                if (t.dims[1] != rows * e)
+                    throw std::runtime_error("hy4: expert tensor '" + t.name +
+                                             "' shape mismatch");
+            } else {
+                throw std::runtime_error("hy4: expert tensor '" + t.name + "' rank mismatch");
+            }
+        };
+        const std::uint64_t H = static_cast<std::uint64_t>(c.hidden);
+        const std::uint64_t S = static_cast<std::uint64_t>(c.hc_streams);
+        const std::uint64_t W = S * H;
+        const std::uint64_t abs_d = static_cast<std::uint64_t>(abs_dim);
+        copy_tensor_f32_to_device(tensor("output_norm.weight"), hy4_output_norm_dev);
+        hy4_output_hc_fn = &tensor("output_hc_fn.weight");
+        check_mat(*hy4_output_hc_fn, W, S);
+        {
+            const auto base1 = read_tensor_f32_host(tensor("output_hc_base.weight"));
+            if (base1.size() != S)
+                throw std::runtime_error("hy4: output_hc_base shape mismatch");
+            std::vector<float> base2(static_cast<std::size_t>(2 * S), 0.0f);
+            std::memcpy(base2.data(), base1.data(), S * sizeof(float));
+            upload_vector_f32(base2, hy4_hc_head_base_dev, "hy4_output_hc_base");
+            const auto scale1 = read_tensor_f32_host(tensor("output_hc_scale.weight"));
+            if (scale1.size() != 1)
+                throw std::runtime_error("hy4: output_hc_scale shape mismatch");
+            std::vector<float> scale2 = {scale1[0], 0.0f};
+            upload_vector_f32(scale2, hy4_hc_head_scale_dev, "hy4_output_hc_scale");
+        }
+
+        if (!c.engram_layers.empty()) {
+            hy4_engram_table = &tensor("per_layer_token_embd.weight");
+            const auto& et = *hy4_engram_table;
+            if (et.dims.size() != 2 ||
+                et.dims[0] != static_cast<std::uint64_t>(c.engram_head_dim))
+                throw std::runtime_error("hy4: Engram table layout mismatch");
+            const std::uint64_t rows = et.dims[1];
+            if (c.engram_token_map.size() != static_cast<std::size_t>(c.vocab))
+                throw std::runtime_error("hy4: Engram token map size mismatch");
+            const int pad_token_id = static_cast<int>(req_u("hy_v4_flash.engram.pad_token_id"));
+            if (pad_token_id < 0 || pad_token_id >= c.vocab)
+                throw std::runtime_error("hy4: Engram pad token out of range");
+            c.engram_pad_id = c.engram_token_map[static_cast<std::size_t>(pad_token_id)];
+            if (c.engram_pad_id < 0)
+                throw std::runtime_error("hy4: Engram pad token maps to dead id");
+            for (std::size_t i = 0; i < c.engram_vocab_sizes.size(); ++i) {
+                if (c.engram_vocab_sizes[i] == 0 ||
+                    c.engram_offsets[i] + c.engram_vocab_sizes[i] > rows)
+                    throw std::runtime_error("hy4: Engram head exceeds table");
+            }
+        }
+
+        auto upload_freq = [&](float theta, DeviceBuffer& dst, const char* name) {
+            const int half = c.rope_dim / 2;
+            std::vector<float> inv(static_cast<std::size_t>(half));
+            for (int i = 0; i < half; ++i)
+                inv[static_cast<std::size_t>(i)] = static_cast<float>(
+                    1.0 / std::pow(double(theta), 2.0 * double(i) / double(c.rope_dim)));
+            upload_vector_f32(inv, dst, name);
+        };
+        upload_freq(c.rope_theta_swa, hy4_freq_swa_dev, "hy4_freq_swa");
+        upload_freq(c.rope_theta, hy4_freq_sparse_dev, "hy4_freq_sparse");
+        {
+            std::vector<float> ones(static_cast<std::size_t>(W), 1.0f);
+            upload_vector_f32(ones, hy4_ones_flat_dev, "hy4_ones_flat");
+        }
+
+        const std::uint64_t EF = static_cast<std::uint64_t>(c.expert_ff);
+        const std::uint64_t ELAT = static_cast<std::uint64_t>(c.expert_lat);
+        const std::uint64_t E = static_cast<std::uint64_t>(c.experts);
+        const std::uint64_t idx_cols = static_cast<std::uint64_t>(c.engram_cols);
+        const std::uint64_t enghd = static_cast<std::uint64_t>(c.engram_head_dim);
+        const int ring = ((c.window + chunk_capacity + 255) / 256) * 256;
+        hy4_layers.resize(static_cast<std::size_t>(c.layers));
+        std::uint64_t kv_bytes = 0;
+        std::uint64_t idx_state_bytes = 0;
+        int max_heads = 0;
+        int max_shared_ff = 0;
+        for (int l = 0; l < c.layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            Hy4Layer& w = hy4_layers[static_cast<std::size_t>(l)];
+            w.swa = c.swa[static_cast<std::size_t>(l)] != 0;
+            w.heads = c.heads[static_cast<std::size_t>(l)];
+            max_heads = std::max(max_heads, w.heads);
+            const std::uint64_t nh = static_cast<std::uint64_t>(w.heads);
+            const std::uint64_t qd = nh * static_cast<std::uint64_t>(c.qk_dim);
+            const std::uint64_t vd = nh * static_cast<std::uint64_t>(c.v_dim);
+
+            w.attn_norm_dev = DeviceBuffer();
+            copy_tensor_f32_to_device(tensor(p + "attn_norm.weight"), w.attn_norm_dev);
+            copy_tensor_f32_to_device(tensor(p + "post_attention_norm.weight"),
+                                      w.post_attn_norm_dev);
+            copy_tensor_f32_to_device(tensor(p + "ffn_norm.weight"), w.ffn_norm_dev);
+            copy_tensor_f32_to_device(tensor(p + "post_ffw_norm.weight"), w.post_ffw_norm_dev);
+            w.hc_attn_fn = &tensor(p + "hc_attn_fn.weight");
+            w.hc_ffn_fn = &tensor(p + "hc_ffn_fn.weight");
+            check_mat(*w.hc_attn_fn, W, 2 * S);
+            check_mat(*w.hc_ffn_fn, W, 2 * S);
+            copy_tensor_f32_to_device(tensor(p + "hc_attn_base.weight"), w.hc_attn_base_dev);
+            copy_tensor_f32_to_device(tensor(p + "hc_attn_scale.weight"), w.hc_attn_scale_dev);
+            copy_tensor_f32_to_device(tensor(p + "hc_ffn_base.weight"), w.hc_ffn_base_dev);
+            copy_tensor_f32_to_device(tensor(p + "hc_ffn_scale.weight"), w.hc_ffn_scale_dev);
+            check_flat(tensor(p + "hc_attn_base.weight"), 2 * S);
+            check_flat(tensor(p + "hc_attn_scale.weight"), 2);
+            check_flat(tensor(p + "hc_ffn_base.weight"), 2 * S);
+            check_flat(tensor(p + "hc_ffn_scale.weight"), 2);
+
+            w.attn_q_a = &tensor(p + "attn_q_a.weight");
+            w.attn_q_b = &tensor(p + "attn_q_b.weight");
+            w.attn_kv_a_mqa = &tensor(p + "attn_kv_a_mqa.weight");
+            w.attn_k_b = &tensor(p + "attn_k_b.weight");
+            w.attn_v_b = &tensor(p + "attn_v_b.weight");
+            w.attn_gate = &tensor(p + "attn_gate.weight");
+            w.attn_output = &tensor(p + "attn_output.weight");
+            w.attn_sinks = &tensor(p + "attn_sinks.weight");
+            check_mat(*w.attn_q_a, H, static_cast<std::uint64_t>(c.q_lora));
+            check_mat(*w.attn_q_b, static_cast<std::uint64_t>(c.q_lora), qd);
+            check_mat(*w.attn_kv_a_mqa, H, abs_d);
+            check_experts(*w.attn_k_b, static_cast<std::uint64_t>(c.qk_nope),
+                          static_cast<std::uint64_t>(c.kv_lora), nh);
+            check_experts(*w.attn_v_b, static_cast<std::uint64_t>(c.kv_lora),
+                          static_cast<std::uint64_t>(c.v_dim), nh);
+            check_mat(*w.attn_gate, H, vd);
+            check_mat(*w.attn_output, vd, H);
+            check_flat(*w.attn_sinks, nh);
+            copy_tensor_f32_to_device(tensor(p + "attn_q_a_norm.weight"), w.q_a_norm_dev);
+            copy_tensor_f32_to_device(tensor(p + "attn_kv_a_norm.weight"), w.kv_a_norm_dev);
+            copy_tensor_f32_to_device(*w.attn_sinks, w.sinks_dev);
+            check_flat(tensor(p + "attn_q_a_norm.weight"),
+                       static_cast<std::uint64_t>(c.q_lora));
+            check_flat(tensor(p + "attn_kv_a_norm.weight"),
+                       static_cast<std::uint64_t>(c.kv_lora));
+            if (w.swa) {
+                if (w.heads != static_cast<int>(nh))
+                    throw std::runtime_error("hy4: invalid layer heads");
+            } else {
+                w.idx_q_b = &tensor(p + "indexer.attn_q_b.weight");
+                w.idx_k = &tensor(p + "indexer.attn_k.weight");
+                w.idx_proj = &tensor(p + "indexer.proj.weight");
+                w.idx_comp_value = &tensor(p + "indexer_compressor_value.weight");
+                w.idx_comp_gate = &tensor(p + "indexer_compressor_gate.weight");
+                const std::uint64_t ih = static_cast<std::uint64_t>(c.idx_heads);
+                const std::uint64_t idim = static_cast<std::uint64_t>(c.idx_dim);
+                check_mat(*w.idx_q_b, static_cast<std::uint64_t>(c.q_lora), ih * idim);
+                check_mat(*w.idx_k, H, idim);
+                check_mat(*w.idx_proj, H, ih);
+                check_mat(*w.idx_comp_value, idim, idim);
+                check_mat(*w.idx_comp_gate, idim, idim);
+                check_flat(tensor(p + "indexer_compressor_ape.weight"),
+                           static_cast<std::uint64_t>(c.kpool) * idim);
+                check_flat(tensor(p + "indexer.k_norm.weight"), idim);
+                check_flat(tensor(p + "indexer_compressor_norm.weight"), idim);
+                copy_tensor_f32_to_device(tensor(p + "indexer.k_norm.weight"),
+                                          w.idx_k_norm_dev);
+                copy_tensor_f32_to_device(tensor(p + "indexer_compressor_norm.weight"),
+                                          w.idx_comp_norm_dev);
+                copy_tensor_f32_to_device(tensor(p + "indexer_compressor_ape.weight"),
+                                          w.idx_comp_ape_dev);
+                const std::uint64_t pool_rows =
+                    static_cast<std::uint64_t>(max_context / c.kpool + 2);
+                w.idx_pooled = DeviceBuffer::allocate(pool_rows * idim * 4ull,
+                                                      "hy4_indexer_pooled");
+                w.idx_pooled.zero(stream);
+                w.idx_tail_iv =
+                    DeviceBuffer::allocate(static_cast<std::uint64_t>(c.kpool) * idim * 4ull,
+                                           "hy4_indexer_tail_iv");
+                w.idx_tail_ig =
+                    DeviceBuffer::allocate(static_cast<std::uint64_t>(c.kpool) * idim * 4ull,
+                                           "hy4_indexer_tail_ig");
+                w.idx_tail_iv.zero(stream);
+                w.idx_tail_ig.zero(stream);
+                idx_state_bytes += w.idx_pooled.bytes() + w.idx_tail_iv.bytes() +
+                                   w.idx_tail_ig.bytes();
+            }
+            auto en_it = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
+            if (en_it != c.engram_layers.end()) {
+                w.engram_module = static_cast<int>(en_it - c.engram_layers.begin());
+                w.engram_kv = &tensor(p + "engram_kv.weight");
+                check_mat(*w.engram_kv,
+                          idx_cols * enghd, (S + 1) * H);
+                copy_tensor_f32_to_device(tensor(p + "engram_kv_b.weight"),
+                                          w.engram_kv_b_dev);
+                copy_tensor_f32_to_device(tensor(p + "engram_gate.weight"),
+                                          w.engram_gate_dev);
+                copy_tensor_f32_to_device(tensor(p + "engram_lookup_norm.weight"),
+                                          w.engram_lookup_norm_dev);
+                copy_tensor_f32_to_device(tensor(p + "engram_pre_gamma.weight"),
+                                          w.engram_pre_gamma_dev);
+                copy_tensor_f32_to_device(tensor(p + "engram_hc_scale.weight"),
+                                          w.engram_hc_scale_dev);
+                check_flat(tensor(p + "engram_kv_b.weight"), (S + 1) * H);
+                check_flat(tensor(p + "engram_gate.weight"), S * H);
+                check_flat(tensor(p + "engram_lookup_norm.weight"), idx_cols * enghd);
+                check_flat(tensor(p + "engram_pre_gamma.weight"), H);
+                check_flat(tensor(p + "engram_hc_scale.weight"), S * H);
+            }
+            if (l < c.dense_layers) {
+                w.ffn_gate = &tensor(p + "ffn_gate.weight");
+                w.ffn_up = &tensor(p + "ffn_up.weight");
+                w.ffn_down = &tensor(p + "ffn_down.weight");
+                check_mat(*w.ffn_gate, H, static_cast<std::uint64_t>(c.inter));
+                check_mat(*w.ffn_up, H, static_cast<std::uint64_t>(c.inter));
+                check_mat(*w.ffn_down, static_cast<std::uint64_t>(c.inter), H);
+            } else {
+                w.ffn_gate_inp = &tensor(p + "ffn_gate_inp.weight");
+                w.ffn_routed_down = &tensor(p + "ffn_routed_down.weight");
+                w.ffn_routed_up = &tensor(p + "ffn_routed_up.weight");
+                w.ffn_gate_exps = &tensor(p + "ffn_gate_exps.weight");
+                w.ffn_up_exps = &tensor(p + "ffn_up_exps.weight");
+                w.ffn_down_exps = &tensor(p + "ffn_down_exps.weight");
+                w.ffn_gate_shexp = &tensor(p + "ffn_gate_shexp.weight");
+                w.ffn_up_shexp = &tensor(p + "ffn_up_shexp.weight");
+                w.ffn_down_shexp = &tensor(p + "ffn_down_shexp.weight");
+                check_mat(*w.ffn_gate_inp, H, E);
+                check_mat(*w.ffn_routed_down, H, ELAT);
+                check_mat(*w.ffn_routed_up, ELAT, H);
+                check_experts(*w.ffn_gate_exps, ELAT, EF, E);
+                check_experts(*w.ffn_up_exps, ELAT, EF, E);
+                check_experts(*w.ffn_down_exps, EF, ELAT, E);
+                if (w.ffn_gate_shexp->dims.size() != 2 ||
+                    w.ffn_gate_shexp->dims[0] != H)
+                    throw std::runtime_error("hy4: shared expert gate shape mismatch");
+                const int sf = static_cast<int>(w.ffn_gate_shexp->dims[1]);
+                if (sf <= 0 || w.ffn_up_shexp->dims.size() != 2 ||
+                    w.ffn_up_shexp->dims[0] != H || w.ffn_up_shexp->dims[1] != std::uint64_t(sf) ||
+                    w.ffn_down_shexp->dims.size() != 2 ||
+                    w.ffn_down_shexp->dims[0] != std::uint64_t(sf) ||
+                    w.ffn_down_shexp->dims[1] != H)
+                    throw std::runtime_error("hy4: shared expert shape mismatch");
+                w.shared_ff = sf;
+                max_shared_ff = std::max(max_shared_ff, sf);
+                if (gguf.has_tensor(p + "exp_probs_b.bias")) {
+                    w.router_bias = &tensor(p + "exp_probs_b.bias");
+                    check_flat(*w.router_bias, E);
+                    copy_tensor_f32_to_device(*w.router_bias, w.router_bias_dev);
+                } else {
+                    std::vector<float> zeros(static_cast<std::size_t>(E), 0.0f);
+                    upload_vector_f32(zeros, w.router_bias_dev, "hy4_router_bias");
+                }
+                const TensorMeta gm = meta_of(*w.ffn_gate_exps);
+                const TensorMeta um = meta_of(*w.ffn_up_exps);
+                const TensorMeta dm = meta_of(*w.ffn_down_exps);
+                w.gate_slice_bytes = EF * gm.row_bytes;
+                w.up_slice_bytes = EF * um.row_bytes;
+                w.down_slice_bytes = ELAT * dm.row_bytes;
+            }
+            const int rows = w.swa ? std::min(max_context, ring) : max_context;
+            if (!w.swa && kv_host_env) {
+                const std::size_t elems =
+                    static_cast<std::size_t>(max_context) * static_cast<std::size_t>(abs_dim);
+                try {
+                    w.host_kv.reset(new std::uint16_t[elems]);
+                } catch (const std::bad_alloc&) {
+                    throw std::runtime_error(
+                        "hy4: cannot allocate host KV (" + std::to_string(elems * 2ull >> 20) +
+                        " MiB)");
+                }
+                w.cache_rows = 0;
+            } else {
+                const std::size_t kvb =
+                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(abs_dim) * 2ull;
+                w.k_cache = DeviceBuffer::allocate(kvb, "hy4_kv_cache");
+                w.k_cache.zero(stream);
+                w.cache_rows = (w.swa && rows < max_context) ? rows : 0;
+                kv_bytes += kvb;
+            }
+        }
+        c.shared_ff = max_shared_ff;
+        hy4_max_heads = max_heads;
+        hy4_max_inter = std::max(c.inter, c.shared_ff);
+
+        const std::size_t Tc = static_cast<std::size_t>(std::max(chunk_capacity, 8));
+        const std::size_t Hs = static_cast<std::size_t>(c.hidden);
+        const std::size_t Ss = static_cast<std::size_t>(c.hc_streams);
+        const std::size_t Ws = Hs * Ss;
+        const std::size_t MH = static_cast<std::size_t>(hy4_max_heads);
+        const std::size_t abss = static_cast<std::size_t>(abs_dim);
+        const std::size_t kls = static_cast<std::size_t>(c.kv_lora);
+        const std::size_t qks = static_cast<std::size_t>(c.qk_dim);
+        const std::size_t qns = static_cast<std::size_t>(c.qk_nope);
+        const std::size_t vds = static_cast<std::size_t>(c.v_dim);
+        const std::size_t is = static_cast<std::size_t>(c.inter);
+        const std::size_t mis = static_cast<std::size_t>(hy4_max_inter);
+        const std::size_t efs = static_cast<std::size_t>(std::max(1, c.expert_ff));
+        const std::size_t els = static_cast<std::size_t>(std::max(1, c.expert_lat));
+        const std::size_t route_n =
+            has_moe_part ? Tc * static_cast<std::size_t>(c.top_k) : 1;
+        const std::size_t experts_n = static_cast<std::size_t>(std::max(1, c.experts));
+        x_buf = DeviceBuffer::allocate(Tc * Hs * 4, "x_f32");
+        logits_buf =
+            DeviceBuffer::allocate(std::size_t(8) * static_cast<std::size_t>(c.vocab) * 4,
+                                   "logits_f32");
+        hy4_h = DeviceBuffer::allocate(Tc * Ws * 4, "hy4_h");
+        hy4_stream_norm = DeviceBuffer::allocate(Tc * Ws * 4, "hy4_stream_norm");
+        hy4_mix = DeviceBuffer::allocate(Tc * 2 * Ss * 4, "hy4_mix");
+        hy4_pre = DeviceBuffer::allocate(Tc * Ss * 4, "hy4_pre");
+        hy4_post = DeviceBuffer::allocate(Tc * Ss * 4, "hy4_post");
+        hy4_cur = DeviceBuffer::allocate(Tc * Hs * 4, "hy4_cur");
+        hy4_qr = DeviceBuffer::allocate(
+            Tc * static_cast<std::size_t>(c.q_lora) * 4, "hy4_qr");
+        hy4_q = DeviceBuffer::allocate(Tc * MH * qks * 4, "hy4_q");
+        hy4_qn = DeviceBuffer::allocate(MH * Tc * qns * 4, "hy4_qn");
+        hy4_qabs = DeviceBuffer::allocate(Tc * MH * abss * 4, "hy4_qabs");
+        hy4_kv = DeviceBuffer::allocate(Tc * abss * 4, "hy4_kv");
+        hy4_latent = DeviceBuffer::allocate(Tc * MH * kls * 4, "hy4_latent");
+        hy4_latent_t = DeviceBuffer::allocate(MH * Tc * kls * 4, "hy4_latent_t");
+        hy4_attn = DeviceBuffer::allocate(Tc * MH * vds * 4, "hy4_attn");
+        hy4_gate = DeviceBuffer::allocate(Tc * MH * vds * 4, "hy4_gate");
+        hy4_proj = DeviceBuffer::allocate(Tc * Hs * 4, "hy4_proj");
+        hy4_ffn_out = DeviceBuffer::allocate(Tc * Hs * 4, "hy4_ffn_out");
+        hy4_moe_out = DeviceBuffer::allocate(Tc * Hs * 4, "hy4_moe_out");
+        hy4_dense_gate = DeviceBuffer::allocate(Tc * mis * 4, "hy4_dense_gate");
+        hy4_dense_up = DeviceBuffer::allocate(Tc * mis * 4, "hy4_dense_up");
+        hy4_dense_down = DeviceBuffer::allocate(Tc * Hs * 4, "hy4_dense_down");
+        hy4_expert_gate = DeviceBuffer::allocate(route_n * efs * 4, "hy4_expert_gate");
+        hy4_expert_up = DeviceBuffer::allocate(route_n * efs * 4, "hy4_expert_up");
+        hy4_expert_down = DeviceBuffer::allocate(route_n * els * 4, "hy4_expert_down");
+        hy4_moe_lat = DeviceBuffer::allocate(Tc * els * 4, "hy4_moe_lat");
+        hy4_routed_in = DeviceBuffer::allocate(Tc * els * 4, "hy4_routed_in");
+        hy4_router_logits = DeviceBuffer::allocate(Tc * experts_n * 4, "hy4_router_logits");
+        std::uint64_t workspace_bytes =
+            x_buf.bytes() + logits_buf.bytes() + hy4_h.bytes() + hy4_stream_norm.bytes() +
+            hy4_mix.bytes() + hy4_pre.bytes() + hy4_post.bytes() + hy4_cur.bytes() +
+            hy4_qr.bytes() + hy4_q.bytes() + hy4_qn.bytes() + hy4_qabs.bytes() +
+            hy4_kv.bytes() + hy4_latent.bytes() + hy4_latent_t.bytes() + hy4_attn.bytes() +
+            hy4_gate.bytes() + hy4_proj.bytes() + hy4_ffn_out.bytes() + hy4_moe_out.bytes() +
+            hy4_dense_gate.bytes() + hy4_dense_up.bytes() + hy4_dense_down.bytes() +
+            hy4_expert_gate.bytes() + hy4_expert_up.bytes() + hy4_expert_down.bytes() +
+            hy4_moe_lat.bytes() + hy4_routed_in.bytes() + hy4_router_logits.bytes() +
+            idx_state_bytes + row_src.bytes();
+        if (has_moe_part) {
+            const std::size_t rb = route_n * 4;
+            hy4_route_ids_dev = DeviceBuffer::allocate(rb, "hy4_route_ids");
+            hy4_route_weights_dev = DeviceBuffer::allocate(rb, "hy4_route_weights");
+            hy4_group_ids_dev = DeviceBuffer::allocate(rb, "hy4_group_ids");
+            hy4_group_weights_dev = DeviceBuffer::allocate(rb, "hy4_group_weights");
+            hy4_route_ids_pin = PinnedBuffer::allocate(rb, 0);
+            hy4_route_weights_pin = PinnedBuffer::allocate(rb, 0);
+            hy4_group_ids_pin = PinnedBuffer::allocate(rb, 0);
+            hy4_group_weights_pin = PinnedBuffer::allocate(rb, 0);
+            workspace_bytes += hy4_route_ids_dev.bytes() + hy4_route_weights_dev.bytes() +
+                               hy4_group_ids_dev.bytes() + hy4_group_weights_dev.bytes();
+        }
+        if (!c.engram_layers.empty()) {
+            const std::size_t cols = static_cast<std::size_t>(c.engram_cols);
+            const std::size_t hd = static_cast<std::size_t>(c.engram_head_dim);
+            hy4_en_rows = DeviceBuffer::allocate(Tc * cols * hd * 4, "hy4_en_rows");
+            hy4_en_flat = DeviceBuffer::allocate(Tc * cols * hd * 4, "hy4_en_flat");
+            hy4_en_valid_dev = DeviceBuffer::allocate(Tc * cols * 4, "hy4_en_valid");
+            hy4_en_kv = DeviceBuffer::allocate(Tc * (Ss + 1) * Hs * 4, "hy4_en_kv");
+            hy4_en_valid_pin = PinnedBuffer::allocate(Tc * cols * 4, 0);
+            workspace_bytes += hy4_en_rows.bytes() + hy4_en_flat.bytes() +
+                               hy4_en_valid_dev.bytes() + hy4_en_kv.bytes();
+        }
+        if (any_sparse) {
+            const std::size_t idim = static_cast<std::size_t>(c.idx_dim);
+            const std::size_t ih = static_cast<std::size_t>(c.idx_heads);
+            hy4_scores_stride =
+                std::max(1, max_context / std::max(1, c.kpool) + 1);
+            hy4_idx_ik = DeviceBuffer::allocate(Tc * idim * 4, "hy4_idx_ik");
+            hy4_idx_iv = DeviceBuffer::allocate(Tc * idim * 4, "hy4_idx_iv");
+            hy4_idx_ig = DeviceBuffer::allocate(Tc * idim * 4, "hy4_idx_ig");
+            hy4_idx_iq = DeviceBuffer::allocate(Tc * ih * idim * 4, "hy4_idx_iq");
+            hy4_idx_iweights = DeviceBuffer::allocate(Tc * ih * 4, "hy4_idx_iweights");
+            hy4_idx_scores = DeviceBuffer::allocate(
+                Tc * static_cast<std::size_t>(hy4_scores_stride) * 4, "hy4_idx_scores");
+            hy4_idx_picks = DeviceBuffer::allocate(
+                Tc * static_cast<std::size_t>(std::max(1, c.n_picks)) * 4, "hy4_idx_picks");
+            workspace_bytes += hy4_idx_ik.bytes() + hy4_idx_iv.bytes() +
+                               hy4_idx_ig.bytes() + hy4_idx_iq.bytes() +
+                               hy4_idx_iweights.bytes() + hy4_idx_scores.bytes() +
+                               hy4_idx_picks.bytes();
+            if (kv_host_env) {
+                const std::size_t picks_n =
+                    static_cast<std::size_t>(std::max(1, c.n_picks));
+                const std::size_t kpool_sz = static_cast<std::size_t>(c.kpool);
+                const std::uint64_t stage_rows =
+                    (static_cast<std::uint64_t>(picks_n) + 1) * kpool_sz +
+                    static_cast<std::uint64_t>(Tc) * picks_n * kpool_sz +
+                    (c.select_tail ? static_cast<std::uint64_t>(Tc) * kpool_sz : 0);
+                if (stage_rows > (1ull << 31) / (abs_dim * 2))
+                    throw std::runtime_error("hy4: host KV staging too large");
+                hy4_stage_rows_cap = stage_rows;
+                const std::size_t stage_bytes =
+                    static_cast<std::size_t>(stage_rows) * static_cast<std::size_t>(abs_dim) * 2;
+                hy4_stage_cache = DeviceBuffer::allocate(stage_bytes, "hy4_stage_cache");
+                hy4_stage_pin = PinnedBuffer::allocate(stage_bytes, 0);
+                hy4_newkv_dev = DeviceBuffer::allocate(Tc * abss * 2, "hy4_newkv_dev");
+                hy4_newkv_pin = PinnedBuffer::allocate(Tc * abss * 2, 0);
+                hy4_stage_picks_dev =
+                    DeviceBuffer::allocate(Tc * picks_n * 4, "hy4_stage_picks_dev");
+                hy4_pick_pin = PinnedBuffer::allocate(Tc * picks_n * 4, 0);
+                hy4_stage_picks_host.assign(Tc * picks_n, -1);
+                workspace_bytes += hy4_stage_cache.bytes() + hy4_newkv_dev.bytes() +
+                                   hy4_stage_picks_dev.bytes();
+            }
+        }
+        kv_bytes_total = kv_bytes;
+        workspace_bytes_total = workspace_bytes;
+        stream.synchronize();
+
+        // Pin hot dense weights in priority order; anything that does not fit falls back to
+        // the bounded tile cache / streaming path inside `linear`.
+        auto pin = [&](const GgufTensor* t) {
+            if (t) cache->pin_tensor(*t);
+        };
+        pin(hy4_output);
+        pin(hy4_output_hc_fn);
+        for (auto& w : hy4_layers) {
+            pin(w.hc_attn_fn);
+            pin(w.hc_ffn_fn);
+            if (!w.swa) {
+                pin(w.idx_q_b);
+                pin(w.idx_k);
+                pin(w.idx_proj);
+                pin(w.idx_comp_value);
+                pin(w.idx_comp_gate);
+            }
+            if (w.engram_module >= 0) pin(w.engram_kv);
+        }
+        for (auto& w : hy4_layers) {
+            pin(w.attn_q_a);
+            pin(w.attn_q_b);
+            pin(w.attn_kv_a_mqa);
+            pin(w.attn_k_b);
+            pin(w.attn_v_b);
+            pin(w.attn_gate);
+            pin(w.attn_output);
+            if (w.ffn_gate) {
+                pin(w.ffn_gate);
+                pin(w.ffn_up);
+                pin(w.ffn_down);
+            } else {
+                pin(w.ffn_gate_inp);
+                pin(w.ffn_routed_down);
+                pin(w.ffn_routed_up);
+                pin(w.ffn_gate_shexp);
+                pin(w.ffn_up_shexp);
+                pin(w.ffn_down_shexp);
+            }
+        }
+        std::vector<WeightCache::ExpertLayerSpec> specs(static_cast<std::size_t>(c.layers));
+        if (has_moe_part) {
+            for (int l = c.dense_layers; l < c.layers; ++l) {
+                auto& w = hy4_layers[static_cast<std::size_t>(l)];
+                specs[static_cast<std::size_t>(l)] = {
+                    c.experts, w.ffn_gate_exps, w.ffn_up_exps, w.ffn_down_exps};
+            }
+            loaded_profile_ = load_route_profile(specs);
+            cache->configure_experts(specs, loaded_profile_ ? &*loaded_profile_ : nullptr,
+                                     loaded_decode_profile_ ? &*loaded_decode_profile_ : nullptr);
+        } else {
+            cache->configure_experts({}, nullptr, nullptr);
+        }
+    }
+
+    void hy4_forward_chunk(const std::vector<int>& ids, int pos0) {
+        const Hy4Config& c = hy4;
+        const int T = static_cast<int>(ids.size());
+        if (T <= 0) return;
+        if (T > chunk_capacity || pos0 < 0 || pos0 + T > max_context)
+            throw std::runtime_error("hy4: chunk exceeds max_context");
+        if (pos0 == 0) hy4_history.clear();
+        if (static_cast<int>(hy4_history.size()) != pos0)
+            throw std::runtime_error("hy4: non-sequential chunk");
+        hy4_history.insert(hy4_history.end(), ids.begin(), ids.end());
+        const int H = c.hidden;
+        const int S = c.hc_streams;
+        const int W = S * H;
+        const int NHMAX = hy4_max_heads;
+        const int abs_dim = c.kv_lora + c.rope_dim;
+        const int qk = c.qk_dim;
+        const auto stream_h = stream.handle();
+        constexpr float kEngramEps = 1.1920929e-7f;
+        float* x = x_buf.as<float>();
+        float* h = hy4_h.as<float>();
+        float* flat_norm = hy4_stream_norm.as<float>();
+        float* mix = hy4_mix.as<float>();
+        float* pre = hy4_pre.as<float>();
+        float* post = hy4_post.as<float>();
+        float* cur = hy4_cur.as<float>();
+        float* qr = hy4_qr.as<float>();
+        float* qbuf = hy4_q.as<float>();
+        float* qn = hy4_qn.as<float>();
+        float* qabs = hy4_qabs.as<float>();
+        float* kv = hy4_kv.as<float>();
+        float* latent = hy4_latent.as<float>();
+        float* latent_t = hy4_latent_t.as<float>();
+        float* attn = hy4_attn.as<float>();
+        float* gate_buf = hy4_gate.as<float>();
+        float* proj = hy4_proj.as<float>();
+        float* ffn_out = hy4_ffn_out.as<float>();
+        float* moe_out = hy4_moe_out.as<float>();
+        float* dgate = hy4_dense_gate.as<float>();
+        float* dup = hy4_dense_up.as<float>();
+        float* ddown = hy4_dense_down.as<float>();
+        float* egate = hy4_expert_gate.as<float>();
+        float* eup = hy4_expert_up.as<float>();
+        float* edown = hy4_expert_down.as<float>();
+        float* moe_lat = hy4_moe_lat.as<float>();
+        float* routed_in = hy4_routed_in.as<float>();
+        float* router_logits = hy4_router_logits.as<float>();
+        float* idx_ik = hy4_idx_ik.as<float>();
+        float* idx_iv = hy4_idx_iv.as<float>();
+        float* idx_ig = hy4_idx_ig.as<float>();
+        float* idx_iq = hy4_idx_iq.as<float>();
+        float* idx_iw = hy4_idx_iweights.as<float>();
+        float* idx_scores = hy4_idx_scores.as<float>();
+        auto* idx_picks = hy4_idx_picks.as<std::int32_t>();
+
+        lookup_rows_dequant(*hy4_tok_embd, ids, x);
+        ops::hy4::expand_streams_f32(h, x, T, S, H, stream_h);
+
+        auto run_ihc_pre = [&](const GgufTensor* fn, const DeviceBuffer& base_dev,
+                               const DeviceBuffer& scale_dev, const DeviceBuffer& norm_w_dev) {
+            ops::ggml::rmsnorm_f32(h, hy4_ones_flat_dev.as<float>(), c.eps, T, W, flat_norm,
+                                   stream_h);
+            linear(*fn, 0, 2 * S, W, flat_norm, T, 2 * S, mix, nullptr, true);
+            ops::hy4::ihc_gates_f32(mix, scale_dev.as<float>(), base_dev.as<float>(), T, S,
+                                    c.hc_eps, c.hc_mag, pre, post, stream_h);
+            ops::hy4::ihc_collapse_norm_f32(h, pre, norm_w_dev.as<float>(), T, S, H, c.eps, 1,
+                                            cur, stream_h);
+        };
+
+        for (int l = 0; l < c.layers; ++l) {
+            Hy4Layer& w = hy4_layers[static_cast<std::size_t>(l)];
+            const int nh = w.heads;
+            const int qd = nh * qk;
+            const int vd = nh * c.v_dim;
+
+            // Engram residual update before this layer's attention/FFN.
+            if (w.engram_module >= 0) {
+                const int e = w.engram_module;
+                const int cols = c.engram_cols;
+                const int ngram = c.engram_ngram;
+                const int hng = c.engram_heads_per_ngram;
+                const int hd = c.engram_head_dim;
+                std::vector<int> row_ids(static_cast<std::size_t>(T) * cols);
+                std::vector<float> valid_host(static_cast<std::size_t>(T) * cols, 0.0f);
+                const auto& tm = c.engram_token_map;
+                const int ntok = static_cast<int>(tm.size());
+                for (int t = 0; t < T; ++t) {
+                    const int abspos = pos0 + t;
+                    const int t0 = ids[static_cast<std::size_t>(t)];
+                    const int c0 = (t0 >= 0 && t0 < ntok) ? tm[static_cast<std::size_t>(t0)] : -1;
+                    const bool dead = c0 < 0;
+                    std::uint64_t toks[16];
+                    toks[0] = dead ? static_cast<std::uint64_t>(c.engram_pad_id)
+                                   : static_cast<std::uint64_t>(c0);
+                    for (int s = 1; s < ngram; ++s) {
+                        int cs = -1;
+                        if (abspos - s >= 0) {
+                            const int ts = hy4_history[static_cast<std::size_t>(abspos - s)];
+                            cs = (ts >= 0 && ts < ntok) ? tm[static_cast<std::size_t>(ts)] : -1;
+                        }
+                        toks[s] = cs < 0 ? static_cast<std::uint64_t>(c.engram_pad_id)
+                                         : static_cast<std::uint64_t>(cs);
+                    }
+                    std::uint64_t rolling =
+                        toks[0] * c.engram_multipliers[static_cast<std::size_t>(e * ngram)];
+                    for (int o = 1; o < ngram; ++o) {
+                        rolling ^= toks[o] *
+                                   c.engram_multipliers[static_cast<std::size_t>(e * ngram + o)];
+                        for (int hh = 0; hh < hng; ++hh) {
+                            const int col = (o - 1) * hng + hh;
+                            const std::size_t ci = static_cast<std::size_t>(e * cols + col);
+                            const std::uint64_t prime = c.engram_vocab_sizes[ci];
+                            const std::uint64_t off = c.engram_offsets[ci];
+                            const std::uint64_t row = (rolling % prime) + off;
+                            const std::size_t di = static_cast<std::size_t>(t * cols + col);
+                            row_ids[di] = static_cast<int>(row);
+                            valid_host[di] = dead ? 0.0f : 1.0f;
+                        }
+                    }
+                }
+                lookup_rows_dequant(*hy4_engram_table, row_ids, hy4_en_rows.as<float>());
+                const std::size_t vb = valid_host.size() * 4;
+                std::memcpy(hy4_en_valid_pin.data(), valid_host.data(), vb);
+                NINFER_HIP_CHECK(hipMemcpyAsync(hy4_en_valid_dev.data(),
+                                                hy4_en_valid_pin.data(), vb,
+                                                hipMemcpyHostToDevice, stream_h));
+                if (trace.enabled()) trace.note_transfer("H2D", vb);
+                ops::hy4::engram_lookup_norm_f32(
+                    hy4_en_rows.as<float>(), w.engram_lookup_norm_dev.as<float>(),
+                    hy4_en_valid_dev.as<float>(), T, cols, hd, kEngramEps,
+                    hy4_en_flat.as<float>(), stream_h);
+                linear(*w.engram_kv, 0, (S + 1) * H, cols * hd, hy4_en_flat.as<float>(), T,
+                       (S + 1) * H, hy4_en_kv.as<float>(), nullptr, false);
+                ops::ggml::add_bias_rows_f32(hy4_en_kv.as<float>(),
+                                             w.engram_kv_b_dev.as<float>(), T, (S + 1) * H,
+                                             stream_h);
+                ops::hy4::engram_apply_f32(h, hy4_en_kv.as<float>(),
+                                           w.engram_gate_dev.as<float>(),
+                                           w.engram_pre_gamma_dev.as<float>(),
+                                           w.engram_hc_scale_dev.as<float>(),
+                                           hy4_en_valid_dev.as<float>(), T, S, H, cols,
+                                           kEngramEps, stream_h);
+            }
+
+            // Attention iHC read.
+            run_ihc_pre(w.hc_attn_fn, w.hc_attn_base_dev, w.hc_attn_scale_dev,
+                        w.attn_norm_dev);
+            const float* freq = w.swa ? hy4_freq_swa_dev.as<float>()
+                                      : hy4_freq_sparse_dev.as<float>();
+
+            linear(*w.attn_q_a, 0, c.q_lora, H, cur, T, c.q_lora, qr, nullptr, true);
+            ops::ggml::rmsnorm_f32(qr, w.q_a_norm_dev.as<float>(), c.eps, T, c.q_lora, qr,
+                                   stream_h);
+            linear(*w.attn_q_b, 0, qd, c.q_lora, qr, T, qd, qbuf, nullptr, true);
+            ops::ggml::rope_pos_f32(qbuf, pos0, T, nh, qk, c.qk_nope, c.rope_dim, freq, true,
+                                    stream_h);
+            bool q_fast = false;
+            if (const void* kb_pinned = cache->pinned_tensor_ptr(*w.attn_k_b)) {
+                if ((c.qk_nope & 31) == 0) {
+                    try {
+                        ops::ggml::mla_absorb_wk_f32(
+                            gemm_type_id(w.attn_k_b->type), kb_pinned, T, nh, c.qk_nope,
+                            c.kv_lora, c.rope_dim, qbuf, nh * qk, qk, qabs, stream_h);
+                        q_fast = true;
+                    } catch (const std::exception&) {
+                    }
+                }
+            }
+            if (q_fast) ++hy4_q_fast; else ++hy4_q_slow;
+            if (!q_fast) {
+                ops::hy4::transpose_heads_f32(qbuf, T, nh, qk, 0, c.qk_nope, qn, stream_h);
+                const std::uint64_t kb_row_bytes = meta_of(*w.attn_k_b).row_bytes;
+                for (int hh = 0; hh < nh; ++hh) {
+                    linear(*w.attn_k_b,
+                           static_cast<std::uint64_t>(hh) * c.kv_lora * kb_row_bytes,
+                           c.kv_lora, c.qk_nope,
+                           qn + static_cast<std::size_t>(hh) * T * c.qk_nope, T, nh * abs_dim,
+                           qabs + static_cast<std::size_t>(hh) * abs_dim, nullptr, false);
+                }
+                ops::hy4::copy_head_tail_f32(qbuf, qabs, T, nh, qk, abs_dim, c.rope_dim,
+                                             stream_h);
+            }
+
+            linear(*w.attn_kv_a_mqa, 0, abs_dim, H, cur, T, abs_dim, kv, nullptr, true);
+            ops::ggml::rmsnorm_f32(kv, w.kv_a_norm_dev.as<float>(), c.eps, T, c.kv_lora, kv,
+                                   stream_h, abs_dim);
+            ops::ggml::rope_pos_f32(kv, pos0, T, 1, abs_dim, c.kv_lora, c.rope_dim, freq,
+                                    true, stream_h);
+            auto* kc = w.k_cache.data() ? w.k_cache.as<std::uint16_t>() : nullptr;
+            if (!w.swa && kv_host_env) {
+                auto* newkv = hy4_newkv_dev.as<std::uint16_t>();
+                ops::hy4::kv_store_bf16_f32(newkv, kv, T, 0, 0, abs_dim, stream_h);
+                NINFER_HIP_CHECK(hipMemcpyAsync(
+                    hy4_newkv_pin.data(), newkv,
+                    static_cast<std::size_t>(T) * static_cast<std::size_t>(abs_dim) * 2,
+                    hipMemcpyDeviceToHost, stream_h));
+            } else {
+                ops::hy4::kv_store_bf16_f32(kc, kv, T, pos0, w.cache_rows, abs_dim, stream_h);
+            }
+            const float scale = 1.0f / std::sqrt(static_cast<float>(qk));
+
+            if (w.swa) {
+                ops::hy4::mla_attention_f32(qabs, kc, T, pos0, nh, abs_dim, c.kv_lora,
+                                            w.sinks_dev.as<float>(), scale, c.window,
+                                            w.cache_rows, nullptr, 0, c.kpool, 0, latent,
+                                            stream_h);
+            } else {
+                const int ih = c.idx_heads;
+                const int idim = c.idx_dim;
+                linear(*w.idx_q_b, 0, ih * idim, c.q_lora, qr, T, ih * idim, idx_iq, nullptr,
+                       true);
+                ops::ggml::rope_pos_f32(idx_iq, pos0, T, ih, idim, idim - c.rope_dim,
+                                        c.rope_dim, freq, true, stream_h);
+                linear(*w.idx_k, 0, idim, H, cur, T, idim, idx_ik, nullptr, true);
+                ops::ggml::rmsnorm_f32(idx_ik, w.idx_k_norm_dev.as<float>(), c.eps, T, idim,
+                                       idx_ik, stream_h);
+                linear(*w.idx_comp_value, 0, idim, idim, idx_ik, T, idim, idx_iv, nullptr,
+                       true);
+                linear(*w.idx_comp_gate, 0, idim, idim, idx_ik, T, idim, idx_ig, nullptr,
+                       true);
+                linear(*w.idx_proj, 0, ih, H, cur, T, ih, idx_iw, nullptr, true);
+                ops::ggml::scale_inplace_f32(idx_iw, T * ih,
+                                             1.0f / std::sqrt(static_cast<float>(idim * ih)),
+                                             stream_h);
+                const int b_first = pos0 / c.kpool;
+                const int b_end = (pos0 + T) / c.kpool;
+                const int nb = b_end - b_first;
+                if (nb > 0) {
+                    ops::hy4::indexer_pool_f32(
+                        idx_iv, idx_ig, w.idx_tail_iv.as<float>(),
+                        w.idx_tail_ig.as<float>(), w.idx_comp_ape_dev.as<float>(),
+                        w.idx_comp_norm_dev.as<float>(), freq, w.idx_pooled.as<float>(),
+                        pos0, T, c.kpool, idim, c.rope_dim, b_first, nb, c.eps, stream_h);
+                }
+                ops::hy4::indexer_tail_write_f32(idx_iv, idx_ig, w.idx_tail_iv.as<float>(),
+                                                 w.idx_tail_ig.as<float>(), pos0, T, c.kpool,
+                                                 idim, stream_h);
+                ops::hy4::indexer_scores_f32(idx_iq, idx_iw, w.idx_pooled.as<float>(),
+                                             idx_scores, T, pos0, c.kpool, ih, idim,
+                                             hy4_scores_stride, stream_h);
+                ops::hy4::indexer_select_f32(idx_scores, idx_picks, T, pos0, c.kpool,
+                                             hy4_scores_stride, c.n_picks, stream_h);
+                if (kv_host_env) {
+                    const int n_picks = c.n_picks;
+                    const std::size_t row_bytes =
+                        static_cast<std::size_t>(abs_dim) * 2;
+                    NINFER_HIP_CHECK(hipMemcpyAsync(
+                        hy4_pick_pin.data(), idx_picks,
+                        static_cast<std::size_t>(T) * n_picks * 4, hipMemcpyDeviceToHost,
+                        stream_h));
+                    stream.synchronize();
+                    if (trace.enabled()) {
+                        trace.note_transfer("D2H", static_cast<std::size_t>(T) * (row_bytes + n_picks * 4));
+                        trace.note_sync();
+                    }
+                    uint16_t* hkv = w.host_kv.get();
+                    if (!hkv) throw std::runtime_error("hy4: missing host KV store");
+                    std::memcpy(hkv + static_cast<std::size_t>(pos0) * abs_dim,
+                                hy4_newkv_pin.data(), static_cast<std::size_t>(T) * row_bytes);
+                    const auto* hp = static_cast<const std::int32_t*>(hy4_pick_pin.data());
+                    const std::size_t picks_total =
+                        static_cast<std::size_t>(T) * n_picks;
+                    std::fill(hy4_stage_picks_host.begin(),
+                              hy4_stage_picks_host.begin() + picks_total, -1);
+                    std::vector<int> blocks;
+                    blocks.reserve(picks_total);
+                    int max_early = -1;
+                    for (int tt = 0; tt < T; ++tt) {
+                        const int qpos = pos0 + tt;
+                        const int grp = qpos / c.kpool;
+                        if (grp <= n_picks) {
+                            max_early = std::max(max_early, qpos);
+                            continue;
+                        }
+                        for (int j = 0; j < n_picks; ++j) {
+                            const int b = hp[static_cast<std::size_t>(tt) * n_picks + j];
+                            if (b >= 0 && b < grp) blocks.push_back(b);
+                        }
+                    }
+                    std::sort(blocks.begin(), blocks.end());
+                    blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
+                    const int early_rows = max_early + 1;
+                    std::unordered_map<int, std::int32_t> bstage;
+                    bstage.reserve(blocks.size() * 2 + 1);
+                    for (std::size_t bi = 0; bi < blocks.size(); ++bi)
+                        bstage[blocks[bi]] =
+                            static_cast<std::int32_t>(early_rows + bi * c.kpool);
+                    const std::int64_t tail_start_i =
+                        static_cast<std::int64_t>(early_rows) +
+                        static_cast<std::int64_t>(blocks.size()) * c.kpool;
+                    const std::int64_t total_rows_i =
+                        tail_start_i +
+                        (c.select_tail ? static_cast<std::int64_t>(T) * c.kpool : 0);
+                    if (total_rows_i < 0 ||
+                        static_cast<std::uint64_t>(total_rows_i) > hy4_stage_rows_cap ||
+                        early_rows > static_cast<int>(hy4_stage_rows_cap))
+                        throw std::runtime_error("hy4: host KV staging overflow");
+                    for (int tt = 0; tt < T; ++tt) {
+                        const int qpos = pos0 + tt;
+                        const int grp = qpos / c.kpool;
+                        if (grp <= n_picks) continue;
+                        for (int j = 0; j < n_picks; ++j) {
+                            const int b = hp[static_cast<std::size_t>(tt) * n_picks + j];
+                            if (b < 0) continue;
+                            const auto it = bstage.find(b);
+                            if (it != bstage.end())
+                                hy4_stage_picks_host[static_cast<std::size_t>(tt) * n_picks +
+                                                         j] = it->second;
+                        }
+                    }
+                    auto* stage_pin = static_cast<uint16_t*>(hy4_stage_pin.data());
+                    if (early_rows > 0)
+                        std::memcpy(stage_pin, hkv,
+                                    static_cast<std::size_t>(early_rows) * row_bytes);
+                    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+                        const std::size_t dst_row =
+                            static_cast<std::size_t>(early_rows + bi * c.kpool);
+                        const std::size_t src_row =
+                            static_cast<std::size_t>(blocks[bi]) * c.kpool;
+                        std::memcpy(stage_pin + dst_row * abs_dim,
+                                    hkv + src_row * abs_dim,
+                                    static_cast<std::size_t>(c.kpool) * row_bytes);
+                    }
+                    if (c.select_tail) {
+                        for (int tt = 0; tt < T; ++tt) {
+                            const int qpos = pos0 + tt;
+                            const int grp = qpos / c.kpool;
+                            if (grp <= n_picks) continue;
+                            const int tail_len = qpos - grp * c.kpool + 1;
+                            const std::size_t dst_row =
+                                static_cast<std::size_t>(tail_start_i) +
+                                static_cast<std::size_t>(tt) * c.kpool;
+                            const std::size_t src_row =
+                                static_cast<std::size_t>(grp) * c.kpool;
+                            std::memcpy(stage_pin + dst_row * abs_dim,
+                                        hkv + src_row * abs_dim,
+                                        static_cast<std::size_t>(tail_len) * row_bytes);
+                        }
+                    }
+                    const std::size_t picks_bytes = picks_total * 4;
+                    const std::size_t stage_bytes =
+                        static_cast<std::size_t>(total_rows_i) * row_bytes;
+                    NINFER_HIP_CHECK(hipMemcpyAsync(
+                        hy4_stage_picks_dev.data(), hy4_stage_picks_host.data(), picks_bytes,
+                        hipMemcpyHostToDevice, stream_h));
+                    NINFER_HIP_CHECK(hipMemcpyAsync(
+                        hy4_stage_cache.data(), hy4_stage_pin.data(), stage_bytes,
+                        hipMemcpyHostToDevice, stream_h));
+                    if (trace.enabled())
+                        trace.note_transfer("H2D", stage_bytes + picks_bytes);
+                    hy4_host_d2h_bytes +=
+                        static_cast<std::size_t>(T) * row_bytes + picks_bytes;
+                    hy4_host_h2d_bytes += stage_bytes + picks_bytes;
+                    ++hy4_host_calls;
+                    ops::hy4::mla_attention_staged_f32(
+                        qabs, hy4_stage_cache.as<std::uint16_t>(),
+                        hy4_stage_picks_dev.as<std::int32_t>(), T, pos0, nh, abs_dim,
+                        c.kv_lora, w.sinks_dev.as<float>(), scale, n_picks, c.kpool,
+                        c.select_tail ? 1 : 0, static_cast<int>(tail_start_i), latent, stream_h);
+                } else {
+                    ops::hy4::mla_attention_f32(
+                        qabs, kc, T, pos0, nh, abs_dim, c.kv_lora, w.sinks_dev.as<float>(),
+                        scale, 0, 0, idx_picks, c.n_picks, c.kpool, c.select_tail ? 1 : 0,
+                        latent, stream_h);
+                }
+            }
+            bool v_fast = false;
+            if (const void* vb_pinned = cache->pinned_tensor_ptr(*w.attn_v_b)) {
+                if ((c.kv_lora & 31) == 0) {
+                    try {
+                        ops::hy4::mla_v_batched_f32(gemm_type_id(w.attn_v_b->type), vb_pinned,
+                                                    T, nh, c.v_dim, c.kv_lora, latent, vd, attn,
+                                                    stream_h);
+                        v_fast = true;
+                    } catch (const std::exception&) {
+                    }
+                }
+            }
+            if (v_fast) ++hy4_v_fast; else ++hy4_v_slow;
+            if (!v_fast) {
+                ops::hy4::transpose_heads_f32(latent, T, nh, c.kv_lora, 0, c.kv_lora, latent_t,
+                                              stream_h);
+                const std::uint64_t vb_row_bytes = meta_of(*w.attn_v_b).row_bytes;
+                for (int hh = 0; hh < nh; ++hh) {
+                    linear(*w.attn_v_b,
+                           static_cast<std::uint64_t>(hh) * c.v_dim * vb_row_bytes, c.v_dim,
+                           c.kv_lora,
+                           latent_t + static_cast<std::size_t>(hh) * T * c.kv_lora, T, vd,
+                           attn + static_cast<std::size_t>(hh) * c.v_dim, nullptr, false);
+                }
+            }
+            linear(*w.attn_gate, 0, vd, H, cur, T, vd, gate_buf, nullptr, true);
+            ops::qwen4::gate_mul_f32(attn, gate_buf, static_cast<std::int64_t>(T) * vd,
+                                     stream_h);
+            linear(*w.attn_output, 0, H, vd, attn, T, H, proj, nullptr, true);
+            ops::ggml::rmsnorm_f32(proj, w.post_attn_norm_dev.as<float>(), c.eps, T, H, proj,
+                                   stream_h);
+            ops::hy4::ihc_post_f32(h, proj, post, T, S, H, stream_h);
+
+            // FFN iHC read.
+            run_ihc_pre(w.hc_ffn_fn, w.hc_ffn_base_dev, w.hc_ffn_scale_dev, w.ffn_norm_dev);
+            if (l < c.dense_layers) {
+                linear(*w.ffn_gate, 0, c.inter, H, cur, T, c.inter, dgate, nullptr, true);
+                linear(*w.ffn_up, 0, c.inter, H, cur, T, c.inter, dup, nullptr, true);
+                ops::ggml::silu_mul_f32(dgate, dup, T * c.inter, dgate, stream_h);
+                linear(*w.ffn_down, 0, H, c.inter, dgate, T, H, ffn_out, nullptr, true);
+            } else {
+                const int E = c.experts;
+                const int TOPK = c.top_k;
+                const int EF = c.expert_ff;
+                const int ELAT = c.expert_lat;
+                const int SF = w.shared_ff;
+                const std::size_t routes = static_cast<std::size_t>(T) * TOPK;
+                auto* route_ids = hy4_route_ids_dev.as<std::int32_t>();
+                auto* route_w = hy4_route_weights_dev.as<float>();
+                auto* g_ids_dev = hy4_group_ids_dev.as<std::int32_t>();
+                auto* g_w_dev = hy4_group_weights_dev.as<float>();
+                linear(*w.ffn_gate_inp, 0, E, H, cur, T, E, router_logits, nullptr, true);
+                ops::ggml::route_sigmoid_topk_f32(
+                    router_logits, w.router_bias_dev.as<float>(), T, E, TOPK, true,
+                    c.routed_scale, route_ids, route_w, stream_h);
+                linear(*w.ffn_routed_down, 0, ELAT, H, cur, T, ELAT, routed_in, nullptr, true);
+                const std::size_t rbytes = routes * 4;
+                NINFER_HIP_CHECK(hipMemcpyAsync(hy4_route_ids_pin.data(), route_ids, rbytes,
+                                                hipMemcpyDeviceToHost, stream_h));
+                NINFER_HIP_CHECK(hipMemcpyAsync(hy4_route_weights_pin.data(), route_w, rbytes,
+                                                hipMemcpyDeviceToHost, stream_h));
+                stream.synchronize();
+                if (trace.enabled()) {
+                    trace.note_transfer("D2H", 2 * rbytes);
+                    trace.note_sync();
+                }
+                const auto* r_ids =
+                    static_cast<const std::int32_t*>(hy4_route_ids_pin.data());
+                const auto* r_ws =
+                    static_cast<const float*>(hy4_route_weights_pin.data());
+                std::vector<int> counts(static_cast<std::size_t>(E), 0);
+                for (std::size_t i = 0; i < routes; ++i) {
+                    const int e = r_ids[i];
+                    if (e < 0 || e >= E)
+                        throw std::runtime_error("hy4: route id out of range");
+                    ++counts[static_cast<std::size_t>(e)];
+                }
+                std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
+                for (int e = 0; e < E; ++e)
+                    offsets[static_cast<std::size_t>(e) + 1] =
+                        offsets[static_cast<std::size_t>(e)] +
+                        counts[static_cast<std::size_t>(e)];
+                std::vector<int> cursor(offsets.begin(), offsets.end() - 1);
+                auto* g_ids_host = static_cast<std::int32_t*>(hy4_group_ids_pin.data());
+                auto* g_w_host = static_cast<float*>(hy4_group_weights_pin.data());
+                for (int t = 0; t < T; ++t) {
+                    for (int j = 0; j < TOPK; ++j) {
+                        const std::size_t idx =
+                            static_cast<std::size_t>(t) * TOPK + j;
+                        const int e = r_ids[idx];
+                        const int slot = cursor[static_cast<std::size_t>(e)]++;
+                        g_ids_host[slot] = t;
+                        g_w_host[slot] = r_ws[idx];
+                    }
+                }
+                NINFER_HIP_CHECK(hipMemcpyAsync(g_ids_dev, g_ids_host, rbytes,
+                                                hipMemcpyHostToDevice, stream_h));
+                NINFER_HIP_CHECK(hipMemcpyAsync(g_w_dev, g_w_host, rbytes,
+                                                hipMemcpyHostToDevice, stream_h));
+                if (trace.enabled()) trace.note_transfer("H2D", 2 * rbytes);
+                prefetch_active_experts(l, counts);
+                NINFER_HIP_CHECK(hipMemsetAsync(moe_lat, 0, std::size_t(T) * ELAT * 4,
+                                                stream_h));
+                const float limit = c.swiglu_limits[static_cast<std::size_t>(l)];
+                for (int e = 0; e < E; ++e) {
+                    const int cnt = counts[static_cast<std::size_t>(e)];
+                    if (cnt <= 0) continue;
+                    const int off = offsets[static_cast<std::size_t>(e)];
+                    const std::int32_t* ids_dev = g_ids_dev + off;
+                    const float* w_dev = g_w_dev + off;
+                    const std::int32_t expert_key = (l << 10) | e;
+                    cache->note_expert(expert_key, static_cast<float>(cnt));
+                    record_route_count(l, e, static_cast<std::uint32_t>(cnt));
+                    linear(*w.ffn_gate_exps,
+                           static_cast<std::uint64_t>(e) * w.gate_slice_bytes, EF, ELAT,
+                           routed_in, cnt, EF, egate, ids_dev, false, expert_key);
+                    linear(*w.ffn_up_exps,
+                           static_cast<std::uint64_t>(e) * w.up_slice_bytes, EF, ELAT,
+                           routed_in, cnt, EF, eup, ids_dev, false, expert_key);
+                    ops::hy4::swiglu_clamped_f32(egate, eup, cnt * EF, limit, egate,
+                                                 stream_h);
+                    linear(*w.ffn_down_exps,
+                           static_cast<std::uint64_t>(e) * w.down_slice_bytes, ELAT, EF,
+                           egate, cnt, ELAT, edown, nullptr, false, expert_key);
+                    ops::ggml::moe_scatter_add_f32(moe_lat, edown, ids_dev, w_dev, cnt, ELAT,
+                                                   stream_h);
+                }
+                linear(*w.ffn_routed_up, 0, H, ELAT, moe_lat, T, H, ffn_out, nullptr, true);
+                linear(*w.ffn_gate_shexp, 0, SF, H, cur, T, SF, dgate, nullptr, true);
+                linear(*w.ffn_up_shexp, 0, SF, H, cur, T, SF, dup, nullptr, true);
+                ops::ggml::silu_mul_f32(dgate, dup, T * SF, dgate, stream_h);
+                linear(*w.ffn_down_shexp, 0, H, SF, dgate, T, H, proj, nullptr, true);
+                ops::ggml::add_inplace_f32(ffn_out, proj, T * H, stream_h);
+            }
+            ops::ggml::rmsnorm_f32(ffn_out, w.post_ffw_norm_dev.as<float>(), c.eps, T, H,
+                                   proj, stream_h);
+            ops::hy4::ihc_post_f32(h, proj, post, T, S, H, stream_h);
+        }
+
+        // Learned 4-stream collapse for the output head (final RMSNorm is in logits_rows).
+        ops::ggml::rmsnorm_f32(h, hy4_ones_flat_dev.as<float>(), c.eps, T, W, flat_norm,
+                               stream_h);
+        linear(*hy4_output_hc_fn, 0, S, W, flat_norm, T, S, mix, nullptr, true);
+        ops::hy4::ihc_gates_f32(mix, hy4_hc_head_scale_dev.as<float>(),
+                                hy4_hc_head_base_dev.as<float>(), T, S, c.hc_eps, 0.0f, pre,
+                                post, stream_h);
+        ops::hy4::ihc_collapse_norm_f32(h, pre, nullptr, T, S, H, 1.0f, 0, x, stream_h);
+    }
+
+    void hy4_logits_rows(const float* hidden_rows, int rows) {
+        if (rows <= 0) return;
+        const int cap = std::max(chunk_capacity, 8);
+        if (rows > cap) throw std::runtime_error("hy4: logits row count exceeds workspace");
+        auto* norm = hy4_cur.as<float>();
+        ops::ggml::rmsnorm_f32(hidden_rows, hy4_output_norm_dev.as<float>(), hy4.eps, rows,
+                               hy4.hidden, norm, stream.handle());
+        linear(*hy4_output, 0, hy4.vocab, hy4.hidden, norm, rows, hy4.vocab,
+               logits_buf.as<float>(), nullptr, true);
+    }
+
+    void flint_forward_chunk(const std::vector<int>& ids, int pos0) {
+        const FlintConfig& c = flint;
+        const int T = static_cast<int>(ids.size());
+        if (T <= 0) return;
+        if (T > chunk_capacity || pos0 < 0 || pos0 + T > max_context)
+            throw std::runtime_error("flint: chunk exceeds max_context");
+        const int H = c.hidden;
+        const int d = c.head_dim;
+        const int Qd = c.heads * d;
+        const int KVd = c.kv_heads * d;
+        const auto stream_h = stream.handle();
+        float* x = x_buf.as<float>();
+        float* norm = f_norm.as<float>();
+        float* proj = f_proj.as<float>();
+        float* moe_out = f_moe_out.as<float>();
+        float* q = f_q.as<float>();
+        float* kb = f_k.as<float>();
+        float* vb = f_v.as<float>();
+        float* attn_out = f_attn_out.as<float>();
+        float* gate_buf = f_gate_buf.as<float>();
+        float* up_buf = f_up_buf.as<float>();
+        float* down_buf = f_down_buf.as<float>();
+        const float* inv_freq = flint_freq_dev.as<float>();
+        const int E = c.experts;
+        const int topk = c.top_k;
+        const int EF = c.expert_ff;
+        const int SF = c.shared_ff;
+        const std::size_t routes =
+            c.experts > 0 ? std::size_t(T) * std::size_t(topk) : 0;
+
+        lookup_rows_dequant(*flint_tok_embd, ids, x);
+
+        for (int l = 0; l < c.layers; ++l) {
+            FlintLayer& w = flint_layers[static_cast<std::size_t>(l)];
+            const bool sliding = c.sliding[static_cast<std::size_t>(l)] != 0;
+            const bool rope = c.rope[static_cast<std::size_t>(l)] != 0;
+            ops::ggml::rmsnorm_f32(x, w.attn_norm_dev.as<float>(), c.eps, T, H, norm, stream_h);
+            linear(*w.attn_q, 0, Qd, H, norm, T, Qd, q, nullptr, true);
+            linear(*w.attn_k, 0, KVd, H, norm, T, KVd, kb, nullptr, true);
+            linear(*w.attn_v, 0, KVd, H, norm, T, KVd, vb, nullptr, true);
+            ops::ggml::rmsnorm_heads_f32(q, w.q_norm_dev.as<float>(), c.eps, T, c.heads, d,
+                                         stream_h);
+            ops::ggml::rmsnorm_heads_f32(kb, w.k_norm_dev.as<float>(), c.eps, T, c.kv_heads, d,
+                                         stream_h);
+            if (rope) {
+                ops::ggml::rope_pos_f32(q, pos0, T, c.heads, d, 0, d, inv_freq, false, stream_h);
+                ops::ggml::rope_pos_f32(kb, pos0, T, c.kv_heads, d, 0, d, inv_freq, false,
+                                        stream_h);
+            }
+            auto* kc = w.k_cache.as<std::uint16_t>();
+            auto* vc = w.v_cache.as<std::uint16_t>();
+            ops::ggml::kv_store_bf16(kc, vc, kb, vb, T, pos0, c.kv_heads, d, max_context,
+                                     stream_h, w.cache_rows);
+            ops::ggml::attention_gqa_sink_f32(
+                q, kc, vc, T, pos0, max_context, c.heads, c.kv_heads, d,
+                w.sinks_dev.as<float>(), attn_out, stream_h, 1.0f / std::sqrt(float(d)),
+                sliding ? c.window : 0, w.cache_rows);
+            linear(*w.attn_output, 0, H, Qd, attn_out, T, H, proj, nullptr, true);
+            ops::ggml::add_inplace_f32(x, proj, T * H, stream_h);
+
+            ops::ggml::rmsnorm_f32(x, w.ffn_norm_dev.as<float>(), c.eps, T, H, norm, stream_h);
+            if (l < c.dense_blocks) {
+                linear(*w.ffn_gate, 0, c.inter, H, norm, T, c.inter, gate_buf, nullptr, true);
+                linear(*w.ffn_up, 0, c.inter, H, norm, T, c.inter, up_buf, nullptr, true);
+                ops::ggml::silu_mul_f32(gate_buf, up_buf, T * c.inter, gate_buf, stream_h);
+                linear(*w.ffn_down, 0, H, c.inter, gate_buf, T, H, proj, nullptr, true);
+                ops::ggml::add_inplace_f32(x, proj, T * H, stream_h);
+                continue;
+            }
+            // MoE: sigmoid top-k scores renormalized over the selected experts.
+            linear(*w.ffn_gate_inp, 0, E, H, norm, T, E, f_router_logits.as<float>(), nullptr,
+                   true);
+            ops::ggml::route_sigmoid_topk_f32(
+                f_router_logits.as<float>(), flint_zero_bias_dev.as<float>(), T, E, topk, true,
+                1.0f, f_route_ids_dev.as<std::int32_t>(), f_route_weights_dev.as<float>(),
+                stream_h);
+            const std::size_t rbytes = routes * 4;
+            NINFER_HIP_CHECK(hipMemcpyAsync(f_route_ids_pin.data(), f_route_ids_dev.data(),
+                                            rbytes, hipMemcpyDeviceToHost, stream_h));
+            NINFER_HIP_CHECK(hipMemcpyAsync(f_route_weights_pin.data(),
+                                            f_route_weights_dev.data(), rbytes,
+                                            hipMemcpyDeviceToHost, stream_h));
+            stream.synchronize();
+            if (trace.enabled()) {
+                trace.note_transfer("D2H", 2 * rbytes);
+                trace.note_sync();
+            }
+            const auto* r_ids = static_cast<const std::int32_t*>(f_route_ids_pin.data());
+            const auto* r_w = static_cast<const float*>(f_route_weights_pin.data());
+            std::vector<int> counts(static_cast<std::size_t>(E), 0);
+            for (std::size_t i = 0; i < routes; ++i) {
+                const int e = r_ids[i];
+                if (e < 0 || e >= E)
+                    throw std::runtime_error("flint: route id out of range");
+                ++counts[static_cast<std::size_t>(e)];
+            }
+            std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
+            for (int e = 0; e < E; ++e)
+                offsets[static_cast<std::size_t>(e) + 1] =
+                    offsets[static_cast<std::size_t>(e)] +
+                    counts[static_cast<std::size_t>(e)];
+            std::vector<int> cursor(offsets.begin(), offsets.end() - 1);
+            auto* g_ids_host = static_cast<std::int32_t*>(f_group_ids_pin.data());
+            auto* g_w_host = static_cast<float*>(f_group_weights_pin.data());
+            for (int t = 0; t < T; ++t) {
+                for (int j = 0; j < topk; ++j) {
+                    const std::size_t idx =
+                        std::size_t(t) * std::size_t(topk) + std::size_t(j);
+                    const int e = r_ids[idx];
+                    const int slot = cursor[static_cast<std::size_t>(e)]++;
+                    g_ids_host[slot] = t;
+                    g_w_host[slot] = r_w[idx];
+                }
+            }
+            NINFER_HIP_CHECK(hipMemcpyAsync(f_group_ids_dev.data(), g_ids_host, rbytes,
+                                            hipMemcpyHostToDevice, stream_h));
+            NINFER_HIP_CHECK(hipMemcpyAsync(f_group_weights_dev.data(), g_w_host, rbytes,
+                                            hipMemcpyHostToDevice, stream_h));
+            if (trace.enabled()) trace.note_transfer("H2D", 2 * rbytes);
+            prefetch_active_experts(l, counts);
+            NINFER_HIP_CHECK(hipMemsetAsync(moe_out, 0, std::size_t(T) * H * 4, stream_h));
+            const std::uint64_t g_slice = std::uint64_t(EF) * meta_of(*w.ffn_gate_exps).row_bytes;
+            const std::uint64_t u_slice = std::uint64_t(EF) * meta_of(*w.ffn_up_exps).row_bytes;
+            const std::uint64_t d_slice = std::uint64_t(H) * meta_of(*w.ffn_down_exps).row_bytes;
+            auto* g_ids_dev = f_group_ids_dev.as<std::int32_t>();
+            auto* g_w_dev = f_group_weights_dev.as<float>();
+            for (int e = 0; e < E; ++e) {
+                const int cnt = counts[static_cast<std::size_t>(e)];
+                if (cnt <= 0) continue;
+                const int off = offsets[static_cast<std::size_t>(e)];
+                const std::int32_t* ids_dev = g_ids_dev + off;
+                const float* w_dev = g_w_dev + off;
+                const std::int32_t expert_key = (l << 10) | e;
+                cache->note_expert(expert_key, static_cast<float>(cnt));
+                record_route_count(l, e, static_cast<std::uint32_t>(cnt));
+                linear(*w.ffn_gate_exps, std::uint64_t(e) * g_slice, EF, H, norm, cnt, EF,
+                       gate_buf, ids_dev, false, expert_key);
+                linear(*w.ffn_up_exps, std::uint64_t(e) * u_slice, EF, H, norm, cnt, EF, up_buf,
+                       ids_dev, false, expert_key);
+                ops::ggml::silu_mul_f32(gate_buf, up_buf, cnt * EF, gate_buf, stream_h);
+                linear(*w.ffn_down_exps, std::uint64_t(e) * d_slice, H, EF, gate_buf, cnt, H,
+                       down_buf, nullptr, false, expert_key);
+                ops::ggml::moe_scatter_add_f32(moe_out, down_buf, ids_dev, w_dev, cnt, H,
+                                               stream_h);
+            }
+            // Always-on shared expert.
+            linear(*w.ffn_gate_shexp, 0, SF, H, norm, T, SF, gate_buf, nullptr, true);
+            linear(*w.ffn_up_shexp, 0, SF, H, norm, T, SF, up_buf, nullptr, true);
+            ops::ggml::silu_mul_f32(gate_buf, up_buf, T * SF, gate_buf, stream_h);
+            linear(*w.ffn_down_shexp, 0, H, SF, gate_buf, T, H, proj, nullptr, true);
+            ops::ggml::add_inplace_f32(moe_out, proj, T * H, stream_h);
+            ops::ggml::add_inplace_f32(x, moe_out, T * H, stream_h);
+        }
+    }
+
+    void flint_logits_rows(const float* hidden_rows, int rows) {
+        if (rows <= 0) return;
+        const FlintConfig& c = flint;
+        auto* norm = f_norm.as<float>();
+        NINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(hidden_rows, flint_output_norm_dev.as<float>(),
+                                                 c.eps, rows, c.hidden, norm, stream.handle()),
+                          "ggml.rmsnorm", rows, c.hidden, c.hidden);
+        linear(*flint_output, 0, c.vocab, c.hidden, norm, rows, c.vocab, logits_buf.as<float>(),
+               nullptr, true);
+    }
+
     void init_deepseek2() {
         ds2.layers = static_cast<int>(gguf.value("deepseek2.block_count").require_u64("deepseek2.block_count"));
         ds2.hidden = static_cast<int>(gguf.value("deepseek2.embedding_length").require_u64("deepseek2.embedding_length"));
@@ -9790,6 +13839,7 @@ struct GenericRuntime::Impl {
         ds2.dense_ff = static_cast<int>(gguf.value("deepseek2.feed_forward_length").require_u64("deepseek2.feed_forward_length"));
         ds2.experts = static_cast<int>(gguf.value("deepseek2.expert_count").require_u64("deepseek2.expert_count"));
         ds2.top_k = static_cast<int>(gguf.value("deepseek2.expert_used_count").require_u64("deepseek2.expert_used_count"));
+        ds2.top_k = moe_topk_override(ds2.top_k);
         ds2.expert_ff = static_cast<int>(gguf.value("deepseek2.expert_feed_forward_length").require_u64("deepseek2.expert_feed_forward_length"));
         ds2.shared_ff = ds2.expert_ff * static_cast<int>(gguf.contains("deepseek2.expert_shared_count")
                                                               ? gguf.value("deepseek2.expert_shared_count").require_u64("deepseek2.expert_shared_count")
@@ -10157,6 +14207,7 @@ struct GenericRuntime::Impl {
             gguf.value("qwen4exp.expert_count").require_u64("qwen4exp.expert_count"));
         c.top_k = static_cast<int>(
             gguf.value("qwen4exp.expert_used_count").require_u64("qwen4exp.expert_used_count"));
+        c.top_k = moe_topk_override(c.top_k);
         c.expert_ff = static_cast<int>(
             gguf.value("qwen4exp.expert_feed_forward_length")
                 .require_u64("qwen4exp.expert_feed_forward_length"));
@@ -10262,6 +14313,8 @@ struct GenericRuntime::Impl {
                     (generic_rot_k_bits == 2 && generic_rot_v_bits == 2) ||
                     ((generic_rot_k_bits == 4 || generic_rot_k_bits == 8) &&
                      (generic_rot_v_bits == 4 || generic_rot_v_bits == 8)) ||
+                    (generic_rot_k_bits == 130 &&
+                     (generic_rot_v_bits == 131 || generic_rot_v_bits == 132)) ||
                     (generic_rot_v_bits == 16 &&
                      (generic_rot_k_bits == 16 || generic_rot_k_bits == 32 ||
                       generic_rot_k_bits == 64 || generic_rot_k_bits == 96)) ||
@@ -10406,6 +14459,24 @@ struct GenericRuntime::Impl {
         q4_verify_max_rows = std::max(
             1, std::min(8, std::max(options.lookup_draft_tokens, options.mtp_draft_tokens) + 1));
         q4_layers.resize(static_cast<std::size_t>(c.layers));
+        if (q4_kv_paged_rot && q4_rot_k_bits == 130) {
+            // KIVI needs the FP32 residual window and 32-token K group scales outside the
+            // per-token page slots; one pair per layer.
+            const std::size_t win_bytes =
+                std::size_t(32) * static_cast<std::size_t>(c.kv_heads) *
+                static_cast<std::size_t>(c.head_dim) * 4u;
+            const std::size_t gsc_bytes =
+                std::size_t(max_context / 32) * static_cast<std::size_t>(c.kv_heads) *
+                static_cast<std::size_t>(c.head_dim) * 2u * 4u;
+            for (auto& w : q4_layers) {
+                w.kivi_k_window = DeviceBuffer::allocate(win_bytes, "q4_kivi_kwin");
+                w.kivi_v_window = DeviceBuffer::allocate(win_bytes, "q4_kivi_vwin");
+                w.kivi_k_group_scales = DeviceBuffer::allocate(gsc_bytes, "q4_kivi_kgs");
+                w.kivi_k_window.zero(stream);
+                w.kivi_v_window.zero(stream);
+                w.kivi_k_group_scales.zero(stream);
+            }
+        }
         int q4_attn_slot_next = 0;
         if (q4_kv_evict) {
             const int max_table_pages = (max_context + 32 + q4_kv_tpp - 1) / q4_kv_tpp;
@@ -10817,6 +14888,15 @@ struct GenericRuntime::Impl {
                 if (!c.recurrent[static_cast<std::size_t>(l)])
                     q4_qsa_slot[static_cast<std::size_t>(l)] = qsa_slot_next++;
             q4_idx_budget_blocks = c.idx_budget_blocks;
+        // Debug knob: shrink the indexer budget so QSA pruning engages at short context
+        // (the budget is otherwise fixed by the model's indexer top-k).
+        if (const char* bb = std::getenv("NINFER_RDNA2_QSA_BUDGET_BLOCKS")) {
+            const int v = std::atoi(bb);
+            if (v > 0) q4_idx_budget_blocks = v;
+        }
+        if (std::getenv("NINFER_RDNA2_MOE_DEBUG"))
+            std::fprintf(stderr, "[qsa] budget_blocks=%d idx_block=%d sparse=%d\n",
+                         q4_idx_budget_blocks, c.idx_block, int(c.qsa_sparse));
             q4_idx_pooled_slots = max_context / c.idx_block + 1;
             const std::size_t slots = static_cast<std::size_t>(std::max(1, q4_attn_count));
             const std::size_t pooled_bytes =
@@ -10875,7 +14955,32 @@ struct GenericRuntime::Impl {
             i8_gate_sumq2_dev.bytes() + x_buf.bytes() + logits_buf.bytes() + row_src.bytes() +
             q4_mtp_ws + q4_idx_k_raw.bytes() + q4_idx_q.bytes() + q4_idx_scores.bytes() +
             q4_idx_selected.bytes() + q4_idx_counts.bytes() + q4_qsa_tail_snap.bytes() +
-            q4_hist_idx_k.bytes();
+            q4_hist_idx_k.bytes() + gemm_split_ws.bytes();
+        if (std::getenv("NINFER_RDNA2_MOE_DEBUG")) {
+            const std::pair<const char*, std::uint64_t> ws[] = {
+                {"h", q4_h.bytes()}, {"xn", q4_xn.bytes()}, {"hc_down", q4_hc_down.bytes()},
+                {"hc_lo", q4_hc_lo.bytes()}, {"hc_gate", q4_hc_gate.bytes()},
+                {"w_inj", q4_w_inj.bytes()}, {"mixed", q4_mixed.bytes()}, {"y", q4_y.bytes()},
+                {"ffn_out", q4_ffn_out.bytes()}, {"qkvz", q4_qkvz.bytes()}, {"ba", q4_ba.bytes()},
+                {"beta", q4_beta.bytes()}, {"g", q4_g.bytes()}, {"rec", q4_rec.bytes()},
+                {"gated", q4_gated.bytes()}, {"qg", q4_qg.bytes()}, {"q", q4_q.bytes()},
+                {"gate", q4_gate.bytes()}, {"k_raw", q4_k_raw.bytes()}, {"v_raw", q4_v_raw.bytes()},
+                {"attn_out", q4_attn_out.bytes()}, {"ple_emb", q4_ple_emb.bytes()},
+                {"ple_conv_state", q4_ple_conv_state.bytes()}, {"gate_buf", q4_gate_buf.bytes()},
+                {"up_buf", q4_up_buf.bytes()}, {"down_buf", q4_down_buf.bytes()},
+                {"x_buf", x_buf.bytes()}, {"logits", logits_buf.bytes()},
+                {"mtp_ws", q4_mtp_ws}, {"idx_k_raw", q4_idx_k_raw.bytes()},
+                {"idx_q", q4_idx_q.bytes()}, {"idx_scores", q4_idx_scores.bytes()},
+                {"idx_selected", q4_idx_selected.bytes()},
+                {"hist_idx_k", q4_hist_idx_k.bytes()},
+                {"i8_xq", i8_xq_dev.bytes()}, {"i8_gate_xq", i8_gate_xq_dev.bytes()}};
+            std::fprintf(stderr, "[ws] total %.1f MB T=%d H=%d\n",
+                         double(workspace_bytes_total) / 1e6, T, H);
+            for (const auto& e : ws)
+                if (e.second > (8u << 20))
+                    std::fprintf(stderr, "[ws] %-14s %8.1f MB\n", e.first,
+                                 double(e.second) / 1e6);
+        }
         kv_bytes_total = kv_bytes;
 
         // Clear state buffers for a defined zero start.
@@ -10906,36 +15011,37 @@ struct GenericRuntime::Impl {
         stream.synchronize();
 
         // Pin all dense non-expert weights in VRAM (the PLE table and token embedding stay
-        // disk-backed and are read a row at a time).
-        cache->pin_tensor(*c.output);
-        cache->pin_tensor(*c.output_hc_up);
-        cache->pin_tensor(*c.output_hc_down);
+        // disk-backed and are read a row at a time). `allow_requant` marks the tensors whose
+        // only consumer is linear(), so `-RQ` may re-encode them into a smaller format.
+        cache->pin_tensor(*c.output, true);
+        cache->pin_tensor(*c.output_hc_up, true);
+        cache->pin_tensor(*c.output_hc_down, true);
         for (int l = 0; l < c.layers; ++l) {
             Qwen4Layer& w = q4_layers[static_cast<std::size_t>(l)];
-            cache->pin_tensor(*w.hc_attn_up);
+            cache->pin_tensor(*w.hc_attn_up, true);
             if (w.hc_attn_down_inject) {
-                cache->pin_tensor(*w.hc_attn_down_inject);
+                cache->pin_tensor(*w.hc_attn_down_inject, true);
             } else {
-                cache->pin_tensor(*w.hc_attn_down);
-                cache->pin_tensor(*w.hc_attn_inject);
+                cache->pin_tensor(*w.hc_attn_down, true);
+                cache->pin_tensor(*w.hc_attn_inject, true);
             }
-            cache->pin_tensor(*w.hc_ffn_up);
+            cache->pin_tensor(*w.hc_ffn_up, true);
             if (w.hc_ffn_down_inject) {
-                cache->pin_tensor(*w.hc_ffn_down_inject);
+                cache->pin_tensor(*w.hc_ffn_down_inject, true);
             } else {
-                cache->pin_tensor(*w.hc_ffn_down);
-                cache->pin_tensor(*w.hc_ffn_inject);
+                cache->pin_tensor(*w.hc_ffn_down, true);
+                cache->pin_tensor(*w.hc_ffn_inject, true);
             }
-            cache->pin_tensor(*w.ffn_gate_inp);
-            cache->pin_tensor(*w.ffn_gate_shexp);
-            cache->pin_tensor(*w.ffn_up_shexp);
-            cache->pin_tensor(*w.ffn_down_shexp);
+            cache->pin_tensor(*w.ffn_gate_inp, true);
+            cache->pin_tensor(*w.ffn_gate_shexp, true);
+            cache->pin_tensor(*w.ffn_up_shexp, true);
+            cache->pin_tensor(*w.ffn_down_shexp, true);
             if (w.recurrent) {
                 if (w.attn_qkv_gate) {
-                    cache->pin_tensor(*w.attn_qkv_gate);
+                    cache->pin_tensor(*w.attn_qkv_gate, true);
                 } else {
-                    cache->pin_tensor(*w.attn_qkv);
-                    cache->pin_tensor(*w.attn_gate);
+                    cache->pin_tensor(*w.attn_qkv, true);
+                    cache->pin_tensor(*w.attn_gate, true);
                 }
                 if (w.ssm_beta_alpha) {
                     cache->pin_tensor(*w.ssm_beta_alpha);
@@ -11191,6 +15297,11 @@ struct GenericRuntime::Impl {
         const int GDN_QKV = 2 * GDN_K + GDN_V;
         const int QKVZ = GDN_QKV + GDN_V;
         const auto stream_h = stream.handle();
+        auto mark_section = [&](double& slot) {
+            const auto now = std::chrono::steady_clock::now();
+            slot += std::chrono::duration<double, std::milli>(now - sec_last).count();
+            sec_last = now;
+        };
         const bool q4_multi = static_cast<bool>(multi_seq_kv);
         if (q4_vram_prefetch && !q4_pred_counts.empty()) {
             q4_pred_prev_routes.assign(
@@ -11357,6 +15468,7 @@ struct GenericRuntime::Impl {
         for (int l = 0; l < c.layers; ++l) {
             const Qwen4Layer& w = q4_layers[static_cast<std::size_t>(l)];
 
+            mark_section(sec_moe_ms);
             // PLE injection on layer 1 (before the layer's attention hyper-connection read).
             if (w.ple_module >= 0) {
                 const int heads = c.ple_heads;
@@ -11455,6 +15567,7 @@ struct GenericRuntime::Impl {
                 });
             }
 
+            mark_section(sec_ple_ms);
             // Attention hyper-connection read.
             traced("qwen4.hc_attn_norm", "qwen4exp", T, W, H, 0, 0, 0.0, [&] {
                 ops::qwen4::group_rmsnorm_f32(h, w.hc_attn_norm_dev.as<float>(), c.eps, T, S, H,
@@ -11879,12 +15992,25 @@ struct GenericRuntime::Impl {
                             kv_pool.ensure_ranges_main(tid, ranges, stream);
                         }
                         const std::uint64_t* table = kv_pool.table_dev(tid);
-                        if (q4_kv_paged_rot)
-                            ops::qwen4::kv_store_paged_rot_f32(
-                                q4_rot_k_bits, q4_rot_v_bits, 1, table,
-                                q4_k_raw.as<float>(), q4_v_raw.as<float>(), T, pos0,
-                                c.kv_heads, c.head_dim, q4_kv_tpp, max_context, 0, stream_h);
-                        else
+                        const bool q4_kivi_paged = q4_kv_paged_rot && q4_rot_k_bits == 130;
+                        float* kivi_kw = q4_kivi_paged ? w.kivi_k_window.as<float>() : nullptr;
+                        float* kivi_vw = q4_kivi_paged ? w.kivi_v_window.as<float>() : nullptr;
+                        float* kivi_gs =
+                            q4_kivi_paged ? w.kivi_k_group_scales.as<float>() : nullptr;
+                        if (q4_kv_paged_rot) {
+                            if (q4_kivi_paged)
+                                ops::qwen4::kv_store_paged_kivi_f32(
+                                    q4_rot_v_bits == 132 ? 1 : 2, 1, table,
+                                    q4_k_raw.as<float>(), q4_v_raw.as<float>(), T, pos0,
+                                    c.kv_heads, c.head_dim, q4_kv_tpp, max_context, stream_h,
+                                    kivi_kw, kivi_vw, kivi_gs);
+                            else
+                                ops::qwen4::kv_store_paged_rot_f32(
+                                    q4_rot_k_bits, q4_rot_v_bits, 1, table,
+                                    q4_k_raw.as<float>(), q4_v_raw.as<float>(), T, pos0,
+                                    c.kv_heads, c.head_dim, q4_kv_tpp, max_context, 0,
+                                    stream_h);
+                        } else
                             ops::ggml::kv_store_paged_page_bf16(
                                 table, q4_k_raw.as<float>(), q4_v_raw.as<float>(), T, pos0,
                                 c.kv_heads, c.head_dim, q4_kv_tpp, max_context, 0, stream_h);
@@ -11898,7 +16024,7 @@ struct GenericRuntime::Impl {
                                     q4_idx_counts.as<std::int32_t>(), T, pos0, max_context,
                                     c.q_heads, c.kv_heads, c.head_dim, q4_kv_tpp,
                                     q4_idx_budget_blocks, q4_attn_out.as<float>(), stream_h,
-                                    qsa_scale, 0);
+                                    qsa_scale, 0, kivi_kw, kivi_vw, kivi_gs);
                             else
                                 ops::qwen4::qsa_sparse_attention_paged_page_f32(
                                     q, table, q4_idx_selected.as<std::int32_t>(),
@@ -11911,7 +16037,7 @@ struct GenericRuntime::Impl {
                                     q4_rot_k_bits, q4_rot_v_bits, 1, q, table, T, pos0,
                                     max_context, c.q_heads, c.kv_heads, c.head_dim,
                                     q4_kv_tpp, q4_attn_out.as<float>(), stream_h, qsa_scale,
-                                    0, 0);
+                                    0, 0, kivi_kw, kivi_vw, kivi_gs);
                             else
                                 ops::ggml::attention_gqa_paged_page_f32(
                                     q, table, T, pos0, c.q_heads, c.kv_heads, c.head_dim,
@@ -11936,11 +16062,25 @@ struct GenericRuntime::Impl {
                     } else if (q4_kv_paged) {
                         const std::uint64_t* table =
                             q4_ensure_paged_table(l, pos0, T, max_context);
-                        if (q4_kv_paged_rot)
-                            ops::qwen4::kv_store_paged_rot_f32(
-                                q4_rot_k_bits, q4_rot_v_bits, 0, table,
-                                q4_k_raw.as<float>(), q4_v_raw.as<float>(), T, pos0,
-                                c.kv_heads, c.head_dim, q4_kv_tpp, max_context, 0, stream_h);
+                        const bool q4_kivi_paged = q4_kv_paged_rot && q4_rot_k_bits == 130;
+                        float* kivi_kw = q4_kivi_paged ? w.kivi_k_window.as<float>() : nullptr;
+                        float* kivi_vw = q4_kivi_paged ? w.kivi_v_window.as<float>() : nullptr;
+                        float* kivi_gs =
+                            q4_kivi_paged ? w.kivi_k_group_scales.as<float>() : nullptr;
+                        if (q4_kv_paged_rot) {
+                            if (q4_kivi_paged)
+                                ops::qwen4::kv_store_paged_kivi_f32(
+                                    q4_rot_v_bits == 132 ? 1 : 2, 0, table,
+                                    q4_k_raw.as<float>(), q4_v_raw.as<float>(), T, pos0,
+                                    c.kv_heads, c.head_dim, q4_kv_tpp, max_context, stream_h,
+                                    kivi_kw, kivi_vw, kivi_gs);
+                            else
+                                ops::qwen4::kv_store_paged_rot_f32(
+                                    q4_rot_k_bits, q4_rot_v_bits, 0, table,
+                                    q4_k_raw.as<float>(), q4_v_raw.as<float>(), T, pos0,
+                                    c.kv_heads, c.head_dim, q4_kv_tpp, max_context, 0,
+                                    stream_h);
+                        }
                         else
                             ops::ggml::kv_store_paged_bf16(
                                 table, q4_k_raw.as<float>(), q4_v_raw.as<float>(), T, pos0,
@@ -11954,7 +16094,7 @@ struct GenericRuntime::Impl {
                                     q4_idx_counts.as<std::int32_t>(), T, pos0, max_context,
                                     c.q_heads, c.kv_heads, c.head_dim, q4_kv_tpp,
                                     q4_idx_budget_blocks, q4_attn_out.as<float>(), stream_h,
-                                    qsa_scale, 0);
+                                    qsa_scale, 0, kivi_kw, kivi_vw, kivi_gs);
                             else
                                 ops::qwen4::qsa_sparse_attention_paged_f32(
                                     q, table, q4_idx_selected.as<std::int32_t>(),
@@ -11967,7 +16107,7 @@ struct GenericRuntime::Impl {
                                     q4_rot_k_bits, q4_rot_v_bits, 0, q, table, T, pos0,
                                     max_context, c.q_heads, c.kv_heads, c.head_dim,
                                     q4_kv_tpp, q4_attn_out.as<float>(), stream_h, qsa_scale,
-                                    0, 0);
+                                    0, 0, kivi_kw, kivi_vw, kivi_gs);
                             else
                                 ops::ggml::attention_gqa_paged_f32(
                                     q, table, T, pos0, c.q_heads, c.kv_heads, c.head_dim,
@@ -12102,6 +16242,7 @@ struct GenericRuntime::Impl {
             if (q4_dbg_nodes && l == 0)
                 q4_dbg_sum("hc_attn_post", h, std::size_t(T) * W);
 
+            mark_section(sec_attn_ms);
             // FFN hyper-connection read.
             traced("qwen4.hc_ffn_norm", "qwen4exp", T, W, H, 0, 0, 0.0, [&] {
                 ops::qwen4::group_rmsnorm_f32(h, w.hc_ffn_norm_dev.as<float>(), c.eps, T, S, H,
@@ -12125,6 +16266,7 @@ struct GenericRuntime::Impl {
                 q4_dbg_sum("hc_ffn_mixed", mixed, std::size_t(T) * H);
             }
 
+            mark_section(sec_hc_ms);
             // MoE: router, routed experts, shared expert gate.
             auto* router_logits = q4_router_logits.as<float>();
             auto* route_ids = q4_route_ids_dev.as<std::int32_t>();
@@ -13269,6 +17411,7 @@ struct GenericRuntime::Impl {
             c.index_topk != 512 || c.layers <= 0 || c.hash_layers < 0 ||
             c.hash_layers > c.layers)
             throw std::runtime_error("deepseek4: unsupported geometry");
+        c.top_k = moe_topk_override(c.top_k);
         c.swiglu_limits.assign(static_cast<std::size_t>(c.layers), 10.0f);
         if (gguf.contains("deepseek4.swiglu_clamp_exp")) {
             const auto& v = gguf.value("deepseek4.swiglu_clamp_exp");
@@ -13364,7 +17507,7 @@ struct GenericRuntime::Impl {
         upload_vec(window_freq, ds41_freq_window_dev, "ds4_freq_window");
         upload_vec(compressed_freq, ds41_freq_compressed_dev, "ds4_freq_compressed");
 
-        chunk_capacity = std::max(1, std::min(chunk_capacity, 64));
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 512));
         ds41_chunk_capacity = chunk_capacity;
         ds41_ring = ((c.window + chunk_capacity + 255) / 256) * 256;
         if (ds41_ring < 256) ds41_ring = 256;
@@ -14667,6 +18810,7 @@ struct GenericRuntime::Impl {
             c.taps != 4 || c.gate_rank != 64 || c.experts != 128 || c.top_k != 8 ||
             c.expert_ff != 1152 || c.vocab_padded != 201024 || c.vocab != 200058)
             throw std::runtime_error("inkling2: unsupported geometry");
+        c.top_k = moe_topk_override(c.top_k);
         const auto& pat = gguf.value(pre + "attention.sliding_window_pattern");
         if (pat.type != artifact::GgufValueType::Array || pat.bools.size() < c.layers)
             throw std::runtime_error("inkling2: bad sliding_window_pattern");
@@ -14689,7 +18833,15 @@ struct GenericRuntime::Impl {
         copy_tensor_f32_to_device(*ink_output_norm, ink_output_norm_dev);
         copy_tensor_f32_to_device(tensor("output_res_query.weight"), ink_output_res_dev);
 
-        chunk_capacity = std::max(1, std::min(chunk_capacity, 64));
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 1024));
+        ink_group_act = DeviceBuffer::allocate(
+            std::size_t(chunk_capacity) * std::size_t(c.top_k) * std::size_t(c.expert_ff) * 4u,
+            "ink_group_act");
+        ink_group_partial = DeviceBuffer::allocate(
+            std::size_t(chunk_capacity) * std::size_t(c.top_k) * std::size_t(c.hidden) * 4u,
+            "ink_group_partial");
+        configure_device_moe(c.layers, c.experts, c.top_k, chunk_capacity * c.top_k);
+        configure_grouped_moe(std::size_t(chunk_capacity) * std::size_t(c.top_k));
         const std::size_t T = std::max<std::size_t>(static_cast<std::size_t>(chunk_capacity), 8u);
         const std::size_t H = static_cast<std::size_t>(c.hidden);
         const std::size_t Q = std::size_t(c.q_heads) * c.head_dim;
@@ -14773,6 +18925,22 @@ struct GenericRuntime::Impl {
 
         // Visit schedule.
         c.visits = 0;
+        // LooM cache groups per layer: group[pass] names the shared cache a pass reads, and
+        // write[pass] says whether that pass still computes K/V into it (last writer wins).
+        struct LoomPreset {
+            int group[3];
+            bool write[3];
+        };
+        auto loom_preset = [&]() -> LoomPreset {
+            if (ink_loom_mode == "pair_first") return {{0, 0, 1}, {true, false, true}};
+            if (ink_loom_mode == "pair_last") return {{0, 1, 1}, {true, true, false}};
+            if (ink_loom_mode == "pair_outer") return {{0, 1, 0}, {true, true, false}};
+            if (ink_loom_mode == "overwrite") return {{0, 0, 0}, {true, true, true}};
+            if (ink_loom_mode == "mid") return {{0, 0, 0}, {true, true, false}};
+            return {{0, 0, 0}, {true, false, false}};  // publish (paper semantics)
+        };
+        const LoomPreset loom = loom_preset();
+        std::vector<int> layer_group_leader(static_cast<std::size_t>(c.layers) * 3u, -1);
         auto add_visit = [&](int layer, int pass) {
             InklingVisit v;
             v.layer = layer;
@@ -14782,6 +18950,22 @@ struct GenericRuntime::Impl {
             v.full = !c.sliding[static_cast<std::size_t>(layer)];
             v.block_start = (layer % c.block) == 0;
             v.kv_ring = v.full ? max_context : std::max(1, slide_ring);
+            // KIVI groups K scales per 32-token group: a wrapping ring must be a whole
+            // number of groups so a group never straddles the wrap.
+            if (generic_kv_rot4 && generic_rot_k_bits == 130 && !v.full)
+                v.kv_ring = ((v.kv_ring + 31) / 32) * 32;
+            const int index = static_cast<int>(ink_visits.size());
+            const bool layer_share_ok = ink_loom_layer_enabled(layer, v.full);
+            const bool group_looping = ink_loom && v.core && layer_share_ok && c.passes == 3;
+            const int group = group_looping ? loom.group[pass] : pass;
+            auto& leader =
+                layer_group_leader[static_cast<std::size_t>(layer) * 3u +
+                                    static_cast<std::size_t>(group)];
+            if (v.core && group_looping && pass > 0 && leader >= 0) {
+                v.kv_owner = leader;
+                v.kv_write = loom.write[pass];
+            }
+            if (v.core && group < 3 && leader < 0) leader = index;
             ink_visits.push_back(std::move(v));
             ++c.visits;
         };
@@ -14796,12 +18980,17 @@ struct GenericRuntime::Impl {
         if (c.visits > 96) throw std::runtime_error("inkling2: too many visits");
 
         if (generic_kv_rot4) {
+            const bool kivi =
+                generic_rot_k_bits == 130 &&
+                (generic_rot_v_bits == 131 || generic_rot_v_bits == 132);
             const bool bits_ok =
-                (generic_rot_k_bits == 4 || generic_rot_k_bits == 8) &&
-                (generic_rot_v_bits == 4 || generic_rot_v_bits == 8);
+                ((generic_rot_k_bits == 4 || generic_rot_k_bits == 8) &&
+                 (generic_rot_v_bits == 4 || generic_rot_v_bits == 8)) ||
+                kivi;
             if (!bits_ok || c.head_dim != 128)
                 throw std::runtime_error(
-                    "inkling2: ROT KV supports only 4/8-bit K and V (rot4/rot8/k4v8/k8v4)");
+                    "inkling2: ROT KV supports only 4/8-bit K and V (rot4/rot8/k4v8/k8v4) "
+                    "or kivi");
         }
         const std::size_t hist_slot_stride = 2 * KV + 2 * H;
         ink_history = DeviceBuffer::allocate(
@@ -14809,6 +18998,7 @@ struct GenericRuntime::Impl {
         ink_history.zero(stream);
         std::uint64_t kv_bytes = ink_history.bytes();
         for (auto& v : ink_visits) {
+            if (v.kv_owner >= 0) continue;
             const std::size_t cache_bytes =
                 generic_kv_rot4
                     ? static_cast<std::size_t>(ops::ggml::kv_rot_bytes(
@@ -14840,6 +19030,11 @@ struct GenericRuntime::Impl {
         ink_kconv = DeviceBuffer::allocate(T * KV * 4, "ink_kconv");
         ink_vconv = DeviceBuffer::allocate(T * KV * 4, "ink_vconv");
         ink_attn_out = DeviceBuffer::allocate(T * Q * 4, "ink_attn_out");
+        // Split-KV decode workspace (FlashDecoding++): 8 token rows x 8 chunks x 8 warps of
+        // (m, l, acc[128]) state per (token, head).
+        ink_split_state = DeviceBuffer::allocate(
+            std::size_t(8) * std::size_t(c.q_heads) * 8ull * 8ull * 130ull * 4ull,
+            "ink_split_state");
         ink_attn_proj = DeviceBuffer::allocate(T * H * 4, "ink_attn_proj");
         ink_attn_conv = DeviceBuffer::allocate(T * H * 4, "ink_attn_conv");
         ink_moe_out = DeviceBuffer::allocate(T * H * 4, "ink_moe_out");
@@ -14881,6 +19076,7 @@ struct GenericRuntime::Impl {
             ink_route_ids_dev.bytes() + ink_route_weights_dev.bytes() +
             ink_pair_scale_dev.bytes() + ink_group_ids_dev.bytes() + ink_group_w_dev.bytes() +
             ink_gu_buf.bytes() + ink_act_buf.bytes() + ink_down_buf.bytes() +
+            ink_split_state.bytes() +
             ink_norm[0].bytes() * 3 + ink_mix_attn.bytes() + ink_mix_ffn.bytes() +
             ink_msg.bytes() + ink_ctrl_concat.bytes() + ink_ctrl_h.bytes() +
             ink_ctrl_gain.bytes() + ink_ctrl_forget.bytes() + ink_ctrl_out.bytes() +
@@ -14921,6 +19117,7 @@ struct GenericRuntime::Impl {
         loaded_profile_ = load_route_profile(specs);
         cache->configure_experts(specs, loaded_profile_ ? &*loaded_profile_ : nullptr,
                                  loaded_decode_profile_ ? &*loaded_decode_profile_ : nullptr);
+        cache->preload_all_experts_vram();
     }
 
     void inkling_control(const float* x, const float* message, const InklingLayer& w, int which,
@@ -15036,9 +19233,13 @@ struct GenericRuntime::Impl {
                     in_ptrs[0] = in_ptrs[1] = in_ptrs[2] = base;
                 }
             }
+            const bool skip_kv = v.kv_owner >= 0 && !v.kv_write;
+            const InklingVisit& kvv =
+                v.kv_owner >= 0 ? ink_visits[static_cast<std::size_t>(v.kv_owner)] : v;
             if (v.has_messages) {
                 const float* msg_base = ink_msg.as<float>();
-                for (int j = 0; j < 3; ++j) {
+                const int nq_ctrl = skip_kv ? 1 : 3;
+                for (int j = 0; j < nq_ctrl; ++j) {
                     inkling_control(in_ptrs[j], msg_base + std::size_t(j) * slot_elems, w, j,
                                     ink_ctrl_out.as<float>(), T, H);
                     const DeviceBuffer& nw =
@@ -15050,16 +19251,21 @@ struct GenericRuntime::Impl {
                                                     stream_h);
                     normed[j] = ink_norm[j].as<float>();
                 }
+                if (skip_kv) normed[1] = normed[2] = normed[0];
             } else if (v.full) {
                 ops::inkling2::rmsnorm_rows_f32(in_ptrs[0], w.q_inp_norm_dev.as<float>(), T, H,
                                                 c.eps, ink_norm[0].as<float>(), stream_h);
-                ops::inkling2::rmsnorm_rows_f32(in_ptrs[1], w.k_inp_norm_dev.as<float>(), T, H,
-                                                c.eps, ink_norm[1].as<float>(), stream_h);
-                ops::inkling2::rmsnorm_rows_f32(in_ptrs[2], w.v_inp_norm_dev.as<float>(), T, H,
-                                                c.eps, ink_norm[2].as<float>(), stream_h);
+                if (!skip_kv) {
+                    ops::inkling2::rmsnorm_rows_f32(in_ptrs[1], w.k_inp_norm_dev.as<float>(),
+                                                    T, H, c.eps, ink_norm[1].as<float>(),
+                                                    stream_h);
+                    ops::inkling2::rmsnorm_rows_f32(in_ptrs[2], w.v_inp_norm_dev.as<float>(),
+                                                    T, H, c.eps, ink_norm[2].as<float>(),
+                                                    stream_h);
+                }
                 normed[0] = ink_norm[0].as<float>();
-                normed[1] = ink_norm[1].as<float>();
-                normed[2] = ink_norm[2].as<float>();
+                normed[1] = skip_kv ? normed[0] : ink_norm[1].as<float>();
+                normed[2] = skip_kv ? normed[0] : ink_norm[2].as<float>();
             } else {
                 ops::inkling2::rmsnorm_rows_f32(in_ptrs[0], w.attn_norm_dev.as<float>(), T, H,
                                                 c.eps, ink_norm[0].as<float>(), stream_h);
@@ -15071,17 +19277,21 @@ struct GenericRuntime::Impl {
             linear(*w.attn_sink_proj, 0, c.q_heads, H, normed[0], T, c.q_heads,
                    ink_sinks.as<float>(), nullptr, true);
             linear(*w.attn_gate, 0, Q, H, normed[0], T, Q, ink_gate.as<float>(), nullptr, true);
-            linear(*w.attn_k, 0, KV, H, normed[1], T, KV, ink_k_raw.as<float>(), nullptr, true);
-            linear(*w.attn_v, 0, KV, H, normed[2], T, KV, ink_v_raw.as<float>(), nullptr, true);
             ktap = nullptr;
             vtap = nullptr;
-            if (v.full) {
-                linear(*w.attn_k_conv_proj, 0, KTAP, H, normed[1], T, KTAP,
-                       ink_ktaps.as<float>(), nullptr, true);
-                linear(*w.attn_v_conv_proj, 0, KTAP, H, normed[2], T, KTAP,
-                       ink_vtaps.as<float>(), nullptr, true);
-                ktap = ink_ktaps.as<float>();
-                vtap = ink_vtaps.as<float>();
+            if (!skip_kv) {
+                linear(*w.attn_k, 0, KV, H, normed[1], T, KV, ink_k_raw.as<float>(), nullptr,
+                       true);
+                linear(*w.attn_v, 0, KV, H, normed[2], T, KV, ink_v_raw.as<float>(), nullptr,
+                       true);
+                if (v.full) {
+                    linear(*w.attn_k_conv_proj, 0, KTAP, H, normed[1], T, KTAP,
+                           ink_ktaps.as<float>(), nullptr, true);
+                    linear(*w.attn_v_conv_proj, 0, KTAP, H, normed[2], T, KTAP,
+                           ink_vtaps.as<float>(), nullptr, true);
+                    ktap = ink_ktaps.as<float>();
+                    vtap = ink_vtaps.as<float>();
+                }
             }
             ops::inkling2::clip_qr_f32(
                 ink_q.as<float>(), ink_r.as<float>(), w.q_clip_dev.as<float>(),
@@ -15089,48 +19299,63 @@ struct GenericRuntime::Impl {
                 c.q_heads, D, c.rel, c.qk_clip, c.rel_clip, v.full, c.log_alpha, c.log_floor,
                 pos0, stream_h);
             const float conv_scale = v.full ? 0.3333333333333333f : 0.4472135954999579f;
-            ops::inkling2::shortconv_f32(
-                ink_k_raw.as<float>(), KV, 0, w.k_conv_dev.as<float>(), ktap, c.kv_heads, hist,
-                32, static_cast<int>(hist_stride), 0, T, KV, pos0, conv_scale,
-                ink_kconv.as<float>(), KV, stream_h);
-            ops::inkling2::shortconv_f32(
-                ink_v_raw.as<float>(), KV, 0, w.v_conv_dev.as<float>(), vtap, c.kv_heads, hist,
-                32, static_cast<int>(hist_stride), KV, T, KV, pos0, conv_scale,
-                ink_vconv.as<float>(), KV, stream_h);
-            if (generic_kv_rot4) {
-                ops::inkling2::kv_finalize_rot(
-                    ink_kconv.as<float>(), ink_vconv.as<float>(), T, c.kv_heads, D,
-                    c.qk_clip, 1e-6f, v.k_cache.as<std::uint8_t>(),
-                    v.v_cache.as<std::uint8_t>(), v.kv_ring, pos0, generic_rot_k_bits,
-                    generic_rot_v_bits, stream_h);
-            } else {
-                ops::inkling2::kv_finalize_f16(
-                    ink_kconv.as<float>(), ink_vconv.as<float>(), T, c.kv_heads, D,
-                    c.qk_clip, 1e-6f, v.k_cache.as<std::uint16_t>(),
-                    v.v_cache.as<std::uint16_t>(), v.kv_ring, pos0, stream_h);
+            if (!skip_kv) {
+                ops::inkling2::shortconv_f32(
+                    ink_k_raw.as<float>(), KV, 0, w.k_conv_dev.as<float>(), ktap, c.kv_heads,
+                    hist, 32, static_cast<int>(hist_stride), 0, T, KV, pos0, conv_scale,
+                    ink_kconv.as<float>(), KV, stream_h);
+                ops::inkling2::shortconv_f32(
+                    ink_v_raw.as<float>(), KV, 0, w.v_conv_dev.as<float>(), vtap, c.kv_heads,
+                    hist, 32, static_cast<int>(hist_stride), KV, T, KV, pos0, conv_scale,
+                    ink_vconv.as<float>(), KV, stream_h);
+                if (generic_kv_rot4 && generic_rot_k_bits == 130) {
+                    // KIVI: clip/normalize/rotate in place, then the generic 2-bit store
+                    // (per-channel K over 32-token groups, per-token V groups).
+                    ops::inkling2::kv_prepare_kivi(
+                        ink_kconv.as<float>(), ink_vconv.as<float>(), T, c.kv_heads, D,
+                        c.qk_clip, 1e-6f, stream_h);
+                    ops::ggml::kv_store_kivi(kvv.k_cache.as<std::uint8_t>(),
+                                            kvv.v_cache.as<std::uint8_t>(),
+                                            ink_kconv.as<float>(), ink_vconv.as<float>(), T,
+                                            pos0, c.kv_heads, D, kvv.kv_ring,
+                                            generic_rot_v_bits == 132 ? 1 : 2, stream_h);
+                } else if (generic_kv_rot4) {
+                    ops::inkling2::kv_finalize_rot(
+                        ink_kconv.as<float>(), ink_vconv.as<float>(), T, c.kv_heads, D,
+                        c.qk_clip, 1e-6f, kvv.k_cache.as<std::uint8_t>(),
+                        kvv.v_cache.as<std::uint8_t>(), kvv.kv_ring, pos0, generic_rot_k_bits,
+                        generic_rot_v_bits, stream_h);
+                } else {
+                    ops::inkling2::kv_finalize_f16(
+                        ink_kconv.as<float>(), ink_vconv.as<float>(), T, c.kv_heads, D,
+                        c.qk_clip, 1e-6f, kvv.k_cache.as<std::uint16_t>(),
+                        kvv.v_cache.as<std::uint16_t>(), kvv.kv_ring, pos0, stream_h);
+                }
+                ops::inkling2::history_commit_f32(
+                    ink_k_raw.as<float>(), KV, 0, T, KV, pos0, hist, 32,
+                    static_cast<int>(hist_stride), 0, stream_h);
+                ops::inkling2::history_commit_f32(
+                    ink_v_raw.as<float>(), KV, 0, T, KV, pos0, hist, 32,
+                    static_cast<int>(hist_stride), KV, stream_h);
             }
-            ops::inkling2::history_commit_f32(
-                ink_k_raw.as<float>(), KV, 0, T, KV, pos0, hist, 32,
-                static_cast<int>(hist_stride), 0, stream_h);
-            ops::inkling2::history_commit_f32(
-                ink_v_raw.as<float>(), KV, 0, T, KV, pos0, hist, 32,
-                static_cast<int>(hist_stride), KV, stream_h);
             if (generic_kv_rot4) {
                 ops::inkling2::attention_rot_f32(
                     generic_rot_k_bits, generic_rot_v_bits, ink_q.as<float>(),
                     ink_r.as<float>(), w.rel_bias_dev.as<float>(), ink_sinks.as<float>(),
-                    v.k_cache.as<std::uint8_t>(), v.v_cache.as<std::uint8_t>(),
+                    kvv.k_cache.as<std::uint8_t>(), kvv.v_cache.as<std::uint8_t>(),
                     ink_gate.as<float>(), ink_attn_out.as<float>(), T, c.q_heads, c.kv_heads,
-                    D, c.rel, c.rel_extent, c.window, v.kv_ring, pos0, !v.full,
-                    1.0f / std::sqrt(float(D)), stream_h);
+                    D, c.rel, c.rel_extent, c.window, kvv.kv_ring, pos0, !v.full,
+                    1.0f / std::sqrt(float(D)), stream_h, ink_split_state.as<float>(),
+                    std::getenv("NINFER_RDNA2_NO_SPLIT_KV") ? 0 : 8);
             } else {
                 ops::inkling2::attention_f32(
                     ink_q.as<float>(), ink_r.as<float>(), w.rel_bias_dev.as<float>(),
-                    ink_sinks.as<float>(), v.k_cache.as<std::uint16_t>(),
-                    v.v_cache.as<std::uint16_t>(), ink_gate.as<float>(),
+                    ink_sinks.as<float>(), kvv.k_cache.as<std::uint16_t>(),
+                    kvv.v_cache.as<std::uint16_t>(), ink_gate.as<float>(),
                     ink_attn_out.as<float>(), T, c.q_heads, c.kv_heads, D, c.rel,
-                    c.rel_extent, c.window, v.kv_ring, pos0, !v.full,
-                    1.0f / std::sqrt(float(D)), stream_h);
+                    c.rel_extent, c.window, kvv.kv_ring, pos0, !v.full,
+                    1.0f / std::sqrt(float(D)), stream_h, ink_split_state.as<float>(),
+                    std::getenv("NINFER_RDNA2_NO_SPLIT_KV") ? 0 : 8);
             }
             linear(*w.attn_output, 0, H, Q, ink_attn_out.as<float>(), T, H,
                    ink_attn_proj.as<float>(), nullptr, true);
@@ -15184,6 +19409,35 @@ struct GenericRuntime::Impl {
                 ink_route_weights_dev.as<float>(), ink_pair_scale_dev.as<float>(), stream_h);
             const std::size_t routes = std::size_t(T) * TOPK;
             const std::size_t rbytes = routes * 4;
+            const std::uint32_t dev_gu_type = gemm_type_id(w.ffn_gate_up->type);
+            const std::uint32_t dev_down_type = gemm_type_id(w.ffn_down->type);
+            bool device_moe = false;
+            const bool moe_debug = std::getenv("NINFER_RDNA2_MOE_DEBUG") != nullptr;
+            const auto moe_t0 = moe_debug ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
+            if (moe_dev_layers == c.layers && moe_dev_experts == E &&
+                static_cast<int>(routes) <= moe_dev_max_routes &&
+                moe_layer_device_ready(v.layer, E)) {
+                device_moe = run_grouped_moe_device(
+                    v.layer, T, E, H, EF, TOPK, *w.ffn_gate_up, *w.ffn_gate_up,
+                    *w.ffn_down, dev_gu_type, dev_gu_type, dev_down_type, "inkling2",
+                    ink_route_ids_dev.as<std::int32_t>(),
+                    ink_route_weights_dev.as<float>(), 1.0f, ffn_normed,
+                    ink_group_act.as<float>(), ink_group_partial.as<float>(),
+                    ink_moe_out.as<float>(), "moe.gate_up", "moe.down", nullptr, true, 3,
+                    false, ink_pair_scale_dev.as<float>(), c.gate_cap, c.up_cap);
+            }
+            if (moe_debug) {
+                stream.synchronize();
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - moe_t0).count();
+                std::fprintf(stderr,
+                             "[moe] layer=%d visit=%d T=%d device=%d ms=%.2f dev_layers=%d "
+                             "cfg_layers=%d dev_experts=%d E=%d routes=%d max_routes=%d\n",
+                             v.layer, vi, T, int(device_moe), ms, moe_dev_layers, c.layers,
+                             moe_dev_experts, E, int(routes), moe_dev_max_routes);
+            }
+            if (!device_moe) {
             NINFER_HIP_CHECK(hipMemcpyAsync(ink_route_ids_pin.data(),
                                             ink_route_ids_dev.data(), rbytes,
                                             hipMemcpyDeviceToHost, stream_h));
@@ -15213,6 +19467,7 @@ struct GenericRuntime::Impl {
                     offsets[static_cast<std::size_t>(e)] + counts[static_cast<std::size_t>(e)];
             std::vector<int> cursor(offsets.begin(), offsets.end() - 1);
             std::vector<std::int32_t> grouped_ids(routes);
+            std::vector<std::int32_t> route_of_token(routes);
             std::vector<float> grouped_w(routes);
             std::vector<float> grouped_ps(routes);
             for (int t = 0; t < T; ++t) {
@@ -15221,6 +19476,7 @@ struct GenericRuntime::Impl {
                     const int e = r_ids[idx];
                     const int slot = cursor[static_cast<std::size_t>(e)]++;
                     grouped_ids[static_cast<std::size_t>(slot)] = t;
+                    route_of_token[idx] = slot;
                     grouped_w[static_cast<std::size_t>(slot)] = r_w[idx];
                     grouped_ps[static_cast<std::size_t>(slot)] = r_ps[idx];
                 }
@@ -15237,8 +19493,18 @@ struct GenericRuntime::Impl {
             const std::uint32_t down_type = gemm_type_id(w.ffn_down->type);
             const std::uint32_t gu_slice32 = static_cast<std::uint32_t>(w.gu_slice_bytes);
             const std::uint32_t down_slice32 = static_cast<std::uint32_t>(w.down_slice_bytes);
+            NINFER_HIP_CHECK(hipMemcpyAsync(ink_pair_scale_dev.data(), grouped_ps.data(),
+                                            rbytes, hipMemcpyHostToDevice, stream_h));
+            const bool host_grouped = run_grouped_moe_layer(
+                v.layer, T, TOPK, E, H, EF, *w.ffn_gate_up, *w.ffn_gate_up, *w.ffn_down,
+                gu_type, gu_type, down_type, "inkling2", counts.data(), offsets.data(),
+                grouped_ids.data(), grouped_w.data(), route_of_token.data(), ffn_normed, T,
+                ink_group_act.as<float>(), ink_group_partial.as<float>(),
+                ink_moe_out.as<float>(), "moe.gate_up", "moe.down", 0.0f, true, 3,
+                ink_pair_scale_dev.as<float>(), c.gate_cap, c.up_cap);
             auto* group_ids_dev = ink_group_ids_dev.as<std::int32_t>();
             auto* group_w_dev = ink_group_w_dev.as<float>();
+            if (!host_grouped)
             for (int e = 0; e < E; ++e) {
                 const int cnt = counts[static_cast<std::size_t>(e)];
                 if (cnt <= 0) continue;
@@ -15265,6 +19531,23 @@ struct GenericRuntime::Impl {
                 ops::ggml::moe_scatter_add_f32(ink_moe_out.as<float>(),
                                                ink_down_buf.as<float>(), ids_e, w_e, cnt, H,
                                                stream_h);
+            }
+            }
+            if (std::getenv("NINFER_RDNA2_INK_DUMP") && vi == 0) {
+                stream.synchronize();
+                std::vector<float> gg(routes * std::size_t(EF));
+                NINFER_HIP_CHECK(hipMemcpy(gg.data(), ink_group_act.data(),
+                                           gg.size() * 4, hipMemcpyDeviceToHost));
+                std::vector<float> mo(std::size_t(T) * H);
+                NINFER_HIP_CHECK(hipMemcpy(mo.data(), ink_moe_out.data(), mo.size() * 4,
+                                           hipMemcpyDeviceToHost));
+                double sg = 0.0, sm = 0.0;
+                for (float f : gg) sg += f;
+                for (float f : mo) sm += f;
+                std::fprintf(stderr,
+                             "[dump] gate_sum=%.6g out_sum=%.6g gg=%.6g,%.6g,%.6g,%.6g "
+                             "mo=%.6g,%.6g,%.6g,%.6g\n",
+                             sg, sm, gg[0], gg[1], gg[2], gg[3], mo[0], mo[1], mo[2], mo[3]);
             }
             ops::inkling2::shortconv_f32(
                 ink_moe_out.as<float>(), H, 0, w.ffn_post_conv_dev.as<float>(), nullptr, 0,
@@ -15372,6 +19655,7 @@ struct GenericRuntime::Impl {
             c.expert_ff != 2304 || c.index_heads != 32 || c.index_dim != 128 ||
             c.index_topk != 512)
             throw std::runtime_error("deepseek41: unsupported geometry");
+        c.top_k = moe_topk_override(c.top_k);
 
         const auto& ratios = gguf.value("deepseek41.attention.compress_ratios")
                                  .require_ints("deepseek41.attention.compress_ratios");
@@ -15531,7 +19815,7 @@ struct GenericRuntime::Impl {
         upload_vec(window_freq, ds41_freq_window_dev, "ds41_freq_window");
         upload_vec(compressed_freq, ds41_freq_compressed_dev, "ds41_freq_compressed");
 
-        chunk_capacity = std::max(1, std::min(chunk_capacity, 64));
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 512));
         ds41_chunk_capacity = chunk_capacity;
         ds41_ring = ((c.window + chunk_capacity + 255) / 256) * 256;
         if (ds41_ring < 256) ds41_ring = 256;
@@ -17312,6 +21596,71 @@ struct GenericRuntime::Impl {
                 if (e < 0 || e >= E) throw std::runtime_error("qwen35moe route id out of range");
                 ++counts[static_cast<std::size_t>(e)];
             }
+            // CPU expert share (NINFER_RDNA2_CPU_SHARE = percent of the host-resident misses):
+            // these experts are computed on the CPU from their pinned host copies while the GPU
+            // runs the rest, so their VRAM copies are skipped.
+            const std::uint32_t cpu_gate_type = gemm_type_id(w.ffn_gate_exps->type);
+            const std::uint32_t cpu_up_type = gemm_type_id(w.ffn_up_exps->type);
+            const std::uint32_t cpu_down_type = gemm_type_id(w.ffn_down_exps->type);
+            const char* cpu_share_env = std::getenv("NINFER_RDNA2_CPU_SHARE");
+            const int cpu_share_pct =
+                cpu_share_env ? std::clamp(std::atoi(cpu_share_env), 0, 100) : 0;
+            std::vector<char> on_cpu(static_cast<std::size_t>(E), 0);
+            std::vector<CpuMoeRoute> cpu_routes;
+            const int cpu_gu_be = ops::host::stored_block_elems(cpu_gate_type);
+            const int cpu_d_be = ops::host::stored_block_elems(cpu_down_type);
+            const bool cpu_share_ok =
+                cpu_share_pct > 0 && cache->host_slot_count() > 0 &&
+                cpu_gate_type == cpu_up_type && cpu_gu_be != 0 && cpu_d_be != 0 &&
+                (H % cpu_gu_be) == 0 && (EF % cpu_gu_be) == 0 && (EF % cpu_d_be) == 0;
+            if (cpu_share_pct > 0 && !cpu_share_ok && std::getenv("NINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr,
+                             "[cpu-share-off] layer=%d host_slots=%zu gate_type=%u up_type=%u "
+                             "down_type=%u H=%d EF=%d\n",
+                             l, cache->host_slot_count(), cpu_gate_type, cpu_up_type,
+                             cpu_down_type, H, EF);
+            if (cpu_share_ok) {                std::vector<int> cand;
+                for (int e = 0; e < E; ++e)
+                    if (counts[static_cast<std::size_t>(e)] > 0 && !cache->vram_has(l, e) &&
+                        cache->host_has_expert(l, e))
+                        cand.push_back(e);
+                const std::size_t take = std::min(
+                    cand.size(),
+                    (cand.size() * static_cast<std::size_t>(cpu_share_pct) + 99) / 100);
+                std::partial_sort(
+                    cand.begin(), cand.begin() + std::ptrdiff_t(take), cand.end(),
+                    [&](int a, int b) {
+                        return counts[static_cast<std::size_t>(a)] >
+                               counts[static_cast<std::size_t>(b)];
+                    });
+                for (std::size_t i = 0; i < take; ++i)
+                    on_cpu[static_cast<std::size_t>(cand[i])] = 1;
+                for (int t = 0; t < T; ++t)
+                    for (int j = 0; j < topk; ++j) {
+                        const std::size_t idx = std::size_t(t) * topk + j;
+                        const int e = r_ids[idx];
+                        if (on_cpu[static_cast<std::size_t>(e)])
+                            cpu_routes.push_back({e, t, r_w[idx]});
+                    }
+                for (int e = 0; e < E; ++e)
+                    if (on_cpu[static_cast<std::size_t>(e)])
+                        counts[static_cast<std::size_t>(e)] = 0;
+                if (!cpu_routes.empty()) {
+                    if (q35m_cpu_norm_cap < std::size_t(T) * std::size_t(H)) {
+                        q35m_cpu_norm_pin = PinnedBuffer::allocate(std::size_t(T) * H * 4, 0);
+                        q35m_cpu_norm_cap = std::size_t(T) * std::size_t(H);
+                    }
+                    NINFER_HIP_CHECK(hipMemcpyAsync(q35m_cpu_norm_pin.data(), norm,
+                                                    std::size_t(T) * H * 4,
+                                                    hipMemcpyDeviceToHost, stream_h));
+                    if (!q35m_cpu_norm_event)
+                        q35m_cpu_norm_event = std::make_unique<Event>(device);
+                    q35m_cpu_norm_event->record(stream_h);
+                }
+                if (std::getenv("NINFER_RDNA2_MOE_DEBUG"))
+                    std::fprintf(stderr, "[cpu-share] layer=%d experts=%zu routes=%zu\n", l,
+                                 take, cpu_routes.size());
+            }
             std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
             for (int e = 0; e < E; ++e)
                 offsets[static_cast<std::size_t>(e) + 1] =
@@ -17324,6 +21673,10 @@ struct GenericRuntime::Impl {
                 for (int j = 0; j < topk; ++j) {
                     const std::size_t idx = std::size_t(t) * topk + j;
                     const int e = r_ids[idx];
+                    if (on_cpu[static_cast<std::size_t>(e)]) {
+                        route_slot_of[idx] = -1;
+                        continue;
+                    }
                     const int slot = cursor[static_cast<std::size_t>(e)]++;
                     grouped_ids[static_cast<std::size_t>(slot)] = t;
                     grouped_w[static_cast<std::size_t>(slot)] = r_w[idx];
@@ -17425,6 +21778,25 @@ struct GenericRuntime::Impl {
                    nullptr, true);
             ops::qwen4::scale_add_rows_f32(ffn_out, q35m_shexp_out.as<float>(),
                                            q35m_shexp_gate.as<float>(), T, H, stream_h);
+            // CPU share results: merge into ffn_out before the residual add. The GPU has
+            // been running the routed and shared experts while the host computed these.
+            if (!cpu_routes.empty()) {
+                q35m_cpu_norm_event->synchronize();
+                const std::size_t elems = std::size_t(T) * std::size_t(H);
+                q35m_cpu_out_host.assign(elems, 0.0f);
+                run_cpu_moe_share(l, T, H, EF, cpu_gate_type, cpu_down_type, cpu_routes,
+                                  static_cast<const float*>(q35m_cpu_norm_pin.data()),
+                                  q35m_cpu_out_host.data());
+                if (q35m_cpu_out_cap < elems) {
+                    q35m_cpu_out_dev = DeviceBuffer::allocate(elems * 4, "q35m_cpu_share_out");
+                    q35m_cpu_out_cap = elems;
+                }
+                NINFER_HIP_CHECK(hipMemcpyAsync(q35m_cpu_out_dev.data(),
+                                                q35m_cpu_out_host.data(), elems * 4,
+                                                hipMemcpyHostToDevice, stream_h));
+                ops::ggml::add_inplace_f32(ffn_out, q35m_cpu_out_dev.as<float>(), T * H,
+                                          stream_h);
+            }
             ops::ggml::add_inplace_f32(x, ffn_out, T * H, stream_h);
             if (q35m_df2_available && q35m_df2_active) {
                 const int slot = q35m_df2.tap_slot_of_layer[static_cast<std::size_t>(l)];
@@ -18739,6 +23111,9 @@ struct GenericRuntime::Impl {
             deepseek41_logits_rows(hidden_rows, rows);
         else if (arch == "inkling2_loop") inkling_logits_rows(hidden_rows, rows);
         else if (arch == "laguna") laguna_logits_rows(hidden_rows, rows);
+        else if (arch == "gemma4") gemma4_logits_rows(hidden_rows, rows);
+        else if (arch == "flint") flint_logits_rows(hidden_rows, rows);
+        else if (arch == "hy_v4_flash") hy4_logits_rows(hidden_rows, rows);
         else throw std::runtime_error("logits_rows: unsupported architecture '" + arch + "'");
     }
 
@@ -19545,7 +23920,8 @@ struct GenericRuntime::Impl {
             r.decode_tokens = static_cast<int>(r.output_token_ids.size());
             r.decode_seconds = st[static_cast<std::size_t>(s)].decode_busy;
             r.total_seconds = r.prefill_seconds + r.decode_seconds;
-            r.text = tok.decode(r.output_token_ids, true);
+            if (!opts[static_cast<std::size_t>(s)].skip_text_decode)
+                r.text = tok.decode(r.output_token_ids, true);
             out.push_back(std::move(r));
         }
         save_route_profile();
@@ -19573,6 +23949,12 @@ struct GenericRuntime::Impl {
             deepseek4_forward_chunk(ids, pos0);
         } else if (arch == "qwen4exp") {
             qwen4_forward_chunk(ids, pos0);
+        } else if (arch == "gemma4") {
+            gemma4_forward_chunk(ids, pos0);
+        } else if (arch == "flint") {
+            flint_forward_chunk(ids, pos0);
+        } else if (arch == "hy_v4_flash") {
+            hy4_forward_chunk(ids, pos0);
         } else if (arch == "llama" || arch == "qwen2" || arch == "bitnet") {
             dense_forward_chunk(ids, pos0);
         } else {
@@ -19604,6 +23986,12 @@ struct GenericRuntime::Impl {
             deepseek41_logits(hidden_row);
         } else if (arch == "qwen4exp") {
             qwen4_logits(hidden_row);
+        } else if (arch == "gemma4") {
+            gemma4_logits_rows(hidden_row, 1);
+        } else if (arch == "flint") {
+            flint_logits_rows(hidden_row, 1);
+        } else if (arch == "hy_v4_flash") {
+            hy4_logits_rows(hidden_row, 1);
         } else if (arch == "llama" || arch == "qwen2" || arch == "bitnet") {
             dense_logits(hidden_row);
         } else {
@@ -19621,6 +24009,9 @@ struct GenericRuntime::Impl {
         if (arch == "deepseek2") return ds2.vocab;
         if (arch == "deepseek41" || arch == "deepseek4") return ds41.vocab;
         if (arch == "qwen4exp") return q4.vocab;
+        if (arch == "gemma4") return gemma4.vocab;
+        if (arch == "flint") return flint.vocab;
+        if (arch == "hy_v4_flash") return hy4.vocab;
         if (arch == "llama" || arch == "qwen2" || arch == "bitnet") return dense.vocab;
         return 0;
     }
@@ -19707,6 +24098,7 @@ struct GenericRuntime::Impl {
             }
         } else if (arch == "inkling2_loop") {
             for (const InklingVisit& v : ink_visits) {
+                if (v.kv_owner >= 0) continue;
                 InklingVisit& mv = const_cast<InklingVisit&>(v);
                 mv.k_cache.zero(stream);
                 mv.v_cache.zero(stream);
@@ -19782,6 +24174,43 @@ struct GenericRuntime::Impl {
             ds41_history.clear();
             ds41_pass = Ds41Pass::Full;
             ds41_win_start = 0;
+        } else if (arch == "gemma4") {
+            for (int l = 0; l < gemma4.layers; ++l) {
+                Gemma4Layer& w = gemma4_layers[static_cast<std::size_t>(l)];
+                if (w.k_cache.data())
+                    NINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
+                                                    stream.handle()));
+                if (w.v_cache.data())
+                    NINFER_HIP_CHECK(hipMemsetAsync(w.v_cache.data(), 0, w.v_cache.bytes(),
+                                                    stream.handle()));
+            }
+        } else if (arch == "flint") {
+            for (int l = 0; l < flint.layers; ++l) {
+                FlintLayer& w = flint_layers[static_cast<std::size_t>(l)];
+                if (w.k_cache.data())
+                    NINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
+                                                    stream.handle()));
+                if (w.v_cache.data())
+                    NINFER_HIP_CHECK(hipMemsetAsync(w.v_cache.data(), 0, w.v_cache.bytes(),
+                                                    stream.handle()));
+            }
+        } else if (arch == "hy_v4_flash") {
+            for (int l = 0; l < hy4.layers; ++l) {
+                Hy4Layer& w = hy4_layers[static_cast<std::size_t>(l)];
+                if (w.k_cache.data())
+                    NINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
+                                                    stream.handle()));
+                if (w.idx_pooled.data())
+                    NINFER_HIP_CHECK(hipMemsetAsync(w.idx_pooled.data(), 0, w.idx_pooled.bytes(),
+                                                    stream.handle()));
+                if (w.idx_tail_iv.data()) {
+                    NINFER_HIP_CHECK(hipMemsetAsync(w.idx_tail_iv.data(), 0,
+                                                    w.idx_tail_iv.bytes(), stream.handle()));
+                    NINFER_HIP_CHECK(hipMemsetAsync(w.idx_tail_ig.data(), 0,
+                                                    w.idx_tail_ig.bytes(), stream.handle()));
+                }
+            }
+            hy4_history.clear();
         } else if (arch == "llama" || arch == "qwen2" || arch == "bitnet") {
             for (int l = 0; l < dense.layers; ++l) {
                 DenseLayer& w = dense_layers[static_cast<std::size_t>(l)];
@@ -19983,6 +24412,11 @@ struct GenericRuntime::Impl {
                << " rel=" << ink.rel << " experts=" << ink.experts
                << " top_k=" << ink.top_k << " expert_ff=" << ink.expert_ff
                << " vocab=" << ink.vocab;
+            if (ink_loom) {
+                os << " ink_loom=1";
+                if (ink_loom_mode != "publish") os << " ink_loom_mode=" << ink_loom_mode;
+                if (ink_loom_layers != "all") os << " ink_loom_layers=" << ink_loom_layers;
+            }
             if (ink_ds_available)
                 os << " ink_ds=1 ink_ds_active=" << int(ink_ds_active)
                    << " ink_ds_taps=" << ink_ds.taps << " ink_ds_block=" << ink_ds.block
@@ -20019,6 +24453,67 @@ struct GenericRuntime::Impl {
             if (ds4_mtp_available)
                 os << " ds4_mtp=1 ds4_mtp_active=" << int(ds4_mtp_active)
                    << " ds4_mtp_vram_mib=" << (ds4_mtp_vram_estimate >> 20);
+        } else if (arch == "gemma4") {
+            int full_layers = 0;
+            for (char f : gemma4.full) if (f) ++full_layers;
+            os << " layers=" << gemma4.layers << " hidden=" << gemma4.hidden
+               << " inter=" << gemma4.inter << " heads=" << gemma4.heads
+               << " head_dim_swa=" << gemma4.head_dim_swa
+               << " head_dim_full=" << gemma4.head_dim_full
+               << " full_layers=" << full_layers
+               << " sliding_window=" << gemma4.window << " vocab=" << gemma4.vocab;
+            if (gemma4.moe)
+                os << " experts=" << gemma4.expert_count << " top_k=" << gemma4.top_k
+                   << " expert_ff=" << gemma4.expert_ff;
+            os << " kv_bytes=" << kv_bytes_total << " workspace_bytes=" << workspace_bytes_total;
+        } else if (arch == "flint") {
+            int full_layers = 0, rope_layers = 0;
+            for (char s : flint.sliding) if (!s) ++full_layers;
+            for (char r : flint.rope) if (r) ++rope_layers;
+            os << " layers=" << flint.layers << " hidden=" << flint.hidden
+               << " inter=" << flint.inter << " heads=" << flint.heads
+               << " kv_heads=" << flint.kv_heads << " head_dim=" << flint.head_dim
+               << " dense_blocks=" << flint.dense_blocks
+               << " full_layers=" << full_layers << " rope_layers=" << rope_layers
+               << " sliding_window=" << flint.window << " vocab=" << flint.vocab;
+            if (flint.experts > 0)
+                os << " experts=" << flint.experts << " top_k=" << flint.top_k
+                   << " expert_ff=" << flint.expert_ff << " shared_ff=" << flint.shared_ff;
+            os << " kv_bytes=" << kv_bytes_total << " workspace_bytes=" << workspace_bytes_total;
+        } else if (arch == "hy_v4_flash") {
+            int swa_layers = 0, sparse_layers = 0;
+            for (char s : hy4.swa) {
+                if (s) ++swa_layers;
+                else ++sparse_layers;
+            }
+            os << " layers=" << hy4.layers << " hidden=" << hy4.hidden
+               << " inter=" << hy4.inter << " hc_streams=" << hy4.hc_streams
+               << " q_lora=" << hy4.q_lora << " kv_lora=" << hy4.kv_lora
+               << " qk_dim=" << hy4.qk_dim << " v_dim=" << hy4.v_dim
+               << " swa_layers=" << swa_layers << " sparse_layers=" << sparse_layers
+               << " sliding_window=" << hy4.window
+               << " indexer_heads=" << hy4.idx_heads << " indexer_dim=" << hy4.idx_dim
+               << " indexer_topk=" << hy4.idx_topk << " indexer_kpool=" << hy4.kpool
+               << " indexer_picks=" << hy4.n_picks
+               << " dense_layers=" << hy4.dense_layers << " vocab=" << hy4.vocab;
+            if (hy4.experts > 0)
+                os << " experts=" << hy4.experts << " top_k=" << hy4.top_k
+                   << " expert_ff=" << hy4.expert_ff << " expert_lat=" << hy4.expert_lat
+                   << " shared_ff=" << hy4.shared_ff;
+            os << " engram_layers=" << hy4.engram_layers.size();
+            if (!hy4.engram_layers.empty())
+                os << " engram_cols=" << hy4.engram_cols
+                   << " engram_head_dim=" << hy4.engram_head_dim;
+            os << " kv_bytes=" << kv_bytes_total << " workspace_bytes=" << workspace_bytes_total;
+            if (kv_host_env) {
+                os << " hy4_host_kv_bytes=" << hy4_host_kv_bytes
+                   << " hy4_stage_rows_cap=" << hy4_stage_rows_cap
+                   << " hy4_host_h2d_bytes=" << hy4_host_h2d_bytes
+                   << " hy4_host_d2h_bytes=" << hy4_host_d2h_bytes
+                   << " hy4_host_calls=" << hy4_host_calls;
+            }
+            os << " hy4_q_fast=" << hy4_q_fast << " hy4_q_slow=" << hy4_q_slow
+               << " hy4_v_fast=" << hy4_v_fast << " hy4_v_slow=" << hy4_v_slow;
         } else if (arch == "llama" || arch == "qwen2" || arch == "bitnet") {
             os << " layers=" << dense.layers << " hidden=" << dense.hidden
                << " inter=" << dense.inter << " heads=" << dense.heads
@@ -20094,7 +24589,8 @@ struct GenericRuntime::Impl {
            << " pinned_slots=" << cache->pinned_count()
            << " cache_budget_mib=" << (cache->budget_bytes() >> 20)
            << " host_cache_slots=" << cache->host_slot_count()
-           << " host_cache_budget_mib=" << (cache->host_budget_bytes() >> 20);
+           << " host_cache_budget_mib=" << (cache->host_budget_bytes() >> 20)
+           << " host_cache_budget_cfg_mib=" << (host_budget_configured_bytes >> 20);
         if (arch != "qwen4exp") {
             os << " kv_rot=" << int(generic_kv_rot4)
                << " kv_rot_mode="
@@ -20112,7 +24608,7 @@ struct GenericRuntime::Impl {
                << " kv_rot_vbits=" << generic_rot_v_bits;
         }
         os << " kv_host=" << int(kv_host_env);
-        if (kv_host_env) {
+        if (kv_host_env && arch != "hy_v4_flash") {
             const RotHostKv& hkv = arch == "k2-horizon" ? k2_host_kv : q3_host_kv;
             os << " kv_host_bytes=" << hkv.host_bytes
                << " kv_host_stage_rows=" << hkv.stage_rows
@@ -20414,6 +24910,18 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     const int prompt_len = static_cast<int>(prompt_ids.size());
     int prefill_step = 0;
     im.deepseek41_begin_prefill();
+    int prefix_next = -1;
+    const bool prefix_cache = std::getenv("NINFER_RDNA2_PREFIX_CACHE") != nullptr;
+    if (prefix_cache && im.prefix_cache_ready()) {
+        int hit = 0;
+        const int entry = im.prefix_lookup(prompt_ids, &hit);
+        if (entry >= 0 && hit > 0) {
+            im.prefix_restore(entry);
+            pos = hit;
+            const int cached_next = im.prefix_snaps[static_cast<std::size_t>(entry)].next;
+            if (hit == prompt_len && cached_next >= 0) prefix_next = cached_next;
+        }
+    }
     while (pos < prompt_len) {
         const int T = std::min(im.chunk_capacity, prompt_len - pos);
         std::vector<int> ids(prompt_ids.begin() + pos, prompt_ids.begin() + pos + T);
@@ -20453,6 +24961,9 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                       : im.arch == "deepseek4" ? im.ds41.hidden
                       : im.arch == "inkling2_loop" ? im.ink.hidden
                       : im.arch == "qwen4exp" ? im.q4.hidden
+                      : im.arch == "gemma4" ? im.gemma4.hidden
+                      : im.arch == "flint" ? im.flint.hidden
+                      : im.arch == "hy_v4_flash" ? im.hy4.hidden
                       : (im.arch == "llama" || im.arch == "qwen2" || im.arch == "bitnet")
                           ? im.dense.hidden : 0;
     if (std::getenv("NINFER_RDNA2_DEBUG_PREFILL") && im.arch == "qwen4exp") {
@@ -20476,10 +24987,14 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             logit_top5("prow", r, logits.data(), valid_tokens);
         }
     }
-    int next = run_head(im.x_buf.as<float>() + std::size_t(last_row) * hidden);
+    int next = prefix_next >= 0
+                   ? prefix_next
+                   : run_head(im.x_buf.as<float>() + std::size_t(last_row) * hidden);
     if (ds4_mtp_use) im.ds4_mtp_seed(prompt_ids);
     const double prefill_end = now_seconds();
     result.prefill_seconds = prefill_end - prefill_start;
+    if (prefix_cache && im.prefix_cache_ready())
+        im.prefix_capture(prompt_ids, next);
 
     std::vector<int> stop_ids = go.stop_token_ids;
     if (stop_ids.empty()) {
@@ -20805,6 +25320,47 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                 continue;
             }
         }
+        const bool g4_chain = im.arch == "gemma4" && im.g4_chain_enabled &&
+                              !im.trace.enabled() && !logit_debug && spec_max == 0 &&
+                              std::getenv("NINFER_RDNA2_NO_DEVICE_CHAIN") == nullptr;
+        if (g4_chain) {
+            const int remaining =
+                go.max_new_tokens - static_cast<int>(result.output_token_ids.size());
+            const int ctx_left = im.options.max_context - pos;
+            const int cap = 8;
+            const int steps = std::min({cap, remaining, ctx_left});
+            if (steps > 0) {
+                const bool terminal =
+                    remaining <= cap && remaining <= ctx_left;
+                std::int32_t chain_ids[8];
+                im.gemma4_chain_decode(token, pos, steps, chain_ids);
+                const int append_count = terminal ? steps : steps - 1;
+                bool stop = false;
+                for (int i = 0; i < append_count; ++i) {
+                    const int t = chain_ids[i];
+                    if (is_stop(t)) {
+                        result.hit_stop = true;
+                        stop = true;
+                        break;
+                    }
+                    result.output_token_ids.push_back(t);
+                    if (static_cast<int>(result.output_token_ids.size()) >=
+                        go.max_new_tokens) {
+                        stop = true;
+                        break;
+                    }
+                }
+                if (terminal) {
+                    pos += steps;
+                    break;
+                }
+                if (stop) break;
+                next = chain_ids[steps - 1];
+                pos += steps;
+                decode_step += steps;
+                continue;
+            }
+        }
         im.trace.set_step("decode", decode_step++);
         im.forward({token}, pos);
         if (ink_ds_use) im.ink_ds_inject(1, pos);
@@ -20837,7 +25393,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     result.decode_seconds = decode_end - decode_start;
     result.total_seconds = decode_end - total_start;
     result.decode_tokens = static_cast<int>(result.output_token_ids.size());
-    result.text = tok.decode(result.output_token_ids, true);
+    if (!go.skip_text_decode) result.text = tok.decode(result.output_token_ids, true);
     im.decode_phase_active = false;
     im.save_route_profile();
     return result;
