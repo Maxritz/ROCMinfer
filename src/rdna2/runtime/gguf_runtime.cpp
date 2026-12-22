@@ -806,12 +806,12 @@ public:
                     const std::uint64_t elems = cfg.sbpe[k2] / sbb * sbe;
                     if (elems == 0 || elems % dbe != 0) continue;
                     const std::uint64_t conv = elems / dbe * dbb;
-                    // Byte-shrinking targets are gated: a first attempt that kept the
-                    // stored slot layout (converted data at the slice start, padding
-                    // after) produced out-of-range route ids at runtime even though the
-                    // codec pair itself measures plausible (host probe: Q4_K->Q2_K rms
-                    // 0.157, Q4_K->Q3_K 0.19), so the open issue is the per-family
-                    // slice/pointer interaction, not the encoder.
+                    // Byte-shrinking targets are gated. Bisect result (temporary
+                    // per-slice mask, since removed): gate-only and up-only runs are
+                    // clean, but gate+up together and down alone produce out-of-range
+                    // route ids - the fused gate/up kernel and the down kernel do not
+                    // tolerate converted slices, while the codec pairs themselves probe
+                    // fine (Q4_K->Q2_K rms 0.157). Un-gating needs kernel-level work.
                     if (conv != cfg.sbpe[k2]) continue;
                     const std::uint64_t probe_n = std::max(sbe, dbe);
                     if (!requant_blocks(st, dst, probe_in, probe_out, probe_n)) continue;
