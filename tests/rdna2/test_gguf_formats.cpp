@@ -3836,22 +3836,30 @@ bool test_batch_invariance(Device& device, Stream& stream) {
                 blk[3] = 0x28;
                 for (int s = 0; s < 12; ++s) blk[4 + s] &= 0x3F;
             }
-        std::vector<float> x(std::size_t(nr) * k);
+        // The split-K z dimension is chosen from the token count, so batch invariance must
+        // be audited at both a narrow batch and a wide one where NUM_SPLITS differs
+        // (ggml_ops.hip selects the split count from the grid shape).
+        const int nr_wide = 64;
+        std::vector<float> x(std::size_t(nr_wide) * k);
         for (auto& e : x) e = dist(rng);
         DeviceBuffer wd = DeviceBuffer::allocate(packed.size(), "bi_wm");
         DeviceBuffer xd = DeviceBuffer::allocate(x.size() * 4, "bi_xm");
         h2d(wd, packed, stream);
         h2d(xd, x, stream);
-        audit("matmul_q4k", nr, mrows,
-              [&](float* out) {
-                  ops::ggml::matmul_f32(12, wd.data(), mrows, k, xd.as<float>(), nr, mrows,
-                                        out, h);
-              },
-              [&](float* out, int t) {
-                  ops::ggml::matmul_f32(12, wd.data(), mrows, k,
-                                        xd.as<float>() + std::size_t(t) * k, 1, mrows, out,
-                                        h);
-              });
+        auto matmul_audit = [&](int tokens, const char* label) {
+            audit(label, tokens, mrows,
+                  [&](float* out) {
+                      ops::ggml::matmul_f32(12, wd.data(), mrows, k, xd.as<float>(), tokens,
+                                            mrows, out, h);
+                  },
+                  [&](float* out, int t) {
+                      ops::ggml::matmul_f32(12, wd.data(), mrows, k,
+                                            xd.as<float>() + std::size_t(t) * k, 1, mrows,
+                                            out, h);
+                  });
+        };
+        matmul_audit(nr, "matmul_q4k");
+        matmul_audit(nr_wide, "matmul_q4k_t64");
     }
     // Grouped MoE: a route's gate/up output must not depend on another expert's load.
     {
