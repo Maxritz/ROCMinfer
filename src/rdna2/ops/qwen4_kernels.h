@@ -168,6 +168,14 @@ void qsa_sparse_attention_bf16_grouped_f32(
     const int* selected, const int* counts, int tokens, int pos0, int max_context,
     int q_heads, int kv_heads, int head_dim, int block_budget, float* out,
     hipStream_t stream, float score_scale, int cache_rows);
+// Tree-masked variant of qsa_sparse_attention_bf16_f32 for verification rows (tokens <= 8):
+// `parent` is a device int array in topological order and inside the verify batch only
+// ancestors are visible. A chain parent array reproduces the causal kernel exactly.
+void qsa_sparse_attention_bf16_tree_f32(
+    const float* q, const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+    const int* selected, const int* counts, const int* parent, int tokens, int pos0,
+    int max_context, int q_heads, int kv_heads, int head_dim, int block_budget, float* out,
+    hipStream_t stream, float score_scale, int cache_rows);
 // Sparse GQA attention over selected complete blocks plus the query's own tail for
 // INT8 and rotated (ROT 4/8-bit, including hybrid K/V) quantized flat caches.
 void qsa_sparse_attention_int8_f32(const float* q, const std::uint8_t* k_cache,

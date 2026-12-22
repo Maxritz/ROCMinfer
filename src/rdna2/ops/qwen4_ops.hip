@@ -1697,6 +1697,131 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_bf16_kernel(
     }
 }
 
+// Tree-masked QSA sparse attention for verification rows: identical to
+// qsa_sparse_attention_bf16_kernel except that positions inside the verify batch are
+// visible only to their descendants. `parent` is a device int array in topological
+// order; a chain (parent[t] = t - 1) reproduces the causal kernel exactly.
+__launch_bounds__(128) __global__ void qsa_sparse_attention_bf16_tree_kernel(
+    const float* __restrict__ q, const std::uint16_t* __restrict__ k_cache,
+    const std::uint16_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, const int* __restrict__ parent, int tokens, int pos0,
+    int max_context, int q_heads, int kv_heads, int head_dim, int block_budget,
+    float* __restrict__ out, float score_scale, int cache_rows,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxD = 512;
+    constexpr int kMaxWarps = 4;
+    extern __shared__ float smem[];
+    float* part_out = smem;
+    float* part_m = smem + kMaxWarps * kMaxD;
+    float* part_l = part_m + kMaxWarps;
+    const int block = int(blockIdx.x);
+    const int t = block / q_heads;
+    const int qh = block % q_heads;
+    if (t >= tokens || head_dim > kMaxD) return;
+    // Ancestor-or-self bitmask of this verify row (topological order, nodes <= 8).
+    unsigned int anc_mask = 0;
+    for (int a2 = t; a2 >= 0 && a2 < 8;) {
+        anc_mask |= (1u << a2);
+        a2 = parent[a2];
+    }
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int qpos = pos0 + t;
+    const int kvh = qh / (q_heads / kv_heads);
+    const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * head_dim;
+    const int dr = (head_dim + 31) / 32;
+    float qreg[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        qreg[r] = (d < head_dim) ? qvec[d] : 0.0f;
+    }
+    float acc[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    for (int i = warp; i < total; i += kMaxWarps) {
+        int pos;
+        if (i < count * 4) {
+            const int b = sel[i >> 2];
+            pos = b * 4 + (i & 3);
+        } else {
+            pos = tail_begin + (i - count * 4);
+        }
+        // Tree mask: prefix positions stay visible; verify-batch positions only when
+        // they are ancestors of this row.
+        if (pos >= pos0) {
+            const int node = pos - pos0;
+            if (node >= 8 || ((anc_mask >> node) & 1u) == 0) continue;
+        }
+        const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+        if (pos < 0 || pos >= max_context || row < 0 || row >= max_context) continue;
+        const std::uint16_t* krow =
+            k_cache + (std::uint64_t(row) * kv_heads + kvh) * head_dim;
+        float dot = 0.0f;
+        for (int r = 0; r < dr; ++r) {
+            const int d = lane + 32 * r;
+            if (d < head_dim) dot = fmaf(qreg[r], bf16_to_f32(krow[d]), dot);
+        }
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        const std::uint16_t* vrow =
+            v_cache + (std::uint64_t(row) * kv_heads + kvh) * head_dim;
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+            for (int r = 0; r < dr; ++r) {
+                const int d = lane + 32 * r;
+                if (d < head_dim) acc[r] = acc[r] * alpha + bf16_to_f32(vrow[d]);
+            }
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+            for (int r = 0; r < dr; ++r) {
+                const int d = lane + 32 * r;
+                if (d < head_dim) acc[r] = fmaf(w, bf16_to_f32(vrow[d]), acc[r]);
+            }
+        }
+    }
+    if (lane == 0) {
+        part_m[warp] = m;
+        part_l[warp] = l;
+    }
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        if (d < head_dim) part_out[warp * kMaxD + d] = acc[r];
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    const int valid_warps = min(kMaxWarps, total);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
+    float gl = 0.0f;
+    float gout[kMaxD / 32];
+    for (int r = 0; r < dr; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid_warps; ++w) {
+        const float scale = (part_m[w] == -INFINITY) ? 0.0f : expf(part_m[w] - gm);
+        gl += part_l[w] * scale;
+        for (int r = 0; r < dr; ++r) {
+            const int d = lane + 32 * r;
+            if (d < head_dim) gout[r] += scale * part_out[w * kMaxD + d];
+        }
+    }
+    const float inv = (gl > 0.0f) ? 1.0f / gl : 0.0f;
+    float* ovec = out + (std::uint64_t(t) * q_heads + qh) * head_dim;
+    for (int r = 0; r < dr; ++r) {
+        const int d = lane + 32 * r;
+        if (d < head_dim) ovec[d] = gout[r] * inv;
+    }
+}
+
 // Sparse slab-paged BF16 attention (16-page slabs, tpp tokens per 4 KiB page).
 __launch_bounds__(128) __global__ void qsa_sparse_attention_paged_kernel(
     const float* __restrict__ q, const std::uint64_t* __restrict__ page_table,
@@ -3702,6 +3827,31 @@ void qsa_sparse_attention_bf16_f32(const float* q, const std::uint16_t* k_cache,
     qsa_sparse_attention_bf16_kernel<<<static_cast<unsigned>(blocks), 128, smem, stream>>>(
         q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads, kv_heads,
         head_dim, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_sparse_attention_bf16_tree_f32(
+    const float* q, const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+    const int* selected, const int* counts, const int* parent, int tokens, int pos0,
+    int max_context, int q_heads, int kv_heads, int head_dim, int block_budget, float* out,
+    hipStream_t stream, float score_scale, int cache_rows) {
+    if (tokens <= 0) return;
+    if (tokens > 8) throw std::invalid_argument("qsa tree attention: tokens <= 8");
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const int blocks = tokens * q_heads;
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_tree", static_cast<unsigned>(blocks), 1, 1, 128, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull +
+            std::uint64_t(tokens) * std::uint64_t(block_budget * 4 + 3) * kv_heads *
+                head_dim * 4ull,
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+    qsa_sparse_attention_bf16_tree_kernel<<<static_cast<unsigned>(blocks), 128, smem, stream>>>(
+        q, k_cache, v_cache, selected, counts, parent, tokens, pos0, max_context, q_heads,
+        kv_heads, head_dim, block_budget, out, score_scale, cache_rows, ts.slot,
+        ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }

@@ -7545,6 +7545,34 @@ bool test_qsa_sparse_quantized(Device& device, Stream& stream) {
     NINFER_HIP_CHECK(hipStreamSynchronize(h));
     const auto ref = d2h<float>(out_b, out_elems, stream);
 
+    // Tree-masked variant with a chain parent array must reproduce the causal kernel
+    // exactly (8 rows is the verify cap; only those rows are compared).
+    {
+        const int nt = 8;
+        std::vector<int> parent(static_cast<std::size_t>(nt));
+        for (int t = 0; t < nt; ++t) parent[std::size_t(t)] = t - 1;
+        DeviceBuffer pd = DeviceBuffer::allocate(parent.size() * 4, "qsa_sq_par");
+        h2d(pd, parent, stream);
+        DeviceBuffer out_c = DeviceBuffer::allocate(out_elems * 4, "qsa_sq_out_c");
+        DeviceBuffer out_t = DeviceBuffer::allocate(out_elems * 4, "qsa_sq_out_t");
+        ops::qwen4::qsa_sparse_attention_bf16_f32(
+            qd.as<float>(), kb.as<std::uint16_t>(), vb.as<std::uint16_t>(), seld.as<int>(),
+            cntd.as<int>(), nt, 0, maxctx, qh, kvh, hd, budget, out_c.as<float>(), h, scale, 0);
+        ops::qwen4::qsa_sparse_attention_bf16_tree_f32(
+            qd.as<float>(), kb.as<std::uint16_t>(), vb.as<std::uint16_t>(), seld.as<int>(),
+            cntd.as<int>(), pd.as<int>(), nt, 0, maxctx, qh, kvh, hd, budget,
+            out_t.as<float>(), h, scale, 0);
+        NINFER_HIP_CHECK(hipStreamSynchronize(h));
+        const auto cref = d2h<float>(out_c, out_elems, stream);
+        const auto tref = d2h<float>(out_t, out_elems, stream);
+        double tmax = 0.0;
+        const std::size_t cmp = std::size_t(nt) * qh * hd;
+        for (std::size_t i = 0; i < cmp; ++i)
+            tmax = std::max(tmax, std::fabs(double(cref[i]) - double(tref[i])));
+        std::printf("qsa_tree chain vs causal max_abs=%.3g %s\n", tmax,
+                    tmax == 0.0 ? "BITWISE" : (tmax < 1e-6 ? "PASS" : "FAIL"));
+    }
+
     struct QMode {
         int kb, vb;
         const char* name;
