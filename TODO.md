@@ -657,3 +657,45 @@ as-stored/lossless-default contract; **EV** = evaluated only, no runtime code.
    option with quality gates and Veltra-style prefix state snapshots for
    hybrid models.
 5. Implement dense Qwen4 next (reuse Qwen4exp GDN/QSA blocks with dense SwiGLU MLP and no PLE, synthetic reference parity), then Edge0, Dexter-1 and the missing serving/vision/TP/platform surfaces. Hy4-Flash text runtime is now implemented and synthetic-verified; its real artifact/KV/serving work is in item 1/2 and §3.1.
+
+## llama.cpp ROCm vs NInfer-RDNA2 (barebones pp32 / tg8, RX 6700 XT)
+
+Measured 2026-12-23: `C:\Users\rr\Desktop\llamabins\rocm` (llama.cpp build 06a0bf671, `-ngl 99`) vs `ninfer_rdna2_bench_e2e` (32-token prompt, 8 decode, cold process). `pp32`/`tg8` are llama.cpp tokens/s; ours are prefill/decode tokens/s. Ratios are ours/llama.
+
+| model | llama pp32 | llama tg8 | ours pp32 | ours tg8 | prefill ratio | decode ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| `tinyllama-15M-stories-Q3_K_M.gguf` | 12288.31 | 1000.79 | 110 | 1857.8 | 1% | 186% |
+| `Bitnet-SmolLM-135M.Q3_K_M.gguf` | - | - | 97.4 | 1566.5 | - | - |
+| `Bitnet-SmolLM-135M.Q8_0.gguf` | - | - | 96 | 1507.2 | - | - |
+| `Tiny-Moe.Q4_K_M.gguf` | 4340.04 | 636.43 | - | - | - | - |
+| `Ternary-Bonsai-2-2B-PTQ1_0.gguf` | 29.62 | 13.08 | 741 | 346.8 | 2,502% | 2,651% |
+| `bitnet-b1.58-2B-4T-TQ2_0.gguf` | 464.65 | 66.93 | 79.3 | 150 | 17% | 224% |
+| `camne-1.5b-Q4_K_M.gguf` | 1866.09 | 223.28 | 90.5 | 170.8 | 5% | 76% |
+| `caden-sql-1.5b-q4_k_m.gguf` | 1866.37 | 223.81 | 88.5 | 172.4 | 5% | 77% |
+| `smolcode-coder-cpp-1.5b-q4_k_m.gguf` | 1833.58 | 225.84 | 89.1 | 179.2 | 5% | 79% |
+| `MiniCPM5-2B-Q4_K_M.gguf` | 1312.60 | 162.70 | 85 | 136.6 | 6% | 84% |
+| `qwen-tq1-tok.gguf` | 403.13 | 178.67 | 81.2 | 67.4 | 20% | 38% |
+| `qwen-coder-3b-tq1-absmean.gguf` | 414.60 | 178.91 | 81.1 | 67.5 | 20% | 38% |
+| `Ternary-Bonsai-2-27B-PQ2_0.gguf` | - | - | 9.9 | 4.1 | - | - |
+| `Ternary-Bonsai-2-27B-Abliterated-PTQ1_0-MTP-Q4_0.gguf` | 2.17 | 1.65 | 11.1 | 4.6 | 512% | 279% |
+| `Inkling-2-Mini-UD-Q2_K_XL.gguf` | 218.38 | 59.94 | 63.1 | 31.9 | 29% | 53% |
+| `AH-Inkling-2-Mini-IQ2_M.gguf` | - | - | 36 | 13.9 | - | - |
+| `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` | 222.51 | 60.27 | 70.1 | 40.9 | 32% | 68% |
+| `DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf` | 634.35 | 133.15 | 76.7 | 107.1 | 12% | 80% |
+| `gemma-4-26B_q4_0-it.gguf` | 304.74 | 44.48 | 21 | 20.7 | 7% | 47% |
+| `gemma-4-31B_q4_0-it.gguf` | 82.32 | 3.83 | 7.4 | 0.5 | 9% | 13% |
+| `Gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf` | 489.71 | 95.12 | 78.3 | 103.2 | 16% | 108% |
+| `26B-A1.5B-Inkling-The-Deckard4-GLM-ps1-HERE2-Q4_K_M.gguf` | 247.66 | 40.93 | 17.5 | 34.8 | 7% | 85% |
+| `GLM-4.7-Flash-Q4_K_M.gguf` | 185.36 | 30.92 | 13.9 | 19 | 7% | 61% |
+| `Whittle-Next-27B-A3B-v4.4-Q5_K_M.gguf` | 169.03 | 23.75 | 11.7 | 18.1 | 7% | 76% |
+| `Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf` | 244.68 | 29.30 | 19.8 | 23.9 | 8% | 82% |
+| `Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf` | 201.92 | 19.99 | 18.2 | 18.4 | 9% | 92% |
+| `Tiel-Coder-35B-A3B-MTP-APEX.gguf` | 183.80 | 18.74 | 15.9 | 19.8 | 9% | 106% |
+| `K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf` | 107.61 | 17.42 | 14.3 | 14.2 | 13% | 82% |
+| `Qwen3-Coder-53B-A3B-Instruct-TOTAL-RECALL-v2-MASTER-CODER-L.i1-Q4_K_M.gguf` | 67.78 | 11.19 | 5.1 | 9.5 | 8% | 85% |
+| `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf` | 154.51 | 17.24 | 20 | 27.3 | 13% | 158% |
+| `Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI.gguf` | 65.57 | 7.97 | 7.8 | 12.7 | 12% | 159% |
+| `Ornith-1.5-122B-UD-IQ2_XXS.gguf` | 65.90 | 8.30 | 2.1 | 4.1 | 3% | 49% |
+| `DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf` | 4.30 | 2.00 | 5.9 | 6.4 | 137% | 320% |
+
+Read: prefill is 3-32% of llama.cpp nearly everywhere (median ~9%) - the idle/sync chain is the gap; decode is mixed (38-186% typical, above 100% on several large MoE models: Gemma 4 26B 108%, Tiel 106%, Qwen4-35B 158%, Qwen3.8 159%, DeepSeek-V4-Flash 320%).
