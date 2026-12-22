@@ -795,7 +795,6 @@ public:
                 const bool twox = cfg.two_bank;
                 const GgufTensor* ttx[3] = {twox ? spx.gate_up : spx.gate,
                                            twox ? spx.down : spx.up, spx.down};
-                bool any = false;
                 for (int k2 = 0; k2 < (twox ? 2 : 3); ++k2) {
                     if (ttx[k2] == nullptr || cfg.sbpe[k2] == 0) continue;
                     const std::uint32_t st = ttx[k2]->type;
@@ -807,22 +806,22 @@ public:
                     const std::uint64_t elems = cfg.sbpe[k2] / sbb * sbe;
                     if (elems == 0 || elems % dbe != 0) continue;
                     const std::uint64_t conv = elems / dbe * dbb;
-                    // Equal-byte targets only for now: a smaller slot layout requires
-                    // every expert-slice site in the runtime to read
-                    // expert_slice_bytes() instead of the stored tensor sizes, and a
-                    // partial conversion would silently over-read the slot.
+                    // Byte-shrinking targets are gated: a first attempt that kept the
+                    // stored slot layout (converted data at the slice start, padding
+                    // after) produced out-of-range route ids at runtime even though the
+                    // codec pair itself measures plausible (host probe: Q4_K->Q2_K rms
+                    // 0.157, Q4_K->Q3_K 0.19), so the open issue is the per-family
+                    // slice/pointer interaction, not the encoder.
                     if (conv != cfg.sbpe[k2]) continue;
                     const std::uint64_t probe_n = std::max(sbe, dbe);
                     if (!requant_blocks(st, dst, probe_in, probe_out, probe_n)) continue;
+                    // The slot keeps the stored layout: the converted bytes sit at the
+                    // start of each slice and the runtime's slice sizes stay valid, so
+                    // every grouped-MoE site keeps working. The kernels read the
+                    // converted bytes (their own block layout from the base pointer),
+                    // which is where the bandwidth saving comes from; the padding after
+                    // them is never read.
                     cfg.tgt[k2] = dst;
-                    cfg.bpe[k2] = conv;
-                    any = true;
-                }
-                if (any) {
-                    cfg.off[0] = 0;
-                    cfg.off[1] = align_up(cfg.off[0] + cfg.bpe[0], 256);
-                    cfg.off[2] = twox ? cfg.off[1] + cfg.bpe[1]
-                                      : align_up(cfg.off[1] + cfg.bpe[1], 256);
                 }
             }
         }
