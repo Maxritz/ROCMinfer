@@ -2842,6 +2842,49 @@ bool test_fused_gate_up_oracle(Device& device, Stream& stream) {
 bool test_fused_down_oracle(Device& device, Stream& stream) {
     (void)device;
     const auto h = stream.handle();
+    // Minimal case first: one row, one 256-block, one token. A divergence here is a
+    // kernel-level bug independent of any requantization.
+    {
+        std::mt19937 rng2(99);
+        std::uniform_int_distribution<int> bd2(0, 255);
+        std::normal_distribution<float> xd2(0.0f, 0.5f);
+        std::vector<std::uint8_t> w1(84);
+        for (auto& b : w1) b = std::uint8_t(bd2(rng2));
+        w1[80] = 0x00;
+        w1[81] = 0x24;
+        w1[82] = 0x00;
+        w1[83] = 0x24;
+        for (int s2 = 0; s2 < 16; ++s2) w1[std::size_t(s2)] = 0x11;
+        std::vector<float> x1(512);
+        for (auto& v : x1) v = xd2(rng2);
+        std::vector<std::int32_t> idv{0, 0};  // both tokens accumulate into row 0
+        std::vector<float> wtv{1.0f, 1.0f};
+        DeviceBuffer w1d = DeviceBuffer::allocate(84, "fdm_w");
+        DeviceBuffer x1d = DeviceBuffer::allocate(512 * 4, "fdm_x");
+        DeviceBuffer id0d = DeviceBuffer::allocate(8, "fdm_id");
+        DeviceBuffer wt0d = DeviceBuffer::allocate(8, "fdm_wt");
+        h2d(w1d, w1, stream);
+        h2d(x1d, x1, stream);
+        h2d(id0d, idv, stream);
+        h2d(wt0d, wtv, stream);
+        DeviceBuffer o1 = DeviceBuffer::allocate(4, "fdm_o");
+        NINFER_HIP_CHECK(hipMemsetAsync(o1.data(), 0, 4, h));
+        const bool ran = ops::ggml::fused_moe_down_scatter_f32(
+            10u, w1d.data(), 1, 256, x1d.as<float>(), 2, 1, o1.as<float>(),
+            id0d.as<std::int32_t>(), wt0d.as<float>(), h);
+        DeviceBuffer ref1 = DeviceBuffer::allocate(4, "fdm_ref");
+        double refsum = 0.0;
+        for (int t = 0; t < 2; ++t) {
+            ops::ggml::matmul_f32(10u, w1d.data(), 1, 256, x1d.as<float>() + std::size_t(t) * 256,
+                                  1, 1, ref1.as<float>(), h);
+            NINFER_HIP_CHECK(hipStreamSynchronize(h));
+            refsum += double(d2h<float>(ref1, 1, stream)[0]);
+        }
+        NINFER_HIP_CHECK(hipStreamSynchronize(h));
+        const auto g1 = d2h<float>(o1, 1, stream);
+        std::printf("fused_down minimal rows=1 k=256 tokens=2 ran=%d got=%.6g ref=%.6g\n",
+                    int(ran), g1[0], refsum);
+    }
     const int rows = 128, k = 1024, tokens = 2;
     std::mt19937 rng(6160);
     std::uniform_int_distribution<int> bd(0, 255);
