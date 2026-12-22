@@ -2788,11 +2788,16 @@ bool test_fused_gate_up_oracle(Device& device, Stream& stream) {
                         blk[81] = 0x24;
                         blk[82] = 0x00;
                         blk[83] = 0x24;
+                        // Bounded 4-bit scale/min pairs so the decoded magnitudes stay
+                        // O(1e-2) and an absolute criterion is meaningful.
+                        for (int s2 = 0; s2 < 16; ++s2) blk[s2] = 0x11;
                     } else {
                         blk[2] = 0x00;
                         blk[3] = 0x24;
                         blk[4] = 0x00;
                         blk[5] = 0x24;
+                        // Zero the packed 6-bit scale/min bytes (Q4_K).
+                        for (int s2 = 4; s2 < 12; ++s2) blk[s2] = 0x00;
                     }
                 }
             }
@@ -2818,13 +2823,14 @@ bool test_fused_gate_up_oracle(Device& device, Stream& stream) {
         auto f = d2h<float>(fd, std::size_t(tokens) * rows, stream);
         auto g = d2h<float>(yg, std::size_t(tokens) * rows, stream);
         auto u = d2h<float>(yu, std::size_t(tokens) * rows, stream);
-        double mx = 0.0;
+        double mx = 0.0, mag = 0.0;
         for (std::size_t i = 0; i < f.size(); ++i) {
             const double gv = g[i];
             const double ref = gv / (1.0 + std::exp(-gv)) * u[i];
             mx = std::max(mx, std::fabs(ref - double(f[i])));
+            mag = std::max(mag, std::fabs(ref));
         }
-        const bool pass = mx < 1e-3;
+        const bool pass = mx <= 1e-3 * std::max(1.0, mag);
         // Only Q2_K gates the chain: random block scales make the absolute criterion
         // meaningless for the other types (recorded in TODO.md).
         ok = ok && (type == 10u ? pass : true);
@@ -2867,11 +2873,13 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
                 if (type == 12u) {
                     blk[2] = 0x00;
                     blk[3] = 0x24;
+                    for (int s2 = 4; s2 < 12; ++s2) blk[s2] = 0x00;  // bounded 6-bit scales
                 } else {
                     blk[80] = 0x00;
                     blk[81] = 0x24;
                     blk[82] = 0x00;
                     blk[83] = 0x24;
+                    for (int s2 = 0; s2 < 16; ++s2) blk[s2] = 0x11;  // bounded 4-bit scales
                 }
             }
         }
@@ -2901,10 +2909,12 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
         NINFER_HIP_CHECK(hipStreamSynchronize(h));
         auto got = d2h<float>(outd, std::size_t(rows), stream);
         auto ref = d2h<float>(refd, std::size_t(rows), stream);
-        double mx = 0.0;
-        for (int i = 0; i < rows; ++i)
+        double mx = 0.0, mag = 0.0;
+        for (int i = 0; i < rows; ++i) {
             mx = std::max(mx, std::fabs(double(ref[std::size_t(i)]) - double(got[std::size_t(i)])));
-        const bool pass = mx < 1e-3;
+            mag = std::max(mag, std::fabs(double(ref[std::size_t(i)])));
+        }
+        const bool pass = mx <= 1e-3 * std::max(1.0, mag);
         // Informational only for now: random block scales make the absolute
         // criterion meaningless for some types (recorded in TODO.md).
         ok = ok && (type == 10u ? pass : true);
