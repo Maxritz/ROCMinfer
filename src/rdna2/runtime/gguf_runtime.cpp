@@ -769,9 +769,14 @@ public:
             if (layer_bytes > max_stride) max_stride = layer_bytes;
             active.push_back(static_cast<int>(l));
         }
-        // Resolve per-layer requantization targets (opt-in -RQ). Only equal-byte
-        // conversions are wired so far (Q4_K or IQ4_NL -> Q4_0 are all 144 bytes per 256
-        // values), so the slot layout above stays valid while the data is re-encoded.
+        // Resolve per-layer requantization targets (opt-in -RQ): a conversion is
+        // accepted when the codec pair actually works (one-block probe) and it never
+        // grows the slice. bpe/off become the converted slot layout; sbpe keeps the
+        // stored sizes for file reads.
+        for (std::size_t l = 0; l < layers_; ++l) {
+            LayerConfig& cfg = layer_cfg_[l];
+            for (int k2 = 0; k2 < 3; ++k2) cfg.sbpe[k2] = cfg.bpe[k2];
+        }
         if (requant_bits_ > 0) {
             using namespace ops::host;
             const std::uint32_t dst = requant_bits_ == 2   ? 10u
@@ -781,28 +786,47 @@ public:
                                       : requant_bits_ == 6 ? 14u
                                       : requant_bits_ == 8 ? 8u
                                                            : 16u;
-            for (std::size_t l = 0; l < layers_; ++l) {
+            std::uint8_t probe_in[512] = {};
+            std::uint8_t probe_out[1024] = {};
+            for (std::size_t l = 0; l < layers_ && requant_block_elems(dst) > 0; ++l) {
                 LayerConfig& cfg = layer_cfg_[l];
                 if (cfg.experts <= 0) continue;
                 const ExpertLayerSpec& spx = specs_[l];
                 const bool twox = cfg.two_bank;
                 const GgufTensor* ttx[3] = {twox ? spx.gate_up : spx.gate,
                                            twox ? spx.down : spx.up, spx.down};
+                bool any = false;
                 for (int k2 = 0; k2 < (twox ? 2 : 3); ++k2) {
-                    if (ttx[k2] == nullptr || cfg.bpe[k2] == 0) continue;
+                    if (ttx[k2] == nullptr || cfg.sbpe[k2] == 0) continue;
                     const std::uint32_t st = ttx[k2]->type;
                     const std::uint64_t sbe = std::uint64_t(requant_block_elems(st));
                     const std::uint64_t sbb = std::uint64_t(requant_block_bytes(st));
                     const std::uint64_t dbe = std::uint64_t(requant_block_elems(dst));
                     const std::uint64_t dbb = std::uint64_t(requant_block_bytes(dst));
                     if (sbe == 0 || sbb == 0 || dbe == 0 || dbb == 0) continue;
-                    const std::uint64_t elems = cfg.bpe[k2] / sbb * sbe;
+                    const std::uint64_t elems = cfg.sbpe[k2] / sbb * sbe;
+                    if (elems == 0 || elems % dbe != 0) continue;
                     const std::uint64_t conv = elems / dbe * dbb;
-                    if (conv != cfg.bpe[k2]) continue;
-                    if (dst == 2u && (st == 12u || st == 20u)) cfg.tgt[k2] = dst;
+                    // Equal-byte targets only for now: a smaller slot layout requires
+                    // every expert-slice site in the runtime to read
+                    // expert_slice_bytes() instead of the stored tensor sizes, and a
+                    // partial conversion would silently over-read the slot.
+                    if (conv != cfg.sbpe[k2]) continue;
+                    const std::uint64_t probe_n = std::max(sbe, dbe);
+                    if (!requant_blocks(st, dst, probe_in, probe_out, probe_n)) continue;
+                    cfg.tgt[k2] = dst;
+                    cfg.bpe[k2] = conv;
+                    any = true;
+                }
+                if (any) {
+                    cfg.off[0] = 0;
+                    cfg.off[1] = align_up(cfg.off[0] + cfg.bpe[0], 256);
+                    cfg.off[2] = twox ? cfg.off[1] + cfg.bpe[1]
+                                      : align_up(cfg.off[1] + cfg.bpe[1], 256);
                 }
             }
         }
+        requant_in_.assign(static_cast<std::size_t>(max_stride > 0 ? max_stride : 0), 0);
         active_layers_ = active;
         expert_stride_ = max_stride;
         layer_slot_bytes_.assign(layers_, 0);
@@ -1073,6 +1097,15 @@ public:
             which > 2)
             return 0;
         return layer_cfg_[std::size_t(layer)].off[which];
+    }
+
+    // Bytes per expert slice as the kernels see them (the requantized layout when a
+    // target applies), for callers sizing grouped-MoE jobs and trace accounting.
+    [[nodiscard]] std::uint64_t expert_slice_bytes(int layer, int which) const {
+        if (!configured_ || layer < 0 || std::size_t(layer) >= layers_ || which < 0 ||
+            which > 2)
+            return 0;
+        return layer_cfg_[std::size_t(layer)].bpe[which];
     }
 
     // Stored type the MoE kernels must use for an expert tensor: the requantization
@@ -1373,13 +1406,16 @@ private:
     struct LayerConfig {
         int experts = 0;
         int config = -1;
+        // Slot layout: bpe/off describe the bytes the MoE kernels read (the requantized
+        // layout when a target applies); sbpe is the stored per-expert byte count used
+        // for file reads.
         std::uint64_t bpe[3] = {0, 0, 0};
+        std::uint64_t sbpe[3] = {0, 0, 0};
         std::uint64_t off[3] = {0, 0, 0};
         bool two_bank = false;
         // Runtime requantization (opt-in `-RQ`): the stored type is read from the file
         // as-is, re-encoded during staging, and the MoE kernels are launched with the
-        // target type. Only equal-byte conversions are wired so far, so the slot layout
-        // (bpe/off) is unchanged; 0 means keep the stored type.
+        // target type. 0 means keep the stored type.
         std::uint32_t tgt[3] = {0, 0, 0};
     };
 
@@ -2098,30 +2134,29 @@ private:
         const GgufTensor* ts[3] = {two ? sp.gate_up : sp.gate, two ? sp.down : sp.up,
                                    sp.down};
         for (int k = 0; k < (two ? 2 : 3); ++k) {
-            const std::uint64_t off = std::uint64_t(expert) * c.bpe[k];
-            files_.read_at(ts[k]->part, ts[k]->file_offset + off, dst + c.off[k], c.bpe[k]);
-        }
-        // Opt-in -RQ: re-encode equal-byte expert slices in place (block-chunked
-        // through a stack buffer, since source and destination overlap).
-        for (int k = 0; k < (two ? 2 : 3); ++k) {
-            if (c.tgt[k] == 0) continue;
+            const std::uint64_t off = std::uint64_t(expert) * c.sbpe[k];
+            if (c.tgt[k] == 0) {
+                files_.read_at(ts[k]->part, ts[k]->file_offset + off, dst + c.off[k],
+                               c.sbpe[k]);
+                continue;
+            }
+            // Opt-in -RQ: read the stored slice into the read buffer, then re-encode
+            // it into the (possibly smaller) slot layout block by block.
             using namespace ops::host;
+            std::uint8_t* tin = requant_in_.data();
+            files_.read_at(ts[k]->part, ts[k]->file_offset + off, tin, c.sbpe[k]);
             const int sbe = requant_block_elems(ts[k]->type);
             const int sbb = requant_block_bytes(ts[k]->type);
             const int dbe = requant_block_elems(c.tgt[k]);
             const int dbb = requant_block_bytes(c.tgt[k]);
-            if (sbe == 0 || dbe == 0) continue;
-            std::uint8_t* seg = dst + c.off[k];
             const std::uint64_t elems =
-                c.bpe[k] / std::uint64_t(sbb) * std::uint64_t(sbe);
-            std::uint8_t tmp_in[4096];
+                c.sbpe[k] / std::uint64_t(sbb) * std::uint64_t(sbe);
+            std::uint8_t* seg = dst + c.off[k];
             for (std::uint64_t done = 0; done < elems;) {
                 const std::uint64_t n = std::min<std::uint64_t>(4096, elems - done);
                 const std::uint64_t in_off = done / std::uint64_t(sbe) * std::uint64_t(sbb);
-                const std::uint64_t in_len = n / std::uint64_t(sbe) * std::uint64_t(sbb);
                 const std::uint64_t out_off = done / std::uint64_t(dbe) * std::uint64_t(dbb);
-                std::memcpy(tmp_in, seg + in_off, static_cast<std::size_t>(in_len));
-                if (!requant_blocks(ts[k]->type, c.tgt[k], tmp_in, seg + out_off, n))
+                if (!requant_blocks(ts[k]->type, c.tgt[k], tin + in_off, seg + out_off, n))
                     throw std::runtime_error("WeightCache: expert requantization failed");
                 done += n;
             }
@@ -2349,6 +2384,9 @@ private:
     std::size_t layers_ = 0;
     std::vector<ExpertLayerSpec> specs_;
     std::vector<LayerConfig> layer_cfg_;
+    // Stored-format staging bytes for the opt-in -RQ expert conversion (read buffer,
+    // sized to the largest stored layer slot).
+    std::vector<std::uint8_t> requant_in_;
     std::vector<int> active_layers_;
     std::vector<int> vram_quota_cap_;
     int dynamic_reserve_ = 0;
