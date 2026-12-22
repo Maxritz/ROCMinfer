@@ -25062,6 +25062,10 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     std::vector<int> history;
     std::vector<float> verify_logits;
     std::vector<std::int32_t> verify_ids;
+    // Per-draft-position acceptance (2601.11580: acceptance varies by position, so the
+    // aggregate counter is not enough to choose a width). Index r = draft position.
+    std::uint64_t spec_pos_verified[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    std::uint64_t spec_pos_accepted[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (spec_max > 0) history = prompt_ids;
     while (static_cast<int>(result.output_token_ids.size()) < go.max_new_tokens) {
         const int token = next;
@@ -25300,6 +25304,10 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                         next_after = cand;
                     }
                 }
+                for (int r = 0; r < K - 1 && r < 8; ++r) {
+                    ++spec_pos_verified[r];
+                    if (r < accepted - 1) ++spec_pos_accepted[r];
+                }
                 if (std::getenv("NINFER_RDNA2_SPEC_LOG")) {
                     std::fprintf(stderr, "[spec] pos=%d out=%zu K=%d accepted=%d next=%d done=%d batch=",
                                  pos, result.output_token_ids.size(), K, accepted, next_after,
@@ -25435,6 +25443,15 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     if (!go.skip_text_decode) result.text = tok.decode(result.output_token_ids, true);
     im.decode_phase_active = false;
     im.save_route_profile();
+    if (std::getenv("NINFER_RDNA2_SPEC_POS_LOG") || std::getenv("NINFER_RDNA2_SPEC_LOG")) {
+        std::fprintf(stderr, "[spec-pos]");
+        for (int r = 0; r < 8; ++r)
+            if (spec_pos_verified[r])
+                std::fprintf(stderr, " r%d=%llu/%llu", r,
+                             static_cast<unsigned long long>(spec_pos_accepted[r]),
+                             static_cast<unsigned long long>(spec_pos_verified[r]));
+        std::fprintf(stderr, "\n");
+    }
     return result;
 }
 
