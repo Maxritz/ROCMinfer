@@ -769,6 +769,40 @@ public:
             if (layer_bytes > max_stride) max_stride = layer_bytes;
             active.push_back(static_cast<int>(l));
         }
+        // Resolve per-layer requantization targets (opt-in -RQ). Only equal-byte
+        // conversions are wired so far (Q4_K or IQ4_NL -> Q4_0 are all 144 bytes per 256
+        // values), so the slot layout above stays valid while the data is re-encoded.
+        if (requant_bits_ > 0) {
+            using namespace ops::host;
+            const std::uint32_t dst = requant_bits_ == 2   ? 10u
+                                      : requant_bits_ == 3 ? 11u
+                                      : requant_bits_ == 4 ? 2u
+                                      : requant_bits_ == 5 ? 13u
+                                      : requant_bits_ == 6 ? 14u
+                                      : requant_bits_ == 8 ? 8u
+                                                           : 16u;
+            for (std::size_t l = 0; l < layers_; ++l) {
+                LayerConfig& cfg = layer_cfg_[l];
+                if (cfg.experts <= 0) continue;
+                const ExpertLayerSpec& spx = specs_[l];
+                const bool twox = cfg.two_bank;
+                const GgufTensor* ttx[3] = {twox ? spx.gate_up : spx.gate,
+                                           twox ? spx.down : spx.up, spx.down};
+                for (int k2 = 0; k2 < (twox ? 2 : 3); ++k2) {
+                    if (ttx[k2] == nullptr || cfg.bpe[k2] == 0) continue;
+                    const std::uint32_t st = ttx[k2]->type;
+                    const std::uint64_t sbe = std::uint64_t(requant_block_elems(st));
+                    const std::uint64_t sbb = std::uint64_t(requant_block_bytes(st));
+                    const std::uint64_t dbe = std::uint64_t(requant_block_elems(dst));
+                    const std::uint64_t dbb = std::uint64_t(requant_block_bytes(dst));
+                    if (sbe == 0 || sbb == 0 || dbe == 0 || dbb == 0) continue;
+                    const std::uint64_t elems = cfg.bpe[k2] / sbb * sbe;
+                    const std::uint64_t conv = elems / dbe * dbb;
+                    if (conv != cfg.bpe[k2]) continue;
+                    if (dst == 2u && (st == 12u || st == 20u)) cfg.tgt[k2] = dst;
+                }
+            }
+        }
         active_layers_ = active;
         expert_stride_ = max_stride;
         layer_slot_bytes_.assign(layers_, 0);
@@ -1039,6 +1073,28 @@ public:
             which > 2)
             return 0;
         return layer_cfg_[std::size_t(layer)].off[which];
+    }
+
+    // Stored type the MoE kernels must use for an expert tensor: the requantization
+    // target when the slice is re-encoded during staging, otherwise the stored type.
+    [[nodiscard]] std::uint32_t expert_type(int layer, const GgufTensor& t) const {
+        if (!configured_ || layer < 0 || std::size_t(layer) >= layers_) return t.type;
+        const LayerConfig& c = layer_cfg_[std::size_t(layer)];
+        if (c.experts <= 0) return t.type;
+        const ExpertLayerSpec& sp = specs_[std::size_t(layer)];
+        int which = -1;
+        if (c.two_bank) {
+            if (&t == sp.gate_up) which = 0;
+            else if (&t == sp.down) which = 1;
+        } else if (&t == sp.gate) {
+            which = 0;
+        } else if (&t == sp.up) {
+            which = 1;
+        } else if (&t == sp.down) {
+            which = 2;
+        }
+        if (which < 0) return t.type;
+        return c.tgt[which] ? c.tgt[which] : t.type;
     }
 
     // Maximum number of distinct experts of one layer whose VRAM slot pointers remain valid
@@ -1320,6 +1376,11 @@ private:
         std::uint64_t bpe[3] = {0, 0, 0};
         std::uint64_t off[3] = {0, 0, 0};
         bool two_bank = false;
+        // Runtime requantization (opt-in `-RQ`): the stored type is read from the file
+        // as-is, re-encoded during staging, and the MoE kernels are launched with the
+        // target type. Only equal-byte conversions are wired so far, so the slot layout
+        // (bpe/off) is unchanged; 0 means keep the stored type.
+        std::uint32_t tgt[3] = {0, 0, 0};
     };
 
     static std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
@@ -2039,6 +2100,31 @@ private:
         for (int k = 0; k < (two ? 2 : 3); ++k) {
             const std::uint64_t off = std::uint64_t(expert) * c.bpe[k];
             files_.read_at(ts[k]->part, ts[k]->file_offset + off, dst + c.off[k], c.bpe[k]);
+        }
+        // Opt-in -RQ: re-encode equal-byte expert slices in place (block-chunked
+        // through a stack buffer, since source and destination overlap).
+        for (int k = 0; k < (two ? 2 : 3); ++k) {
+            if (c.tgt[k] == 0) continue;
+            using namespace ops::host;
+            const int sbe = requant_block_elems(ts[k]->type);
+            const int sbb = requant_block_bytes(ts[k]->type);
+            const int dbe = requant_block_elems(c.tgt[k]);
+            const int dbb = requant_block_bytes(c.tgt[k]);
+            if (sbe == 0 || dbe == 0) continue;
+            std::uint8_t* seg = dst + c.off[k];
+            const std::uint64_t elems =
+                c.bpe[k] / std::uint64_t(sbb) * std::uint64_t(sbe);
+            std::uint8_t tmp_in[4096];
+            for (std::uint64_t done = 0; done < elems;) {
+                const std::uint64_t n = std::min<std::uint64_t>(4096, elems - done);
+                const std::uint64_t in_off = done / std::uint64_t(sbe) * std::uint64_t(sbb);
+                const std::uint64_t in_len = n / std::uint64_t(sbe) * std::uint64_t(sbb);
+                const std::uint64_t out_off = done / std::uint64_t(dbe) * std::uint64_t(dbb);
+                std::memcpy(tmp_in, seg + in_off, static_cast<std::size_t>(in_len));
+                if (!requant_blocks(ts[k]->type, c.tgt[k], tmp_in, seg + out_off, n))
+                    throw std::runtime_error("WeightCache: expert requantization failed");
+                done += n;
+            }
         }
         launch_staging_to_vram(layer, s, vram_slot);
     }
@@ -9192,9 +9278,9 @@ struct GenericRuntime::Impl {
                 std::uint64_t(EF) * meta_of(*w.ffn_up_exps).row_bytes;
             const std::uint64_t down_slice =
                 std::uint64_t(H) * meta_of(*w.ffn_down_exps).row_bytes;
-            const std::uint32_t gate_type = gemm_type_id(w.ffn_gate_exps->type);
-            const std::uint32_t up_type = gemm_type_id(w.ffn_up_exps->type);
-            const std::uint32_t down_type = gemm_type_id(w.ffn_down_exps->type);
+            const std::uint32_t gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+            const std::uint32_t up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+            const std::uint32_t down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             const bool fused_ok =
                 !std::getenv("NINFER_RDNA2_NO_FUSED_MOE") && gate_type == up_type &&
@@ -10572,9 +10658,9 @@ struct GenericRuntime::Impl {
                     std::uint64_t(EF) * w.gate_exp_row_bytes;
                 const std::uint64_t up_slice = std::uint64_t(EF) * w.up_exp_row_bytes;
                 const std::uint64_t down_slice = std::uint64_t(H) * w.down_exp_row_bytes;
-                const std::uint32_t gate_type = gemm_type_id(w.ffn_gate_exps->type);
-                const std::uint32_t up_type = gemm_type_id(w.ffn_up_exps->type);
-                const std::uint32_t down_type = gemm_type_id(w.ffn_down_exps->type);
+                const std::uint32_t gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+                const std::uint32_t up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+                const std::uint32_t down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
                 const char* type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
                 const bool fused_ok =
                     !std::getenv("NINFER_RDNA2_NO_FUSED_MOE") && gate_type == up_type &&
@@ -11919,7 +12005,7 @@ struct GenericRuntime::Impl {
                                               g4_route_weights_dev.as<float>(), stream_h),
                     "ggml.route_topk", T, E, 0);
                 const std::uint32_t gu_type = gemm_type_id(w.ffn_gate_up_exps->type);
-                const std::uint32_t down_type = gemm_type_id(w.ffn_down_exps->type);
+                const std::uint32_t down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
                 bool dev_routed = false;
                 if (!std::getenv("NINFER_RDNA2_NO_DEV_ROUTE") &&
                     moe_dev_layers == c.layers && moe_dev_experts == E &&
@@ -16337,9 +16423,9 @@ struct GenericRuntime::Impl {
             const std::uint64_t gate_slice = std::uint64_t(EF) * w.gate_exp_row_bytes;
             const std::uint64_t up_slice = std::uint64_t(EF) * w.up_exp_row_bytes;
             const std::uint64_t down_slice = std::uint64_t(H) * w.down_exp_row_bytes;
-            const std::uint32_t moe_gate_type = gemm_type_id(w.ffn_gate_exps->type);
-            const std::uint32_t moe_up_type = gemm_type_id(w.ffn_up_exps->type);
-            const std::uint32_t moe_down_type = gemm_type_id(w.ffn_down_exps->type);
+            const std::uint32_t moe_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+            const std::uint32_t moe_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+            const std::uint32_t moe_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* moe_type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             const bool moe_fused_ok =
                 !std::getenv("NINFER_RDNA2_NO_FUSED_MOE") && moe_gate_type == moe_up_type &&
@@ -16959,9 +17045,12 @@ struct GenericRuntime::Impl {
         const std::uint64_t gate_slice = std::uint64_t(EF) * w.gate_exp_row_bytes;
         const std::uint64_t up_slice = std::uint64_t(EF) * w.up_exp_row_bytes;
         const std::uint64_t down_slice = std::uint64_t(H) * w.down_exp_row_bytes;
-        const std::uint32_t moe_gate_type = gemm_type_id(w.ffn_gate_exps->type);
-        const std::uint32_t moe_up_type = gemm_type_id(w.ffn_up_exps->type);
-        const std::uint32_t moe_down_type = gemm_type_id(w.ffn_down_exps->type);
+        const std::uint32_t moe_gate_type =
+            gemm_type_id(cache->expert_type(layer_idx, *w.ffn_gate_exps));
+        const std::uint32_t moe_up_type =
+            gemm_type_id(cache->expert_type(layer_idx, *w.ffn_up_exps));
+        const std::uint32_t moe_down_type =
+            gemm_type_id(cache->expert_type(layer_idx, *w.ffn_down_exps));
         const char* moe_type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
         const bool moe_fused_ok =
             !std::getenv("NINFER_RDNA2_NO_FUSED_MOE") && moe_gate_type == moe_up_type &&
@@ -18228,9 +18317,9 @@ struct GenericRuntime::Impl {
             const std::uint64_t gate_slice_bytes = std::uint64_t(EF) * w.gate_exp_row_bytes;
             const std::uint64_t up_slice_bytes = std::uint64_t(EF) * w.up_exp_row_bytes;
             const std::uint64_t down_slice_bytes = std::uint64_t(H) * w.down_exp_row_bytes;
-            const std::uint32_t gate_type = gemm_type_id(w.ffn_gate_exps->type);
-            const std::uint32_t up_type = gemm_type_id(w.ffn_up_exps->type);
-            const std::uint32_t down_type = gemm_type_id(w.ffn_down_exps->type);
+            const std::uint32_t gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+            const std::uint32_t up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+            const std::uint32_t down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             prefetch_active_experts(l, counts);
             bool grouped_used = false;
@@ -20385,9 +20474,9 @@ struct GenericRuntime::Impl {
                                                                 stream.handle()),
                                       "ggml.route_topk", T, E, 0);
                 }
-                const std::uint32_t ds2_gate_type = gemm_type_id(w.ffn_gate_exps->type);
-                const std::uint32_t ds2_up_type = gemm_type_id(w.ffn_up_exps->type);
-                const std::uint32_t ds2_down_type = gemm_type_id(w.ffn_down_exps->type);
+                const std::uint32_t ds2_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+                const std::uint32_t ds2_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+                const std::uint32_t ds2_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
                 const char* ds2_type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
                 const std::size_t routes = std::size_t(T) * topk;
                 const bool ds2_fused_ok =
@@ -21027,9 +21116,9 @@ struct GenericRuntime::Impl {
                 std::uint64_t(EF) * w.gate_exp_row_bytes;
             const std::uint64_t up_slice_bytes = std::uint64_t(EF) * w.up_exp_row_bytes;
             const std::uint64_t down_slice_bytes = std::uint64_t(H) * w.down_exp_row_bytes;
-            const std::uint32_t ds41_gate_type = gemm_type_id(w.ffn_gate_exps->type);
-            const std::uint32_t ds41_up_type = gemm_type_id(w.ffn_up_exps->type);
-            const std::uint32_t ds41_down_type = gemm_type_id(w.ffn_down_exps->type);
+            const std::uint32_t ds41_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+            const std::uint32_t ds41_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+            const std::uint32_t ds41_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* ds41_type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             prefetch_active_experts(l, counts);
             bool ds41_grouped_used = false;
@@ -21450,9 +21539,9 @@ struct GenericRuntime::Impl {
                 std::uint64_t(H) * (std::uint64_t(w.ffn_down_exps->dims[0]) /
                                     artifact::gguf_type_info(w.ffn_down_exps->type).block_elems) *
                 artifact::gguf_type_info(w.ffn_down_exps->type).block_bytes;
-            const std::uint32_t q3_gate_type = gemm_type_id(w.ffn_gate_exps->type);
-            const std::uint32_t q3_up_type = gemm_type_id(w.ffn_up_exps->type);
-            const std::uint32_t q3_down_type = gemm_type_id(w.ffn_down_exps->type);
+            const std::uint32_t q3_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+            const std::uint32_t q3_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+            const std::uint32_t q3_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* q3_type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             const bool q3_fused_ok =
                 !std::getenv("NINFER_RDNA2_NO_FUSED_MOE") && q3_gate_type == q3_up_type &&
@@ -21700,9 +21789,9 @@ struct GenericRuntime::Impl {
             // CPU expert share (NINFER_RDNA2_CPU_SHARE = percent of the host-resident misses):
             // these experts are computed on the CPU from their pinned host copies while the GPU
             // runs the rest, so their VRAM copies are skipped.
-            const std::uint32_t cpu_gate_type = gemm_type_id(w.ffn_gate_exps->type);
-            const std::uint32_t cpu_up_type = gemm_type_id(w.ffn_up_exps->type);
-            const std::uint32_t cpu_down_type = gemm_type_id(w.ffn_down_exps->type);
+            const std::uint32_t cpu_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+            const std::uint32_t cpu_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+            const std::uint32_t cpu_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* cpu_share_env = std::getenv("NINFER_RDNA2_CPU_SHARE");
             const int cpu_share_pct =
                 cpu_share_env ? std::clamp(std::atoi(cpu_share_env), 0, 100) : 0;
@@ -21796,9 +21885,9 @@ struct GenericRuntime::Impl {
             const std::uint64_t gate_slice = std::uint64_t(EF) * w.gate_exp_row_bytes;
             const std::uint64_t up_slice = std::uint64_t(EF) * w.up_exp_row_bytes;
             const std::uint64_t down_slice = std::uint64_t(H) * w.down_exp_row_bytes;
-            const std::uint32_t gate_type = gemm_type_id(w.ffn_gate_exps->type);
-            const std::uint32_t up_type = gemm_type_id(w.ffn_up_exps->type);
-            const std::uint32_t down_type = gemm_type_id(w.ffn_down_exps->type);
+            const std::uint32_t gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+            const std::uint32_t up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+            const std::uint32_t down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             const bool fused_ok =
                 !std::getenv("NINFER_RDNA2_NO_FUSED_MOE") && gate_type == up_type &&
