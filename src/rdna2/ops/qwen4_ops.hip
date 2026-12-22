@@ -778,8 +778,10 @@ __launch_bounds__(512) __global__ void gdn_tree_commit_kernel(
         const int t = accepted[a];
         if (tid < head_dim) {
             const int pd = (tid >> 5) * 33 + (tid & 31);
+            // k comes from the gathered accepted-path rows (position a), while the
+            // factor is indexed by the original node index accepted[a].
             ksh[pd] =
-                qkvz[std::uint64_t(t) * stride + k_offset + std::size_t(kh) * head_dim + tid];
+                qkvz[std::uint64_t(a) * stride + k_offset + std::size_t(kh) * head_dim + tid];
             ush[tid] = u_factors[(std::size_t(t) * v_heads + s) * head_dim + tid];
         }
         __syncthreads();

@@ -5274,6 +5274,9 @@ struct GenericRuntime::Impl {
     // bitwise equivalent to the causal path, a branching one is the real tree.
     DeviceBuffer q4_verify_parent;
     int q4_verify_nodes = 0;
+    // Accepted node path of the last tree verify (topological node indices), consumed by
+    // the accepted-path commit in qwen4_restore_verified_state.
+    std::vector<int> q4_twig_path;
     // QSA block-indexer state (allocated only when max_context needs block pruning).
     std::vector<int> q4_qsa_slot;
     int q4_idx_budget_blocks = 0;
@@ -17525,12 +17528,16 @@ struct GenericRuntime::Impl {
         auto* qkvz = q4_qkvz.as<float>();
         auto* ba = q4_ba.as<float>();
         if (q4_twig_active) {
-            // The tree verify never advanced the recurrent state, so the accepted path is
-            // committed from the pre-tree state: node list 0..accepted-1 (a chain today).
-            std::vector<int> nodes(static_cast<std::size_t>(accepted));
-            for (int i = 0; i < accepted; ++i) nodes[static_cast<std::size_t>(i)] = i;
-            NINFER_HIP_CHECK(hipMemcpy(q4_twig_nodes.data(), nodes.data(),
-                                       nodes.size() * sizeof(int), hipMemcpyHostToDevice));
+            // The tree verify never advanced the recurrent state, so the accepted path
+            // is committed from the pre-tree state. q4_twig_path holds the accepted node
+            // indices in topological order; a chain is simply 0..accepted-1.
+            if (q4_twig_path.empty()) {
+                q4_twig_path.resize(static_cast<std::size_t>(accepted));
+                for (int i = 0; i < accepted; ++i) q4_twig_path[std::size_t(i)] = i;
+            }
+            NINFER_HIP_CHECK(hipMemcpy(q4_twig_nodes.data(), q4_twig_path.data(),
+                                       q4_twig_path.size() * sizeof(int),
+                                       hipMemcpyHostToDevice));
         }
         for (int l : q4_gdn_layer_ids) {
             Qwen4Layer& w = q4_layers[static_cast<std::size_t>(l)];
@@ -17546,14 +17553,38 @@ struct GenericRuntime::Impl {
                     w.recurrent_state.bytes(), hipMemcpyDeviceToDevice, stream_h));
             const std::size_t rowbase =
                 static_cast<std::size_t>(l) * static_cast<std::size_t>(q4_verify_max_rows);
-            NINFER_HIP_CHECK(hipMemcpyAsync(
-                qkvz, q4_hist_qkvz.as<float>() + rowbase * std::size_t(QKVZ),
-                static_cast<std::size_t>(accepted) * std::size_t(QKVZ) * 4,
-                hipMemcpyDeviceToDevice, stream_h));
-            NINFER_HIP_CHECK(hipMemcpyAsync(
-                ba, q4_hist_ba.as<float>() + rowbase * std::size_t(2 * c.gdn_v_heads),
-                static_cast<std::size_t>(accepted) * std::size_t(2 * c.gdn_v_heads) * 4,
-                hipMemcpyDeviceToDevice, stream_h));
+            bool path_chain = q4_twig_path.empty();
+            if (!path_chain) {
+                path_chain = q4_twig_path.size() == static_cast<std::size_t>(accepted);
+                for (int i = 0; i < accepted && path_chain; ++i)
+                    path_chain = q4_twig_path[static_cast<std::size_t>(i)] == i;
+            }
+            if (path_chain) {
+                NINFER_HIP_CHECK(hipMemcpyAsync(
+                    qkvz, q4_hist_qkvz.as<float>() + rowbase * std::size_t(QKVZ),
+                    static_cast<std::size_t>(accepted) * std::size_t(QKVZ) * 4,
+                    hipMemcpyDeviceToDevice, stream_h));
+                NINFER_HIP_CHECK(hipMemcpyAsync(
+                    ba, q4_hist_ba.as<float>() + rowbase * std::size_t(2 * c.gdn_v_heads),
+                    static_cast<std::size_t>(accepted) * std::size_t(2 * c.gdn_v_heads) * 4,
+                    hipMemcpyDeviceToDevice, stream_h));
+            } else {
+                // Branching tree: gather the accepted-path rows in path order so the
+                // conv replay and the commit see them as one chain.
+                for (int pi = 0; pi < accepted; ++pi) {
+                    const int node = q4_twig_path[static_cast<std::size_t>(pi)];
+                    NINFER_HIP_CHECK(hipMemcpyAsync(
+                        qkvz + std::size_t(pi) * QKVZ,
+                        q4_hist_qkvz.as<float>() + (rowbase + std::size_t(node)) * QKVZ,
+                        std::size_t(QKVZ) * 4, hipMemcpyDeviceToDevice, stream_h));
+                    NINFER_HIP_CHECK(hipMemcpyAsync(
+                        ba + std::size_t(pi) * 2 * c.gdn_v_heads,
+                        q4_hist_ba.as<float>() +
+                            (rowbase + std::size_t(node)) * std::size_t(2 * c.gdn_v_heads),
+                        std::size_t(2 * c.gdn_v_heads) * 4, hipMemcpyDeviceToDevice,
+                        stream_h));
+                }
+            }
             ops::qwen4::gdn_prep_f32(qkvz, w.ssm_conv_dev.as<float>(),
                                      w.conv_state.as<float>(), accepted, c.gdn_v_heads,
                                      c.gdn_k_heads, c.gdn_head_dim, QKVZ, 1.0e-6f, stream_h);
@@ -17575,6 +17606,7 @@ struct GenericRuntime::Impl {
             }
         }
         q4_twig_active = false;
+        q4_twig_path.clear();
         for (int l : q4_gdn_layer_ids) {
             Qwen4Layer& w = q4_layers[static_cast<std::size_t>(l)];
             if (w.ple_module < 0) continue;
@@ -25395,6 +25427,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             const int want = std::max(0, std::min({active_max, remaining,
                                                    im.options.max_context - pos - 1}));
             std::vector<int> drafts;
+            std::vector<int> tree_parent;
             if (want > 0 && use_mtp_drafts && im.arch == "qwen4exp") {
                 im.trace.set_step("draft", decode_step);
                 const int base = im.q4_mtp_pos;
@@ -25433,22 +25466,72 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             } else if (want > 0) {
                 std::vector<int> ctx = history;
                 ctx.push_back(token);
-                const int N = static_cast<int>(ctx.size());
-                for (int n = std::min(8, N - 1); n >= 3 && drafts.empty(); --n) {
-                    const int suffix = N - n;
-                    for (int p = suffix - 1; p >= 0; --p) {
-                        bool ok = true;
-                        for (int i = 0; i < n; ++i) {
-                            if (ctx[static_cast<std::size_t>(p + i)] !=
-                                ctx[static_cast<std::size_t>(suffix + i)]) {
-                                ok = false;
-                                break;
+                auto followers = [&](const std::vector<int>& c, int maxn) {
+                    std::vector<int> out;
+                    const int N = static_cast<int>(c.size());
+                    for (int n = std::min(8, N - 1); n >= 3 && out.empty(); --n) {
+                        const int suffix = N - n;
+                        for (int p = suffix - 1;
+                             p >= 0 && static_cast<int>(out.size()) < maxn; --p) {
+                            bool ok = true;
+                            for (int i = 0; i < n; ++i) {
+                                if (c[static_cast<std::size_t>(p + i)] !=
+                                    c[static_cast<std::size_t>(suffix + i)]) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (!ok) continue;
+                            if (p + n < N) {
+                                const int f = c[static_cast<std::size_t>(p + n)];
+                                if (std::find(out.begin(), out.end(), f) == out.end())
+                                    out.push_back(f);
                             }
                         }
-                        if (!ok) continue;
-                        for (int k = 0; k < want && p + n + k < N; ++k)
-                            drafts.push_back(ctx[static_cast<std::size_t>(p + n + k)]);
-                        if (!drafts.empty()) break;
+                    }
+                    return out;
+                };
+                if (std::getenv("NINFER_RDNA2_LOOKUP_TREE") != nullptr) {
+                    // Branching draft: root, up to two depth-1 children, one grandchild
+                    // under each - a real tree for the ancestor-masked verify kernels.
+                    tree_parent.assign(1, -1);
+                    const auto f1 = followers(ctx, 2);
+                    const int n1 = static_cast<int>(f1.size());
+                    for (int i = 0; i < n1; ++i) {
+                        drafts.push_back(f1[static_cast<std::size_t>(i)]);
+                        tree_parent.push_back(0);
+                    }
+                    for (int i = 0; i < n1 && static_cast<int>(drafts.size()) < want; ++i) {
+                        std::vector<int> c2 = ctx;
+                        c2.push_back(f1[static_cast<std::size_t>(i)]);
+                        const auto f2 = followers(c2, 1);
+                        if (!f2.empty()) {
+                            drafts.push_back(f2[0]);
+                            tree_parent.push_back(1 + i);
+                        }
+                    }
+                    if (static_cast<int>(drafts.size()) > want)
+                        drafts.resize(static_cast<std::size_t>(want));
+                    tree_parent.resize(1 + drafts.size());
+                    if (drafts.empty()) tree_parent.clear();
+                } else {
+                    const int N = static_cast<int>(ctx.size());
+                    for (int n = std::min(8, N - 1); n >= 3 && drafts.empty(); --n) {
+                        const int suffix = N - n;
+                        for (int p = suffix - 1; p >= 0; --p) {
+                            bool ok = true;
+                            for (int i = 0; i < n; ++i) {
+                                if (ctx[static_cast<std::size_t>(p + i)] !=
+                                    ctx[static_cast<std::size_t>(suffix + i)]) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (!ok) continue;
+                            for (int k = 0; k < want && p + n + k < N; ++k)
+                                drafts.push_back(ctx[static_cast<std::size_t>(p + n + k)]);
+                            if (!drafts.empty()) break;
+                        }
                     }
                 }
             }
@@ -25460,11 +25543,15 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                 for (int d : drafts) batch.push_back(d);
                 im.trace.set_step("verify", decode_step++);
                 if (im.arch == "qwen4exp" && K <= im.q4_verify_max_rows) {
-                    // Chain parent array for now: proves the parent plumbing through the
-                    // GDN and QSA tree kernels end to end (bitwise equivalent to the
-                    // causal path). A branching drafter fills a real tree here.
-                    std::vector<int> par(static_cast<std::size_t>(K));
-                    for (int r = 0; r < K; ++r) par[std::size_t(r)] = r - 1;
+                    // Branching drafts carry a real parent array; everything else is the
+                    // chain tree, which is bitwise equivalent to the causal path.
+                    std::vector<int> par;
+                    if (tree_parent.size() == static_cast<std::size_t>(K)) {
+                        par = tree_parent;
+                    } else {
+                        par.resize(static_cast<std::size_t>(K));
+                        for (int r = 0; r < K; ++r) par[std::size_t(r)] = r - 1;
+                    }
                     NINFER_HIP_CHECK(hipMemcpy(im.q4_verify_parent.data(), par.data(),
                                                par.size() * sizeof(int),
                                                hipMemcpyHostToDevice));
@@ -25503,25 +25590,62 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                 int accepted = 1;
                 int next_after = -1;
                 bool done = false;
-                for (int r = 0; r < K; ++r) {
-                    const int cand = verify_ids[static_cast<std::size_t>(r)];
-                    if (r < K - 1) {
-                        const int d = batch[static_cast<std::size_t>(r + 1)];
-                        if (cand == d) {
-                            if (is_stop(d)) { result.hit_stop = true; done = true; break; }
-                            result.output_token_ids.push_back(d);
-                            ++accepted;
-                            if (static_cast<int>(result.output_token_ids.size()) >=
-                                go.max_new_tokens) {
-                                done = true;
+                std::vector<int> accept_path;
+                if (!tree_parent.empty()) {
+                    // Walk the draft tree: from each accepted node, follow the child
+                    // whose draft token equals the verified argmax.
+                    accept_path.push_back(0);
+                    int cur = 0;
+                    for (;;) {
+                        const int pred = verify_ids[static_cast<std::size_t>(cur)];
+                        int child = -1;
+                        for (int r = 1; r < K; ++r)
+                            if (tree_parent[static_cast<std::size_t>(r)] == cur &&
+                                batch[static_cast<std::size_t>(r)] == pred) {
+                                child = r;
+                                break;
+                            }
+                        if (child < 0) {
+                            next_after = pred;
+                            break;
+                        }
+                        if (is_stop(batch[static_cast<std::size_t>(child)])) {
+                            result.hit_stop = true;
+                            done = true;
+                            break;
+                        }
+                        result.output_token_ids.push_back(batch[static_cast<std::size_t>(child)]);
+                        accept_path.push_back(child);
+                        ++accepted;
+                        if (static_cast<int>(result.output_token_ids.size()) >=
+                            go.max_new_tokens) {
+                            done = true;
+                            break;
+                        }
+                        cur = child;
+                    }
+                    im.q4_twig_path = accept_path;
+                } else {
+                    for (int r = 0; r < K; ++r) {
+                        const int cand = verify_ids[static_cast<std::size_t>(r)];
+                        if (r < K - 1) {
+                            const int d = batch[static_cast<std::size_t>(r + 1)];
+                            if (cand == d) {
+                                if (is_stop(d)) { result.hit_stop = true; done = true; break; }
+                                result.output_token_ids.push_back(d);
+                                ++accepted;
+                                if (static_cast<int>(result.output_token_ids.size()) >=
+                                    go.max_new_tokens) {
+                                    done = true;
+                                    break;
+                                }
+                            } else {
+                                next_after = cand;
                                 break;
                             }
                         } else {
                             next_after = cand;
-                            break;
                         }
-                    } else {
-                        next_after = cand;
                     }
                 }
                 for (int r = 0; r < K - 1 && r < 8; ++r) {
@@ -25544,9 +25668,17 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                 next = next_after;
                 im.prof_spec_accepted += static_cast<std::uint64_t>(accepted);
                 // With Twig the recurrent state never advanced during verify, so every
-                // round (including full acceptance) is committed here.
+                // round (including full acceptance) is committed here. For a branching
+                // tree the history is the accepted path's tokens, not a batch prefix.
+                std::vector<int> hist_tokens = batch;
+                if (!accept_path.empty()) {
+                    hist_tokens.clear();
+                    hist_tokens.push_back(batch[0]);
+                    for (std::size_t pi = 1; pi < accept_path.size(); ++pi)
+                        hist_tokens.push_back(batch[static_cast<std::size_t>(accept_path[pi])]);
+                }
                 if (im.arch == "qwen4exp" && (accepted < K || im.q4_twig_active))
-                    im.qwen4_restore_verified_state(accepted, batch);
+                    im.qwen4_restore_verified_state(accepted, hist_tokens);
                 else if (accepted < K && im.arch == "deepseek41")
                     im.deepseek41_restore_verified_state(accepted, batch);
                 else if (accepted < K && im.arch == "deepseek4")
