@@ -121,6 +121,8 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < last.output_token_ids.size(); ++i)
             std::cout << (i ? "," : "") << last.output_token_ids[i];
         std::cout << "\n";
+        if (std::getenv("NINFER_BENCH_REPORT"))
+            std::cout << engine.startup_report() << "\n";
         engine.write_trace();
         return 0;
     } catch (const std::exception& e) {
