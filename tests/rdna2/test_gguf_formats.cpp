@@ -2754,6 +2754,77 @@ bool test_requant_codecs() {
     return ok;
 }
 
+bool test_fused_gate_up_oracle(Device& device, Stream& stream) {
+    (void)device;
+    const auto h = stream.handle();
+    const int rows = 64, k = 256, tokens = 2;
+    std::mt19937 rng(5150);
+    std::uniform_int_distribution<int> bd(0, 255);
+    std::normal_distribution<float> xd(0.0f, 0.5f);
+    std::vector<float> x(std::size_t(tokens) * k);
+    for (auto& v : x) v = xd(rng);
+    DeviceBuffer xdev = DeviceBuffer::allocate(x.size() * 4, "fgo_x");
+    h2d(xdev, x, stream);
+    bool ok = true;
+    for (const std::uint32_t type : {14u, 10u}) {  // Q6_K control, Q2_K
+        const int bb = type == 14u ? 210 : 84;
+        const int scale_off = type == 14u ? 208 : 0;
+        std::vector<std::uint8_t> wg(std::size_t(rows) * bb);
+        std::vector<std::uint8_t> wu(std::size_t(rows) * bb);
+        for (auto& b : wg) b = std::uint8_t(bd(rng));
+        for (auto& b : wu) b = std::uint8_t(bd(rng));
+        for (int r = 0; r < rows; ++r) {
+            for (int t2 = 0; t2 < 2; ++t2) {
+                std::uint8_t* blk = (t2 ? wu : wg).data() + std::size_t(r) * bb;
+                blk[scale_off] = 0x00;
+                blk[scale_off + 1] = 0x28;
+                if (type == 10u) {
+                    blk[80] = 0x00;
+                    blk[81] = 0x24;
+                    blk[82] = 0x00;
+                    blk[83] = 0x24;
+                } else {
+                    blk[2] = 0x00;
+                    blk[3] = 0x24;
+                    blk[4] = 0x00;
+                    blk[5] = 0x24;
+                }
+            }
+        }
+        DeviceBuffer gd = DeviceBuffer::allocate(wg.size(), "fgo_g");
+        DeviceBuffer ud = DeviceBuffer::allocate(wu.size(), "fgo_u");
+        h2d(gd, wg, stream);
+        h2d(ud, wu, stream);
+        DeviceBuffer fd = DeviceBuffer::allocate(std::size_t(tokens) * rows * 4, "fgo_f");
+        DeviceBuffer yg = DeviceBuffer::allocate(std::size_t(tokens) * rows * 4, "fgo_yg");
+        DeviceBuffer yu = DeviceBuffer::allocate(std::size_t(tokens) * rows * 4, "fgo_yu");
+        if (!ops::ggml::fused_moe_gate_up_silu_f32(type, gd.data(), ud.data(), rows, k,
+                                                  xdev.as<float>(), tokens, rows, fd.as<float>(),
+                                                  nullptr, h)) {
+            std::printf("fused_gate_up type=%u NOT SUPPORTED\n", type);
+            continue;
+        }
+        ops::ggml::matmul_f32(type, gd.data(), rows, k, xdev.as<float>(), tokens, rows,
+                              yg.as<float>(), h);
+        ops::ggml::matmul_f32(type, ud.data(), rows, k, xdev.as<float>(), tokens, rows,
+                              yu.as<float>(), h);
+        NINFER_HIP_CHECK(hipStreamSynchronize(h));
+        auto f = d2h<float>(fd, std::size_t(tokens) * rows, stream);
+        auto g = d2h<float>(yg, std::size_t(tokens) * rows, stream);
+        auto u = d2h<float>(yu, std::size_t(tokens) * rows, stream);
+        double mx = 0.0;
+        for (std::size_t i = 0; i < f.size(); ++i) {
+            const double gv = g[i];
+            const double ref = gv / (1.0 + std::exp(-gv)) * u[i];
+            mx = std::max(mx, std::fabs(ref - double(f[i])));
+        }
+        const bool pass = mx < 1e-3;
+        ok = ok && pass;
+        std::printf("fused_gate_up type=%u max_abs=%.3g %s\n", type, mx, pass ? "PASS" : "FAIL");
+    }
+    return ok;
+}
+
 bool test_gdn_tree_verify(Device& device, Stream& stream) {
     (void)device;
     const auto h = stream.handle();
@@ -8957,7 +9028,7 @@ int main() {
                         test_argmax_prob(device, *stream) &&
                         test_attention_grouped_oracle(device, *stream) &&
                         test_short_decode_oracles(device, *stream) &&
-                        test_matmul_multi_types(device, *stream) && test_splitk_matmul(device, *stream) && test_requant_codecs() && test_gdn_fused(device, *stream) && test_gdn_tree_verify(device, *stream) &&
+                        test_matmul_multi_types(device, *stream) && test_splitk_matmul(device, *stream) && test_requant_codecs() && test_gdn_fused(device, *stream) && test_fused_gate_up_oracle(device, *stream) && test_gdn_tree_verify(device, *stream) &&
                         test_fused_moe(device, *stream) && test_grouped_moe(device, *stream) &&
                         test_grouped_moe_situ(device, *stream) &&
                         test_grouped_moe_small(device, *stream, false) &&
@@ -8977,6 +9048,7 @@ int main() {
         return 1;
     }
 }
+
 
 
 
