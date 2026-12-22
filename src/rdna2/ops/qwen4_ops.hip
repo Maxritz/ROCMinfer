@@ -569,6 +569,7 @@ __launch_bounds__(512) __global__ void gdn_tree_verify_kernel(
     __shared__ float ksh[kMaxNodes][132];
     __shared__ float vsh[kMaxNodes][128];
     __shared__ float Psh[kMaxNodes];
+    __shared__ float lPsh[kMaxNodes];
     __shared__ float bsh[kMaxNodes];
     __shared__ int par[kMaxNodes];
     __shared__ unsigned char anc[kMaxNodes][kMaxNodes];
@@ -603,14 +604,19 @@ __launch_bounds__(512) __global__ void gdn_tree_verify_kernel(
         }
         if (tid == 0) {
             bsh[t] = sigmoid_f32(ba[std::size_t(t) * 2 * v_heads + s]);
-            par[t] = parent[t];
+            // A null parent array is the identity (chain) tree used by the existing
+            // linear verify path, so the kernel can be wired in before tree drafting.
+            par[t] = parent ? parent[t] : t - 1;
         }
     }
     if (tid == 0) {
         for (int t = 0; t < nodes; ++t) {
             const float a = ba[std::size_t(t) * 2 * v_heads + v_heads + s] + dt_bias[s];
-            const float dec = expf(ssm_a[s] * softplus_f32(a));
-            Psh[t] = dec * (par[t] >= 0 && par[t] < t ? Psh[par[t]] : 1.0f);
+            const float dec = std::max(expf(ssm_a[s] * softplus_f32(a)), 1e-30f);
+            // Log-space path products: P_i/P_j = exp(logP_i - logP_j) is bounded by 1
+            // for an ancestor j and cannot blow up when a long path underflows.
+            lPsh[t] = logf(dec) + (par[t] >= 0 && par[t] < t ? lPsh[par[t]] : 0.0f);
+            Psh[t] = expf(lPsh[t]);
         }
         for (int i = 0; i < nodes; ++i)
             for (int j = 0; j < nodes; ++j) {
@@ -647,7 +653,7 @@ __launch_bounds__(512) __global__ void gdn_tree_verify_kernel(
             qk += __shfl_xor(qk, 1, 32);
             qk += __shfl_xor(qk, 2, 32);
             if (p == 0) {
-                const float ratio = Psh[i] / Psh[j];
+                const float ratio = expf(lPsh[i] - lPsh[j]);
                 G[i][j] = (anc[i][j] && j != i) ? bsh[i] * ratio * kk : 0.0f;
                 Cm[i][j] = anc[i][j] ? ratio * qk : 0.0f;
             }

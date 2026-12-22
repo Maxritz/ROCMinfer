@@ -15721,6 +15721,20 @@ struct GenericRuntime::Impl {
                                                c.gdn_gate_silu);
                                        });
                                }
+                           } else if (q4_record_state && !q4_multi && T > 1 && T <= 8 &&
+                                      c.gdn_head_dim == 128 &&
+                                      std::getenv("NINFER_RDNA2_NO_TWIG_VERIFY") == nullptr) {
+                               // Verification rows: solve the whole chain exactly from the
+                               // immutable pre-tree state (Twig). The state is not advanced
+                               // here; the accepted path is committed by
+                               // qwen4_restore_verified_state's replay.
+                               ops::qwen4::gdn_tree_verify_f32(
+                                   qkvz, w.recurrent_state.as<float>(), nullptr,
+                                   q4_gated.as<float>(), T, c.gdn_v_heads, c.gdn_k_heads,
+                                   c.gdn_head_dim, 0, GDN_K, 2 * GDN_K, GDN_QKV, QKVZ, ba,
+                                   w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
+                                   w.ssm_norm_dev.as<float>(), c.eps, stream_h,
+                                   c.gdn_gate_silu);
                            } else {
                                float* gdn_rec_state =
                                    q4_multi ? q4_rec_state_for(multi_seq_id)
