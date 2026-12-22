@@ -5141,6 +5141,11 @@ struct GenericRuntime::Impl {
     bool q4_record_state = false;
     int q4_verify_max_rows = 1;
     int q4_verify_pos0 = 0;
+    // Twig tree-verify state: the verify forward exports per-layer factors (U, log path
+    // product) and never advances the recurrent state, so the accepted path is committed
+    // by q4_gdn_tree_commit_f32 instead of a snapshot copy plus token replay.
+    DeviceBuffer q4_twig_u, q4_twig_p, q4_twig_nodes;
+    bool q4_twig_active = false;
     // QSA block-indexer state (allocated only when max_context needs block pruning).
     std::vector<int> q4_qsa_slot;
     int q4_idx_budget_blocks = 0;
@@ -14784,6 +14789,20 @@ struct GenericRuntime::Impl {
                     static_cast<std::size_t>(q4_verify_max_rows) *
                     static_cast<std::size_t>(2 * c.gdn_v_heads) * 4,
                 "qwen4_verify_ba");
+            // Twig factors (U and log path product) per layer/node, plus the accepted-node
+            // list, for the accepted-path commit that replaces snapshot + replay.
+            q4_twig_u = DeviceBuffer::allocate(
+                static_cast<std::size_t>(c.layers) *
+                    static_cast<std::size_t>(q4_verify_max_rows) *
+                    static_cast<std::size_t>(c.gdn_v_heads * c.gdn_head_dim) * 4,
+                "qwen4_twig_u");
+            q4_twig_p = DeviceBuffer::allocate(
+                static_cast<std::size_t>(c.layers) *
+                    static_cast<std::size_t>(q4_verify_max_rows) *
+                    static_cast<std::size_t>(c.gdn_v_heads) * 4,
+                "qwen4_twig_p");
+            q4_twig_nodes = DeviceBuffer::allocate(
+                static_cast<std::size_t>(q4_verify_max_rows) * 4, "qwen4_twig_nodes");
         }
 
         // Embedded Qwen4 MTP block (block c.layers): one QSA+MoE layer plus the nextn stem and
@@ -15723,7 +15742,7 @@ struct GenericRuntime::Impl {
                                }
                            } else if (q4_record_state && !q4_multi && T > 1 && T <= 8 &&
                                       c.gdn_head_dim == 128 &&
-                                      std::getenv("NINFER_RDNA2_NO_TWIG_VERIFY") == nullptr) {
+                                      std::getenv("NINFER_RDNA2_TWIG_VERIFY") != nullptr) {
                                // Verification rows: solve the whole chain exactly from the
                                // immutable pre-tree state (Twig). The state is not advanced
                                // here; the accepted path is committed by
@@ -15734,8 +15753,16 @@ struct GenericRuntime::Impl {
                                    c.gdn_head_dim, 0, GDN_K, 2 * GDN_K, GDN_QKV, QKVZ, ba,
                                    w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
                                    w.ssm_norm_dev.as<float>(), c.eps, stream_h,
-                                   c.gdn_gate_silu);
+                                   c.gdn_gate_silu,
+                                   q4_twig_u.as<float>() +
+                                       std::size_t(l) * std::size_t(q4_verify_max_rows) *
+                                           std::size_t(GDN_V),
+                                   q4_twig_p.as<float>() +
+                                       std::size_t(l) * std::size_t(q4_verify_max_rows) *
+                                           std::size_t(c.gdn_v_heads));
+                               q4_twig_active = true;
                            } else {
+                               q4_twig_active = false;
                                float* gdn_rec_state =
                                    q4_multi ? q4_rec_state_for(multi_seq_id)
                                             : w.recurrent_state.as<float>();
@@ -17351,6 +17378,14 @@ struct GenericRuntime::Impl {
         const auto stream_h = stream.handle();
         auto* qkvz = q4_qkvz.as<float>();
         auto* ba = q4_ba.as<float>();
+        if (q4_twig_active) {
+            // The tree verify never advanced the recurrent state, so the accepted path is
+            // committed from the pre-tree state: node list 0..accepted-1 (a chain today).
+            std::vector<int> nodes(static_cast<std::size_t>(accepted));
+            for (int i = 0; i < accepted; ++i) nodes[static_cast<std::size_t>(i)] = i;
+            NINFER_HIP_CHECK(hipMemcpy(q4_twig_nodes.data(), nodes.data(),
+                                       nodes.size() * sizeof(int), hipMemcpyHostToDevice));
+        }
         for (int l : q4_gdn_layer_ids) {
             Qwen4Layer& w = q4_layers[static_cast<std::size_t>(l)];
             const std::size_t li = static_cast<std::size_t>(l);
@@ -17358,10 +17393,11 @@ struct GenericRuntime::Impl {
                 w.conv_state.data(),
                 static_cast<const std::uint8_t*>(q4_conv_snap.data()) + q4_conv_snap_off[li],
                 w.conv_state.bytes(), hipMemcpyDeviceToDevice, stream_h));
-            NINFER_HIP_CHECK(hipMemcpyAsync(
-                w.recurrent_state.data(),
-                static_cast<const std::uint8_t*>(q4_rec_snap.data()) + q4_rec_snap_off[li],
-                w.recurrent_state.bytes(), hipMemcpyDeviceToDevice, stream_h));
+            if (!q4_twig_active)
+                NINFER_HIP_CHECK(hipMemcpyAsync(
+                    w.recurrent_state.data(),
+                    static_cast<const std::uint8_t*>(q4_rec_snap.data()) + q4_rec_snap_off[li],
+                    w.recurrent_state.bytes(), hipMemcpyDeviceToDevice, stream_h));
             const std::size_t rowbase =
                 static_cast<std::size_t>(l) * static_cast<std::size_t>(q4_verify_max_rows);
             NINFER_HIP_CHECK(hipMemcpyAsync(
@@ -17375,12 +17411,24 @@ struct GenericRuntime::Impl {
             ops::qwen4::gdn_prep_f32(qkvz, w.ssm_conv_dev.as<float>(),
                                      w.conv_state.as<float>(), accepted, c.gdn_v_heads,
                                      c.gdn_k_heads, c.gdn_head_dim, QKVZ, 1.0e-6f, stream_h);
-            ops::qwen4::gdn_recurrent_norm_f32(
-                qkvz, w.recurrent_state.as<float>(), q4_gated.as<float>(), accepted,
-                c.gdn_v_heads, c.gdn_k_heads, c.gdn_head_dim, 0, GDN_K, 2 * GDN_K, GDN_QKV,
-                QKVZ, ba, w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
-                w.ssm_norm_dev.as<float>(), c.eps, stream_h, c.gdn_gate_silu);
+            if (q4_twig_active) {
+                ops::qwen4::gdn_tree_commit_f32(
+                    qkvz, w.recurrent_state.as<float>(), q4_twig_nodes.as<int>(), accepted,
+                    q4_twig_u.as<float>() +
+                        std::size_t(l) * std::size_t(q4_verify_max_rows) * std::size_t(GDN_V),
+                    q4_twig_p.as<float>() +
+                        std::size_t(l) * std::size_t(q4_verify_max_rows) *
+                            std::size_t(c.gdn_v_heads),
+                    c.gdn_v_heads, c.gdn_k_heads, c.gdn_head_dim, GDN_K, QKVZ, stream_h);
+            } else {
+                ops::qwen4::gdn_recurrent_norm_f32(
+                    qkvz, w.recurrent_state.as<float>(), q4_gated.as<float>(), accepted,
+                    c.gdn_v_heads, c.gdn_k_heads, c.gdn_head_dim, 0, GDN_K, 2 * GDN_K, GDN_QKV,
+                    QKVZ, ba, w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
+                    w.ssm_norm_dev.as<float>(), c.eps, stream_h, c.gdn_gate_silu);
+            }
         }
+        q4_twig_active = false;
         for (int l : q4_gdn_layer_ids) {
             Qwen4Layer& w = q4_layers[static_cast<std::size_t>(l)];
             if (w.ple_module < 0) continue;
@@ -25337,7 +25385,9 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                     throw std::runtime_error("speculative verification produced no next token");
                 next = next_after;
                 im.prof_spec_accepted += static_cast<std::uint64_t>(accepted);
-                if (accepted < K && im.arch == "qwen4exp")
+                // With Twig the recurrent state never advanced during verify, so every
+                // round (including full acceptance) is committed here.
+                if (im.arch == "qwen4exp" && (accepted < K || im.q4_twig_active))
                     im.qwen4_restore_verified_state(accepted, batch);
                 else if (accepted < K && im.arch == "deepseek41")
                     im.deepseek41_restore_verified_state(accepted, batch);
