@@ -1180,6 +1180,9 @@ public:
 
     // Advance the current layer's prefetch plan as ring/host slots become available.
     void prefetch_step() { submit_prefetch_plan(false); }
+    // Layer the currently published prefetch plan belongs to (-1 when none), so a caller
+    // can publish the next layer's plan early without superseding the current one.
+    [[nodiscard]] int prefetch_plan_layer() const noexcept { return prefetch_plan_layer_; }
 
     // Read the three slices of one expert into the host tier if room exists (no VRAM touch).
     bool prefetch_host_expert(int layer, int expert) {
@@ -16583,6 +16586,17 @@ struct GenericRuntime::Impl {
                 std::vector<int> counts(static_cast<std::size_t>(E), 0);
                 for (std::size_t i = 0; i < routes; ++i)
                     ++counts[static_cast<std::size_t>(r_ids[i])];
+                if (std::getenv("NINFER_RDNA2_MOE_DEBUG")) {
+                    int act = 0, mx = 0;
+                    for (int e2 = 0; e2 < E; ++e2) {
+                        const int cn = counts[static_cast<std::size_t>(e2)];
+                        if (cn > 0) { ++act; mx = std::max(mx, cn); }
+                    }
+                    std::fprintf(stderr,
+                                 "[moe] prefill layer=%d tokens=%d routes=%zu active=%d/%d "
+                                 "max_count=%d\n",
+                                 l, T, routes, act, E, mx);
+                }
                 std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
                 for (int e = 0; e < E; ++e)
                     offsets[static_cast<std::size_t>(e) + 1] =
@@ -16613,7 +16627,11 @@ struct GenericRuntime::Impl {
                                                 hipMemcpyHostToDevice, stream_h));
                 if (trace.enabled()) trace.note_transfer("H2D", 2 * route_bytes);
                 NINFER_HIP_CHECK(hipMemsetAsync(ffn_out, 0, std::size_t(T) * H * 4, stream_h));
-                prefetch_active_experts(l, counts);
+                // Keep the plan for `l` if the previous layer already published it early;
+                // re-publishing the same set would only reset the workers' progress.
+                const bool early_pf = std::getenv("NINFER_RDNA2_NO_EARLY_PREFETCH") == nullptr;
+                if (!early_pf || cache->prefetch_plan_layer() != l)
+                    prefetch_active_experts(l, counts);
                 bool grouped_used = false;
                 if (moe_grouped_ok) {
                     std::vector<std::int32_t> token_routes(routes);
@@ -16692,6 +16710,27 @@ struct GenericRuntime::Impl {
                                    ops::ggml::moe_scatter_add_f32(ffn_out, down_buf, ids_dev, w_dev,
                                                                   cnt, H, stream_h);
                                });
+                    }
+                }
+                // Publish the next layer's host-read plan now rather than after the next
+                // route sync, so the prefetch workers read during this layer's remaining
+                // work. Prediction = this layer's active experts, hottest first; a
+                // misprediction is corrected on demand because acquire() still loads it.
+                if (early_pf && l + 1 < c.layers) {
+                    std::vector<int> pred;
+                    pred.reserve(static_cast<std::size_t>(E));
+                    for (int e2 = 0; e2 < E; ++e2)
+                        if (counts[static_cast<std::size_t>(e2)] > 0) pred.push_back(e2);
+                    std::sort(pred.begin(), pred.end(), [&counts](int a2, int b2) {
+                        return counts[static_cast<std::size_t>(a2)] >
+                               counts[static_cast<std::size_t>(b2)];
+                    });
+                    if (!pred.empty()) {
+                        std::vector<int> pred_counts(pred.size());
+                        for (std::size_t k2 = 0; k2 < pred.size(); ++k2)
+                            pred_counts[k2] = counts[static_cast<std::size_t>(pred[k2])];
+                        cache->prefetch_experts_async(l + 1, pred.data(), pred_counts.data(),
+                                                      static_cast<int>(pred.size()));
                     }
                 }
             }

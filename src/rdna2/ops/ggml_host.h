@@ -124,7 +124,98 @@ inline float dot_q6_k(const std::uint8_t* blk, const float* x) {
     return acc;
 }
 
-// --- AVX2 specializations of the three dots (runtime-dispatched, same results up to
+// One 32-value Q4_0 block (18 B: binary16 scale + 16 packed nibbles) dotted with x[0..31].
+inline float dot_q4_0(const std::uint8_t* blk, const float* x) {
+    const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+    float acc = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        acc += d * float(int(blk[2 + j] & 0xF) - 8) * x[j];
+        acc += d * float(int(blk[2 + j] >> 4) - 8) * x[j + 16];
+    }
+    return acc;
+}
+
+// One 32-value Q8_0 block (34 B: binary16 scale + 32 signed bytes) dotted with x[0..31].
+inline float dot_q8_0(const std::uint8_t* blk, const float* x) {
+    const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+    float acc = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const int v = blk[2 + j] < 128 ? int(blk[2 + j]) : int(blk[2 + j]) - 256;
+        acc += d * float(v) * x[j];
+    }
+    return acc;
+}
+
+// One 32-value Q5_0 block (22 B: binary16 scale, 4 high-bit bytes, 16 packed nibbles).
+inline float dot_q5_0(const std::uint8_t* blk, const float* x) {
+    const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+    const std::uint8_t* qh = blk + 2;
+    const std::uint8_t* ql = blk + 6;
+    float acc = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const int nib = j < 16 ? (ql[j] & 0xF) : (ql[j - 16] >> 4);
+        const int hi = (qh[j >> 3] >> (j & 7)) & 1;
+        acc += d * float((nib | (hi << 4)) - 16) * x[j];
+    }
+    return acc;
+}
+
+// One 32-value Q5_1 block (24 B: binary16 scale and min, 4 high-bit bytes, 16 nibbles).
+inline float dot_q5_1(const std::uint8_t* blk, const float* x) {
+    const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+    const float m = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
+    const std::uint8_t* qh = blk + 4;
+    const std::uint8_t* ql = blk + 8;
+    float acc = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const int nib = j < 16 ? (ql[j] & 0xF) : (ql[j - 16] >> 4);
+        const int hi = (qh[j >> 3] >> (j & 7)) & 1;
+        acc += (d * float(nib | (hi << 4)) + m) * x[j];
+    }
+    return acc;
+}
+
+// One 256-value Q3_K superblock (110 B: 32 mask bytes, 64 packed 2-bit bytes, 12
+// six-bit scale bytes, binary16 d) dotted with x[0..255].
+inline float dot_q3_k(const std::uint8_t* blk, const float* x) {
+    const std::uint8_t* masks = blk;
+    const std::uint8_t* qs = blk + 32;
+    const std::uint8_t* scales = blk + 96;
+    const float d = fp16_to_f32(std::uint16_t(blk[108] | (blk[109] << 8)));
+    float acc = 0.0f;
+    for (int group = 0; group < 16; ++group) {
+        const int lo = (scales[group % 8] >> (group < 8 ? 0 : 4)) & 15;
+        const int hi = (scales[8 + group % 4] >> (2 * (group / 4))) & 3;
+        const float scale = d * float((lo | (hi << 4)) - 32);
+        const int half = group / 8, chunk = (group % 8) / 2, lane = (group % 2) * 16;
+        const std::uint8_t* packed = qs + half * 32 + lane;
+        const std::uint8_t* high = masks + lane;
+        const unsigned mask = 1u << (half * 4 + chunk);
+        for (int i = 0; i < 16; ++i) {
+            const int q = int((packed[i] >> (2 * chunk)) & 3) - ((high[i] & mask) ? 0 : 4);
+            acc += scale * float(q) * x[group * 16 + i];
+        }
+    }
+    return acc;
+}
+
+// The 16-entry non-linear IQ4_NL codebook (ggml's kvalues_iq4nl).
+inline constexpr std::int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                                 1, 13, 25, 38, 53, 69, 89, 113};
+
+// One 32-value IQ4_NL block (18 B: binary16 scale + 16 packed nibbles) dotted with x[0..31].
+inline float dot_iq4_nl(const std::uint8_t* blk, const float* x) {
+    const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+    float acc = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        const int q = blk[2 + j];
+        acc += d * float(kvalues_iq4nl[q & 15]) * x[j];
+        acc += d * float(kvalues_iq4nl[q >> 4]) * x[j + 16];
+    }
+    return acc;
+}
+
+// --- AVX2 specializations of the dots (runtime-dispatched, same results up to
 // floating-point association). The host build is baseline x86-64, so the vector paths
 // carry their own target attribute instead of requiring -mavx2 globally.
 #if NINFER_HOST_X86 && (defined(__clang__) || defined(__GNUC__))
@@ -279,6 +370,148 @@ NINFER_HOST_AVX2 inline float dot_q6_k_avx2(const std::uint8_t* blk, const float
     }
     return hsum256_ps(acc);
 }
+// One 32-value Q4_0 block, 8 values per step: (q - 8) * d * x.
+NINFER_HOST_AVX2 inline float dot_q4_0_avx2(const std::uint8_t* blk, const float* x) {
+    const __m256 d = _mm256_set1_ps(fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8))));
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(raw, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+    const __m256i eight = _mm256_set1_epi32(8);
+    const __m256i q0 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(lo), eight);
+    const __m256i q1 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8)), eight);
+    const __m256i q2 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(hi), eight);
+    const __m256i q3 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8)), eight);
+    __m256 acc = _mm256_setzero_ps();
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q0), d), _mm256_loadu_ps(x), acc);
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q1), d), _mm256_loadu_ps(x + 8), acc);
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q2), d), _mm256_loadu_ps(x + 16), acc);
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q3), d), _mm256_loadu_ps(x + 24), acc);
+    return hsum256_ps(acc);
+}
+
+// One 32-value Q8_0 block, 8 values per step: d * signed byte * x.
+NINFER_HOST_AVX2 inline float dot_q8_0_avx2(const std::uint8_t* blk, const float* x) {
+    const __m256 d = _mm256_set1_ps(fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8))));
+    const std::uint8_t* q = blk + 2;
+    __m256 acc = _mm256_setzero_ps();
+    for (int g = 0; g < 4; ++g) {
+        const __m256 qv = _mm256_cvtepi32_ps(
+            _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + 8 * g))));
+        acc = _mm256_fmadd_ps(_mm256_mul_ps(qv, d), _mm256_loadu_ps(x + 8 * g), acc);
+    }
+    return hsum256_ps(acc);
+}
+
+// One 32-value Q5_0 block, 8 values per step: ((nibble | high<<4) - 16) * d * x.
+NINFER_HOST_AVX2 inline float dot_q5_0_avx2(const std::uint8_t* blk, const float* x) {
+    const __m256 d = _mm256_set1_ps(fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8))));
+    const std::uint32_t bits = std::uint32_t(blk[2]) | (std::uint32_t(blk[3]) << 8) |
+                               (std::uint32_t(blk[4]) << 16) | (std::uint32_t(blk[5]) << 24);
+    const __m256i bitsvec = _mm256_set1_epi32(static_cast<int>(bits));
+    const __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i sixteen = _mm256_set1_epi32(16);
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 6));
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(raw, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+    __m256 acc = _mm256_setzero_ps();
+    for (int g = 0; g < 4; ++g) {
+        __m128i b8 = g < 2 ? lo : hi;
+        if (g & 1) b8 = _mm_srli_si128(b8, 8);
+        __m256i q = _mm256_cvtepu8_epi32(b8);
+        const __m256i shift = _mm256_add_epi32(lanes, _mm256_set1_epi32(g * 8));
+        q = _mm256_or_si256(
+            q, _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(bitsvec, shift), one), 4));
+        q = _mm256_sub_epi32(q, sixteen);
+        acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q), d),
+                             _mm256_loadu_ps(x + 8 * g), acc);
+    }
+    return hsum256_ps(acc);
+}
+
+// One 32-value Q5_1 block, 8 values per step: (d * (nibble | high<<4) + min) * x.
+NINFER_HOST_AVX2 inline float dot_q5_1_avx2(const std::uint8_t* blk, const float* x) {
+    const __m256 d = _mm256_set1_ps(fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8))));
+    const __m256 m = _mm256_set1_ps(fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8))));
+    const std::uint32_t bits = std::uint32_t(blk[4]) | (std::uint32_t(blk[5]) << 8) |
+                               (std::uint32_t(blk[6]) << 16) | (std::uint32_t(blk[7]) << 24);
+    const __m256i bitsvec = _mm256_set1_epi32(static_cast<int>(bits));
+    const __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 8));
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(raw, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+    __m256 acc = _mm256_setzero_ps();
+    for (int g = 0; g < 4; ++g) {
+        __m128i b8 = g < 2 ? lo : hi;
+        if (g & 1) b8 = _mm_srli_si128(b8, 8);
+        __m256i q = _mm256_cvtepu8_epi32(b8);
+        const __m256i shift = _mm256_add_epi32(lanes, _mm256_set1_epi32(g * 8));
+        q = _mm256_or_si256(
+            q, _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(bitsvec, shift), one), 4));
+        const __m256 w = _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(q), d), m);
+        acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + 8 * g), acc);
+    }
+    return hsum256_ps(acc);
+}
+
+// One 256-value Q3_K superblock: 16 groups of 16 values, 8 per vector step.
+NINFER_HOST_AVX2 inline float dot_q3_k_avx2(const std::uint8_t* blk, const float* x) {
+    const std::uint8_t* masks = blk;
+    const std::uint8_t* qs = blk + 32;
+    const std::uint8_t* scales = blk + 96;
+    const float d = fp16_to_f32(std::uint16_t(blk[108] | (blk[109] << 8)));
+    const __m256i three = _mm256_set1_epi32(3);
+    const __m256i four = _mm256_set1_epi32(4);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 acc = _mm256_setzero_ps();
+    for (int group = 0; group < 16; ++group) {
+        const int lo = (scales[group % 8] >> (group < 8 ? 0 : 4)) & 15;
+        const int hi = (scales[8 + group % 4] >> (2 * (group / 4))) & 3;
+        const __m256 vs = _mm256_set1_ps(d * float((lo | (hi << 4)) - 32));
+        const int half = group / 8, chunk = (group % 8) / 2, lane = (group % 2) * 16;
+        const std::uint8_t* packed = qs + half * 32 + lane;
+        const std::uint8_t* high = masks + lane;
+        const __m256i shift = _mm256_set1_epi32(2 * chunk);
+        const __m256i mask = _mm256_set1_epi32(1 << (half * 4 + chunk));
+        for (int g = 0; g < 2; ++g) {
+            const __m128i q8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(packed + 8 * g));
+            const __m128i h8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(high + 8 * g));
+            __m256i qv = _mm256_and_si256(_mm256_srlv_epi32(_mm256_cvtepu8_epi32(q8), shift), three);
+            const __m256i hv = _mm256_and_si256(_mm256_cvtepu8_epi32(h8), mask);
+            qv = _mm256_sub_epi32(
+                qv, _mm256_and_si256(_mm256_cmpeq_epi32(hv, zero), four));
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(qv), vs),
+                                 _mm256_loadu_ps(x + group * 16 + 8 * g), acc);
+        }
+    }
+    return hsum256_ps(acc);
+}
+
+// One 32-value IQ4_NL block, 8 values per step: codebook lookup, then d * x.
+NINFER_HOST_AVX2 inline float dot_iq4_nl_avx2(const std::uint8_t* blk, const float* x) {
+    const __m128i table = _mm_setr_epi8(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25,
+                                       38, 53, 69, 89, 113);
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+    const __m128i lo = _mm_shuffle_epi8(table, _mm_and_si128(raw, mask));
+    const __m128i hi = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(raw, 4), mask));
+    const __m256 d = _mm256_set1_ps(fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8))));
+    const __m256 v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+    const __m256 v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)));
+    const __m256 v2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+    const __m256 v3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)));
+    __m256 acc = _mm256_setzero_ps();
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(v0, d), _mm256_loadu_ps(x), acc);
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(v1, d), _mm256_loadu_ps(x + 8), acc);
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(v2, d), _mm256_loadu_ps(x + 16), acc);
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(v3, d), _mm256_loadu_ps(x + 24), acc);
+    return hsum256_ps(acc);
+}
+
 // 8 E2M1 codes -> floats through the 16-entry value table (two 8-entry vpermps halves).
 NINFER_HOST_AVX2 inline __m256 e2m1_lookup8(__m256i code, __m256 t0, __m256 t1) {
     const __m256i idx = _mm256_and_si256(code, _mm256_set1_epi32(7));
@@ -360,6 +593,31 @@ inline bool dot_stored_row(std::uint32_t type, const std::uint8_t* row, const fl
     int block_bytes = 0;
     float (*fn)(const std::uint8_t*, const float*) = nullptr;
     switch (type) {
+    case 2: // Q4_0
+        block_elems = 32;
+        block_bytes = 18;
+        fn = &dot_q4_0;
+        break;
+    case 6: // Q5_0
+        block_elems = 32;
+        block_bytes = 22;
+        fn = &dot_q5_0;
+        break;
+    case 7: // Q5_1
+        block_elems = 32;
+        block_bytes = 24;
+        fn = &dot_q5_1;
+        break;
+    case 8: // Q8_0
+        block_elems = 32;
+        block_bytes = 34;
+        fn = &dot_q8_0;
+        break;
+    case 11: // Q3_K
+        block_elems = 256;
+        block_bytes = 110;
+        fn = &dot_q3_k;
+        break;
     case 12: // Q4_K
         block_elems = 256;
         block_bytes = 144;
@@ -374,6 +632,11 @@ inline bool dot_stored_row(std::uint32_t type, const std::uint8_t* row, const fl
         block_elems = 256;
         block_bytes = 210;
         fn = &dot_q6_k;
+        break;
+    case 20: // IQ4_NL
+        block_elems = 32;
+        block_bytes = 18;
+        fn = &dot_iq4_nl;
         break;
     case 39: // MXFP4
         block_elems = 32;
@@ -393,9 +656,15 @@ inline bool dot_stored_row(std::uint32_t type, const std::uint8_t* row, const fl
     if (host_has_avx2()) {
         float (*avx2_fn)(const std::uint8_t*, const float*) = nullptr;
         switch (type) {
+        case 2: avx2_fn = &dot_q4_0_avx2; break;
+        case 6: avx2_fn = &dot_q5_0_avx2; break;
+        case 7: avx2_fn = &dot_q5_1_avx2; break;
+        case 8: avx2_fn = &dot_q8_0_avx2; break;
+        case 11: avx2_fn = &dot_q3_k_avx2; break;
         case 12: avx2_fn = &dot_q4_k_avx2; break;
         case 13: avx2_fn = &dot_q5_k_avx2; break;
         case 14: avx2_fn = &dot_q6_k_avx2; break;
+        case 20: avx2_fn = &dot_iq4_nl_avx2; break;
         default: break;
         }
         if (avx2_fn) {
@@ -415,8 +684,9 @@ inline bool dot_stored_row(std::uint32_t type, const std::uint8_t* row, const fl
 // Block elements of a supported stored format (0 when unsupported).
 inline int stored_block_elems(std::uint32_t type) {
     switch (type) {
-    case 12: case 13: case 14: return 256; // Q4_K / Q5_K / Q6_K
-    case 39: return 32;                    // MXFP4
+    case 2: case 6: case 7: case 8: case 20: return 32; // Q4_0 / Q5_0 / Q5_1 / Q8_0 / IQ4_NL
+    case 11: case 12: case 13: case 14: return 256;     // Q3_K / Q4_K / Q5_K / Q6_K
+    case 39: return 32;                                // MXFP4
     default: return 0;
     }
 }
@@ -424,9 +694,15 @@ inline int stored_block_elems(std::uint32_t type) {
 // Block bytes of a supported stored format (0 when unsupported).
 inline int stored_block_bytes(std::uint32_t type) {
     switch (type) {
+    case 2: return 18;   // Q4_0
+    case 6: return 22;   // Q5_0
+    case 7: return 24;   // Q5_1
+    case 8: return 34;   // Q8_0
+    case 11: return 110; // Q3_K
     case 12: return 144; // Q4_K
     case 13: return 176; // Q5_K
     case 14: return 210; // Q6_K
+    case 20: return 18;  // IQ4_NL
     case 39: return 17;  // MXFP4
     default: return 0;
     }
