@@ -15912,17 +15912,75 @@ struct GenericRuntime::Impl {
                                        std::size_t(l) * std::size_t(q4_verify_max_rows) *
                                            std::size_t(c.gdn_v_heads));
                                q4_twig_active = true;
+                           } else if (!q4_record_state && !q4_multi && T >= 16 &&
+                                      c.gdn_head_dim == 128 &&
+                                      std::getenv("NINFER_RDNA2_CHUNK_GDN") != nullptr &&
+                                      std::getenv("NINFER_RDNA2_CHUNK_DIAG") == nullptr) {
+                               // Chunkwise WY/UT prefill (opt-in, oracle-verified against
+                               // the serial kernel and layer-matched in the runtime).
+                               ops::qwen4::gdn_chunk_prefill_f32(
+                                   qkvz, w.recurrent_state.as<float>(), q4_gated.as<float>(),
+                                   T, c.gdn_v_heads, c.gdn_k_heads, c.gdn_head_dim, 0, GDN_K,
+                                   2 * GDN_K, GDN_QKV, QKVZ, ba, w.ssm_dt_dev.as<float>(),
+                                   w.ssm_a_dev.as<float>(), w.ssm_norm_dev.as<float>(), c.eps,
+                                   stream_h, c.gdn_gate_silu);
                            } else {
                                q4_twig_active = false;
+                               std::vector<float> chunk_diag_host;
+                               int chunk_diag_rows = 0;
                                float* gdn_rec_state =
                                    q4_multi ? q4_rec_state_for(multi_seq_id)
                                             : w.recurrent_state.as<float>();
+                               if (std::getenv("NINFER_RDNA2_CHUNK_DIAG") != nullptr &&
+                                   T >= 16 && c.gdn_head_dim == 128 && !q4_record_state &&
+                                   !q4_multi) {
+                                   // Diagnostic only: run the chunk kernel from the SAME
+                                   // pre-state into scratch buffers and keep its host copy.
+                                   // Real state and q4_gated are not touched.
+                                   DeviceBuffer st_copy = DeviceBuffer::allocate(
+                                       w.recurrent_state.bytes(), "chunk_diag_state");
+                                   DeviceBuffer o_copy = DeviceBuffer::allocate(
+                                       std::size_t(T) * std::size_t(GDN_V) * 4,
+                                       "chunk_diag_out");
+                                   NINFER_HIP_CHECK(hipMemcpyAsync(
+                                       st_copy.data(), gdn_rec_state, w.recurrent_state.bytes(),
+                                       hipMemcpyDeviceToDevice, stream_h));
+                                   ops::qwen4::gdn_chunk_prefill_f32(
+                                       qkvz, st_copy.as<float>(), o_copy.as<float>(), T,
+                                       c.gdn_v_heads, c.gdn_k_heads, c.gdn_head_dim, 0, GDN_K,
+                                       2 * GDN_K, GDN_QKV, QKVZ, ba, w.ssm_dt_dev.as<float>(),
+                                       w.ssm_a_dev.as<float>(), w.ssm_norm_dev.as<float>(),
+                                       c.eps, stream_h, c.gdn_gate_silu);
+                                   NINFER_HIP_CHECK(hipStreamSynchronize(stream_h));
+                                   chunk_diag_rows = T;
+                                   chunk_diag_host.resize(std::size_t(T) * std::size_t(GDN_V));
+                                   NINFER_HIP_CHECK(hipMemcpy(
+                                       chunk_diag_host.data(), o_copy.data(),
+                                       chunk_diag_host.size() * sizeof(float),
+                                       hipMemcpyDeviceToHost));
+                               }
                                ops::qwen4::gdn_recurrent_norm_f32(
                                    qkvz, gdn_rec_state, q4_gated.as<float>(), T,
                                    c.gdn_v_heads, c.gdn_k_heads, c.gdn_head_dim, 0, GDN_K,
                                    2 * GDN_K, GDN_QKV, QKVZ, ba, w.ssm_dt_dev.as<float>(),
                                    w.ssm_a_dev.as<float>(), w.ssm_norm_dev.as<float>(), c.eps,
                                    stream_h, c.gdn_gate_silu);
+                               if (!chunk_diag_host.empty()) {
+                                   NINFER_HIP_CHECK(hipStreamSynchronize(stream_h));
+                                   std::vector<float> hs(chunk_diag_host.size());
+                                   NINFER_HIP_CHECK(hipMemcpy(
+                                       hs.data(), q4_gated.data(), hs.size() * sizeof(float),
+                                       hipMemcpyDeviceToHost));
+                                   double mxd = 0.0, mag = 0.0;
+                                   for (std::size_t ii = 0; ii < hs.size(); ++ii) {
+                                       mxd = std::max(mxd,
+                                                      double(std::fabs(hs[ii] - chunk_diag_host[ii])));
+                                       mag = std::max(mag, double(std::fabs(hs[ii])));
+                                   }
+                                   std::fprintf(stderr,
+                                                "[chunk-diag] layer=%d T=%d max_abs=%.3g mag=%.3g\n",
+                                                l, chunk_diag_rows, mxd, mag);
+                               }
                            }
                        });
                 if (q4_state_offload) {

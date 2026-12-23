@@ -570,6 +570,7 @@ __launch_bounds__(512) __global__ void gdn_chunk_prefill_kernel(
     __shared__ float Twm[kC][kC];
     __shared__ float Wm[kC][128];
     __shared__ float Um[kC][128];
+    __shared__ float WSm[kC][128];
     __shared__ float Osh[128];
     __shared__ float bsh[kC];
     __shared__ float Gsh[kC];
@@ -668,12 +669,8 @@ __launch_bounds__(512) __global__ void gdn_chunk_prefill_kernel(
             for (int i = 0; i < 32; ++i) pf = fmaf(Wm[t][p * 32 + i], S[i], pf);
             pf += __shfl_xor(pf, 1, 32);
             pf += __shfl_xor(pf, 2, 32);
-            if (p == 0) vsh[t][d] = pf;
+            if (p == 0) WSm[t][d] = pf;
         }
-        __syncthreads();
-        if (tid < 128)
-            for (int t = 0; t < rows; ++t)
-                Um[t][tid] = Um[t][tid] / Gsh[t] - vsh[t][tid];
         __syncthreads();
         // Q S0 into vsh again, and Q K^T into Am for the intra-chunk mask.
         for (int t = 0; t < rows; ++t) {
@@ -701,21 +698,30 @@ __launch_bounds__(512) __global__ void gdn_chunk_prefill_kernel(
             }
         }
         __syncthreads();
-        // State: S = Gamma_C (S0 + sum_t K_t P_t).
+        // State: S = Gamma_C S0 + sum_t Gamma_C/Gamma_t K_t U_t - Gamma_C sum_t K_t (W_t S0).
+        // Gamma ratios are formed in log space so a strong-decay chunk whose Gamma_t
+        // underflows to zero stays exact instead of dividing by zero.
         const float gC = Gsh[rows - 1];
+        const float lC = lGsh[rows - 1];
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
             float acc = 0.0f;
-            for (int t = 0; t < rows; ++t) acc = fmaf(kat(t, p * 32 + i), Um[t][d], acc);
-            S[i] = gC * (S[i] + acc);
+            for (int t = 0; t < rows; ++t)
+                acc = fmaf(kat(t, p * 32 + i),
+                           expf(lC - lGsh[t]) * Um[t][d] - gC * WSm[t][d], acc);
+            S[i] = gC * S[i] + acc;
         }
-        // Output rows: O_t = Gamma_t Q_t S0 + Gamma_t sum_{j<=t} (q_t.k_j) P_j.
+        // Output rows: O_t = Gamma_t Q_t S0 + sum_j Gamma_t/Gamma_j (q_t.k_j) U_j
+        //                          - Gamma_t sum_j (q_t.k_j) (W_j S0).
         for (int t = 0; t < rows; ++t) {
             if (tid < 128) {
                 float acc = Gsh[t] * vsh[t][tid];
-                for (int j = 0; j <= t; ++j)
-                    acc = fmaf(Gsh[t] * Am[t][j], Um[j][tid], acc);
-                Osh[tid] = acc;
+                float accw = 0.0f;
+                for (int j = 0; j <= t; ++j) {
+                    acc = fmaf(expf(lGsh[t] - lGsh[j]) * Am[t][j], Um[j][tid], acc);
+                    accw = fmaf(Am[t][j], WSm[j][tid], accw);
+                }
+                Osh[tid] = acc - Gsh[t] * accw;
             }
             __syncthreads();
             if (warp == 0) {
