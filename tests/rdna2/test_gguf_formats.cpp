@@ -2754,6 +2754,87 @@ bool test_requant_codecs() {
     return ok;
 }
 
+// Host-side oracle for the chunkwise GDN (WY/UT) decomposition: the chunk form must
+// reproduce the token-serial gated delta rule. Doubles, tiny dims - this validates the
+// algebra before any GPU kernel is written.
+bool test_gdn_chunk_reference() {
+    const int C = 8, dk = 4, dv = 4;
+    std::mt19937 rng(4242);
+    std::normal_distribution<double> nd(0.0, 0.5);
+    std::vector<double> K(C * dk), Q(C * dk), V(C * dv), beta(C), dec(C);
+    for (auto& x : K) x = nd(rng);
+    for (auto& x : Q) x = nd(rng);
+    for (auto& x : V) x = nd(rng);
+    for (auto& x : beta) x = 1.0 / (1.0 + std::exp(-nd(rng)));
+    for (auto& x : dec) x = std::exp(-0.05 - 0.2 * std::fabs(nd(rng)));
+    // Serial (reference) gated delta rule.
+    std::vector<double> Ss(dk * dv, 0.0), Os(C * dv, 0.0);
+    for (int t = 0; t < C; ++t) {
+        const double d = dec[t];
+        for (auto& s : Ss) s *= d;
+        std::vector<double> pred(dv, 0.0);
+        for (int k = 0; k < dk; ++k)
+            for (int v = 0; v < dv; ++v) pred[v] += K[t * dk + k] * Ss[k * dv + v];
+        for (int v = 0; v < dv; ++v) {
+            const double delta = V[t * dv + v] - pred[v];
+            for (int k = 0; k < dk; ++k) Ss[k * dv + v] += beta[t] * K[t * dk + k] * delta;
+        }
+        for (int v = 0; v < dv; ++v) {
+            double o = 0.0;
+            for (int k = 0; k < dk; ++k) o += Q[t * dk + k] * Ss[k * dv + v];
+            Os[t * dv + v] = o;
+        }
+    }
+    // Chunk form: Gamma_t is the running decay product inside the chunk.
+    std::vector<double> Gam(C, 1.0);
+    Gam[0] = dec[0];
+    for (int t = 1; t < C; ++t) Gam[t] = Gam[t - 1] * dec[t];
+    // A = strictLower(diag(beta) Gamma_i/Gamma_j K K^T); T = (I + A)^-1 diag(beta).
+    std::vector<double> A(C * C, 0.0);
+    for (int i = 0; i < C; ++i)
+        for (int j = 0; j < i; ++j) {
+            double kk = 0.0;
+            for (int x = 0; x < dk; ++x) kk += K[i * dk + x] * K[j * dk + x];
+            A[i * C + j] = beta[i] * (Gam[i] / Gam[j]) * kk;
+        }
+    // Forward substitution for T columns: (I + A) Tb = diag(beta).
+    std::vector<double> W(C * dk, 0.0), U(C * dv, 0.0);
+    for (int c = 0; c < C; ++c) {
+        std::vector<double> tb(C, 0.0);
+        tb[c] = beta[c];
+        for (int i = c + 1; i < C; ++i) {
+            double acc = 0.0;
+            for (int j = c; j < i; ++j) acc += A[i * C + j] * tb[j];
+            tb[i] = -acc;
+        }
+        for (int i = 0; i < C; ++i) {
+            for (int x = 0; x < dk; ++x) W[i * dk + x] += tb[i] * K[c * dk + x];
+            for (int x = 0; x < dv; ++x) U[i * dv + x] += tb[i] * V[c * dv + x];
+        }
+    }
+    // Scan: S1 = Gamma_C S0 + Gamma_C K^T Gamma^-1 (U - W S0); O = Gamma Q S0 + ...
+    std::vector<double> S0(dk * dv, 0.0), S1(dk * dv, 0.0);
+    std::vector<double> WS(C * dv, 0.0);
+    for (int t = 0; t < C; ++t)
+        for (int k = 0; k < dk; ++k)
+            for (int v = 0; v < dv; ++v) WS[t * dv + v] += W[t * dk + k] * S0[k * dv + v];
+    std::vector<double> P(C * dv, 0.0);  // P = Gamma^-1 (U - W S0)
+    for (int t = 0; t < C; ++t)
+        for (int v = 0; v < dv; ++v) P[t * dv + v] = (U[t * dv + v] - WS[t * dv + v]) / Gam[t];
+    for (int k = 0; k < dk; ++k)
+        for (int v = 0; v < dv; ++v) {
+            double acc = Gam[C - 1] * S0[k * dv + v];
+            for (int t = 0; t < C; ++t) acc += Gam[C - 1] * K[t * dk + k] * P[t * dv + v];
+            S1[k * dv + v] = acc;
+        }
+    // Compare state after the chunk (serial Ss is the reference).
+    double state_max = 0.0;
+    for (int i = 0; i < dk * dv; ++i) state_max = std::max(state_max, std::fabs(Ss[i] - S1[i]));
+    std::printf("gdn_chunk_reference state max_abs=%.3g %s\n", state_max,
+                state_max < 1e-12 ? "PASS" : "FAIL");
+    return state_max < 1e-12;
+}
+
 bool test_fused_gate_up_oracle(Device& device, Stream& stream) {
     (void)device;
     const auto h = stream.handle();
@@ -9200,7 +9281,7 @@ int main() {
                         test_argmax_prob(device, *stream) &&
                         test_attention_grouped_oracle(device, *stream) &&
                         test_short_decode_oracles(device, *stream) &&
-                        test_matmul_multi_types(device, *stream) && test_splitk_matmul(device, *stream) && test_requant_codecs() && test_gdn_fused(device, *stream) && test_fused_gate_up_oracle(device, *stream) && test_fused_down_oracle(device, *stream) && test_gdn_tree_verify(device, *stream) &&
+                        test_matmul_multi_types(device, *stream) && test_splitk_matmul(device, *stream) && test_requant_codecs() && test_gdn_fused(device, *stream) && test_gdn_chunk_reference() && test_fused_gate_up_oracle(device, *stream) && test_fused_down_oracle(device, *stream) && test_gdn_tree_verify(device, *stream) &&
                         test_fused_moe(device, *stream) && test_grouped_moe(device, *stream) &&
                         test_grouped_moe_situ(device, *stream) &&
                         test_grouped_moe_small(device, *stream, false) &&
@@ -9220,6 +9301,7 @@ int main() {
         return 1;
     }
 }
+
 
 
 
