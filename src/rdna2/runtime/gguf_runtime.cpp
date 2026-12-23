@@ -5689,6 +5689,8 @@ struct GenericRuntime::Impl {
     std::vector<int> q4_twig_path;
     // QSA block-indexer state (allocated only when max_context needs block pruning).
     std::vector<int> q4_qsa_slot;
+    int q4_qsa_seq_slots = 1;  // sequences per indexer state slot (max_sequences)
+    std::vector<int> q4_seg_pruned;  // per token: 1 when its segment's block selection ran
     int q4_idx_budget_blocks = 0;
     int q4_idx_pooled_slots = 0;
     DeviceBuffer q4_qsa_pooled, q4_qsa_tail, q4_idx_k_raw, q4_idx_q, q4_idx_scores,
@@ -6726,26 +6728,42 @@ struct GenericRuntime::Impl {
         // the card and the states fall out of VRAM (measured at 640 context, 4
         // sequences: the GDN kernel runs 774 us per launch instead of 56 us once the
         // states have real VRAM, aggregate decode 36.1 -> 43.0 tok/s).
-        if (arch == "qwen4exp" && options.max_sequences > 1 &&
-            !options.offload_multi_sequence_state) {
-            const std::uint64_t vh = get_meta_u64("qwen4exp.ssm.time_step_rank", 0);
-            const std::uint64_t kh = get_meta_u64("qwen4exp.ssm.group_count", 0);
-            const std::uint64_t hd = get_meta_u64("qwen4exp.ssm.state_size", 0);
-            const std::uint64_t conv = get_meta_u64("qwen4exp.ssm.conv_kernel", 0);
-            std::uint64_t nrec = 0;
-            if (gguf.contains("qwen4exp.attention.recurrent_layers")) {
-                const auto& rl = gguf.value("qwen4exp.attention.recurrent_layers");
-                for (const auto b : rl.bools) nrec += b != 0 ? 1 : 0;
-            } else if (gguf.contains("qwen4exp.full_attention_interval")) {
-                const std::uint64_t interval =
-                    std::max<std::uint64_t>(1, get_meta_u64("qwen4exp.full_attention_interval", 1));
-                const std::uint64_t layers = get_meta_u64("qwen4exp.block_count", 0);
-                for (std::uint64_t l = 0; l < layers; ++l) nrec += ((l + 1) % interval) != 0 ? 1 : 0;
+        if (arch == "qwen4exp" && options.max_sequences > 1) {
+            const std::uint64_t layers = get_meta_u64("qwen4exp.block_count", 0);
+            std::uint64_t attn_layers = 0;
+            for (std::uint64_t l = 0; l < layers; ++l)
+                if (gguf.has_tensor("blk." + std::to_string(l) + ".attn_q.weight")) ++attn_layers;
+            if (!options.offload_multi_sequence_state) {
+                const std::uint64_t vh = get_meta_u64("qwen4exp.ssm.time_step_rank", 0);
+                const std::uint64_t kh = get_meta_u64("qwen4exp.ssm.group_count", 0);
+                const std::uint64_t hd = get_meta_u64("qwen4exp.ssm.state_size", 0);
+                const std::uint64_t conv = get_meta_u64("qwen4exp.ssm.conv_kernel", 0);
+                std::uint64_t nrec = 0;
+                if (gguf.contains("qwen4exp.attention.recurrent_layers")) {
+                    const auto& rl = gguf.value("qwen4exp.attention.recurrent_layers");
+                    for (const auto b : rl.bools) nrec += b != 0 ? 1 : 0;
+                } else if (gguf.contains("qwen4exp.full_attention_interval")) {
+                    const std::uint64_t interval = std::max<std::uint64_t>(
+                        1, get_meta_u64("qwen4exp.full_attention_interval", 1));
+                    for (std::uint64_t l = 0; l < layers; ++l)
+                        nrec += ((l + 1) % interval) != 0 ? 1 : 0;
+                }
+                const std::uint64_t conv_bytes = (conv > 0 ? conv - 1 : 0) * (2 * kh + vh) * hd * 4;
+                const std::uint64_t rec_bytes = vh * hd * hd * 4;
+                context_reserve += static_cast<std::uint64_t>(options.max_sequences) * nrec *
+                                   (conv_bytes + rec_bytes);
             }
-            const std::uint64_t conv_bytes = (conv > 0 ? conv - 1 : 0) * (2 * kh + vh) * hd * 4;
-            const std::uint64_t rec_bytes = vh * hd * hd * 4;
-            context_reserve += static_cast<std::uint64_t>(options.max_sequences) * nrec *
-                               (conv_bytes + rec_bytes);
+            // QSA indexer state (pooled keys + tail), per attention layer and sequence,
+            // allocated whenever the context is long enough to make QSA sparse.
+            const std::uint64_t idx_dim =
+                get_meta_u64("qwen4exp.attention.indexer.key_length", 0);
+            const std::uint64_t idx_topk = get_meta_u64("qwen4exp.attention.indexer.top_k", 2048);
+            if (idx_dim > 0 && idx_topk < static_cast<std::uint64_t>(max_context)) {
+                const std::uint64_t pooled_slots =
+                    static_cast<std::uint64_t>(max_context) / 4 + 1;
+                context_reserve += static_cast<std::uint64_t>(options.max_sequences) *
+                                   attn_layers * (pooled_slots * idx_dim + 3 * idx_dim) * 4;
+            }
         }
         std::uint64_t budget = options.vram_weight_cache_mib * (1ull << 20);
         if (options.vram_weight_cache_mib == 0) {
@@ -14943,13 +14961,6 @@ struct GenericRuntime::Impl {
         }
         const int max_visible_blocks = max_context / c.idx_block;
         c.qsa_sparse = c.idx_budget_blocks < max_visible_blocks;
-        if (c.qsa_sparse && options.max_sequences > 1)
-            throw std::runtime_error(
-                "qwen4exp: QSA sparse selection is not implemented for max_sequences > 1 "
-                "(a dense-attention fallback was tried and measured wrong: first generated "
-                "token differs from the single-sequence run, and 4 identical sequences gave "
-                "no aggregate decode gain - the multi-sequence path needs per-sequence "
-                "selection and weight-read sharing work)");
         {
             const bool qsa_paged = kv_paged_env || kv_pool_pages_cfg > 0;
             const bool qsa_int8 = std::getenv("NINFER_RDNA2_KV_INT8") != nullptr;
@@ -15582,7 +15593,12 @@ struct GenericRuntime::Impl {
             std::fprintf(stderr, "[qsa] budget_blocks=%d idx_block=%d sparse=%d\n",
                          q4_idx_budget_blocks, c.idx_block, int(c.qsa_sparse));
             q4_idx_pooled_slots = max_context / c.idx_block + 1;
-            const std::size_t slots = static_cast<std::size_t>(std::max(1, q4_attn_count));
+            // QSA indexer state (pooled keys + tail) is per sequence: each sequence has its
+            // own KV history, so sharing one pooled buffer across a batch corrupts every
+            // sequence's selection. Slots are laid out [attention layer][sequence].
+            q4_qsa_seq_slots = std::max(1, options.max_sequences);
+            const std::size_t slots = static_cast<std::size_t>(std::max(1, q4_attn_count)) *
+                                      static_cast<std::size_t>(q4_qsa_seq_slots);
             const std::size_t pooled_bytes =
                 slots * static_cast<std::size_t>(q4_idx_pooled_slots) *
                 static_cast<std::size_t>(c.idx_dim) * 4u;
@@ -15607,7 +15623,8 @@ struct GenericRuntime::Impl {
             q4_idx_counts_pin = PinnedBuffer::allocate(T * 4u, 0);
             q4_qsa_tail_snap = DeviceBuffer::allocate(tail_bytes, "qwen4_qsa_tail_snap");
             q4_hist_idx_k = DeviceBuffer::allocate(
-                slots * static_cast<std::size_t>(q4_verify_max_rows) *
+                std::size_t(std::max(1, q4_attn_count)) *
+                    static_cast<std::size_t>(q4_verify_max_rows) *
                     static_cast<std::size_t>(c.idx_dim) * 4u,
                 "qwen4_hist_idx_k");
             NINFER_HIP_CHECK(hipMemsetAsync(q4_qsa_tail.data(), 0, tail_bytes, stream.handle()));
@@ -16145,12 +16162,16 @@ struct GenericRuntime::Impl {
                 for (int l = 0; l < c.layers; ++l) {
                     const int slot = q4_qsa_slot[static_cast<std::size_t>(l)];
                     if (slot < 0) continue;
-                    NINFER_HIP_CHECK(hipMemcpyAsync(
-                        static_cast<std::uint8_t*>(q4_qsa_tail_snap.data()) +
-                            std::size_t(slot) * tail_layer,
-                        static_cast<const std::uint8_t*>(q4_qsa_tail.data()) +
-                            std::size_t(slot) * tail_layer,
-                        tail_layer, hipMemcpyDeviceToDevice, stream_h));
+                    for (int sq = 0; sq < q4_qsa_seq_slots; ++sq) {
+                        const std::size_t idx =
+                            std::size_t(slot) * q4_qsa_seq_slots + std::size_t(sq);
+                        NINFER_HIP_CHECK(hipMemcpyAsync(
+                            static_cast<std::uint8_t*>(q4_qsa_tail_snap.data()) +
+                                idx * tail_layer,
+                            static_cast<const std::uint8_t*>(q4_qsa_tail.data()) +
+                                idx * tail_layer,
+                            tail_layer, hipMemcpyDeviceToDevice, stream_h));
+                    }
                 }
             }
             q4_verify_pos0 = pos0;
@@ -16626,10 +16647,29 @@ struct GenericRuntime::Impl {
                 if (qsa_here) {
                     const int qsa_slot = q4_qsa_slot[static_cast<std::size_t>(l)];
                     if (qsa_slot < 0) throw std::runtime_error("qwen4exp: missing QSA slot");
-                    float* qsa_pooled = q4_qsa_pooled.as<float>() +
-                        std::size_t(qsa_slot) * q4_idx_pooled_slots * ID;
-                    float* qsa_tailp = q4_qsa_tail.as<float>() +
-                        std::size_t(qsa_slot) * 3 * ID;
+                    const int seq_slots = q4_qsa_seq_slots;
+                    auto qsa_pooled_for = [&](int seq) {
+                        return q4_qsa_pooled.as<float>() +
+                               (std::size_t(qsa_slot) * std::size_t(seq_slots) +
+                                std::size_t(seq)) *
+                                   q4_idx_pooled_slots * ID;
+                    };
+                    auto qsa_tail_for = [&](int seq) {
+                        return q4_qsa_tail.as<float>() +
+                               (std::size_t(qsa_slot) * std::size_t(seq_slots) +
+                                std::size_t(seq)) *
+                                   3 * ID;
+                    };
+                    if (q4_seg_pruned.size() < static_cast<std::size_t>(T))
+                        q4_seg_pruned.resize(static_cast<std::size_t>(T), 0);
+                    for (int i = 0; i < T; ++i) q4_seg_pruned[static_cast<std::size_t>(i)] = 0;
+                    auto for_each_qsa_segment = [&](auto&& fn) {
+                        if (q4_batch) {
+                            for_each_q4_segment(fn);
+                        } else {
+                            fn(0, T, q4_multi ? multi_seq_id : 0, pos0);
+                        }
+                    };
                     linear(*w.idx_k_proj, 0, ID, H, mixed, T, ID,
                            q4_idx_k_raw.as<float>(), nullptr, true);
                     if (q4_record_state && !q4_multi) {
@@ -16639,21 +16679,25 @@ struct GenericRuntime::Impl {
                             q4_hist_idx_k.as<float>() + hoff, q4_idx_k_raw.as<float>(),
                             std::size_t(T) * ID * 4, hipMemcpyDeviceToDevice, stream_h));
                     }
-                    const int last_pos = pos0 + T - 1;
-                    const int b_first = pos0 / 4;
-                    int b_last = (last_pos >= 3) ? (last_pos - 3) / 4 : -1;
-                    if (b_last >= q4_idx_pooled_slots) b_last = q4_idx_pooled_slots - 1;
-                    if (b_last >= b_first)
-                        ops::qwen4::qsa_indexer_pool_f32(
-                            q4_idx_k_raw.as<float>(), qsa_tailp, qsa_pooled,
-                            w.idx_k_norm_dev.as<float>(), b_first, b_last, pos0, T, ID,
-                            c.rope_dim, q4_idx_pooled_slots, c.eps,
-                            q4_freq_dev.as<float>(), stream_h);
-                    ops::qwen4::qsa_indexer_tail_update_f32(
-                        q4_idx_k_raw.as<float>(), qsa_tailp, pos0, T, ID, stream_h);
-                    const int max_v = (pos0 + T) / 4;
-                    if (max_v > q4_idx_budget_blocks) {
-                        qsa_pruned = 1;
+                    int max_v_any = 0;
+                    for_each_qsa_segment([&](int start, int len, int seq, int pos) {
+                        const int last_pos = pos + len - 1;
+                        const int b_first = pos / 4;
+                        int b_last = (last_pos >= 3) ? (last_pos - 3) / 4 : -1;
+                        if (b_last >= q4_idx_pooled_slots) b_last = q4_idx_pooled_slots - 1;
+                        if (b_last >= b_first)
+                            ops::qwen4::qsa_indexer_pool_f32(
+                                q4_idx_k_raw.as<float>() + std::size_t(start) * ID,
+                                qsa_tail_for(seq), qsa_pooled_for(seq),
+                                w.idx_k_norm_dev.as<float>(), b_first, b_last, pos, len, ID,
+                                c.rope_dim, q4_idx_pooled_slots, c.eps,
+                                q4_freq_dev.as<float>(), stream_h);
+                        ops::qwen4::qsa_indexer_tail_update_f32(
+                            q4_idx_k_raw.as<float>() + std::size_t(start) * ID,
+                            qsa_tail_for(seq), pos, len, ID, stream_h);
+                        max_v_any = std::max(max_v_any, (pos + len) / 4);
+                    });
+                    if (max_v_any > q4_idx_budget_blocks) {
                         linear(*w.idx_q_proj, 0, IE * ID, H, mixed, T, IE * ID,
                                q4_idx_q.as<float>(), nullptr, true);
                         ops::ggml::rmsnorm_heads_f32(q4_idx_q.as<float>(),
@@ -16662,33 +16706,93 @@ struct GenericRuntime::Impl {
                         ops::ggml::rope_pos_f32(q4_idx_q.as<float>(), pos0, T, IE, ID, 0,
                                                 c.rope_dim, q4_freq_dev.as<float>(), false,
                                                 stream_h);
-                        ops::qwen4::qsa_indexer_score_f32(
-                            q4_idx_q.as<float>(), qsa_pooled, q4_idx_scores.as<float>(), T,
-                            pos0, IE, ID, q4_idx_pooled_slots, max_v, stream_h);
-                        ops::qwen4::qsa_indexer_select_f32(
-                            q4_idx_scores.as<float>(), q4_idx_selected.as<std::int32_t>(),
-                            q4_idx_counts.as<std::int32_t>(), T, pos0, q4_idx_budget_blocks,
-                            q4_idx_pooled_slots, stream_h);
+                        for_each_qsa_segment([&](int start, int len, int seq, int pos) {
+                            const int max_v = (pos + len) / 4;
+                            if (max_v <= q4_idx_budget_blocks) return;
+                            qsa_pruned = 1;
+                            q4_seg_pruned[static_cast<std::size_t>(start)] = 1;
+                            ops::qwen4::qsa_indexer_score_f32(
+                                q4_idx_q.as<float>() +
+                                    std::size_t(start) * IE * ID,
+                                qsa_pooled_for(seq),
+                                q4_idx_scores.as<float>() +
+                                    std::size_t(start) * q4_idx_pooled_slots,
+                                len, pos, IE, ID, q4_idx_pooled_slots, max_v, stream_h);
+                            ops::qwen4::qsa_indexer_select_f32(
+                                q4_idx_scores.as<float>() +
+                                    std::size_t(start) * q4_idx_pooled_slots,
+                                q4_idx_selected.as<std::int32_t>() +
+                                    std::size_t(start) * q4_idx_budget_blocks,
+                                q4_idx_counts.as<std::int32_t>() + start, len, pos,
+                                q4_idx_budget_blocks, q4_idx_pooled_slots, stream_h);
+                        });
                     }
                 }
                 traced("qwen4.qsa_attention", "qwen4exp", T, QD, KVW, 0, 0, 0.0, [&] {
                     if (multi_seq_kv) {
                         const int slot = q4_attn_slot[static_cast<std::size_t>(l)];
                         const float attn_scale = 1.0f / std::sqrt(float(c.head_dim));
-                        if (q4_batch) {
-                            multi_seq_kv->store_attention_bf16_rows(
-                                q4_batch_seqs, slot, q4_k_raw.as<float>(),
-                                q4_v_raw.as<float>(), q, q4_batch_positions, c.q_heads,
-                                c.kv_heads, c.head_dim, max_context, 0, 0,
-                                q4_attn_out.as<float>(), stream, attn_scale);
+                        if (!qsa_here) {
+                            if (q4_batch) {
+                                multi_seq_kv->store_attention_bf16_rows(
+                                    q4_batch_seqs, slot, q4_k_raw.as<float>(),
+                                    q4_v_raw.as<float>(), q, q4_batch_positions, c.q_heads,
+                                    c.kv_heads, c.head_dim, max_context, 0, 0,
+                                    q4_attn_out.as<float>(), stream, attn_scale);
+                            } else {
+                                multi_seq_kv->store_bf16(
+                                    multi_seq_id, slot, q4_k_raw.as<float>(),
+                                    q4_v_raw.as<float>(), T, pos0, c.kv_heads, c.head_dim,
+                                    max_context, 0, stream);
+                                multi_seq_kv->attention_bf16(
+                                    multi_seq_id, slot, q, T, pos0, c.q_heads, c.kv_heads,
+                                    c.head_dim, max_context, 0, 0, q4_attn_out.as<float>(),
+                                    stream, attn_scale);
+                            }
                         } else {
-                            multi_seq_kv->store_bf16(
-                                multi_seq_id, slot, q4_k_raw.as<float>(), q4_v_raw.as<float>(), T,
-                                pos0, c.kv_heads, c.head_dim, max_context, 0, stream);
-                            multi_seq_kv->attention_bf16(
-                                multi_seq_id, slot, q, T, pos0, c.q_heads, c.kv_heads,
-                                c.head_dim, max_context, 0, 0, q4_attn_out.as<float>(), stream,
-                                attn_scale);
+                            // QSA: store first, then attend per sequence segment - each sequence
+                            // owns its page table and its own block selection, so the sparse
+                            // kernel runs against that sequence's table only.
+                            if (q4_batch) {
+                                multi_seq_kv->store_bf16_rows(
+                                    q4_batch_seqs, slot, q4_k_raw.as<float>(),
+                                    q4_v_raw.as<float>(), q4_batch_positions, c.kv_heads,
+                                    c.head_dim, max_context, 0, stream);
+                            } else {
+                                multi_seq_kv->store_bf16(
+                                    multi_seq_id, slot, q4_k_raw.as<float>(),
+                                    q4_v_raw.as<float>(), T, pos0, c.kv_heads, c.head_dim,
+                                    max_context, 0, stream);
+                            }
+                            const int qd = c.q_heads * c.head_dim;
+                            auto attn_segment = [&](int start, int len, int seq, int pos) {
+                                multi_seq_kv->ensure_attention(seq, slot, len, pos,
+                                                               max_context, 0, 0, stream);
+                                const std::uint64_t* table = multi_seq_kv->pool.table_dev(
+                                    multi_seq_kv->table_id(seq, slot));
+                                if (q4_seg_pruned[static_cast<std::size_t>(start)]) {
+                                    ops::qwen4::qsa_sparse_attention_paged_page_f32(
+                                        q + std::size_t(start) * qd, table,
+                                        q4_idx_selected.as<std::int32_t>() +
+                                            std::size_t(start) * q4_idx_budget_blocks,
+                                        q4_idx_counts.as<std::int32_t>() + start, len, pos,
+                                        c.q_heads, c.kv_heads, c.head_dim, multi_seq_kv->tpp,
+                                        q4_idx_budget_blocks,
+                                        q4_attn_out.as<float>() + std::size_t(start) * qd,
+                                        stream_h, attn_scale, 0);
+                                } else {
+                                    ops::ggml::attention_gqa_paged_page_f32(
+                                        q + std::size_t(start) * qd, table, len, pos,
+                                        c.q_heads, c.kv_heads, c.head_dim, multi_seq_kv->tpp,
+                                        q4_attn_out.as<float>() + std::size_t(start) * qd,
+                                        stream_h, attn_scale, 0, 0);
+                                }
+                            };
+                            if (q4_batch) {
+                                for_each_q4_segment(attn_segment);
+                            } else {
+                                attn_segment(0, T, multi_seq_id, pos0);
+                            }
                         }
                     } else if (q4_kv_paged && q4_kv_evict) {
                         const int tid = q4_pool_tid[static_cast<std::size_t>(l)];
@@ -18250,7 +18354,7 @@ struct GenericRuntime::Impl {
                                      w.ple_conv_dev.as<float>(), accepted, W,
                                      q4_ple_conv_out.as<float>(), stream_h);
         }
-        if (c.qsa_sparse) {
+        if (c.qsa_sparse && !multi_seq_kv) {
             const std::size_t tail_layer = 3u * static_cast<std::size_t>(c.idx_dim) * 4u;
             for (int l = 0; l < c.layers; ++l) {
                 const int slot = q4_qsa_slot[static_cast<std::size_t>(l)];

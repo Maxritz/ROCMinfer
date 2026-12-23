@@ -260,6 +260,19 @@ struct MultiSeqPagedKvScheduler {
                         int kv_heads, int head_dim, int max_context, int cache_rows,
                         int window, float* out, Stream& main, float score_scale = 0.0f) {
         if (tokens <= 0) return;
+        ensure_attention(seq, layer, tokens, pos0, max_context, cache_rows, window, main);
+        const int tid = table_id(seq, layer);
+        ops::ggml::attention_gqa_paged_page_f32(q, pool.table_dev(tid), tokens, pos0, q_heads,
+                                                kv_heads, head_dim, tpp, out, main.handle(),
+                                                score_scale, window, cache_rows);
+    }
+
+    // Ensure (and pin for hot layers) the context page ranges a dense or sparse attention
+    // pass will read. Split out so per-segment sparse kernels can share the residency
+    // logic without going through the dense kernel.
+    void ensure_attention(int seq, int layer, int tokens, int pos0, int max_context,
+                          int cache_rows, int window, Stream& main) {
+        if (tokens <= 0) return;
         const int tid = table_id(seq, layer);
         const int s_min = (window > 0 && pos0 - window + 1 > 0) ? (pos0 - window + 1) : 0;
         const int s_max = pos0 + tokens - 1;
@@ -272,9 +285,6 @@ struct MultiSeqPagedKvScheduler {
             pool.pin_cap = std::max(0, pool.pool_pages - reserve);
             pool.pin_ranges(tid, ranges);
         }
-        ops::ggml::attention_gqa_paged_page_f32(q, pool.table_dev(tid), tokens, pos0, q_heads,
-                                                kv_heads, head_dim, tpp, out, main.handle(),
-                                                score_scale, window, cache_rows);
     }
 
     void prefetch_attention(int seq, int layer, int tokens, int pos0, int max_context,
