@@ -3714,6 +3714,10 @@ struct GenericRuntime::Impl {
     double prof_route_sync_seconds = 0.0;
     double prof_route_dispatch_seconds = 0.0;
     std::uint64_t prof_route_syncs = 0;
+    // Hot-route coverage: how many routed (layer, expert) pairs are inside the pinned
+    // protected set. Decides whether a late-miss device path is viable.
+    std::uint64_t prof_routes_total = 0;
+    std::uint64_t prof_routes_protected = 0;
     bool moe_i8_enabled_ = true;
     std::uint64_t prof_spec_batches = 0;
     std::uint64_t prof_spec_verified = 0;
@@ -16529,6 +16533,8 @@ struct GenericRuntime::Impl {
                     const int e = r_ids[j];
                     if (e < 0 || e >= E || j >= 32)
                         throw std::runtime_error("qwen4 route id out of range");
+                    ++prof_routes_total;
+                    if (cache->expert_protected(l, e)) ++prof_routes_protected;
                     sort_e[j] = e;
                     sort_j[j] = j;
                 }
@@ -16768,6 +16774,8 @@ struct GenericRuntime::Impl {
                 for (std::size_t i = 0; i < routes; ++i) {
                     if (r_ids[i] < 0 || r_ids[i] >= E)
                         throw std::runtime_error("qwen4 route id out of range");
+                    ++prof_routes_total;
+                    if (cache->expert_protected(l, r_ids[i])) ++prof_routes_protected;
                 }
                 q4_predictor_observe(l, r_ids, T);
                 std::vector<int> counts(static_cast<std::size_t>(E), 0);
@@ -24916,7 +24924,8 @@ struct GenericRuntime::Impl {
            << " route_dispatch_ms=" << (prof_route_dispatch_seconds * 1000.0)
            << " spec_batches=" << prof_spec_batches
            << " spec_verified=" << prof_spec_verified
-           << " spec_accepted=" << prof_spec_accepted;
+           << " spec_accepted=" << prof_spec_accepted
+            << " route_coverage=" << prof_routes_protected << "/" << prof_routes_total;
         return os.str();
     }
 };
