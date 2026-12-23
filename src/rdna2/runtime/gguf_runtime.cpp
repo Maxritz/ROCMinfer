@@ -806,11 +806,10 @@ public:
                     const std::uint64_t elems = cfg.sbpe[k2] / sbb * sbe;
                     if (elems == 0 || elems % dbe != 0) continue;
                     const std::uint64_t conv = elems / dbe * dbb;
-                    // Byte-shrinking targets remain gated: with all slices converted the
-                    // runtime still raises out-of-range route ids, and a mask bisect is
-                    // contradictory (NO_FUSED_MOE + mask 3/4 runs clean, but forcing the
-                    // non-fused path for equal-byte conversion regressed -RQ 4). Equal-
-                    // byte targets only until that is resolved.
+                    // Byte-shrinking targets stay disabled: with the linear() type fix
+                    // the equal-byte path is fully verified, but shrinking still fails
+                    // at runtime (mixed stored types mean even -RQ 4 shrinks the Q6_K
+                    // slices), so at least one more stored-size consumer remains.
                     if (conv != cfg.sbpe[k2]) continue;
                     const std::uint64_t probe_n = std::max(sbe, dbe);
                     if (!requant_blocks(st, dst, probe_in, probe_out, probe_n)) continue;
@@ -1105,6 +1104,8 @@ public:
             return 0;
         return layer_cfg_[std::size_t(layer)].bpe[which];
     }
+
+
 
     // Stored type the MoE kernels must use for an expert tensor: the requantization
     // target when the slice is re-encoded during staging, otherwise the stored type.
@@ -6655,11 +6656,23 @@ struct GenericRuntime::Impl {
         const TensorMeta m = meta_of(t);
         if (static_cast<int>(t.dims[0]) != k)
             throw std::invalid_argument("linear '" + t.name + "': k mismatch");
-        const std::uint32_t type = gemm_type_id(t.type);
-        const std::uint64_t rows_per_tile =
-            std::max<std::uint64_t>(1, kSlotBytes / m.row_bytes);
-        const char* type_name = artifact::gguf_type_info(t.type).name;
-        const std::uint64_t wbytes = std::uint64_t(rows) * m.row_bytes;
+        // Converted expert slices (opt-in -RQ): the slot holds the requantized layout,
+        // so the kernel type and row width come from the target format, not the stored
+        // one. Non-converted tensors keep the stored type exactly.
+        std::uint32_t rtype = t.type;
+        std::uint64_t rrow = m.row_bytes;
+        if (expert_key >= 0) {
+            rtype = cache->expert_type(expert_key >> 10, t_in);
+            if (rtype != t.type) {
+                using namespace ops::host;
+                rrow = std::uint64_t(k) / std::uint64_t(requant_block_elems(rtype)) *
+                       std::uint64_t(requant_block_bytes(rtype));
+            }
+        }
+        const std::uint32_t type = gemm_type_id(rtype);
+        const std::uint64_t rows_per_tile = std::max<std::uint64_t>(1, kSlotBytes / rrow);
+        const char* type_name = artifact::gguf_type_info(rtype).name;
+        const std::uint64_t wbytes = std::uint64_t(rows) * rrow;
         traced("linear.ggml", type_name, tokens, rows, k, wbytes,
                wbytes + std::uint64_t(tokens) * k * 4ull,
                std::uint64_t(tokens) * rows * 4ull, 2.0 * rows * k * tokens, [&] {
@@ -6762,8 +6775,8 @@ struct GenericRuntime::Impl {
                        const int tile_rows = static_cast<int>(std::min<std::uint64_t>(
                            rows_per_tile, static_cast<std::uint64_t>(rows) - row0));
                        const std::uint32_t bytes =
-                           static_cast<std::uint32_t>(std::uint64_t(tile_rows) * m.row_bytes);
-                       const void* w = cache->acquire(t, slice_byte_offset + row0 * m.row_bytes,
+                           static_cast<std::uint32_t>(std::uint64_t(tile_rows) * rrow);
+                       const void* w = cache->acquire(t, slice_byte_offset + row0 * rrow,
                                                       bytes, want_pin, expert_key);
                        if (dense_i8) {
                            dense_i8_call(w, tile_rows, static_cast<int>(row0), out + row0);
