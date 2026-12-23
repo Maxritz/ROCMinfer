@@ -6663,7 +6663,7 @@ struct GenericRuntime::Impl {
             return 0;
         };
         std::uint64_t context_reserve = 0;
-        if (options.vram_weight_cache_mib == 0 && max_context > 1024) {
+        if (max_context > 1024) {
             try {
                 const std::uint64_t chunk_req =
                     std::min<std::uint64_t>(static_cast<std::uint64_t>(chunk_capacity),
@@ -6720,7 +6720,22 @@ struct GenericRuntime::Impl {
             budget = (budget >> 20) << 20;
             cache_budget_mib = budget >> 20;
         } else {
-            cache_budget_mib = options.vram_weight_cache_mib;
+            // An explicit VRAM figure is the process's whole envelope, not just the
+            // weight cache: reserve the same max_context state the automatic path
+            // reserves, so --vram-mib cannot over-commit the card.
+            if (context_reserve > 0) {
+                if (budget <= context_reserve + (64ull << 20))
+                    throw std::runtime_error(
+                        "VRAM envelope " + std::to_string(budget >> 20) +
+                        " MiB cannot hold the estimated max_context=" +
+                        std::to_string(max_context) + " state (" +
+                        std::to_string(context_reserve >> 20) +
+                        " MiB); reduce max_context, raise --vram-mib or use a compressed "
+                        "KV mode");
+                budget -= context_reserve;
+            }
+            budget = (budget >> 20) << 20;
+            cache_budget_mib = budget >> 20;
         }
         if (dflash_planned) {
             if (budget <= dflash_vram_estimate + (64ull << 20))
@@ -14869,7 +14884,11 @@ struct GenericRuntime::Impl {
         c.qsa_sparse = c.idx_budget_blocks < max_visible_blocks;
         if (c.qsa_sparse && options.max_sequences > 1)
             throw std::runtime_error(
-                "qwen4exp: QSA sparse selection is not implemented for max_sequences > 1");
+                "qwen4exp: QSA sparse selection is not implemented for max_sequences > 1 "
+                "(a dense-attention fallback was tried and measured wrong: first generated "
+                "token differs from the single-sequence run, and 4 identical sequences gave "
+                "no aggregate decode gain - the multi-sequence path needs per-sequence "
+                "selection and weight-read sharing work)");
         {
             const bool qsa_paged = kv_paged_env || kv_pool_pages_cfg > 0;
             const bool qsa_int8 = std::getenv("NINFER_RDNA2_KV_INT8") != nullptr;
