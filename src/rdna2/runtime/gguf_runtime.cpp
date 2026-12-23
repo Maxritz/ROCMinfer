@@ -24589,6 +24589,12 @@ struct GenericRuntime::Impl {
                         std::int32_t id = 0;
                         argmax_logits_rows_to_host(&id, 1, valid);
                         st[si].next_token = static_cast<int>(id);
+                        if (std::getenv("NINFER_RDNA2_DEBUG_MULTI"))
+                            std::fprintf(stderr,
+                                         "[multi-prefill] seq=%d last_row=%d prompt_len=%d "
+                                         "next=%d pos=%d\n",
+                                         s, seq_last_row[si], prompt_len, int(id),
+                                         st[si].pos);
                     }
                 }
             }
