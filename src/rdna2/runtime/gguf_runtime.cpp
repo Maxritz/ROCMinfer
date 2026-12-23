@@ -6720,6 +6720,33 @@ struct GenericRuntime::Impl {
                 context_reserve += static_cast<std::uint64_t>(kv_pool_pages_cfg) * 4096ull + 4096ull;
             }
         }
+        // Multi-sequence GDN state (qwen4exp) is allocated lazily outside the weight
+        // cache, one conv+recurrent state set per active sequence. Reserve it for
+        // max_sequences like KV: without the reserve a multi-sequence run over-commits
+        // the card and the states fall out of VRAM (measured at 640 context, 4
+        // sequences: the GDN kernel runs 774 us per launch instead of 56 us once the
+        // states have real VRAM, aggregate decode 36.1 -> 43.0 tok/s).
+        if (arch == "qwen4exp" && options.max_sequences > 1 &&
+            !options.offload_multi_sequence_state) {
+            const std::uint64_t vh = get_meta_u64("qwen4exp.ssm.time_step_rank", 0);
+            const std::uint64_t kh = get_meta_u64("qwen4exp.ssm.group_count", 0);
+            const std::uint64_t hd = get_meta_u64("qwen4exp.ssm.state_size", 0);
+            const std::uint64_t conv = get_meta_u64("qwen4exp.ssm.conv_kernel", 0);
+            std::uint64_t nrec = 0;
+            if (gguf.contains("qwen4exp.attention.recurrent_layers")) {
+                const auto& rl = gguf.value("qwen4exp.attention.recurrent_layers");
+                for (const auto b : rl.bools) nrec += b != 0 ? 1 : 0;
+            } else if (gguf.contains("qwen4exp.full_attention_interval")) {
+                const std::uint64_t interval =
+                    std::max<std::uint64_t>(1, get_meta_u64("qwen4exp.full_attention_interval", 1));
+                const std::uint64_t layers = get_meta_u64("qwen4exp.block_count", 0);
+                for (std::uint64_t l = 0; l < layers; ++l) nrec += ((l + 1) % interval) != 0 ? 1 : 0;
+            }
+            const std::uint64_t conv_bytes = (conv > 0 ? conv - 1 : 0) * (2 * kh + vh) * hd * 4;
+            const std::uint64_t rec_bytes = vh * hd * hd * 4;
+            context_reserve += static_cast<std::uint64_t>(options.max_sequences) * nrec *
+                               (conv_bytes + rec_bytes);
+        }
         std::uint64_t budget = options.vram_weight_cache_mib * (1ull << 20);
         if (options.vram_weight_cache_mib == 0) {
             std::size_t free_bytes = 0, total_bytes = 0;
@@ -6746,7 +6773,7 @@ struct GenericRuntime::Impl {
                     throw std::runtime_error(
                         "automatic VRAM budget " + std::to_string(budget >> 20) +
                         " MiB cannot hold the estimated max_context=" +
-                        std::to_string(max_context) + " state (" +
+                        std::to_string(max_context) + " KV and multi-sequence state (" +
                         std::to_string(context_reserve >> 20) +
                         " MiB); reduce max_context or use a compressed KV mode");
                 budget -= context_reserve;
@@ -6762,7 +6789,7 @@ struct GenericRuntime::Impl {
                     throw std::runtime_error(
                         "VRAM envelope " + std::to_string(budget >> 20) +
                         " MiB cannot hold the estimated max_context=" +
-                        std::to_string(max_context) + " state (" +
+                        std::to_string(max_context) + " KV and multi-sequence state (" +
                         std::to_string(context_reserve >> 20) +
                         " MiB); reduce max_context, raise --vram-mib or use a compressed "
                         "KV mode");
