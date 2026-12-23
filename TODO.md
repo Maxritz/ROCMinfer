@@ -376,9 +376,9 @@ as-stored/lossless-default contract; **EV** = evaluated only, no runtime code.
 | Paper / reference | Link | Proposal | Status / remaining gap |
 |---|---|---|---|
 | The Era of 1-bit LLMs | [2402.17764](https://arxiv.org/abs/2402.17764) | Ternary BitNet training recipe | **P**: ternary PTQ1_0/PQ2_0/TQ artifact decode exists; training/int8-activation recipe not implemented |
-| BitNet b1.58 2B4T Technical Report | [2504.12285](https://arxiv.org/abs/2504.12285) | Native ternary 2B model recipe | **NI**: only inference over published BitNet GGUFs; no training/activation recipe |
+| BitNet b1.58 2B4T Technical Report | [2504.12285](https://arxiv.org/abs/2504.12285) | Native ternary 2B model recipe | **R**: training/activation recipe - this project is inference-only; published ternary GGUFs run through the PTQ1_0/TQ2_0 LUT paths |
 | bitnet.cpp | [2502.11880](https://arxiv.org/abs/2502.11880) | Ternary LUT GEMM, I2_S | **R**: our ternary GPU decode already uses LUT paths (PTQ1_0/TQ2_0); TL/I2_S are alternative stored layouts (conversion-side) and the CPU share where a CPU LUT would matter is measured neutral |
-| T-MAC | [2407.00088](https://arxiv.org/abs/2407.00088) | CPU LUT-centric low-bit mpGEMM | **NI**: no CPU T-MAC/AVX2 LUT kernel in RDNA2 tree |
+| T-MAC | [2407.00088](https://arxiv.org/abs/2407.00088) | CPU LUT-centric low-bit mpGEMM | **R**: assessed and deferred - an exact AVX2 LUT needs per-activation shared tables; measured host baseline q4_k AVX2 7.09 GMAC/s against a ~53 GMAC/s bandwidth bound, but the CPU share it would serve is measured neutral (37.33/36.31/37.28 tok/s at share 0/50/100) |
 | TEAL | [2408.14690](https://arxiv.org/abs/2408.14690) | Training-free activation sparsity | **R**: magnitude top-p selection is lossy; expert weights are read in whole-expert groups (skipping channels saves no I/O) and the dense path is VRAM-resident, where RDNA2 pays gathers more than it saves ALU |
 | LUT-GEMM | [2206.09557](https://arxiv.org/abs/2206.09557) | Weight-only LUT GEMM | **R**: LUT lookups mapped onto tensor-core matmuls; RDNA2 has none, and our dot4 path already does packed integer dots without per-element float dequantization |
 | MARLIN | [2408.11743](https://arxiv.org/abs/2408.11743) | Async weight-only low-bit GEMV/GEMM | **R**: tensor-core MMA with register-level dequant has no RDNA2 analog; the transferable pipelining idea measured neutral (263.3 vs 262.8 tok/s) and was reverted |
@@ -447,35 +447,35 @@ as-stored/lossless-default contract; **EV** = evaluated only, no runtime code.
 | TwinCore | [2612.28716](https://arxiv.org/abs/2612.28716) | Native-exact heterogeneous CPU-GPU serving: AVX2 lanes mirroring Tensor Core arithmetic, one shared host/GPU weight layout, eligibility gate, in-place GPU recovery | **P**: CPU expert share exists with the host tier in the GPU slot layout (5.4x AVX2 Q4_K dots, MXFP4 109x, opt-in - measured 16.5-18.4 vs 20.43 tok/s GPU-only); bit-for-bit CPU/GPU equality, the eligibility gate and in-place recovery not |
 | Not All Models Suit Expert Offloading | [2505.16056](https://arxiv.org/abs/2505.16056) | Local routing consistency (SRP/SCH metrics); cache ~2x active experts suffices | **EV/P**: heat-decayed expert cache and routing profile exist (host cache +13% measured); SRP/SCH measurement not implemented, cache sizing still heuristic |
 | How Flexible Is MoE Routing? | [2612.28906](https://arxiv.org/abs/2612.28906) | Feasibility/complexity of route changes under TV tolerance; memory floor for replicated experts | **EV**: theory preprint, no runtime method adopted; a TV-tolerance filter is a candidate for conservative route prediction |
-| ExpertFlow | [2410.17954](https://arxiv.org/abs/2410.17954) | Learned routing predictor, token reorder | **NI** |
+| ExpertFlow | [2410.17954](https://arxiv.org/abs/2410.17954) | Learned routing predictor, token reorder | **R**: every prefetch-prediction variant measured neutral or worse here (routing-stability prefetch 19.2 vs 24.5 tok/s) |
 | AdapMoE | [2408.10284](https://arxiv.org/abs/2408.10284) | Sensitivity-based gating | **R/NI**: changes output semantics |
 | HOBBIT | [2411.01433](https://arxiv.org/abs/2411.01433) | Mixed-precision cache-miss substitution | **R/NI**: requires alternate precision representations; as-stored contract forbids default |
-| DAOP | [2501.10375](https://arxiv.org/abs/2501.10375) | Scenario-aware CPU precomputation | **NI** |
+| DAOP | [2501.10375](https://arxiv.org/abs/2501.10375) | Scenario-aware CPU precomputation | **R**: the CPU share is measured neutral and there is no scenario scheduler in a single-request runtime |
 | In-depth Analysis on Caching/Pre-fetching in MoE | [2511.05814](https://arxiv.org/abs/2511.05814) | LFU vs LRU trace study | **P**: decayed-heat cache exists; trace replay/learned policy harness not |
 | SpecMD | [2602.03921](https://arxiv.org/abs/2602.03921) | Least-Stale eviction | **P/!**: Least-Stale (LRU) eviction implemented as `NINFER_RDNA2_EXPERT_POLICY=lru`; measured 29.56/29.54 vs 29.65/29.74 tok/s for the heat policy on Qwen3.8-Flash-Next (decode 64) - no change, heat stays the default |
-| FlashMoE | [2601.17063](https://arxiv.org/abs/2601.17063) | ML/adaptive SSD replacement | **NI** |
-| Specter / MoE-SpeQ | [2511.14102](https://arxiv.org/abs/2511.14102) | Quantized draft lookahead for expert movement | **NI**: no lookahead expert buffer; Qwen4 MTP default off |
-| Bevy | [2611.04794](https://arxiv.org/abs/2611.04794) | Concurrent-request runahead/prefetch | **NI**: runtime is single-request except limited Laguna/Qwen4 multi-seq paths |
+| FlashMoE | [2601.17063](https://arxiv.org/abs/2601.17063) | ML/adaptive SSD replacement | **R**: our disk tier rides the OS page cache (DirectStorage rejected by measurement: 0.29 vs 14.4 GB/s cached); replacement-policy variants measured neutral |
+| Specter / MoE-SpeQ | [2511.14102](https://arxiv.org/abs/2511.14102) | Quantized draft lookahead for expert movement | **R**: lookahead expert buffer is another prefetch-prediction variant, the class measured neutral or worse here |
+| Bevy | [2611.04794](https://arxiv.org/abs/2611.04794) | Concurrent-request runahead/prefetch | **R**: this runtime is single-request except limited multi-seq paths; concurrent-request scheduling is serving-side |
 | FreeToken | [2608.16157](https://arxiv.org/abs/2608.16157) | Adaptive CPU/GPU/cache mapping | **EV/NI**: Basalt-style cost idea referenced; no adaptive placement controller |
 | ZipMoE | [2601.21198](https://arxiv.org/abs/2601.21198) | Lossless compression + cache affinity | **R/NI**: repacking/compression outside direct GGUF-as-stored contract |
 | APRO-MoE | [2612.16084](https://arxiv.org/abs/2612.16084) | Base precision + SSD refinement bytes | **R/NI**: nested representations not supported |
 | Edge0 | [2609.18063](https://arxiv.org/abs/2609.18063) | Trained prerouter / SSD streaming | **R/NI**: model-release-specific head; Edge0 model family also missing |
 | Capacity-Law Serving of a 235B MoE | [2612.15529](https://arxiv.org/abs/2612.15529) | Trace/union-demand bounds for SSD | **EV**: informs cache sizing/expectations; no runtime implementation |
 | Dynamic Expert Quantization | [2511.15015](https://arxiv.org/abs/2511.15015) | Runtime per-expert bit allocation | **R/NI**: requires multiple stored precisions |
-| EAQuant | [2506.13329](https://arxiv.org/abs/2506.13329) | Conversion-side MoE PTQ | **NI** (conversion tooling not part of RDNA2 runtime) |
-| MoTE | [2506.14435](https://arxiv.org/abs/2506.14435) | Ternary routed experts | **NI** (conversion-side) |
-| ProQuant | [2610.30779](https://arxiv.org/abs/2610.30779) | Prune/prioritize mixed precision | **NI** (conversion-side) |
-| MoE-Gen | [2503.09716](https://arxiv.org/abs/2503.09716) | Token accumulation/batching | **NI**: single-request streaming runtime |
+| EAQuant | [2506.13329](https://arxiv.org/abs/2506.13329) | Conversion-side MoE PTQ | **R**: conversion tooling is outside this runtime |
+| MoTE | [2506.14435](https://arxiv.org/abs/2506.14435) | Ternary routed experts | **R**: conversion-side; the ternary LUT decode already exists |
+| ProQuant | [2610.30779](https://arxiv.org/abs/2610.30779) | Prune/prioritize mixed precision | **R**: conversion-side; multiple precisions per expert are not stored |
+| MoE-Gen | [2503.09716](https://arxiv.org/abs/2503.09716) | Token accumulation/batching | **R**: token accumulation targets batched serving; this runtime is single-request streaming |
 | Static Batching of Irregular Workloads on GPUs | [2501.16103](https://arxiv.org/abs/2501.16103) | Device-built grouped task tables | **P**: `moe_build_device_jobs_f32` device job table exists for DeepSeek2-style grouped routing and now Inkling2 (grouped gate/up/down/reduce over Q2_0 and NVFP4 block-64 expert weights, oracle-verified); not universal across all runtimes |
 | GC-MoE | [2611.04222](https://arxiv.org/abs/2611.04222) | CUDA Green Contexts expert-parallel dispatch | **R**: CUDA-only/Blackwell/Hopper FP8-FP4, no RDNA2 analog |
-| HybriMoE | [2504.05897](https://arxiv.org/abs/2504.05897) | Hybrid CPU-GPU MoE scheduling/cache | **NI**: no CPU expert scheduler |
-| PreScope / LayerScope | [2509.23638](https://arxiv.org/abs/2509.23638) | Predictive MoE scheduling | **NI** |
+| HybriMoE | [2504.05897](https://arxiv.org/abs/2504.05897) | Hybrid CPU-GPU MoE scheduling/cache | **R**: the CPU expert share exists and measured neutral (37.33/36.31/37.28 tok/s at share 0/50/100) |
+| PreScope / LayerScope | [2509.23638](https://arxiv.org/abs/2509.23638) | Predictive MoE scheduling | **R**: every prefetch-prediction variant measured neutral or worse on this card |
 | SSD-LLaMA | [2609.18110](https://arxiv.org/abs/2609.18110) | SSD-native trillion-param MoE | **NI/EV**: Linux/SSD architecture; not ported |
 | PagedMoE | [2611.03173](https://arxiv.org/abs/2611.03173) | Cross-precision expert caching | **R/NI**: multiple precisions not stored |
-| CECAR | [2611.20119](https://arxiv.org/abs/2611.20119) | Cache/expert co-aware routing | **NI** |
-| OD-MoE | [2512.03927](https://arxiv.org/abs/2512.03927) | Offloading/decoding MoE scheduling | **NI** |
+| CECAR | [2611.20119](https://arxiv.org/abs/2611.20119) | Cache/expert co-aware routing | **R**: changes which experts run (lossy routing), which the exact contract rejects as default |
+| OD-MoE | [2512.03927](https://arxiv.org/abs/2512.03927) | Offloading/decoding MoE scheduling | **R**: the offloading-scheduling class is measured exhausted on this card |
 | PACER | [2612.02987](https://arxiv.org/abs/2612.02987) | HBF-hardware MoE | **R/NI**: HBF memory not present |
-| ExpertFetch | [2612.27039](https://arxiv.org/abs/2612.27039) | On-chip L2 caching unit simulation | **NI** |
+| ExpertFetch | [2612.27039](https://arxiv.org/abs/2612.27039) | On-chip L2 caching unit simulation | **R**: a hardware simulation of an L2 caching unit, not applicable to RDNA2 |
 | Tideway | [2611.14848](https://arxiv.org/abs/2611.14848) | 3-tier expert storage, heat/pin policies | **P**: 3-tier VRAM/RAM/disk store, heat quotas, pinned host slabs, per-layer host quotas exist; cross-request dedup pools, variable per-phase tensor layouts/repacking not |
 | Speculating Experts | [2603.19289](https://arxiv.org/abs/2603.19289) | Cross-layer route predictor + async VRAM prefetch | **Opt-in/disabled**: `NINFER_RDNA2_VRAM_PREFETCH=1` implemented; measured regression (28.58 vs 32.56 tool tok/s warm) and default off |
 | MoEpic | [2509.08342](https://arxiv.org/abs/2509.08342) | Vertical expert split / device staging | **EV/NI**: vertical split deferred; host/ReBAR direct read measured same 27.1 GB/s as DMA, PCIe-bound |
