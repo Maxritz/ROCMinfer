@@ -168,6 +168,14 @@ add_executable(rocminfer_run tools/run.cpp)
 target_link_libraries(rocminfer_run PRIVATE rocminfer_engine)
 rocminfer_stage_runtime(rocminfer_run)
 
+# OpenAI/Anthropic-compatible server over the engine.
+add_library(rocminfer_httplib INTERFACE)
+target_include_directories(rocminfer_httplib INTERFACE third_party/cpp-httplib)
+add_executable(rocminfer_serve tools/serve.cpp)
+target_link_libraries(rocminfer_serve PRIVATE rocminfer_engine rocminfer_httplib)
+target_link_libraries(rocminfer_serve PRIVATE ws2_32)
+rocminfer_stage_runtime(rocminfer_serve)
+
 # Ported RDNA2 engine: the verified working implementation, namespace
 # rocminfer::engine. It keeps its internal structure under src/engine and is
 # folded into the proper layers stage by stage (docs/MIGRATION-PLAN.md).
