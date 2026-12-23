@@ -16497,7 +16497,8 @@ struct GenericRuntime::Impl {
                                 q4_idx_selected.as<std::int32_t>(),
                                 q4_idx_counts.as<std::int32_t>(), T, pos0, max_context,
                                 c.q_heads, c.kv_heads, c.head_dim, q4_idx_budget_blocks,
-                                q4_attn_out.as<float>(), stream_h, qsa_scale, 0);
+                                q4_attn_out.as<float>(), stream_h, qsa_scale, 0,
+                                (q4_verify_nodes > 0 ? q4_verify_parent.as<int>() : nullptr));
                         } else {
                             ops::ggml::attention_gqa_int8_f32(
                                 q, w.k_cache.as<std::uint8_t>(), w.v_cache.as<std::uint8_t>(), T,

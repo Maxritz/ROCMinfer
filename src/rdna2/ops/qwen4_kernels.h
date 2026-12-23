@@ -197,7 +197,7 @@ void qsa_sparse_attention_int8_f32(const float* q, const std::uint8_t* k_cache,
                                    const int* counts, int tokens, int pos0, int max_context,
                                    int q_heads, int kv_heads, int head_dim, int block_budget,
                                    float* out, hipStream_t stream, float score_scale,
-                                   int cache_rows);
+                                   int cache_rows, const int* parent = nullptr);
 void qsa_sparse_attention_rot_f32(int k_bits, int v_bits, const float* q,
                                   const std::uint8_t* k_cache, const std::uint8_t* v_cache,
                                   const int* selected, const int* counts, int tokens, int pos0,

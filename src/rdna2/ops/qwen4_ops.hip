@@ -2707,7 +2707,7 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_int8_kernel(
     const std::uint8_t* __restrict__ v_cache, const int* __restrict__ selected,
     const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
     int kv_heads, int block_budget, float* __restrict__ out, float score_scale,
-    int cache_rows, TraceSlot* __restrict__ trace_slot,
+    int cache_rows, const int* __restrict__ parent, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr int kMaxD = 512;
@@ -2754,6 +2754,18 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_int8_kernel(
             pos = tail_begin + (i - count * 4);
         }
         if (pos < 0 || pos >= max_context) continue;
+        // Optional verification tree: inside the verify batch only ancestors are visible
+        // (a chain parent array reproduces the causal kernel exactly).
+        if (parent != nullptr && pos >= pos0) {
+            const int node = pos - pos0;
+            bool vis = false;
+            for (int a2 = t; a2 >= 0 && a2 < 8; a2 = parent[a2])
+                if (a2 == node) {
+                    vis = true;
+                    break;
+                }
+            if (!vis) continue;
+        }
         const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
         if (row < 0 || row >= rows) continue;
         const std::size_t kvrow =
@@ -4550,7 +4562,7 @@ void launch_qsa_sparse_attention_int8(const float* q, const std::uint8_t* k_cach
                                       const int* counts, int tokens, int pos0,
                                       int max_context, int q_heads, int kv_heads,
                                       int block_budget, float* out, float score_scale,
-                                      int cache_rows, hipStream_t stream) {
+                                      int cache_rows, const int* parent, hipStream_t stream) {
     const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
     const int smem = (4 * 512 + 8) * int(sizeof(float));
     const std::uint64_t kv_elems =
@@ -4564,7 +4576,7 @@ void launch_qsa_sparse_attention_int8(const float* q, const std::uint8_t* k_cach
         std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
     qsa_sparse_attention_int8_kernel<R><<<blocks, 128, smem, stream>>>(
         q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads, kv_heads,
-        block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
+        block_budget, out, score_scale, cache_rows, parent, ts.slot, ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }
@@ -5124,34 +5136,34 @@ void qsa_sparse_attention_int8_f32(const float* q, const std::uint8_t* k_cache,
                                    const int* counts, int tokens, int pos0, int max_context,
                                    int q_heads, int kv_heads, int head_dim, int block_budget,
                                    float* out, hipStream_t stream, float score_scale,
-                                   int cache_rows) {
+                                   int cache_rows, const int* parent) {
     if (tokens <= 0) return;
     if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
     switch (head_dim) {
     case 32:
         launch_qsa_sparse_attention_int8<1>(q, k_cache, v_cache, selected, counts, tokens,
                                             pos0, max_context, q_heads, kv_heads, block_budget,
-                                            out, score_scale, cache_rows, stream);
+                                            out, score_scale, cache_rows, parent, stream);
         break;
     case 64:
         launch_qsa_sparse_attention_int8<2>(q, k_cache, v_cache, selected, counts, tokens,
                                             pos0, max_context, q_heads, kv_heads, block_budget,
-                                            out, score_scale, cache_rows, stream);
+                                            out, score_scale, cache_rows, parent, stream);
         break;
     case 128:
         launch_qsa_sparse_attention_int8<4>(q, k_cache, v_cache, selected, counts, tokens,
                                             pos0, max_context, q_heads, kv_heads, block_budget,
-                                            out, score_scale, cache_rows, stream);
+                                            out, score_scale, cache_rows, parent, stream);
         break;
     case 256:
         launch_qsa_sparse_attention_int8<8>(q, k_cache, v_cache, selected, counts, tokens,
                                             pos0, max_context, q_heads, kv_heads, block_budget,
-                                            out, score_scale, cache_rows, stream);
+                                            out, score_scale, cache_rows, parent, stream);
         break;
     case 512:
         launch_qsa_sparse_attention_int8<16>(q, k_cache, v_cache, selected, counts, tokens,
                                              pos0, max_context, q_heads, kv_heads, block_budget,
-                                             out, score_scale, cache_rows, stream);
+                                             out, score_scale, cache_rows, parent, stream);
         break;
     default:
         throw std::invalid_argument("qsa_sparse_attention_int8_f32: unsupported head_dim");

@@ -7775,6 +7775,41 @@ bool test_qsa_sparse_quantized(Device& device, Stream& stream) {
                     bmax < 1e-3 ? "PASS" : "FAIL");
     }
 
+    // Int8 KV flat path: a chain parent array must reproduce the causal kernel exactly.
+    {
+        const int nt = 8;
+        const std::size_t data_bytes =
+            (std::size_t(maxctx) * std::size_t(kvh) * std::size_t(hd) + 3u) & ~std::size_t(3);
+        const std::size_t ibytes = data_bytes + std::size_t(maxctx) * std::size_t(kvh) * 4u;
+        DeviceBuffer ki = DeviceBuffer::allocate(ibytes, "qsa_sq_ki");
+        DeviceBuffer vi = DeviceBuffer::allocate(ibytes, "qsa_sq_vi");
+        ops::ggml::kv_store_int8(ki.as<std::uint8_t>(), vi.as<std::uint8_t>(), kd.as<float>(),
+                                 vd.as<float>(), tokens, 0, kvh, hd, maxctx, h);
+        std::vector<int> parent(static_cast<std::size_t>(nt));
+        for (int t = 0; t < nt; ++t) parent[std::size_t(t)] = t - 1;
+        DeviceBuffer pd2 = DeviceBuffer::allocate(parent.size() * 4, "qsa_sq_par4");
+        h2d(pd2, parent, stream);
+        DeviceBuffer oi = DeviceBuffer::allocate(out_elems * 4, "qsa_sq_oi");
+        DeviceBuffer oit = DeviceBuffer::allocate(out_elems * 4, "qsa_sq_oit");
+        ops::qwen4::qsa_sparse_attention_int8_f32(
+            qd.as<float>(), ki.as<std::uint8_t>(), vi.as<std::uint8_t>(), seld.as<int>(),
+            cntd.as<int>(), nt, 0, maxctx, qh, kvh, hd, budget, oi.as<float>(), h, scale, 0,
+            nullptr);
+        ops::qwen4::qsa_sparse_attention_int8_f32(
+            qd.as<float>(), ki.as<std::uint8_t>(), vi.as<std::uint8_t>(), seld.as<int>(),
+            cntd.as<int>(), nt, 0, maxctx, qh, kvh, hd, budget, oit.as<float>(), h, scale, 0,
+            pd2.as<int>());
+        NINFER_HIP_CHECK(hipStreamSynchronize(h));
+        const auto ri = d2h<float>(oi, out_elems, stream);
+        const auto rt = d2h<float>(oit, out_elems, stream);
+        double imax = 0.0;
+        const std::size_t cmp = std::size_t(nt) * qh * hd;
+        for (std::size_t i = 0; i < cmp; ++i)
+            imax = std::max(imax, std::fabs(double(ri[i]) - double(rt[i])));
+        std::printf("qsa_int8_tree chain vs causal max_abs=%.3g %s\n", imax,
+                    imax == 0.0 ? "BITWISE" : (imax < 1e-6 ? "PASS" : "FAIL"));
+    }
+
     // Grouped tree variant (the path Qwen3.8 uses): a chain must match the grouped kernel.
     {
         const int nt = 8;
