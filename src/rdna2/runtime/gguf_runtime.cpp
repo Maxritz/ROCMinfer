@@ -4190,6 +4190,30 @@ struct GenericRuntime::Impl {
         q35m_verify_max_rows = 8;
     }
 
+    // Standalone shared MTP head beside a qwen4exp target (the artifact has no embedded nextn
+    // block): append the companion's shards to the mapped file set so every part index
+    // resolves, and keep its tensors with a part offset for the MTP block's binding.
+    void prepare_qwen4exp_mtp_companion() {
+        q4_mtp_gguf = std::make_unique<GgufFile>(
+            artifact::parse_gguf_file(options.mtp_model_path));
+        GgufFile& mg = *q4_mtp_gguf;
+        const std::string march =
+            mg.value("general.architecture").require_string("general.architecture");
+        if (march != "qwen4exp")
+            throw std::runtime_error("qwen4exp MTP companion: expected "
+                                     "general.architecture=qwen4exp, got '" + march + "'");
+        std::vector<std::filesystem::path> paths = gguf.part_paths();
+        const std::uint32_t part0 = static_cast<std::uint32_t>(paths.size());
+        for (const auto& p : mg.part_paths()) paths.push_back(p);
+        files = MappedFiles(std::move(paths));
+        q4_mtp_ext.clear();
+        for (const auto& t : mg.tensors) {
+            GgufTensor adj = t;
+            adj.part = t.part + part0;
+            q4_mtp_ext.emplace(t.name, adj);
+        }
+    }
+
     // Qwen4-35B-A3B DFlash2 companion (a `dflash` GGUF beside a qwen4exp text model): validate
     // the drafter against the target's geometry and reserve its weights, context rings, tap
     // capture and workspace from the WeightCache budget before the cache is sized.
@@ -5782,6 +5806,10 @@ struct GenericRuntime::Impl {
         return dev.as<std::uint64_t>();
     }
     Qwen4Layer q4_mtp_layer;
+    // Standalone shared MTP head (a qwen4exp-architecture GGUF carrying only the nextn block):
+    // its shards are appended to `files` and its tensors resolve with a part offset.
+    std::unique_ptr<GgufFile> q4_mtp_gguf;
+    std::unordered_map<std::string, GgufTensor> q4_mtp_ext;
     const GgufTensor* q4_mtp_eh_proj = nullptr;
     const GgufTensor* q4_mtp_hc_head_up = nullptr;
     const GgufTensor* q4_mtp_hc_head_down = nullptr;
@@ -5995,8 +6023,18 @@ struct GenericRuntime::Impl {
              (options.mtp_draft_tokens > 0 && q35m_mtp_target_has_block))) {
             prepare_qwen35moe_mtp();
         }
-        if (arch == "qwen4exp" && !options.mtp_model_path.empty())
-            prepare_qwen4exp_dflash2();
+        if (arch == "qwen4exp" && !options.mtp_model_path.empty()) {
+            const GgufFile probe = artifact::parse_gguf_file(options.mtp_model_path);
+            const std::string march =
+                probe.value("general.architecture").require_string("general.architecture");
+            if (march == "dflash")
+                prepare_qwen4exp_dflash2();
+            else if (march == "qwen4exp")
+                prepare_qwen4exp_mtp_companion();
+            else
+                throw std::runtime_error("qwen4exp MTP companion: unsupported architecture '" +
+                                         march + "'");
+        }
         if (arch == "inkling2_loop" && !options.mtp_model_path.empty())
             prepare_inkling_dspark();
         if (arch == "deepseek4" && !options.mtp_model_path.empty())
@@ -15339,43 +15377,58 @@ struct GenericRuntime::Impl {
         // layer; its dense weights are pinned beside the main model.
         q4_mtp_available = false;
         std::uint64_t q4_mtp_ws = 0;
-        if (!multi_seq_kv && !c.qsa_sparse && nextn == 1 &&
-            gguf.has_tensor("blk." + std::to_string(c.layers) + ".nextn.eh_proj.weight")) {
+        const std::string mtp_pref = "blk." + std::to_string(c.layers) + ".";
+        const bool mtp_companion = q4_mtp_gguf != nullptr;
+        const bool mtp_block_present =
+            gguf.has_tensor(mtp_pref + "nextn.eh_proj.weight") ||
+            q4_mtp_ext.find(mtp_pref + "nextn.eh_proj.weight") != q4_mtp_ext.end();
+        if (!multi_seq_kv && !c.qsa_sparse && (nextn == 1 || mtp_companion) &&
+            mtp_block_present) {
             q4_mtp_available = true;
-            const std::string mp = "blk." + std::to_string(c.layers) + ".";
+            const std::string mp = mtp_pref;
+            // The MTP block's tensors come from the target's own file when the block is
+            // embedded, or from the standalone shared MTP head when one is given.
+            auto mtp_tensor = [&](const std::string& name) -> const GgufTensor& {
+                const auto it = q4_mtp_ext.find(name);
+                return it != q4_mtp_ext.end() ? it->second : tensor(name);
+            };
+            auto mtp_optional_tensor = [&](const std::string& name) -> const GgufTensor* {
+                const auto it = q4_mtp_ext.find(name);
+                return it != q4_mtp_ext.end() ? &it->second : optional_tensor(name);
+            };
             Qwen4Layer& mw = q4_mtp_layer;
             mw.recurrent = false;
             mw.ple_module = -1;
-            mw.hc_attn_norm = &tensor(mp + "hc_attn_norm.weight");
-            mw.hc_attn_up = &tensor(mp + "hc_attn_up.weight");
-            mw.hc_attn_down_inject = optional_tensor(mp + "hc_attn_down_inject.weight");
+            mw.hc_attn_norm = &mtp_tensor(mp + "hc_attn_norm.weight");
+            mw.hc_attn_up = &mtp_tensor(mp + "hc_attn_up.weight");
+            mw.hc_attn_down_inject = mtp_optional_tensor(mp + "hc_attn_down_inject.weight");
             if (!mw.hc_attn_down_inject) {
-                mw.hc_attn_down = &tensor(mp + "hc_attn_down.weight");
-                mw.hc_attn_inject = &tensor(mp + "hc_attn_inject.weight");
+                mw.hc_attn_down = &mtp_tensor(mp + "hc_attn_down.weight");
+                mw.hc_attn_inject = &mtp_tensor(mp + "hc_attn_inject.weight");
             }
-            mw.hc_ffn_norm = &tensor(mp + "hc_ffn_norm.weight");
-            mw.hc_ffn_up = &tensor(mp + "hc_ffn_up.weight");
-            mw.hc_ffn_down_inject = optional_tensor(mp + "hc_ffn_down_inject.weight");
+            mw.hc_ffn_norm = &mtp_tensor(mp + "hc_ffn_norm.weight");
+            mw.hc_ffn_up = &mtp_tensor(mp + "hc_ffn_up.weight");
+            mw.hc_ffn_down_inject = mtp_optional_tensor(mp + "hc_ffn_down_inject.weight");
             if (!mw.hc_ffn_down_inject) {
-                mw.hc_ffn_down = &tensor(mp + "hc_ffn_down.weight");
-                mw.hc_ffn_inject = &tensor(mp + "hc_ffn_inject.weight");
+                mw.hc_ffn_down = &mtp_tensor(mp + "hc_ffn_down.weight");
+                mw.hc_ffn_inject = &mtp_tensor(mp + "hc_ffn_inject.weight");
             }
             copy_tensor_f32_to_device(*mw.hc_attn_norm, mw.hc_attn_norm_dev);
             copy_tensor_f32_to_device(*mw.hc_ffn_norm, mw.hc_ffn_norm_dev);
-            mw.attn_q = &tensor(mp + "attn_q.weight");
-            mw.attn_k = &tensor(mp + "attn_k.weight");
-            mw.attn_v = &tensor(mp + "attn_v.weight");
-            mw.attn_output = &tensor(mp + "attn_output.weight");
-            copy_tensor_f32_to_device(tensor(mp + "attn_q_norm.weight"), mw.q_norm_dev);
-            copy_tensor_f32_to_device(tensor(mp + "attn_k_norm.weight"), mw.k_norm_dev);
-            mw.ffn_gate_inp = &tensor(mp + "ffn_gate_inp.weight");
-            mw.shexp_gate_inp = &tensor(mp + "ffn_gate_inp_shexp.weight");
-            mw.ffn_gate_shexp = &tensor(mp + "ffn_gate_shexp.weight");
-            mw.ffn_up_shexp = &tensor(mp + "ffn_up_shexp.weight");
-            mw.ffn_down_shexp = &tensor(mp + "ffn_down_shexp.weight");
-            mw.ffn_gate_exps = &tensor(mp + "ffn_gate_exps.weight");
-            mw.ffn_up_exps = &tensor(mp + "ffn_up_exps.weight");
-            mw.ffn_down_exps = &tensor(mp + "ffn_down_exps.weight");
+            mw.attn_q = &mtp_tensor(mp + "attn_q.weight");
+            mw.attn_k = &mtp_tensor(mp + "attn_k.weight");
+            mw.attn_v = &mtp_tensor(mp + "attn_v.weight");
+            mw.attn_output = &mtp_tensor(mp + "attn_output.weight");
+            copy_tensor_f32_to_device(mtp_tensor(mp + "attn_q_norm.weight"), mw.q_norm_dev);
+            copy_tensor_f32_to_device(mtp_tensor(mp + "attn_k_norm.weight"), mw.k_norm_dev);
+            mw.ffn_gate_inp = &mtp_tensor(mp + "ffn_gate_inp.weight");
+            mw.shexp_gate_inp = &mtp_tensor(mp + "ffn_gate_inp_shexp.weight");
+            mw.ffn_gate_shexp = &mtp_tensor(mp + "ffn_gate_shexp.weight");
+            mw.ffn_up_shexp = &mtp_tensor(mp + "ffn_up_shexp.weight");
+            mw.ffn_down_shexp = &mtp_tensor(mp + "ffn_down_shexp.weight");
+            mw.ffn_gate_exps = &mtp_tensor(mp + "ffn_gate_exps.weight");
+            mw.ffn_up_exps = &mtp_tensor(mp + "ffn_up_exps.weight");
+            mw.ffn_down_exps = &mtp_tensor(mp + "ffn_down_exps.weight");
             copy_tensor_f32_to_device(*mw.shexp_gate_inp, mw.shexp_gate_dev);
             mw.gate_exp_row_bytes = meta_of(*mw.ffn_gate_exps).row_bytes;
             mw.up_exp_row_bytes = meta_of(*mw.ffn_up_exps).row_bytes;
@@ -15408,12 +15461,12 @@ struct GenericRuntime::Impl {
                 mw.v_cache = DeviceBuffer::allocate(mtp_v_alloc, "qwen4_mtp_v_cache");
                 kv_bytes += mw.k_cache.bytes() + mw.v_cache.bytes();
             }
-            q4_mtp_eh_proj = &tensor(mp + "nextn.eh_proj.weight");
-            q4_mtp_hc_head_up = &tensor(mp + "nextn.hc_head_up.weight");
-            q4_mtp_hc_head_down = &tensor(mp + "nextn.hc_head_down.weight");
-            copy_tensor_f32_to_device(tensor(mp + "nextn.enorm.weight"), q4_mtp_enorm_dev);
-            copy_tensor_f32_to_device(tensor(mp + "nextn.hnorm.weight"), q4_mtp_hnorm_dev);
-            copy_tensor_f32_to_device(tensor(mp + "nextn.hc_head_norm.weight"),
+            q4_mtp_eh_proj = &mtp_tensor(mp + "nextn.eh_proj.weight");
+            q4_mtp_hc_head_up = &mtp_tensor(mp + "nextn.hc_head_up.weight");
+            q4_mtp_hc_head_down = &mtp_tensor(mp + "nextn.hc_head_down.weight");
+            copy_tensor_f32_to_device(mtp_tensor(mp + "nextn.enorm.weight"), q4_mtp_enorm_dev);
+            copy_tensor_f32_to_device(mtp_tensor(mp + "nextn.hnorm.weight"), q4_mtp_hnorm_dev);
+            copy_tensor_f32_to_device(mtp_tensor(mp + "nextn.hc_head_norm.weight"),
                                       q4_mtp_hc_head_norm_dev);
             const std::size_t MT =
                 std::max<std::size_t>(static_cast<std::size_t>(16),
