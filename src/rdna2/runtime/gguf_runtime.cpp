@@ -1105,6 +1105,36 @@ public:
         return layer_cfg_[std::size_t(layer)].bpe[which];
     }
 
+    // Effective bits per weight of the artifact, split into the routed-expert stream,
+    // the embedding/head, and everything else - computed from the actual tensor table
+    // (types and extents), not from a filename or a nominal quant label.
+    [[nodiscard]] std::string artifact_quant_summary() const {
+        std::uint64_t be = 0, ne = 0, bo = 0, no = 0, bh = 0, nh = 0;
+        for (const GgufTensor& t : gguf_.tensors) {
+            if (t.name.find("_exps") != std::string::npos) {
+                be += t.nbytes;
+                ne += t.numel;
+            } else if (t.name.find("token_embd") != std::string::npos ||
+                       t.name.find("output") != std::string::npos) {
+                bh += t.nbytes;
+                nh += t.numel;
+            } else {
+                bo += t.nbytes;
+                no += t.numel;
+            }
+        }
+        auto bpw = [](std::uint64_t b, std::uint64_t n) {
+            return n ? double(b) * 8.0 / double(n) : 0.0;
+        };
+        std::ostringstream os;
+        os << "bpw_experts=" << bpw(be, ne) << " bpw_other=" << bpw(bo, no)
+           << " bpw_embd=" << bpw(bh, nh) << " bpw_total=" << bpw(be + bo + bh, ne + no + nh)
+           << " params_b=" << double(ne + no + nh) / 1e9
+           << " experts_gb=" << double(be) / 1e9 << " other_gb=" << double(bo) / 1e9
+           << " embd_gb=" << double(bh) / 1e9;
+        return os.str();
+    }
+
 
 
     // Stored type the MoE kernels must use for an expert tensor: the requantization
@@ -25109,7 +25139,8 @@ struct GenericRuntime::Impl {
             << " route_coverage_dec=" << prof_routes_protected_dec << "/"
             << prof_routes_total_dec
             << " prefix_blocks=" << prefix_pool.size()
-            << " prefix_block_bytes=" << prefix_pool_bytes();
+            << " prefix_block_bytes=" << prefix_pool_bytes() << " "
+            << cache->artifact_quant_summary();
         return os.str();
     }
 };
