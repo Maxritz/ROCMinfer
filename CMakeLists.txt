@@ -120,6 +120,9 @@ target_include_directories(rocminfer_artifact PUBLIC
 add_library(rocminfer_text
   src/text/tokenizer.cpp
   src/text/unicode.cpp
+  src/text/jinja.cpp
+  src/text/json.cpp
+  src/text/chat.cpp
 )
 target_include_directories(rocminfer_text PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -148,4 +151,12 @@ if(ROCMINFER_BUILD_TESTS)
   add_executable(rocminfer_test_unicode tests/text/test_unicode.cpp)
   target_link_libraries(rocminfer_test_unicode PRIVATE rocminfer_text)
   add_test(NAME text_unicode COMMAND rocminfer_test_unicode)
+
+  add_executable(rocminfer_test_jinja tests/text/test_jinja.cpp)
+  target_link_libraries(rocminfer_test_jinja PRIVATE rocminfer_text)
+  add_test(NAME text_jinja COMMAND rocminfer_test_jinja)
+
+  add_executable(rocminfer_test_chat_template tests/text/test_chat_template.cpp)
+  target_link_libraries(rocminfer_test_chat_template PRIVATE rocminfer_text)
+  add_test(NAME text_chat_template COMMAND rocminfer_test_chat_template)
 endif()

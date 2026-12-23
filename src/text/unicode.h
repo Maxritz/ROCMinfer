@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -40,5 +41,11 @@ struct Utf8Codepoint {
 // fold onto s/t/m/d/r/e/v/l matter to the caller, and the ASCII range plus
 // long s is exactly the set that does.
 [[nodiscard]] std::uint32_t unicode_fold_contraction(std::uint32_t codepoint) noexcept;
+
+// Full Unicode case mapping with Python str.lower()/str.upper() semantics,
+// from the generated table (unicode_case.inc). lower() applies the
+// Final_Sigma rule (a word-final capital sigma lowercases to ς).
+[[nodiscard]] std::string unicode_lower(std::string_view text);
+[[nodiscard]] std::string unicode_upper(std::string_view text);
 
 }  // namespace rocminfer::text

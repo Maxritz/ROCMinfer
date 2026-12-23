@@ -27,7 +27,7 @@ fresh work), not a copy target.
 | GGUF tokenizer, GPT-2 byte-level BPE + merges + specials + byte fallback | 30 KB | round-trip 26/26 on a real 128k vocab; exact-match vs `llama-tokenize` 156/156 (96-case corpus + 60 seeded fuzz) via `tools/compare_tokenizer.py` | **PASS** for `llama-bpe` (`rocminfer_test_tokenizer`); other `pre` dialects keep an unverified approximation |
 | Unicode classification (`\p{L}`, `\p{N}`, `\s`) for code-point pre-tokenization | - | `tools/gen_unicode_categories.py` regenerates `src/text/unicode_categories.inc` (806 ranges, Unicode 15.0.0); `rocminfer_test_unicode`; covered by the exact-match oracle | **PASS** |
 | SentencePiece ("llama" tokenizer model) | in 30 KB | SPM artifact round-trip | TODO (no local artifact uses `tokenizer.ggml.model = "llama"`; Gemma-4 carries its own `gemma4` SPM dialect, and a precompiled-charsmap normalizer needs its own oracle) |
-| chat templates (jinja) + tool-call dialects | 9 KB inc + jinja | rendered prompt equals the old engine's for the same messages | TODO |
+| chat templates (jinja) + tool-call dialects | 9 KB inc + jinja | rendered prompt equals HF jinja2 byte for byte | **PASS** for the 11 local Qwen-family templates: 187/187 corpus renders byte-identical to Python jinja2 in the Hugging Face environment (`rocminfer_test_chat_template`; goldens from `tools/gen_chat_goldens.py`), Qwen XML and JSON tool-call dialects parse back, Unicode lower/upper from `tools/gen_unicode_case.py` |
 
 ## Stage 4 - Ops (the bulk)
 | component | old | oracle |
