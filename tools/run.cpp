@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
     opt.model_path = argv[1];
     const std::string prompt = argv[2];
     int tokens = 32;
+    int warmup = 0;
     int requests = 1;
     int spec = 0;
     int lookup = 0;
@@ -50,6 +51,8 @@ int main(int argc, char** argv) {
         auto next = [&]() { return argv[++i]; };
         if (a == "--tokens" && i + 1 < argc) {
             tokens = std::atoi(next());
+        } else if (a == "--warmup" && i + 1 < argc) {
+            warmup = std::atoi(next());
         } else if (a == "--context" && i + 1 < argc) {
             opt.max_context = std::atoi(next());
         } else if (a == "--chunk" && i + 1 < argc) {
@@ -89,6 +92,10 @@ int main(int argc, char** argv) {
         std::printf("%s", engine.startup_report().c_str());
         GenerationOptions go;
         go.max_new_tokens = tokens;
+        for (int w = 0; w < warmup; ++w) {
+            GenerationOptions warm = go;
+            (void)engine.generate_tokens(seed_ids.empty() ? engine.tokenize(prompt) : seed_ids, warm);
+        }
         const std::vector<int> prompt_ids =
             seed_ids.empty() ? engine.tokenize(prompt) : seed_ids;
         int total_prefill = 0, total_decode = 0;

@@ -9344,7 +9344,7 @@ __device__ __forceinline__ std::uint32_t iq2xs_signed_bytes(std::uint32_t bytes,
     return (bytes ^ mask) + (mask & 0x01010101u);
 }
 
-template <std::uint32_t Type, int NT, bool LoopTiles>
+template <std::uint32_t Type, int NT, bool LoopTiles, bool GeGLU = true>
 __launch_bounds__(256) __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
     const std::uint8_t* const* __restrict__ wg_ptrs,
     const std::uint8_t* const* __restrict__ wu_ptrs,
@@ -9647,10 +9647,15 @@ __launch_bounds__(256) __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
                 const int route = route_base + route_tile + rloc;
                 const float g = ag[j];
                 const float u = au[j];
-                const float g3 = g * g * g;
-                const float inner = 0.7978845608028654f * (g + 0.044715f * g3);
-                out[std::uint64_t(route) * out_stride + rp] =
-                    0.5f * g * (1.0f + tanhf(inner)) * u;
+                float actv;
+                if constexpr (GeGLU) {
+                    const float g3 = g * g * g;
+                    const float inner = 0.7978845608028654f * (g + 0.044715f * g3);
+                    actv = 0.5f * g * (1.0f + tanhf(inner));
+                } else {
+                    actv = silu_f32(g);
+                }
+                out[std::uint64_t(route) * out_stride + rp] = actv * u;
             }
         }
         if constexpr (!LoopTiles) break;
@@ -12809,7 +12814,7 @@ void launch_grouped_down_i8(const std::uint8_t* const* w, const int* counts,
         launch(std::integral_constant<int, 8>{});
 }
 
-template <std::uint32_t Type, int NT, bool LoopTiles = false>
+template <std::uint32_t Type, int NT, bool LoopTiles = false, bool GeGLU = true>
 void launch_grouped_gate_up_geglu_tiled_i8(
     const std::uint8_t* const* wg, const std::uint8_t* const* wu, const int* counts,
     const int* slot_offsets, int n_experts, int rows, int k, const std::int8_t* xq,
@@ -12826,7 +12831,7 @@ void launch_grouped_gate_up_geglu_tiled_i8(
     auto ts = ::rocminfer::engine::detail::trace_begin_kernel(
         "grouped_moe_gate_up_geglu_i8_tiled_kernel", gx, gy, gz, 256, 1, 1, 0, wbytes,
         out_bytes);
-    grouped_gate_up_geglu_i8_tiled_kernel<Type, NT, LoopTiles>
+    grouped_gate_up_geglu_i8_tiled_kernel<Type, NT, LoopTiles, GeGLU>
         <<<dim3(gx, gy, gz), 256, 0, stream>>>(
             wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, x_tokens, x_row_ids,
             out_stride, out, ts.slot, ts.block_end);
@@ -12867,6 +12872,31 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
         return false;
     const auto* wg = reinterpret_cast<const std::uint8_t* const*>(gate_ptrs);
     const auto* wu = reinterpret_cast<const std::uint8_t* const*>(up_ptrs);
+    // Same tiled selection as the GeGLU path, with the SiLU epilogue.
+    if ((type == kIQ2_XS || type == kIQ3_XXS) && (k & 255) == 0 && max_count > 8 &&
+        std::getenv("NINFER_RDNA2_NO_TILED_MOE") == nullptr) {
+        const char* nt_env = std::getenv("NINFER_RDNA2_MOE_NT");
+        const int nt = nt_env ? std::atoi(nt_env)
+                              : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : 48));
+        auto dispatch = [&](auto type_tag) {
+            constexpr std::uint32_t Type = decltype(type_tag)::value;
+            auto go = [&](auto nt_tag) {
+                constexpr int NT = decltype(nt_tag)::value;
+                launch_grouped_gate_up_geglu_tiled_i8<Type, NT, false, false>(
+                    wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, x_tokens,
+                    max_count, x_row_ids, out_stride, out, stream);
+            };
+            if (nt <= 16) go(std::integral_constant<int, 16>{});
+            else if (nt <= 32) go(std::integral_constant<int, 32>{});
+            else if (nt <= 48) go(std::integral_constant<int, 48>{});
+            else go(std::integral_constant<int, 64>{});
+        };
+        if (type == kIQ3_XXS)
+            dispatch(std::integral_constant<std::uint32_t, kIQ3_XXS>{});
+        else
+            dispatch(std::integral_constant<std::uint32_t, kIQ2_XS>{});
+        return true;
+    }
     switch (type) {
     case kQ8_0: launch_grouped_gate_up_i8<kQ8_0>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ4_K: launch_grouped_gate_up_i8<kQ4_K>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
