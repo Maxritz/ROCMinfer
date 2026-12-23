@@ -10,6 +10,7 @@
 #include <exception>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace rocminfer::engine;
@@ -17,30 +18,58 @@ using Json = nlohmann::json;
 
 namespace {
 
-// Last user message becomes the prompt; system messages become the system text.
-std::pair<std::string, std::string> split_messages(const Json& messages) {
-    std::string system;
-    std::string user;
+// Converts the request's message objects into conversation turns (text content
+// only; roles are passed through so the template decides the markup).
+std::vector<ChatTurn> to_turns(const Json& messages) {
+    std::vector<ChatTurn> turns;
+    turns.reserve(messages.size());
     for (const auto& m : messages) {
-        const std::string role = m.value("role", "user");
-        std::string content;
+        ChatTurn turn;
+        turn.role = m.value("role", "user");
         if (m.contains("content")) {
             if (m["content"].is_string()) {
-                content = m["content"].get<std::string>();
+                turn.content = m["content"].get<std::string>();
             } else if (m["content"].is_array()) {
                 for (const auto& part : m["content"])
-                    if (part.value("type", "") == "text") content += part.value("text", "");
+                    if (part.value("type", "") == "text") turn.content += part.value("text", "");
             }
         }
-        if (role == "system") {
-            if (!system.empty()) system += "\n";
-            system += content;
-        } else if (role == "user") {
-            user = content;
-        }
+        turns.push_back(std::move(turn));
     }
-    return {system, user};
+    return turns;
 }
+
+// Removes and returns the longest valid UTF-8 prefix of `pending`; an incomplete
+// trailing sequence stays buffered for the next token.
+std::string take_utf8(std::string& pending) {
+    std::size_t cut = 0;
+    std::size_t i = 0;
+    while (i < pending.size()) {
+        const unsigned char c = static_cast<unsigned char>(pending[i]);
+        std::size_t len = 1;
+        if (c < 0x80) {
+            len = 1;
+        } else if ((c >> 5) == 0x6) {
+            len = 2;
+        } else if ((c >> 4) == 0xE) {
+            len = 3;
+        } else if ((c >> 3) == 0x1E) {
+            len = 4;
+        } else {
+            ++i;  // invalid byte: pass it through
+            cut = i;
+            continue;
+        }
+        if (i + len > pending.size()) break;  // incomplete sequence
+        i += len;
+        cut = i;
+    }
+    std::string out = pending.substr(0, cut);
+    pending.erase(0, cut);
+    return out;
+}
+
+std::string sse(const Json& payload) { return "data: " + payload.dump() + "\n\n"; }
 
 }  // namespace
 
@@ -82,13 +111,13 @@ int main(int argc, char** argv) {
             res.set_content(body.dump(), "application/json");
         });
 
-        // Shared generation for the OpenAI and Anthropic shapes.
-        auto generate = [&](const std::string& system, const std::string& user, int max_tokens) {
+        // Blocking generation shared by the non-streaming OpenAI and Anthropic shapes.
+        auto generate = [&](const std::vector<ChatTurn>& turns, int max_tokens) {
             std::lock_guard<std::mutex> lock(mu);
             GenerationOptions go;
             go.max_new_tokens = max_tokens;
-            const std::vector<int> ids = engine.tokenize(
-                engine.render_chat(user, system, /*enable_thinking=*/false));
+            const std::vector<int> ids =
+                engine.tokenize(engine.render_chat(turns, /*enable_thinking=*/false));
             const GenerationResult r = engine.generate_tokens(ids, go);
             return std::make_pair(engine.decode(r.output_token_ids, true), r);
         };
@@ -97,16 +126,16 @@ int main(int argc, char** argv) {
                                                 httplib::Response& res) {
             try {
                 const Json in = Json::parse(req.body);
-                const auto [system, user] = split_messages(in.value("messages", Json::array()));
+                const std::vector<ChatTurn> turns = to_turns(in.value("messages", Json::array()));
                 const int max_tokens = in.value("max_tokens", 64);
                 const bool stream = in.value("stream", false);
-                const auto [text, r] = generate(system, user, max_tokens);
-                const std::string id = "chatcmpl-rocminfer";
+                const std::string model = in.value("model", "rocminfer");
                 if (!stream) {
+                    const auto [text, r] = generate(turns, max_tokens);
                     Json out;
-                    out["id"] = id;
+                    out["id"] = "chatcmpl-rocminfer";
                     out["object"] = "chat.completion";
-                    out["model"] = in.value("model", "rocminfer");
+                    out["model"] = model;
                     out["choices"] = Json::array({{{"index", 0},
                                                     {"message", {{"role", "assistant"},
                                                                  {"content", text}}},
@@ -115,22 +144,60 @@ int main(int argc, char** argv) {
                                     {"completion_tokens", r.decode_tokens},
                                     {"total_tokens", r.prefill_tokens + r.decode_tokens}};
                     res.set_content(out.dump(), "application/json");
-                } else {
-                    Json chunk;
-                    chunk["id"] = id;
-                    chunk["object"] = "chat.completion.chunk";
-                    chunk["model"] = in.value("model", "rocminfer");
-                    chunk["choices"] = Json::array(
-                        {{{"index", 0},
-                          {"delta", {{"role", "assistant"}, {"content", text}}},
-                          {"finish_reason", "stop"}}});
-                    std::string sse = "data: " + chunk.dump() + "\n\n";
-                    Json done;
-                    done["choices"] = Json::array({{{"index", 0}, {"delta", Json::object()},
-                                                    {"finish_reason", "stop"}}});
-                    sse += "data: " + done.dump() + "\n\ndata: [DONE]\n\n";
-                    res.set_content(sse, "text/event-stream");
+                    return;
                 }
+                // True streaming: each committed token is written as one SSE delta.
+                res.set_chunked_content_provider(
+                    "text/event-stream",
+                    [&, turns, max_tokens, model](std::size_t, httplib::DataSink& sink) {
+                        std::lock_guard<std::mutex> lock(mu);
+                        Json head;
+                        head["id"] = "chatcmpl-rocminfer";
+                        head["object"] = "chat.completion.chunk";
+                        head["model"] = model;
+                        head["choices"] = Json::array(
+                            {{{"index", 0}, {"delta", {{"role", "assistant"}}},
+                              {"finish_reason", nullptr}}});
+                        std::string s = sse(head);
+                        sink.write(s.data(), s.size());
+                        std::string pending;
+                        std::string failure;
+                        GenerationOptions go;
+                        go.max_new_tokens = max_tokens;
+                        go.on_token = [&](int id) {
+                            pending += engine.decode({id}, false);
+                            const std::string piece = take_utf8(pending);
+                            if (piece.empty()) return;
+                            Json ch;
+                            ch["id"] = "chatcmpl-rocminfer";
+                            ch["object"] = "chat.completion.chunk";
+                            ch["model"] = model;
+                            ch["choices"] = Json::array(
+                                {{{"index", 0},
+                                  {"delta", {{"content", piece}}},
+                                  {"finish_reason", nullptr}}});
+                            const std::string payload = sse(ch);
+                            sink.write(payload.data(), payload.size());
+                        };
+                        try {
+                            const std::vector<int> ids = engine.tokenize(
+                                engine.render_chat(turns, /*enable_thinking=*/false));
+                            (void)engine.generate_tokens(ids, go);
+                        } catch (const std::exception& e) {
+                            failure = e.what();
+                        }
+                        Json fin;
+                        fin["id"] = "chatcmpl-rocminfer";
+                        fin["object"] = "chat.completion.chunk";
+                        fin["model"] = model;
+                        fin["choices"] = Json::array(
+                            {{{"index", 0}, {"delta", Json::object()}, {"finish_reason", "stop"}}});
+                        if (!failure.empty()) fin["error"] = failure;
+                        const std::string tail = sse(fin) + "data: [DONE]\n\n";
+                        sink.write(tail.data(), tail.size());
+                        sink.done();
+                        return true;
+                    });
             } catch (const std::exception& e) {
                 res.status = 500;
                 res.set_content(Json{{"error", {{"message", e.what()}}}}.dump(),
@@ -143,7 +210,12 @@ int main(int argc, char** argv) {
                 const Json in = Json::parse(req.body);
                 const int max_tokens = in.value("max_tokens", 64);
                 const std::string prompt = in.value("prompt", "");
-                const auto [text, r] = generate("", prompt, max_tokens);
+                // Raw completion: the prompt is tokenized as-is, no chat template.
+                std::lock_guard<std::mutex> lock(mu);
+                GenerationOptions go;
+                go.max_new_tokens = max_tokens;
+                const GenerationResult r = engine.generate_tokens(engine.tokenize(prompt), go);
+                const std::string text = engine.decode(r.output_token_ids, true);
                 Json out;
                 out["id"] = "cmpl-rocminfer";
                 out["object"] = "text_completion";
@@ -172,10 +244,12 @@ int main(int argc, char** argv) {
                         for (const auto& part : in["system"])
                             if (part.value("type", "") == "text") system += part.value("text", "");
                 }
-                const auto [ignored_sys, user] = split_messages(in.value("messages", Json::array()));
-                (void)ignored_sys;
+                std::vector<ChatTurn> turns;
+                if (!system.empty()) turns.push_back({"system", system});
+                for (auto& turn : to_turns(in.value("messages", Json::array())))
+                    turns.push_back(std::move(turn));
                 const int max_tokens = in.value("max_tokens", 64);
-                const auto [text, r] = generate(system, user, max_tokens);
+                const auto [text, r] = generate(turns, max_tokens);
                 Json out;
                 out["id"] = "msg_rocminfer";
                 out["type"] = "message";

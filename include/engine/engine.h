@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -93,6 +94,13 @@ struct EngineOptions {
     TraceOptions trace;
 };
 
+// One conversation turn for multi-turn chat rendering (role: system | user |
+// assistant | tool).
+struct ChatTurn {
+    std::string role;
+    std::string content;
+};
+
 struct GenerationOptions {
     int max_new_tokens = 32;
     bool use_chat_template = true;
@@ -104,6 +112,9 @@ struct GenerationOptions {
     // reconstruction of GenerationResult::text, which throws when arbitrary token
     // sequences do not form valid UTF-8.
     bool skip_text_decode = false;
+    // Called with each token id as it is committed (streaming output). Runs on the
+    // generating thread; empty disables it.
+    std::function<void(int)> on_token;
 };
 
 struct GenerationResult {
@@ -134,6 +145,9 @@ public:
                                      bool skip_special = true) const;
     [[nodiscard]] std::string render_chat(std::string_view user_text,
                                           std::string_view system_text = {},
+                                          bool enable_thinking = false) const;
+    // Multi-turn rendering: all turns in order, then the template's generation prompt.
+    [[nodiscard]] std::string render_chat(const std::vector<ChatTurn>& turns,
                                           bool enable_thinking = false) const;
     [[nodiscard]] std::size_t public_token_count() const noexcept;
     [[nodiscard]] int eos_token_id() const noexcept;

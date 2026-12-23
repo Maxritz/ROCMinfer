@@ -23,6 +23,15 @@ public:
     [[nodiscard]] std::string render_chat(std::string_view user_text,
                                           std::string_view system_text = {},
                                           bool enable_thinking = false) const;
+    // One conversation turn (role: system | user | assistant | tool).
+    struct ChatTurn {
+        std::string role;
+        std::string content;
+    };
+    // Multi-turn rendering: every turn is passed to the model's chat template in
+    // order, with a generation prompt appended.
+    [[nodiscard]] std::string render_chat_turns(const std::vector<ChatTurn>& turns,
+                                               bool enable_thinking = false) const;
     [[nodiscard]] std::size_t public_token_count() const noexcept { return public_tokens_; }
     [[nodiscard]] std::size_t vocab_size() const noexcept { return vocab_size_; }
     [[nodiscard]] int eos_token_id() const noexcept { return eos_id_; }

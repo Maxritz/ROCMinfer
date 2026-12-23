@@ -58,6 +58,12 @@
     traced((opname), "ggml", (tok), (nn), (kk), 0, 0, 0, 0.0, [&]() { call; })
 
 namespace rocminfer::engine {
+// Commits one generated token: records it and forwards it to the streaming
+// callback when one is installed.
+static void emit_token(GenerationResult& result, const GenerationOptions& options, int id) {
+    result.output_token_ids.push_back(id);
+    if (options.on_token) options.on_token(id);
+}
 namespace {
 
 using artifact::GgufFile;
@@ -24869,7 +24875,7 @@ struct GenericRuntime::Impl {
                         ss.done = true;
                         continue;
                     }
-                    ss.result.output_token_ids.push_back(token);
+                    emit_token(ss.result, go, token);
                     if (static_cast<int>(ss.result.output_token_ids.size()) >= go.max_new_tokens) {
                         ss.done = true;
                         continue;
@@ -25067,7 +25073,7 @@ struct GenericRuntime::Impl {
                                     done = true;
                                     break;
                                 }
-                                ss.result.output_token_ids.push_back(d);
+                                emit_token(ss.result, go, d);
                                 ++acc;
                                 if (static_cast<int>(ss.result.output_token_ids.size()) >=
                                     go.max_new_tokens) {
@@ -25169,7 +25175,7 @@ struct GenericRuntime::Impl {
                         ss.done = true;
                         continue;
                     }
-                    ss.result.output_token_ids.push_back(token);
+                    emit_token(ss.result, go, token);
                     if (static_cast<int>(ss.result.output_token_ids.size()) >= go.max_new_tokens) {
                         ss.done = true;
                         continue;
@@ -25232,7 +25238,7 @@ struct GenericRuntime::Impl {
                         ss.done = true;
                         continue;
                     }
-                    ss.result.output_token_ids.push_back(token);
+                    emit_token(ss.result, go, token);
                     if (static_cast<int>(ss.result.output_token_ids.size()) >= go.max_new_tokens) {
                         ss.done = true;
                         continue;
@@ -26398,7 +26404,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             result.hit_stop = true;
             break;
         }
-        result.output_token_ids.push_back(token);
+        emit_token(result, go, token);
         if (static_cast<int>(result.output_token_ids.size()) >= go.max_new_tokens) break;
         if (pos >= im.options.max_context) {
             result.hit_stop = true;
@@ -26461,7 +26467,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                         const int d = batch[static_cast<std::size_t>(r + 1)];
                         if (cand == d) {
                             if (is_stop(d)) { result.hit_stop = true; done = true; break; }
-                            result.output_token_ids.push_back(d);
+                            emit_token(result, go, d);
                             ++accepted;
                             if (static_cast<int>(result.output_token_ids.size()) >=
                                 go.max_new_tokens) {
@@ -26736,7 +26742,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                             done = true;
                             break;
                         }
-                        result.output_token_ids.push_back(batch[static_cast<std::size_t>(child)]);
+                        emit_token(result, go, batch[static_cast<std::size_t>(child)]);
                         accept_path.push_back(child);
                         ++accepted;
                         if (static_cast<int>(result.output_token_ids.size()) >=
@@ -26754,7 +26760,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                             const int d = batch[static_cast<std::size_t>(r + 1)];
                             if (cand == d) {
                                 if (is_stop(d)) { result.hit_stop = true; done = true; break; }
-                                result.output_token_ids.push_back(d);
+                                emit_token(result, go, d);
                                 ++accepted;
                                 if (static_cast<int>(result.output_token_ids.size()) >=
                                     go.max_new_tokens) {
@@ -26868,7 +26874,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                         stop = true;
                         break;
                     }
-                    result.output_token_ids.push_back(t);
+                    emit_token(result, go, t);
                     if (static_cast<int>(result.output_token_ids.size()) >=
                         go.max_new_tokens) {
                         stop = true;

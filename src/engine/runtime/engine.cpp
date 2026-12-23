@@ -1189,6 +1189,14 @@ std::string Rdna2Engine::render_chat(std::string_view user_text, std::string_vie
                                      bool enable_thinking) const {
     return impl_->tokenizer_ref().render_chat(user_text, system_text, enable_thinking);
 }
+
+std::string Rdna2Engine::render_chat(const std::vector<ChatTurn>& turns,
+                                     bool enable_thinking) const {
+    std::vector<text::GgufTokenizer::ChatTurn> converted;
+    converted.reserve(turns.size());
+    for (const ChatTurn& t : turns) converted.push_back({t.role, t.content});
+    return impl_->tokenizer_ref().render_chat_turns(converted, enable_thinking);
+}
 std::size_t Rdna2Engine::public_token_count() const noexcept {
     return impl_->tokenizer_ref().public_token_count();
 }

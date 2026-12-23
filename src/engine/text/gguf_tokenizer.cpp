@@ -703,16 +703,23 @@ std::string GgufTokenizer::decode(const std::vector<int>& ids, bool skip_special
 
 std::string GgufTokenizer::render_chat(std::string_view user_text, std::string_view system_text,
                                        bool enable_thinking) const {
+    std::vector<ChatTurn> turns;
+    if (!system_text.empty()) turns.push_back({"system", std::string(system_text)});
+    turns.push_back({"user", std::string(user_text)});
+    return render_chat_turns(turns, enable_thinking);
+}
+
+std::string GgufTokenizer::render_chat_turns(const std::vector<ChatTurn>& turns,
+                                             bool enable_thinking) const {
     if (!jinja_) {
         jinja_ = std::make_unique<rocminfer::engine::text::JinjaTemplate>(chat_template_,
                                                                "GGUF chat_template");
     }
     nlohmann::ordered_json context;
     context["messages"] = nlohmann::ordered_json::array();
-    if (!system_text.empty()) {
-        context["messages"].push_back({{"role", "system"}, {"content", std::string(system_text)}});
+    for (const ChatTurn& turn : turns) {
+        context["messages"].push_back({{"role", turn.role}, {"content", turn.content}});
     }
-    context["messages"].push_back({{"role", "user"}, {"content", std::string(user_text)}});
     context["add_generation_prompt"] = true;
     // Deckard-style Inkling templates use a reasoning_effort dialect whose default
     // instruct level is not in their own reason_mods list; map the boolean switch to
