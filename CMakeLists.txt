@@ -1,0 +1,128 @@
+cmake_minimum_required(VERSION 3.24)
+
+# RocmInfer: AMD-native LLM inference engine for ROCm/HIP on RDNA2-class GPUs.
+# Every target is explicit; nothing is discovered at runtime except the device.
+
+set(ROCM_PATH "C:/Rocm10" CACHE PATH "ROCm installation root")
+set(ROCMINFER_GPU_ARCHS "gfx1031" CACHE STRING "HIP offload architectures")
+
+# ROCm ships its own clang; use it for C++ and for HIP sources (compiled with -x hip).
+if(EXISTS "${ROCM_PATH}")
+  set(CMAKE_CXX_COMPILER "${ROCM_PATH}/lib/llvm/bin/clang++.exe" CACHE FILEPATH "C++ compiler")
+  list(APPEND CMAKE_PREFIX_PATH "${ROCM_PATH}")
+endif()
+
+# Windows resource compiler (Windows SDK), required when the C/C++ compiler is Clang.
+if(WIN32 AND NOT CMAKE_RC_COMPILER)
+  file(GLOB _rocminfer_rc_candidates "C:/Program Files (x86)/Windows Kits/10/bin/*/x64/rc.exe")
+  if(_rocminfer_rc_candidates)
+    list(SORT _rocminfer_rc_candidates)
+    list(GET _rocminfer_rc_candidates -1 _rocminfer_rc)
+    set(CMAKE_RC_COMPILER "${_rocminfer_rc}" CACHE FILEPATH "Windows resource compiler")
+  endif()
+endif()
+
+project(rocminfer LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+option(ROCMINFER_BUILD_TESTS "Build the test executables" ON)
+option(ROCMINFER_WERROR "Treat warnings as errors" OFF)
+option(ROCMINFER_USE_ROCBLAS "Link rocBLAS for dense GEMM dispatch" OFF)
+option(ROCMINFER_USE_HIPBLASLT "Link hipBLASLt for dense GEMM dispatch" OFF)
+option(ROCMINFER_USE_HIPCUB "Use hipCUB for device reductions" OFF)
+option(ROCMINFER_USE_ROCRAND "Use rocRAND for sampling" OFF)
+
+set(ROCMINFER_HIP_FLAGS
+    "-x;hip;--offload-arch=${ROCMINFER_GPU_ARCHS}"
+    "--rocm-path=${ROCM_PATH}"
+    "--rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode")
+
+find_library(ROCMINFER_AMD_HIP64 amdhip64 HINTS "${ROCM_PATH}/lib" REQUIRED)
+
+# A stale HIP runtime in System32 can shadow ROCm's; stage the runtime DLLs next
+# to each executable so the built binary always runs against the ROCm it linked.
+function(rocminfer_stage_runtime target)
+  foreach(_dll amdhip64_7.dll amd_comgr.dll rocm_kpack.dll)
+    if(EXISTS "${ROCM_PATH}/bin/${_dll}")
+      add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ROCM_PATH}/bin/${_dll}" "$<TARGET_FILE_DIR:${target}>/")
+    endif()
+  endforeach()
+endfunction()
+
+# Core: device, streams, memory tiers, tracing. No model knowledge.
+add_library(rocminfer_core
+  src/core/device.cpp
+  src/core/fill.hip
+)
+target_include_directories(rocminfer_core PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+  "${ROCM_PATH}/include"
+)
+target_link_libraries(rocminfer_core PUBLIC "${ROCMINFER_AMD_HIP64}")
+target_compile_definitions(rocminfer_core PUBLIC
+  ROCMINFER_ROCM_ROOT_STRING="${ROCM_PATH}"
+  __HIP_PLATFORM_AMD__=1
+)
+# HIP translation units are ordinary C++ sources compiled with -x hip.
+set_source_files_properties(src/core/fill.hip PROPERTIES
+  LANGUAGE CXX
+  COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
+if(ROCMINFER_WERROR)
+  target_compile_options(rocminfer_core PRIVATE -Werror)
+endif()
+
+# Optional ROCm math backends, linked only when the option is on so the default
+# build stays self-contained and every dependency is explicit.
+if(ROCMINFER_USE_ROCBLAS)
+  target_link_libraries(rocminfer_core PUBLIC rocblas)
+  target_compile_definitions(rocminfer_core PUBLIC ROCMINFER_HAS_ROCBLAS=1)
+endif()
+if(ROCMINFER_USE_HIPBLASLT)
+  find_path(HIPBLASLT_INCLUDE_DIR hipblaslt/hipblaslt.h HINTS "${ROCM_PATH}/include")
+  find_library(HIPBLASLT_LIBRARY hipblaslt HINTS "${ROCM_PATH}/lib")
+  if(HIPBLASLT_INCLUDE_DIR AND HIPBLASLT_LIBRARY)
+    target_include_directories(rocminfer_core PUBLIC "${HIPBLASLT_INCLUDE_DIR}")
+    target_link_libraries(rocminfer_core PUBLIC "${HIPBLASLT_LIBRARY}")
+    target_compile_definitions(rocminfer_core PUBLIC ROCMINFER_HAS_HIPBLASLT=1)
+  else()
+    message(WARNING "hipBLASLt requested but not found under ${ROCM_PATH}")
+  endif()
+endif()
+if(ROCMINFER_USE_HIPCUB)
+  target_link_libraries(rocminfer_core PUBLIC hipcub)
+  target_compile_definitions(rocminfer_core PUBLIC ROCMINFER_HAS_HIPCUB=1)
+endif()
+if(ROCMINFER_USE_ROCRAND)
+  target_link_libraries(rocminfer_core PUBLIC rocrand)
+  target_compile_definitions(rocminfer_core PUBLIC ROCMINFER_HAS_ROCRAND=1)
+endif()
+
+# Artifact: GGUF framing and metadata. No HIP dependency.
+add_library(rocminfer_artifact
+  src/artifact/gguf.cpp
+)
+target_include_directories(rocminfer_artifact PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+)
+
+if(ROCMINFER_BUILD_TESTS)
+  enable_testing()
+  add_executable(rocminfer_test_device tests/core/test_device.cpp)
+  target_link_libraries(rocminfer_test_device PRIVATE rocminfer_core)
+  rocminfer_stage_runtime(rocminfer_test_device)
+  add_test(NAME core_device COMMAND rocminfer_test_device)
+
+  add_executable(rocminfer_test_gguf tests/artifact/test_gguf.cpp)
+  target_link_libraries(rocminfer_test_gguf PRIVATE rocminfer_artifact)
+  add_test(NAME artifact_gguf COMMAND rocminfer_test_gguf)
+endif()
