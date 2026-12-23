@@ -4889,13 +4889,75 @@ struct GenericRuntime::Impl {
     // buffers plus the next token fully describe the state after prefill, so a repeated
     // prompt prefix can be restored and skipped. Entries are kept most-recently-used first
     // by stamp; a snapshot over 1 GiB (large contexts) is kept alone.
+    // Snapshot storage is interned in 4 KiB blocks keyed by content and refcounted
+    // across entries, so prefix-cache entries that share a prompt prefix share the
+    // common blocks (PagedAttention-style block sharing for the prefix cache).
+    struct PrefixBufferRef {
+        std::vector<int> blocks;
+        std::size_t bytes = 0;
+    };
     struct PromptPrefixSnapshot {
         std::vector<int> ids;
-        std::vector<std::vector<std::uint8_t>> data;
+        std::vector<PrefixBufferRef> data;
         int next = -1;
         bool valid = false;
         std::uint64_t stamp = 0;
     };
+    struct PrefixBlock {
+        std::vector<std::uint8_t> bytes;
+        int refs = 0;
+    };
+    static constexpr std::size_t kPrefixBlockBytes = 4096;
+    std::vector<PrefixBlock> prefix_pool;
+    std::vector<int> prefix_pool_free;
+    std::unordered_map<std::uint64_t, std::vector<int>> prefix_pool_index;
+
+    int prefix_intern(const std::uint8_t* p, std::size_t len) {
+        std::uint64_t hsh = 1469598103934665603ull;
+        for (std::size_t i = 0; i < len; ++i) {
+            hsh ^= p[i];
+            hsh *= 1099511628211ull;
+        }
+        hsh ^= len;
+        auto& bucket = prefix_pool_index[hsh];
+        for (const int id : bucket) {
+            PrefixBlock& b = prefix_pool[static_cast<std::size_t>(id)];
+            if (b.refs > 0 && b.bytes.size() == len &&
+                std::memcmp(b.bytes.data(), p, len) == 0) {
+                ++b.refs;
+                return id;
+            }
+        }
+        int id;
+        if (!prefix_pool_free.empty()) {
+            id = prefix_pool_free.back();
+            prefix_pool_free.pop_back();
+            prefix_pool[static_cast<std::size_t>(id)].bytes.assign(p, p + len);
+            prefix_pool[static_cast<std::size_t>(id)].refs = 1;
+        } else {
+            id = static_cast<int>(prefix_pool.size());
+            prefix_pool.push_back(PrefixBlock{std::vector<std::uint8_t>(p, p + len), 1});
+        }
+        bucket.push_back(id);
+        return id;
+    }
+    void prefix_release(int id) {
+        PrefixBlock& b = prefix_pool[static_cast<std::size_t>(id)];
+        if (b.refs > 0 && --b.refs == 0) {
+            std::vector<std::uint8_t>().swap(b.bytes);
+            prefix_pool_free.push_back(id);
+        }
+    }
+    void prefix_release_entry(PromptPrefixSnapshot& e) {
+        for (auto& buf : e.data)
+            for (const int id : buf.blocks) prefix_release(id);
+        e.data.clear();
+    }
+    [[nodiscard]] std::uint64_t prefix_pool_bytes() const {
+        std::uint64_t tot = 0;
+        for (const PrefixBlock& b : prefix_pool) tot += b.bytes.size();
+        return tot;
+    }
     static constexpr std::size_t kPrefixEntries = 4;
     std::vector<PromptPrefixSnapshot> prefix_snaps;
     std::uint64_t prefix_clock = 0;
@@ -11829,12 +11891,20 @@ struct GenericRuntime::Impl {
         if (entry < 0 || entry >= static_cast<int>(prefix_snaps.size())) return;
         const PromptPrefixSnapshot& e = prefix_snaps[static_cast<std::size_t>(entry)];
         const std::vector<DeviceBuffer*> bufs = prefix_state_buffers();
-        for (std::size_t i = 0; i < bufs.size(); ++i) {
+        std::vector<std::uint8_t> tmp;
+        for (std::size_t i = 0; i < bufs.size() && i < e.data.size(); ++i) {
             DeviceBuffer& dst = *bufs[i];
-            const auto& src = e.data[i];
-            if (!dst.data() || src.empty()) continue;
-            NINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), src.data(), src.size(),
-                                            hipMemcpyHostToDevice, stream.handle()));
+            const PrefixBufferRef& src = e.data[i];
+            if (!dst.data() || src.bytes == 0) continue;
+            tmp.clear();
+            tmp.reserve(src.bytes);
+            for (const int id : src.blocks) {
+                const auto& b = prefix_pool[static_cast<std::size_t>(id)].bytes;
+                tmp.insert(tmp.end(), b.begin(), b.end());
+            }
+            NINFER_HIP_CHECK(hipMemcpyAsync(
+                dst.data(), tmp.data(), std::min<std::size_t>(tmp.size(), dst.bytes()),
+                hipMemcpyHostToDevice, stream.handle()));
         }
         stream.synchronize();
     }
@@ -11846,11 +11916,11 @@ struct GenericRuntime::Impl {
         entry.next = next;
         entry.valid = true;
         entry.stamp = ++prefix_clock;
-        entry.data.resize(bufs.size());
+        std::vector<std::vector<std::uint8_t>> host(bufs.size());
         std::size_t bytes = 0;
         for (std::size_t i = 0; i < bufs.size(); ++i) {
             DeviceBuffer& src = *bufs[i];
-            auto& dst = entry.data[i];
+            auto& dst = host[i];
             dst.resize(src.bytes());
             if (!src.data() || dst.empty()) continue;
             NINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), src.data(), dst.size(),
@@ -11858,9 +11928,22 @@ struct GenericRuntime::Impl {
             bytes += dst.size();
         }
         stream.synchronize();
-        if (bytes > (1ull << 30)) prefix_snaps.clear();
+        for (auto& buf : host) {
+            PrefixBufferRef ref;
+            ref.bytes = buf.size();
+            for (std::size_t off = 0; off < buf.size(); off += kPrefixBlockBytes) {
+                const std::size_t len = std::min(kPrefixBlockBytes, buf.size() - off);
+                ref.blocks.push_back(prefix_intern(buf.data() + off, len));
+            }
+            entry.data.push_back(std::move(ref));
+        }
+        if (bytes > (1ull << 30)) {
+            for (auto& e : prefix_snaps) prefix_release_entry(e);
+            prefix_snaps.clear();
+        }
         for (std::size_t i = 0; i < prefix_snaps.size(); ++i) {
             if (prefix_snaps[i].ids == ids) {
+                prefix_release_entry(prefix_snaps[i]);
                 prefix_snaps[i] = std::move(entry);
                 return;
             }
@@ -11869,6 +11952,7 @@ struct GenericRuntime::Impl {
             std::size_t lru = 0;
             for (std::size_t i = 1; i < prefix_snaps.size(); ++i)
                 if (prefix_snaps[i].stamp < prefix_snaps[lru].stamp) lru = i;
+            prefix_release_entry(prefix_snaps[lru]);
             prefix_snaps.erase(prefix_snaps.begin() + static_cast<std::ptrdiff_t>(lru));
         }
         prefix_snaps.push_back(std::move(entry));
@@ -25009,7 +25093,9 @@ struct GenericRuntime::Impl {
            << " spec_accepted=" << prof_spec_accepted
             << " route_coverage=" << prof_routes_protected << "/" << prof_routes_total
             << " route_coverage_dec=" << prof_routes_protected_dec << "/"
-            << prof_routes_total_dec;
+            << prof_routes_total_dec
+            << " prefix_blocks=" << prefix_pool.size()
+            << " prefix_block_bytes=" << prefix_pool_bytes();
         return os.str();
     }
 };
