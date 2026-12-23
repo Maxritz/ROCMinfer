@@ -4302,6 +4302,49 @@ bool test_batch_invariance(Device& device, Stream& stream) {
         matmul_audit(nr, "matmul_q4k");
         matmul_audit(nr_wide, "matmul_q4k_t64");
     }
+    // Dense matmul with split-K engaged: the z split is chosen from the token count
+    // (launch_matmul_tile4s), so a token's row must match across a batch whose split count
+    // differs from the single-token run's.
+    {
+        const int mrows = 64, k = 2048;
+        std::uniform_int_distribution<int> bd(0, 255);
+        std::vector<std::uint8_t> packed(std::size_t(mrows) * (k / 256) * 144);
+        for (auto& bb : packed) bb = static_cast<std::uint8_t>(bd(rng));
+        for (int rr = 0; rr < mrows; ++rr)
+            for (int b = 0; b < k / 256; ++b) {
+                std::uint8_t* blk = packed.data() + (std::size_t(rr) * (k / 256) + b) * 144;
+                blk[0] = 0x00;
+                blk[1] = 0x28;
+                blk[2] = 0x00;
+                blk[3] = 0x28;
+                for (int s = 0; s < 12; ++s) blk[4 + s] &= 0x3F;
+            }
+        const int tok_max = 192;
+        std::vector<float> x(std::size_t(tok_max) * k);
+        for (auto& e : x) e = dist(rng);
+        DeviceBuffer wd = DeviceBuffer::allocate(packed.size(), "bi_wsk");
+        DeviceBuffer xd = DeviceBuffer::allocate(x.size() * 4, "bi_xsk");
+        DeviceBuffer sk = DeviceBuffer::allocate(1u << 20, "bi_sk");
+        h2d(wd, packed, stream);
+        h2d(xd, x, stream);
+        auto matmul_audit_sk = [&](int tokens, const char* label) {
+            audit(label, tokens, mrows,
+                  [&](float* out) {
+                      ops::ggml::matmul_f32(12, wd.data(), mrows, k, xd.as<float>(), tokens,
+                                            mrows, out, h, nullptr, sk.as<float>(),
+                                            sk.bytes() / 4);
+                  },
+                  [&](float* out, int t) {
+                      ops::ggml::matmul_f32(12, wd.data(), mrows, k,
+                                            xd.as<float>() + std::size_t(t) * k, 1, mrows,
+                                            out, h, nullptr, sk.as<float>(),
+                                            sk.bytes() / 4);
+                  });
+        };
+        // ksteps = 16: 5 blocks keep split 8, 6 blocks drop to split 4.
+        matmul_audit_sk(160, "matmul_sk5");
+        matmul_audit_sk(192, "matmul_sk6");
+    }
     // Grouped MoE: a route's gate/up output must not depend on another expert's load.
     {
         const int experts = 2, H = 512, EF = 256;
