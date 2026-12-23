@@ -3053,7 +3053,7 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
 bool test_gdn_chunk_prefill(Device& device, Stream& stream) {
     (void)device;
     const auto h = stream.handle();
-    const int nodes = 20, vh = 2, kh = 1, hd = 128;  // one 16-chunk + 4-row tail
+    const int nodes = 20, vh = 32, kh = 16, hd = 128;  // real head counts, one 16-chunk + tail
     const int qdim = kh * hd, kdim = kh * hd, vdim = vh * hd, zdim = vh * hd;
     const int q_off = 0, k_off = qdim, v_off = qdim + kdim, z_off = qdim + kdim + vdim;
     const int stride = qdim + kdim + vdim + zdim;
@@ -9361,6 +9361,7 @@ int main() {
         return 1;
     }
 }
+
 
 
 
