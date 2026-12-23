@@ -4,9 +4,23 @@ Source of truth for behavior: the running engine in `infer-latest` (54 files,
 ~4 MB). Target: `RocmInfer-Max` (this tree), fresh implementations organized by
 `ARCHITECTURE.md`. The running copy stays intact until the last stage passes.
 
-Each row is one deliverable. A stage is merged only when every row in it has a
-passing oracle. Sizes are the old implementation's source size (the scope of the
-fresh work), not a copy target.
+## Current status (2026-12-24)
+
+- The whole verified RDNA2 engine is ported into `src/engine` (namespace
+  `rocminfer::engine`) and builds clean in this tree; `rocminfer_run` loads a
+  GGUF and generates (first end-to-end run: Inkling-2-Mini, coherent output).
+- New modules living beside it and verified: core (device/streams/tracing),
+  GGUF reader, tokenizer (exact vs llama-tokenize), chat templates (187/187
+  identical to HF jinja2), ops type registry.
+- Pure-ROCm is an enforced test (`pure_rocm`): no CUDA/NVIDIA reference may
+  enter the tree.
+- Deferred on purpose: constrained decoding (grammar / JSON Schema) - the
+  vendored xgrammar integration is a later stage.
+- The running engine stays the reference for every oracle.
+
+Each row below is one deliverable. A stage is merged only when every row in it
+has a passing oracle. Sizes are the old implementation's source size (the scope
+of the fresh work), not a copy target.
 
 ## Stage 1 - Core  [DONE]
 | component | old | oracle | state |
