@@ -1,5 +1,7 @@
 ﻿#include "text/tokenizer.h"
 
+#include "text/unicode.h"
+
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -45,7 +47,8 @@ bool is_letter_byte(unsigned char b) { return is_ascii_letter(b) || b >= 0x80; }
 GgufTokenizer::GgufTokenizer(const artifact::GgufFile& gguf) {
     const std::string model = gguf.value("tokenizer.ggml.model").str;
     if (model != "gpt2")
-        throw TokenizerError("tokenizer model '" + model + "' is not supported yet");
+        throw TokenizerError("tokenizer model '" + model +
+                             "' is not supported (only GPT-2 byte-level BPE is implemented and verified)");
     pre_ = gguf.contains("tokenizer.ggml.pre") ? gguf.value("tokenizer.ggml.pre").str : "default";
 
     const auto& toks = gguf.value("tokenizer.ggml.tokens").array;
@@ -122,10 +125,14 @@ bool GgufTokenizer::is_special_id(int id) const {
     return t == 3 || t == 4;
 }
 
-// GPT-2 family pre-tokenization: contractions, then optional-space runs of
-// letters, digits or other symbols, then whitespace (the last space of a run
-// before a word attaches to the word).
+// Pre-tokenization dispatch. llama-bpe (LLaMA 3) is implemented exactly; the
+// other pre-tokenizer dialects keep the earlier GPT-2-style approximation,
+// which stays unverified until an artifact of theirs is available.
 void GgufTokenizer::split_chunks(std::string_view text, std::vector<Chunk>& out) const {
+    if (pre_ == "llama-bpe") {
+        split_chunks_llama3(text, out);
+        return;
+    }
     std::size_t i = 0;
     const std::size_t n = text.size();
     auto push = [&](std::size_t b, std::size_t e) {
@@ -169,11 +176,7 @@ void GgufTokenizer::split_chunks(std::string_view text, std::vector<Chunk>& out)
         if (is_letter_byte(c0)) {
             while (j < n && is_letter_byte(static_cast<unsigned char>(text[j]))) ++j;
         } else if (is_digit_byte(c0)) {
-            // llama-bpe groups digits in runs of 1-3 (\p{N}{1,3}); others take the run.
-            const std::size_t cap = pre_ == "llama-bpe" ? 3 : n;
-            const std::size_t d0 = j;
-            while (j < n && j - d0 < cap && is_digit_byte(static_cast<unsigned char>(text[j])))
-                ++j;
+            while (j < n && is_digit_byte(static_cast<unsigned char>(text[j]))) ++j;
         } else {
             while (j < n && !is_space_byte(static_cast<unsigned char>(text[j])) &&
                    !is_letter_byte(static_cast<unsigned char>(text[j])) &&
@@ -183,6 +186,110 @@ void GgufTokenizer::split_chunks(std::string_view text, std::vector<Chunk>& out)
         }
         push(i, j);
         i = j;
+    }
+}
+
+// Exact llama-bpe (LLaMA 3) split. The reference regex is
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}
+//   | ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// applied greedily, left to right, over decoded code points. Boundaries are
+// code-point based; the bytes handed to BPE are the input's own bytes, so the
+// byte-level symbol mapping stays byte-exact. Invalid UTF-8 classifies as
+// U+FFFD per bad byte but the chunk keeps the original byte, so decode()
+// round-trips; llama.cpp re-encodes the replacement character and loses it.
+void GgufTokenizer::split_chunks_llama3(std::string_view text, std::vector<Chunk>& out) const {
+    const std::vector<Utf8Codepoint> cps = utf8_decode(text);
+    const std::size_t n = cps.size();
+    std::vector<std::size_t> byte_pos(n + 1, 0);
+    for (std::size_t i = 0; i < n; ++i) byte_pos[i + 1] = byte_pos[i] + cps[i].bytes;
+
+    constexpr std::uint32_t kOutOfRange = 0xFFFFFFFF;
+    auto cp_at = [&](std::size_t pos) { return pos < n ? cps[pos].code : kOutOfRange; };
+    auto flags_at = [&](std::size_t pos) -> std::uint8_t {
+        return pos < n ? unicode_class(cps[pos].code) : 0;
+    };
+    auto is_letter = [&](std::size_t pos) { return (flags_at(pos) & kUnicodeLetter) != 0; };
+    auto is_number = [&](std::size_t pos) { return (flags_at(pos) & kUnicodeNumber) != 0; };
+    auto is_space = [&](std::size_t pos) { return (flags_at(pos) & kUnicodeWhitespace) != 0; };
+    auto is_other = [](std::uint8_t flags) {
+        return (flags & (kUnicodeWhitespace | kUnicodeLetter | kUnicodeNumber)) == 0;
+    };
+
+    std::size_t prev = 0;
+    auto emit = [&](std::size_t end) {
+        if (end > prev) out.push_back({byte_pos[prev], byte_pos[end]});
+        prev = end;
+    };
+
+    std::size_t pos = 0;
+    while (pos < n) {
+        const std::uint32_t cp = cp_at(pos);
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if (cp == '\'' && pos + 1 < n) {
+            const std::uint32_t c1 = unicode_fold_contraction(cp_at(pos + 1));
+            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                pos += 2;
+                emit(pos);
+                continue;
+            }
+            if (pos + 2 < n) {
+                const std::uint32_t c2 = unicode_fold_contraction(cp_at(pos + 2));
+                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') ||
+                    (c1 == 'l' && c2 == 'l')) {
+                    pos += 3;
+                    emit(pos);
+                    continue;
+                }
+            }
+        }
+        // [^\r\n\p{L}\p{N}]?\p{L}+
+        if (cp != '\r' && cp != '\n' && !is_number(pos)) {
+            if (is_letter(pos) || is_letter(pos + 1)) {
+                ++pos;
+                while (is_letter(pos)) ++pos;
+                emit(pos);
+                continue;
+            }
+        }
+        // \p{N}{1,3}
+        if (is_number(pos)) {
+            std::size_t ini = pos;
+            while (is_number(pos)) {
+                if (++pos - ini >= 3) {
+                    emit(pos);
+                    ini = pos;
+                }
+            }
+            emit(pos);
+            continue;
+        }
+        //  ?[^\s\p{L}\p{N}]+[\r\n]*
+        std::uint8_t flags = (cp == ' ') ? flags_at(pos + 1) : flags_at(pos);
+        if (is_other(flags)) {
+            if (cp == ' ') ++pos;
+            while (pos < n && is_other(flags)) flags = flags_at(++pos);
+            while (cp_at(pos) == '\r' || cp_at(pos) == '\n') ++pos;
+            emit(pos);
+            continue;
+        }
+        // \s*[\r\n]+ / \s+(?!\S) / \s+
+        std::size_t spaces = 0;
+        std::size_t last_newline = 0;
+        while (is_space(pos + spaces)) {
+            const std::uint32_t c = cp_at(pos + spaces);
+            if (c == '\r' || c == '\n') last_newline = pos + spaces + 1;
+            ++spaces;
+        }
+        if (last_newline > 0) {
+            pos = last_newline;
+        } else if (spaces > 1 && pos + spaces < n) {
+            pos += spaces - 1;
+        } else if (spaces > 0) {
+            pos += spaces;
+        } else {
+            ++pos;  // no alternative matched: the code point stands alone
+        }
+        emit(pos);
     }
 }
 

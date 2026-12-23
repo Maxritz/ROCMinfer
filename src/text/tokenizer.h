@@ -39,6 +39,8 @@ private:
         std::size_t end;
     };
     void split_chunks(std::string_view text, std::vector<Chunk>& out) const;
+    // Exact llama-bpe (LLaMA 3) pre-tokenization over Unicode code points.
+    void split_chunks_llama3(std::string_view text, std::vector<Chunk>& out) const;
     std::vector<int> encode_chunk(std::string_view bytes) const;
     bool is_special_id(int id) const;
 
