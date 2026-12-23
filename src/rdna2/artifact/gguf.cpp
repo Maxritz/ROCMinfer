@@ -190,7 +190,9 @@ ParsedShard parse_shard(const std::filesystem::path& path, bool keep_kv) {
     out.part.file_size = file_size;
     out.part.alignment = alignment;
     out.part.split_no = kv_u32(kv, "split.no", 0);
-    out.part.split_count = kv_u32(kv, "split.count", 1);
+    // Some converters write split.count 0 for a single-file export (observed in
+    // ISTA-DASLab's GSQ-RCO GGUFs); a count below one can only mean one shard.
+    out.part.split_count = std::max(1u, kv_u32(kv, "split.count", 1));
 
     out.tensors.reserve(static_cast<std::size_t>(tensor_count));
     std::unordered_set<std::string> names;
@@ -212,6 +214,10 @@ ParsedShard parse_shard(const std::filesystem::path& path, bool keep_kv) {
             numel *= ti.dims[d];
         }
         ti.numel = numel;
+        // Some converters emit padded shapes with trailing unit dimensions
+        // (observed in ISTA-DASLab's GSQ-RCO GGUFs: [hidden, vocab, 1, 1]); they are
+        // mathematically the same tensor, so normalize them away for every consumer.
+        while (ti.dims.size() > 1 && ti.dims.back() == 1) ti.dims.pop_back();
         ti.type = r.pod<std::uint32_t>();
         ti.offset = r.pod<std::uint64_t>();
         const GgufTypeInfo info = gguf_type_info(ti.type);
