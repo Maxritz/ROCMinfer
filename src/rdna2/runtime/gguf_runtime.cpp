@@ -15382,7 +15382,7 @@ struct GenericRuntime::Impl {
         const bool mtp_block_present =
             gguf.has_tensor(mtp_pref + "nextn.eh_proj.weight") ||
             q4_mtp_ext.find(mtp_pref + "nextn.eh_proj.weight") != q4_mtp_ext.end();
-        if (!multi_seq_kv && !c.qsa_sparse && (nextn == 1 || mtp_companion) &&
+        if (!multi_seq_kv && (nextn == 1 || mtp_companion) &&
             mtp_block_present) {
             q4_mtp_available = true;
             const std::string mp = mtp_pref;
