@@ -23248,6 +23248,15 @@ struct GenericRuntime::Impl {
         d.last_pos = 0;
         q4_df2_active = options.mtp_draft_tokens > 0;
         q4_df2_available = true;
+        // The tap is a block's attention read; when the target's one PLE layer is the
+        // block after a tap, that read includes PLE while the product's attention_read
+        // excludes it (acceptance-only, never output correctness).
+        for (int j = 0; j < d.taps; ++j)
+            if (c.ple_layer == d.target_layers[static_cast<std::size_t>(j)] + 1)
+                std::fprintf(stderr,
+                             "[df2] note: PLE layer %d is tap %d's capture layer; the tap "
+                             "includes PLE\n",
+                             c.ple_layer, j);
     }
 
     // Materialize the committed rows [pos0, pos0 + rows) of the last forward into the
