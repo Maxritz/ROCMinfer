@@ -26272,7 +26272,41 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                     }
                     return out;
                 };
-                if (std::getenv("NINFER_RDNA2_LOOKUP_TREE") != nullptr) {
+                if (const char* spine_env = std::getenv("NINFER_RDNA2_LOOKUP_SPINE")) {
+                    // Goose-style anisotropic tree: a deep spine of the most likely
+                    // followers, then the second-best alternative as a sibling branch at
+                    // each spine node with the remaining budget, so a reliable
+                    // continuation keeps its depth while a wrong token can still be
+                    // rescued by a branch.
+                    tree_parent.assign(1, -1);
+                    const int depth_target = std::max(1, std::atoi(spine_env));
+                    std::vector<int> spine_nodes(1, 0); // tree node of each spine row
+                    std::vector<int> sc = ctx;
+                    for (int i = 0; i < depth_target && static_cast<int>(drafts.size()) < want;
+                         ++i) {
+                        const auto f = followers(sc, 1);
+                        if (f.empty()) break;
+                        drafts.push_back(f[0]);
+                        tree_parent.push_back(spine_nodes.back());
+                        spine_nodes.push_back(static_cast<int>(drafts.size()));
+                        sc.push_back(f[0]);
+                    }
+                    std::vector<int> prefix = ctx;
+                    for (std::size_t i = 0; i + 1 < spine_nodes.size() &&
+                                           static_cast<int>(drafts.size()) < want;
+                         ++i) {
+                        const auto f = followers(prefix, 2);
+                        if (f.size() >= 2) {
+                            drafts.push_back(f[1]);
+                            tree_parent.push_back(spine_nodes[i]);
+                        }
+                        prefix.push_back(drafts[i]);
+                    }
+                    if (static_cast<int>(drafts.size()) > want)
+                        drafts.resize(static_cast<std::size_t>(want));
+                    tree_parent.resize(1 + drafts.size());
+                    if (drafts.empty()) tree_parent.clear();
+                } else if (std::getenv("NINFER_RDNA2_LOOKUP_TREE") != nullptr) {
                     // Branching draft: root, up to two depth-1 children, one grandchild
                     // under each - a real tree for the ancestor-masked verify kernels.
                     tree_parent.assign(1, -1);
