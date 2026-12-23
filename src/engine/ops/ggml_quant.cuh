@@ -1,6 +1,6 @@
 #pragma once
 // Device-side decoders for the GGML block formats stored verbatim in GGUF.
-// Formulas follow ggml-quants.c / llama.cpp's ggml-cuda/dequantize.cuh (MIT license,
+// Formulas follow ggml-quants.c / llama.cpp's GPU dequantize kernels (MIT license,
 // ggml-org/llama.cpp commit a25c9865fe03c954c93fd755b5d79ae86ba99750).
 #include "engine/ops/device_math.cuh"
 #include "engine/ops/ggml_tables_device.cuh"

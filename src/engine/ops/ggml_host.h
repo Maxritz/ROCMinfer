@@ -4,7 +4,7 @@
 // read directly from the weight planes (no repacking). Zen 3 (AVX2) is the current CPU
 // target: the dots carry explicit AVX2 kernels behind a runtime dispatch (measured
 // 4.8-10.6x over the scalar loops), with the scalar loops as the portable fallback.
-// Not a CUDA port - host code in the ROCm tree.
+// Host code in the ROCm tree.
 #pragma once
 
 #include <cstdint>
