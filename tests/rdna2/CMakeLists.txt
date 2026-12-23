@@ -138,6 +138,13 @@ if(TARGET ninfer_rdna2_engine)
 endif()
 
 if(TARGET ninfer_rdna2_engine)
+  add_executable(ninfer_rdna2_bench_gdn bench_gdn.cpp)
+  ninfer_rdna2_internal_includes(ninfer_rdna2_bench_gdn)
+  target_link_libraries(ninfer_rdna2_bench_gdn PRIVATE ninfer_rdna2_engine ninfer::rdna2_hip)
+  ninfer_rdna2_stage_runtime(ninfer_rdna2_bench_gdn)
+endif()
+
+if(TARGET ninfer_rdna2_engine)
   add_executable(ninfer_rdna2_probe_overlap probe_overlap.hip)
   ninfer_rdna2_internal_includes(ninfer_rdna2_probe_overlap)
   target_link_libraries(ninfer_rdna2_probe_overlap PRIVATE ninfer::rdna2_hip)
