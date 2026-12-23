@@ -25,6 +25,10 @@ endif()
 
 project(rocminfer LANGUAGES C CXX)
 
+find_package(Threads REQUIRED)
+# Vendored xgrammar: grammar compilation for constrained decoding.
+add_subdirectory(third_party/xgrammar)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -180,6 +184,11 @@ target_include_directories(rocminfer_engine PUBLIC
   "${ROCM_PATH}/include"
 )
 target_link_libraries(rocminfer_engine PUBLIC "${ROCMINFER_AMD_HIP64}")
+# Constrained decoding: xgrammar's compiler plus its internal headers.
+target_include_directories(rocminfer_engine PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar/cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson")
+target_link_libraries(rocminfer_engine PUBLIC rocminfer_xgrammar Threads::Threads)
 # clang's compiler-rt builtins (__cpu_model, 128-bit division helpers).
 file(GLOB ROCMINFER_CLANG_RT "${ROCM_PATH}/lib/llvm/lib/clang/*/lib/windows/clang_rt.builtins-x86_64.lib")
 if(ROCMINFER_CLANG_RT)
@@ -217,6 +226,12 @@ if(ROCMINFER_BUILD_TESTS)
   add_executable(rocminfer_test_tokenizer tests/text/test_tokenizer.cpp)
   target_link_libraries(rocminfer_test_tokenizer PRIVATE rocminfer_text)
   add_test(NAME text_tokenizer COMMAND rocminfer_test_tokenizer)
+
+  add_executable(rocminfer_test_grammar tests/text/test_grammar.cpp)
+  target_link_libraries(rocminfer_test_grammar PRIVATE rocminfer_engine)
+  target_include_directories(rocminfer_test_grammar PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar/include")
+  add_test(NAME text_grammar COMMAND rocminfer_test_grammar)
 
   add_executable(rocminfer_test_unicode tests/text/test_unicode.cpp)
   target_link_libraries(rocminfer_test_unicode PRIVATE rocminfer_text)
