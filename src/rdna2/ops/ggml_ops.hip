@@ -8713,6 +8713,53 @@ __device__ __forceinline__ void dot4_rows_partial(
                 }
             }
         }
+    } else if constexpr (Type == kQ4_K_NATIVE) {
+        // Prepacked Q4_K: scales/mins already unpacked to u8, codes unchanged.
+        const int blocks = k >> 8;
+        const int il = lane >> 3;
+        const int ir = lane & 7;
+        for (int b = 0; b < blocks; ++b) {
+            std::uint32_t lo[NROW], hi[NROW];
+            float d1[NROW], m1[NROW], d2[NROW], m2[NROW];
+#pragma unroll
+            for (int r = 0; r < NROW; ++r) {
+                const std::uint8_t* blk = wrow[r] + std::uint64_t(b) * 148;
+                const float dall = detail::half_at(blk);
+                const float dmin = detail::half_at(blk + 2);
+                d1[r] = dall * float(blk[4 + 2 * il]);
+                m1[r] = dmin * float(blk[12 + 2 * il]);
+                d2[r] = dall * float(blk[5 + 2 * il]);
+                m2[r] = dmin * float(blk[13 + 2 * il]);
+                const std::uint32_t q4 = detail::load_bytes<std::uint32_t>(
+                    blk + 20 + 32 * il + 4 * ir);
+                lo[r] = q4 & 0x0F0F0F0Fu;
+                hi[r] = (q4 >> 4) & 0x0F0F0F0Fu;
+            }
+            const int xb0 = b * 8 + 2 * il;
+            const int xb1 = xb0 + 1;
+            const int xpos0 = 64 * il + 4 * ir;
+            const int xpos1 = xpos0 + 32;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (xq[t] == nullptr) continue;
+                const std::int8_t* xrow = xq[t] + b * 256;
+                const std::uint32_t xlo = detail::load_bytes<std::uint32_t>(
+                    reinterpret_cast<const std::uint8_t*>(xrow) + xpos0);
+                const std::uint32_t xhi = detail::load_bytes<std::uint32_t>(
+                    reinterpret_cast<const std::uint8_t*>(xrow) + xpos1);
+                const float s0 = sx[t][xb0];
+                const float s1 = sx[t][xb1];
+#pragma unroll
+                for (int r = 0; r < NROW; ++r) {
+                    const int d0 = i8_sdot4(lo[r], xlo, 0);
+                    const int d1v = i8_sdot4(hi[r], xhi, 0);
+                    float c = d1[r] * s0 * float(d0) + d2[r] * s1 * float(d1v);
+                    if (ir == 0) c -= m1[r] * s0 * float(sumq[t][xb0]) +
+                                      m2[r] * s1 * float(sumq[t][xb1]);
+                    out[r][t] += c;
+                }
+            }
+        }
     } else if constexpr (Type == kQ5_K) {
         const int blocks = k >> 8;
         const int il = lane >> 3;
@@ -11041,6 +11088,32 @@ void quantize_x_i8_f32(const float* x, int rows, int k, std::int8_t* xq, float* 
     NINFER_HIP_CHECK(hipGetLastError());
 }
 
+// Convert stored Q4_K superblocks into the native layout: d/dmin halves, the eight
+// 6-bit scales and mins pre-unpacked to u8, and the 128 code bytes unchanged.
+void q4k_native_convert(const std::uint8_t* src, std::uint64_t blocks, std::uint8_t* dst) {
+    for (std::uint64_t b = 0; b < blocks; ++b) {
+        const std::uint8_t* s = src + b * 144;
+        std::uint8_t* o = dst + b * 148;
+        o[0] = s[0];
+        o[1] = s[1];
+        o[2] = s[2];
+        o[3] = s[3];
+        for (int j = 0; j < 8; ++j) {
+            int sc, mn;
+            if (j < 4) {
+                sc = s[4 + j] & 63;
+                mn = s[8 + j] & 63;
+            } else {
+                sc = (s[8 + j] & 0xF) | ((s[j] >> 6) << 4);
+                mn = (s[8 + j] >> 4) | ((s[4 + j] >> 6) << 4);
+            }
+            o[4 + j] = static_cast<std::uint8_t>(sc);
+            o[12 + j] = static_cast<std::uint8_t>(mn);
+        }
+        std::memcpy(o + 20, s + 16, 128);
+    }
+}
+
 template <int NT, int NROW>
 __launch_bounds__(256) __global__ void matmul_q8_0_i8_kernel(
     const std::uint8_t* __restrict__ w, int rows, int k,
@@ -12650,7 +12723,8 @@ bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
 
 bool ggml_i8_type_supported(std::uint32_t type) {
     return type == kQ8_0 || type == kQ4_K || type == kQ5_K || type == kQ6_K ||
-           type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ4_NL;
+           type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ4_NL ||
+           type == kQ4_K_NATIVE;
 }
 
 template <std::uint32_t Type, bool GeGLU = false, int RPW = 2>
@@ -12796,6 +12870,7 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
     switch (type) {
     case kQ8_0: launch_grouped_gate_up_i8<kQ8_0>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ4_K: launch_grouped_gate_up_i8<kQ4_K>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kQ4_K_NATIVE: launch_grouped_gate_up_i8<kQ4_K_NATIVE>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ5_K: launch_grouped_gate_up_i8<kQ5_K>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ6_K: launch_grouped_gate_up_i8<kQ6_K>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ2_XXS: launch_grouped_gate_up_i8<kIQ2_XXS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
@@ -12893,6 +12968,7 @@ bool grouped_moe_down_i8_f32(std::uint32_t type, const void* const* w_ptrs, cons
     switch (type) {
     case kQ8_0: launch_grouped_down_i8<kQ8_0>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kQ4_K: launch_grouped_down_i8<kQ4_K>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
+    case kQ4_K_NATIVE: launch_grouped_down_i8<kQ4_K_NATIVE>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kQ5_K: launch_grouped_down_i8<kQ5_K>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kQ6_K: launch_grouped_down_i8<kQ6_K>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kIQ2_XXS: launch_grouped_down_i8<kIQ2_XXS>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;

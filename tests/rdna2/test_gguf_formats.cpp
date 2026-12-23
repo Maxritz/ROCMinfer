@@ -3771,6 +3771,95 @@ bool test_grouped_moe(Device& device, Stream& stream) {
                 std::printf("grouped_moe_i8 %-4s gate_up max_abs=%.3g down max_abs=%.3g PASS\n",
                             sp.name, mgi, mpi);
             }
+            if (sp.type == 12u) {
+                // The prepacked Q4_K native layout is lossless: both grouped stages must
+                // match the stored-block A8 outputs bit for bit.
+                DeviceBuffer nwg[2], nwu[2], nwd[2];
+                std::vector<std::uint64_t> nwgp(2), nwup(2), nwdp(2);
+                for (int e = 0; e < experts; ++e) {
+                    std::vector<std::uint8_t> cg(pg[e].size() / 144 * 148);
+                    std::vector<std::uint8_t> cu(pu[e].size() / 144 * 148);
+                    std::vector<std::uint8_t> cd(pd[e].size() / 144 * 148);
+                    ops::ggml::q4k_native_convert(pg[e].data(),
+                                                  std::uint64_t(pg[e].size() / 144),
+                                                  cg.data());
+                    ops::ggml::q4k_native_convert(pu[e].data(),
+                                                  std::uint64_t(pu[e].size() / 144),
+                                                  cu.data());
+                    ops::ggml::q4k_native_convert(pd[e].data(),
+                                                  std::uint64_t(pd[e].size() / 144),
+                                                  cd.data());
+                    nwg[e] = DeviceBuffer::allocate(cg.size(), "gm_nwg");
+                    nwu[e] = DeviceBuffer::allocate(cu.size(), "gm_nwu");
+                    nwd[e] = DeviceBuffer::allocate(cd.size(), "gm_nwd");
+                    h2d(nwg[e], cg, stream);
+                    h2d(nwu[e], cu, stream);
+                    h2d(nwd[e], cd, stream);
+                    nwgp[e] = static_cast<std::uint64_t>(
+                        reinterpret_cast<std::uintptr_t>(nwg[e].data()));
+                    nwup[e] = static_cast<std::uint64_t>(
+                        reinterpret_cast<std::uintptr_t>(nwu[e].data()));
+                    nwdp[e] = static_cast<std::uint64_t>(
+                        reinterpret_cast<std::uintptr_t>(nwd[e].data()));
+                }
+                DeviceBuffer nptr_g = DeviceBuffer::allocate(16, "gm_npg");
+                DeviceBuffer nptr_u = DeviceBuffer::allocate(16, "gm_npu");
+                DeviceBuffer nptr_d = DeviceBuffer::allocate(16, "gm_npd");
+                h2d(nptr_g, nwgp, stream);
+                h2d(nptr_u, nwup, stream);
+                h2d(nptr_d, nwdp, stream);
+                DeviceBuffer ngate = DeviceBuffer::allocate(std::size_t(routes) * width * 4,
+                                                           "gm_ngo");
+                const bool n_ok = ops::ggml::grouped_moe_gate_up_silu_i8_f32(
+                    150u, reinterpret_cast<const void* const*>(nptr_g.data()),
+                    reinterpret_cast<const void* const*>(nptr_u.data()),
+                    counts.as<std::int32_t>(), offsets.as<std::int32_t>(), experts, width, k,
+                    xq.as<std::int8_t>(), sx.as<float>(), sq.as<std::int32_t>(), tokens, 2,
+                    ids.as<std::int32_t>(), width, ngate.as<float>(), h);
+                DeviceBuffer ndown = DeviceBuffer::allocate(std::size_t(routes) * width * 4,
+                                                            "gm_ndo");
+                const bool nd_ok = ops::ggml::grouped_moe_down_i8_f32(
+                    150u, reinterpret_cast<const void* const*>(nptr_d.data()),
+                    counts.as<std::int32_t>(), offsets.as<std::int32_t>(), experts, width,
+                    width, gxq.as<std::int8_t>(), gsx.as<float>(), gsq.as<std::int32_t>(), 2,
+                    ndown.as<float>(), width, h);
+                NINFER_HIP_CHECK(hipStreamSynchronize(h));
+                auto ngv = d2h<float>(ngate, std::size_t(routes) * width, stream);
+                auto ndv = d2h<float>(ndown, std::size_t(routes) * width, stream);
+                int gdiff = 0, ddiff = 0;
+                int first_g = -1, first_d = -1;
+                double gmax_rel = 0.0, dmax_rel = 0.0;
+                int gover = 0, dover = 0;
+                for (std::size_t i = 0; i < ngv.size(); ++i) {
+                    if (std::memcmp(&ngv[i], &gi[i], 4) != 0) {
+                        ++gdiff;
+                        if (first_g < 0) first_g = int(i);
+                        const double rel = std::fabs(double(ngv[i] - gi[i])) /
+                                           (1e-6 + std::fabs(double(gi[i])));
+                        gmax_rel = std::max(gmax_rel, rel);
+                        if (rel > 1e-3) ++gover;
+                    }
+                    if (std::memcmp(&ndv[i], &pi[i], 4) != 0) {
+                        ++ddiff;
+                        if (first_d < 0) first_d = int(i);
+                        const double rel = std::fabs(double(ndv[i] - pi[i])) /
+                                           (1e-6 + std::fabs(double(pi[i])));
+                        dmax_rel = std::max(dmax_rel, rel);
+                        if (rel > 1e-3) ++dover;
+                    }
+                }
+                std::fprintf(stderr,
+                             "q4k_native diff gate=%d (max_rel=%.3g over1e-3=%d) down=%d "
+                             "(max_rel=%.3g over1e-3=%d)\n",
+                             gdiff, gmax_rel, gover, ddiff, dmax_rel, dover);
+                if (!n_ok || !nd_ok || gdiff != 0 || ddiff != 0) {
+                    std::fprintf(stderr, "q4k_native grouped gu=%d dn=%d gate_diff=%d down_diff=%d FAIL\n",
+                                 int(n_ok), int(nd_ok), gdiff, ddiff);
+                    ok = false;
+                } else {
+                    std::printf("q4k_native grouped bitwise vs stored PASS\n");
+                }
+            }
             // Two-term activation quantization should reduce the error against FP32.
             DeviceBuffer xq0 = DeviceBuffer::allocate(std::size_t(tokens) * k, "gm_xq0");
             DeviceBuffer xq1 = DeviceBuffer::allocate(std::size_t(tokens) * k, "gm_xq1");

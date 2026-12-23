@@ -86,6 +86,8 @@ enum GgmlType : std::uint32_t {
     kIQ2_XS_128 = 117,
     kPQ2_0 = 142,
     kPTQ1_0 = 143,
+    // Engine-internal native layouts (never stored in artifacts).
+    kQ4_K_NATIVE = 150,
 };
 
 template <std::uint32_t Type> struct IsBlock256 {
@@ -93,7 +95,7 @@ template <std::uint32_t Type> struct IsBlock256 {
         Type == kQ2_K || Type == kQ3_K || Type == kQ4_K || Type == kQ5_K ||
         Type == kQ6_K || Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ3_XXS ||
         Type == kIQ1_S || Type == kIQ3_S || Type == kIQ2_S || Type == kIQ4_XS ||
-        Type == kIQ1_M || Type == kTQ1_0 || Type == kTQ2_0;
+        Type == kIQ1_M || Type == kTQ1_0 || Type == kTQ2_0 || Type == kQ4_K_NATIVE;
 };
 template <std::uint32_t Type> struct IsBlock32 {
     static constexpr bool value =
@@ -154,6 +156,8 @@ template <> struct BlockBytes<kQ3_0_ROCMFPX> { static constexpr int value = 14; 
 template <> struct BlockBytes<kQ2_0_ROCMFPX> { static constexpr int value = 10; };
 template <> struct BlockBytes<kQ4_0_ROCMI4> { static constexpr int value = 17; };
 template <> struct BlockBytes<kQ4_K> { static constexpr int value = 144; };
+// Native Q4_K: f16 d, f16 dmin, 8 u8 scales, 8 u8 mins, 128 code bytes.
+template <> struct BlockBytes<kQ4_K_NATIVE> { static constexpr int value = 148; };
 template <> struct BlockBytes<kQ5_K> { static constexpr int value = 176; };
 template <> struct BlockBytes<kQ6_K> { static constexpr int value = 210; };
 template <> struct BlockBytes<kIQ2_XXS> { static constexpr int value = 66; };

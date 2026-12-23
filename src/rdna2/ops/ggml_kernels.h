@@ -409,6 +409,9 @@ void gather_rows_f32(const float* src, const std::int32_t* row_ids, int count, i
 // Int8 activation quantization and dot4 grouped-MoE stages (Q8_0/Q4_K/Q5_K/Q6_K/IQ2_XXS).
 void quantize_x_i8_f32(const float* x, int rows, int k, std::int8_t* xq, float* sx,
                        std::int32_t* sumq, hipStream_t stream);
+// Lossless re-layout of stored Q4_K superblocks into the native prepacked block
+// (148 B: d, dmin, 8 u8 scales, 8 u8 mins, 128 code bytes). Dispatch uses kQ4_K_NATIVE.
+void q4k_native_convert(const std::uint8_t* src, std::uint64_t blocks, std::uint8_t* dst);
 // Dense Q8_0 matrix multiply against int8-quantized activation rows (V_DOT4_I32_I8 route).
 void matmul_q8_0_i8_f32(const void* w_dev, int rows, int k, const std::int8_t* xq,
                         const float* sx, int tokens, int out_stride, float* out,
