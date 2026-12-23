@@ -17,8 +17,9 @@ int main() {
         auto stream = device.create_stream();
         const hipStream_t s = stream->handle();
         // Geometry the kernel is built for: 512 threads = 4 * head_dim, each thread
-        // holding 32 state elements of one head.
-        const int v_heads = 16;
+        // holding 32 state elements of one head. v_heads matches the measured model
+        // (48 GDN heads) so the state working set per row is the real 3 MB slice.
+        const int v_heads = 48;
         const int k_heads = 4;
         const int head_dim = 128;
         const int stride = 4 * v_heads * head_dim;
