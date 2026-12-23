@@ -216,6 +216,7 @@ std::uint32_t gemm_type_id(std::uint32_t type) {
     case 40: return 40; // NVFP4
     case 116: return 116; // IQ2_XXS_128
     case 117: return 117; // IQ2_XS_128
+    case 150: return 150; // native prepacked Q4_K (engine-internal)
     default:
         throw std::invalid_argument("GGUF tensor type " + std::to_string(type) +
                                     " is not supported by the streaming runtime");
@@ -708,6 +709,7 @@ public:
         if (decode_profile_counts_.size() != layers_) decode_profile_counts_.clear();
         std::vector<int> active;
         std::uint64_t max_stride = 0;
+        const bool native_q4k = std::getenv("NINFER_RDNA2_NATIVE_Q4K") != nullptr;
         // Seed decayed routing heat from a valid profile so eviction and planning keep the
         // profile's hot experts until live routes displace them.
         if (profile_counts_.size() == layers_) {
@@ -741,6 +743,16 @@ public:
                 c.bpe[0] = sp.gate_up->nbytes / std::uint64_t(sp.experts);
                 c.bpe[1] = sp.down->nbytes / std::uint64_t(sp.experts);
                 c.bpe[2] = 0;
+                if (native_q4k) {
+                    if (sp.gate_up->type == 12u) {
+                        c.native[0] = true;
+                        c.bpe[0] = c.bpe[0] / 144 * 148;
+                    }
+                    if (sp.down->type == 12u) {
+                        c.native[1] = true;
+                        c.bpe[1] = c.bpe[1] / 144 * 148;
+                    }
+                }
                 c.off[0] = 0;
                 c.off[1] = align_up(c.off[0] + c.bpe[0], 256);
                 c.off[2] = c.off[1] + c.bpe[1];
@@ -761,6 +773,15 @@ public:
             c.bpe[0] = sp.gate->nbytes / std::uint64_t(sp.experts);
             c.bpe[1] = sp.up->nbytes / std::uint64_t(sp.experts);
             c.bpe[2] = sp.down->nbytes / std::uint64_t(sp.experts);
+            if (native_q4k) {
+                const GgufTensor* nts[3] = {sp.gate, sp.up, sp.down};
+                for (int k2 = 0; k2 < 3; ++k2) {
+                    if (nts[k2]->type == 12u) {
+                        c.native[k2] = true;
+                        c.bpe[k2] = c.bpe[k2] / 144 * 148;
+                    }
+                }
+            }
             c.off[0] = 0;
             c.off[1] = align_up(c.off[0] + c.bpe[0], 256);
             c.off[2] = align_up(c.off[1] + c.bpe[1], 256);
@@ -1172,6 +1193,7 @@ public:
             which = 2;
         }
         if (which < 0) return t.type;
+        if (c.native[which]) return 150u;  // native prepacked Q4_K (engine-internal id)
         return c.tgt[which] ? c.tgt[which] : t.type;
     }
 
@@ -1462,6 +1484,10 @@ private:
         // as-is, re-encoded during staging, and the MoE kernels are launched with the
         // target type. 0 means keep the stored type.
         std::uint32_t tgt[3] = {0, 0, 0};
+        // Prepacked native Q4_K layout (opt-in NINFER_RDNA2_NATIVE_Q4K): the slot holds
+        // 148-byte native blocks converted once per expert lifetime; sbpe still indexes
+        // the stored file bytes.
+        bool native[3] = {false, false, false};
     };
 
     static std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
@@ -2182,6 +2208,14 @@ private:
                          std::uint8_t* dst, std::uint8_t* scratch) {
         const LayerConfig& c = layer_cfg_[std::size_t(layer)];
         const std::uint64_t off = std::uint64_t(expert) * c.sbpe[which];
+        if (c.native[which]) {
+            // Convert once per expert lifetime straight from the mapped file into the
+            // native slot; the stored bytes only exist in the scratch buffer.
+            files_.read_at(t.part, t.file_offset + off, scratch, c.sbpe[which]);
+            ops::ggml::q4k_native_convert(scratch, c.sbpe[which] / 144,
+                                         dst + c.off[which]);
+            return;
+        }
         if (c.tgt[which] == 0) {
             files_.read_at(t.part, t.file_offset + off, dst + c.off[which], c.sbpe[which]);
             return;
