@@ -7716,6 +7716,65 @@ bool test_qsa_sparse_quantized(Device& device, Stream& stream) {
         std::printf("qsa_tree chain vs causal max_abs=%.3g %s\n", tmax,
                     tmax == 0.0 ? "BITWISE" : (tmax < 1e-6 ? "PASS" : "FAIL"));
     }
+    // Branching tree correctness: node 0 is the root, 1 and 2 are its children, 3 is a
+    // child of 1 and 4 of 2. Each node must attend exactly to its ancestors-or-self.
+    // The host reference rounds K/V to BF16 (as the cache stores them) and computes the
+    // softmax weighted sum directly.
+    {
+        const int nt = 5;
+        std::vector<int> parent{ -1, 0, 0, 1, 2 };
+        DeviceBuffer pd = DeviceBuffer::allocate(parent.size() * 4, "qsa_sq_par3");
+        h2d(pd, parent, stream);
+        DeviceBuffer out_b = DeviceBuffer::allocate(out_elems * 4, "qsa_sq_out_br");
+        ops::qwen4::qsa_sparse_attention_bf16_tree_f32(
+            qd.as<float>(), kb.as<std::uint16_t>(), vb.as<std::uint16_t>(), seld.as<int>(),
+            cntd.as<int>(), pd.as<int>(), nt, 0, maxctx, qh, kvh, hd, budget,
+            out_b.as<float>(), h, scale, 0);
+        NINFER_HIP_CHECK(hipStreamSynchronize(h));
+        const auto br = d2h<float>(out_b, out_elems, stream);
+        auto bf16r = [](float f) {
+            std::uint32_t u;
+            std::memcpy(&u, &f, 4);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            u &= 0xFFFF0000u;
+            float out;
+            std::memcpy(&out, &u, 4);  // reinterpret the bits, do not convert them
+            return out;
+        };
+        double bmax = 0.0, bmag = 0.0;
+        for (int t = 0; t < nt; ++t) {
+            std::vector<int> anc;
+            for (int a2 = t; a2 >= 0; a2 = parent[std::size_t(a2)]) anc.push_back(a2);
+            for (int qh2 = 0; qh2 < qh; ++qh2) {
+                const int kvh2 = qh2 / (qh / kvh);
+                for (int dd = 0; dd < hd; ++dd) {
+                    double m = -1e30;
+                    std::vector<double> sc(anc.size());
+                    for (std::size_t j = 0; j < anc.size(); ++j) {
+                        double dot = 0.0;
+                        for (int x = 0; x < hd; ++x)
+                            dot += double(q[(std::size_t(t) * qh + qh2) * hd + x]) *
+                                   double(bf16r(k[(std::size_t(anc[j]) * kvh + kvh2) * hd + x]));
+                        sc[j] = dot * double(scale);
+                        m = std::max(m, sc[j]);
+                    }
+                    double ll = 0.0, ov = 0.0;
+                    for (std::size_t j = 0; j < anc.size(); ++j) {
+                        const double w = std::exp(sc[j] - m);
+                        ll += w;
+                        ov += w * double(bf16r(v[(std::size_t(anc[j]) * kvh + kvh2) * hd + dd]));
+                    }
+                    const double ref = ov / ll;
+                    const double gotv = double(br[(std::size_t(t) * qh + qh2) * hd + dd]);
+                    bmax = std::max(bmax, std::fabs(ref - gotv));
+                    bmag = std::max(bmag, std::fabs(ref));
+                }
+            }
+        }
+        std::printf("qsa_tree branching vs host ref max_abs=%.3g (mag %.3g) %s\n", bmax, bmag,
+                    bmax < 1e-3 ? "PASS" : "FAIL");
+    }
+
     // Grouped tree variant (the path Qwen3.8 uses): a chain must match the grouped kernel.
     {
         const int nt = 8;
