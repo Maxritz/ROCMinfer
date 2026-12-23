@@ -560,7 +560,9 @@ __launch_bounds__(512) __global__ void gdn_chunk_prefill_kernel(
     const float* __restrict__ norm_w, float eps, bool gate_silu,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
-    constexpr int kC = 16;
+    // C = 8 keeps the LDS footprint near 26 KB (two blocks per CU on RDNA2's 64 KB)
+    // and makes the single-thread T solve 8x cheaper than C = 16.
+    constexpr int kC = 8;
     __shared__ float qsh[kC][132];
     __shared__ float ksh[kC][132];
     __shared__ float vsh[kC][128];
