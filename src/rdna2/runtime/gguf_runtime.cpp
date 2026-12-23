@@ -2420,7 +2420,8 @@ private:
         if (bytes > kSlotBytes)
             throw std::invalid_argument("WeightCache: dense tile larger than slot");
         if (dense_ring_slots_ == 0)
-            throw std::runtime_error("WeightCache: unpinned dense weight with no dense ring");
+            throw std::runtime_error("WeightCache: unpinned dense weight '" + t.name +
+                                     "' with no dense ring");
         const std::uint64_t key = t.file_offset + offset;
         auto it = dense_index_.find(key);
         if (it != dense_index_.end()) {
@@ -15810,7 +15811,10 @@ struct GenericRuntime::Impl {
             load_qwen4exp_dflash2();
             if (q4_df2_active) q4_mtp_active = false;
         }
-        if (q4_mtp_active) {
+        if (q4_mtp_available) {
+            // The DFlash2 drafter reuses the nextn block (stem, head and block
+            // projections) even when the MTP drafter itself stands down, so the
+            // block's dense weights stay pinned whenever the component exists.
             const Qwen4Layer& mw = q4_mtp_layer;
             cache->pin_tensor(*q4_mtp_eh_proj);
             cache->pin_tensor(*q4_mtp_hc_head_up);
