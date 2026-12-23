@@ -1,4 +1,4 @@
-﻿# TODO and unimplemented reference register
+# TODO and unimplemented reference register
 
 Last updated: 2026-12-22. This file is the working register for the RDNA2/HIP
 engine in this tree. It separates what shipped and was verified from papers,
@@ -235,7 +235,7 @@ implemented, or deliberately rejected.
     position is exactly `369(0.7983) 114(0.7891) 319(0.7753) 311(0.7685)
     151(0.7647)` (FP64 reference differs because the small top margins flip;
     BF16 parity identifies cache rounding as the cause).
-  - 24-token prompt (`ab` Ã—12) crossing the 16-token SWA window: greedy
+  - 24-token prompt (`ab` ×12) crossing the 16-token SWA window: greedy
     `355 96 122`; top-5 `355(0.8648) 206(0.7958) 445(0.7628) 211(0.7437)
     181(0.7036)` vs BF16 reference `355(0.8632) 206(0.7917) 445(0.7567)
     211(0.7467) ...`.
@@ -251,7 +251,7 @@ implemented, or deliberately rejected.
     384 MiB synthetic host KV: auto/16000/30000/40000 MiB report configured
     budgets 30336/15616/29616/39616 MiB (slot cap 8 because synthetic expert
     set fits all 8 experts).
-  - Pinned batched MLA path counters on 3 layers Ã— 2 forwards:
+  - Pinned batched MLA path counters on 3 layers × 2 forwards:
     `hy4_q_fast=6 hy4_v_fast=6`, slow fallbacks 0.
   - Permanent oracle checks added to `ninfer_rdna2_test_families.exe`
     (16 checks: iHC gates/collapse/post, clamped SwiGLU, Engram lookup/apply,
@@ -271,7 +271,7 @@ implemented, or deliberately rejected.
 
 ### Inkling2 LooM opt-in loop-invariant memory (paper arXiv:2611.06835v1)
 
-- **Paper**: LooM: Loop-Invariant Memory for Causal Encoderâ€“Decoder Language
+- **Paper**: LooM: Loop-Invariant Memory for Causal Encoder–Decoder Language
   Models, [HTML](https://arxiv.org/html/2611.06835v1).
 - **Runtime** (`src/rdna2/runtime/gguf_runtime.cpp`): opt-in
   `NINFER_RDNA2_INK_LOOM=1` implements LooM's publish-once KV sharing for
@@ -353,7 +353,7 @@ implemented, or deliberately rejected.
   evidence of losslessness. **Conclusion**: the quality loss is inherent to
   sharing KV across passes on a checkpoint trained with per-visit KV, not a
   kernel bug; the paper's fix is training with Random-Depth over
-  publish-once paths (Â§3.3) plus static path search (Â§3.4), which an
+  publish-once paths (§3.3) plus static path search (§3.4), which an
   inference engine cannot reproduce. On this checkpoint KV quantization
   (ROT4: +0.032 NLL, 2.5 GB at 262K) dominates every LooM variant on both
   quality and memory, so LooM is kept opt-in for looped checkpoints trained
@@ -409,8 +409,8 @@ as-stored/lossless-default contract; **EV** = evaluated only, no runtime code.
 | FlagRot (ROT/HAV/FlagRot-QW codec reference) | [2611.03992](https://arxiv.org/abs/2611.03992) | Selective per-32 Hadamard flags in scale sign bits | **P**: fixed Hadamard ROT4/NVFP4/FlagRot codecs exist flat; adaptive FlagRot selection/quality gate on Qwen4 not implemented; paged FlagRot rejected |
 | TurboQuant / QJL codec reference | ICLR 2026 / KVLinC refs | Polar + 1-bit QJL residual estimate | **P**: flat QJL/KVLinC-QJL codecs implemented; paged variants rejected; no fused 3-bit TQ codec |
 | Paged INT8 / NVFP4 / FlagRot / QJL / SAW / KVLinC | internal codec extension | Paged non-ROT KV | **R/NI**: paged KV only supports ROT 2/4/8 and hybrids; INT8/NVFP4/FlagRot/QJL/SAW/KVLinC paged paths remain rejected |
-| LooM: Loop-Invariant Memory for Causal Encoderâ€“Decoder Language Models | [2611.06835v1](https://arxiv.org/html/2611.06835v1) | Publish loop-invariant KV once per layer; later loop passes reuse it (plus path search/planner/SWA replay in paper) | **P**: opt-in `NINFER_RDNA2_INK_LOOM=1` KV sharing in `inkling2_loop` with `kv_owner`/`kv_write`, owner-only caches, skipped K/V ops/history on read-only passes, `INK_LOOM_MODE` variants (`publish` paper default, `pair_first`, `pair_last`, `pair_outer`, `overwrite`, `mid`) and `INK_LOOM_LAYERS` filters; kernel oracle and real e2e (1K/262K/1M, chunked, DSpark) verified. NLL pass: `publish` +0.679, best `mid` +0.126, ROT4 KV +0.032 with less memory - approximate on the per-visit-KV checkpoint (not lossless), default off; docs TODO section 1. Remaining NI: random-depth/static path search, skipped-layer publication reuse, learned planner, grouped memory, SWA replay prefill |
-| Multi-vector/decoupled KV codecs beyond as-stored | internal | â€” | See `KV_LINCS`/`MTP_AND_CACHE` notes; only stored GGUF blocks accepted |
+| LooM: Loop-Invariant Memory for Causal Encoder–Decoder Language Models | [2611.06835v1](https://arxiv.org/html/2611.06835v1) | Publish loop-invariant KV once per layer; later loop passes reuse it (plus path search/planner/SWA replay in paper) | **P**: opt-in `NINFER_RDNA2_INK_LOOM=1` KV sharing in `inkling2_loop` with `kv_owner`/`kv_write`, owner-only caches, skipped K/V ops/history on read-only passes, `INK_LOOM_MODE` variants (`publish` paper default, `pair_first`, `pair_last`, `pair_outer`, `overwrite`, `mid`) and `INK_LOOM_LAYERS` filters; kernel oracle and real e2e (1K/262K/1M, chunked, DSpark) verified. NLL pass: `publish` +0.679, best `mid` +0.126, ROT4 KV +0.032 with less memory - approximate on the per-visit-KV checkpoint (not lossless), default off; docs TODO section 1. Remaining NI: random-depth/static path search, skipped-layer publication reuse, learned planner, grouped memory, SWA replay prefill |
+| Multi-vector/decoupled KV codecs beyond as-stored | internal | — | See `KV_LINCS`/`MTP_AND_CACHE` notes; only stored GGUF blocks accepted |
 
 ### 2.3 GDN / linear attention recurrence
 
@@ -568,7 +568,7 @@ as-stored/lossless-default contract; **EV** = evaluated only, no runtime code.
 | Platonic representations | [2610.39302](https://arxiv.org/abs/2610.39302) | **NI/R**: representation theory |
 | LeVJEPA scaling laws | [2612.06223](https://arxiv.org/abs/2612.06223) | **NI/R**: video JEPA scaling laws |
 | Chen, Why JEPA and LeJEPA Can Fail | [2612.26987](https://arxiv.org/abs/2612.26987) | **EV**: reinforces target argmax as only acceptance oracle |
-| 360Â°-JEPA | [2612.22573](https://arxiv.org/abs/2612.22573) | **NI/R**: panoramic video representation training |
+| 360°-JEPA | [2612.22573](https://arxiv.org/abs/2612.22573) | **NI/R**: panoramic video representation training |
 
 ## 3. Pending model support
 
@@ -579,7 +579,7 @@ as-stored/lossless-default contract; **EV** = evaluated only, no runtime code.
 | **Gemma 4** (`Gemma4ForCausalLM` text) | `infer-all-RDNA/docs/gemma4.md`, `tools/reference/gemma4.py` | **Text engine implemented and real-artifact verified** (26B-A4B UD-Q2_K_XL and Q4_0, 31B Q4_0 at declared 262,144; full KV mode matrix, host KV up to 1M override, fused ops; final 1,533 prefill / ~127.8 tool (~113.6 steps) decode on 26B Q2_K_XL). Pending: companion **Gemma 4 Assistant MTP** drafter; DFlash/DSpark drafters for 31B; **vision tower** (27-layer ViT + projection + media tokens); Gemma 4 E2B/E4B/12B `gemma4_unified` (per-layer input embeddings, shared KV layers, audio/vision unified, 12B geometry); value-only full-KV layout; quantized/host-backed KV combinations; chat/tool-call output parsing, serving, multi-sequence/prefix cache, tensor/pipeline parallelism; performance targets |
 | **Flint** (`FlintForCausalLM`, 39.8B MoE, 49 layers) | `infer-all-RDNA/docs/flint.md`, `src/models/flint` | **Text engine + `flint` BPE pre-tokenizer implemented and real `E:\flint-q4_1.gguf` verified at contexts through declared 262,144** (`Hello` -> `150006`, KV 7.57 GB at 262K). Pending: real `Flint-UD-Q4_K_XL.gguf` (23.4 GB) artifact; tokenizer exactness/generated text quality; chat/tool-call output parsing (GLM-4.7 style, typed decisions), reasoning/template edge cases; KV dtype/host-backed KV; context lookup drafting; serving/multi-seq/prefix cache; tensor/pipeline parallelism |
 | **Hy4-Flash** (`HYV4FlashForCausalLM`, 125B total / 13B active, 42 layers) | `infer-all-RDNA/docs/hy4-flash.md`, `src/models/hy4_flash` | **Text GGUF engine now implemented (synthetic verified)** in `hy_v4_flash`: 4-stream iHC + output collapse, hybrid absorbed gated MLA with sinks (SWA ring + sparse), compressed k-pool indexer, leading dense + latent clamped-SwiGLU MoE + shared expert, Engram hash/table/gate, BF16 latent KV with opt-in host-backed sparse KV (`NINFER_RDNA2_KV_HOST=1`), batched pinned MLA and optimized indexer scoring. Pending: real `Hy4-flash-dondon-Q2_K_M` (56 GB) + Engram table (36 GB) load/prefill/decode/score and real tokenizer/dialect validation; quantized/paged KV codecs and async overlapped host staging (current sparse host path syncs per layer/chunk); Engram table residency tiers; GPU-optimized unpinned projections and faster/async indexer selection; context cache/prefix reuse; fixed-budget Latent MoE overlays; serving/TP/pipeline; real artifact absent on E:/C: |
-| **Dense Qwen4** (`Qwen4ForCausalLM`) | `infer-all-RDNA/docs/qwen4-dense.md`, `src/models/qwen4_exp` | Same GDN + sparse-QSA blocks as Qwen4exp with SwiGLU MLP in every layer and MTP dense MLP, no MoE, no PLE/ngram table; geometries 2560/5120 hidden, hc rank 320/640, 24Q/2 or 4KV Ã—256, GDN 16 key/48 value heads Ã—128, indexer 4Ã—128, intermediate multiple of 256; source is safetensors conversion path, no public checkpoint (synthetic only); real artifact absent |
+| **Dense Qwen4** (`Qwen4ForCausalLM`) | `infer-all-RDNA/docs/qwen4-dense.md`, `src/models/qwen4_exp` | Same GDN + sparse-QSA blocks as Qwen4exp with SwiGLU MLP in every layer and MTP dense MLP, no MoE, no PLE/ngram table; geometries 2560/5120 hidden, hc rank 320/640, 24Q/2 or 4KV ×256, GDN 16 key/48 value heads ×128, indexer 4×128, intermediate multiple of 256; source is safetensors conversion path, no public checkpoint (synthetic only); real artifact absent |
 | **Edge0-145B / Edge0-120B** (latent MoE `Qwen4Exp` variant) | `infer-all-RDNA/docs/edge0.md`, `tools/convert/edge0.py` | 8-group latent experts (width 1792 for 145B, 1280 for 120B) between group encoders/decoders; Q8_0/Q4_0 encoder/decoder matrices; NVFP4 or Q3_K/IQ4_NL experts with per-expert FP32 multipliers or per-layer column scales; n-gram table FP8/IQ4_NL; MTP block; vision tower; converted `.ninfer` packs not readable in RDNA2 tree (GGUF only), release folders absent |
 | **Dexter-1 0.8B** (`DexterPolicy`, Steelman Labs VLA) | `infer-all-RDNA/docs/dexter.md`, `src/models/dexter` | Action-model forward pass (mouse cursor rows/buttons, no text generation); BF16 and INT8 per-64 weights/activations with INT8-row activation rounding; image/patch embedding, vision tower, cursor history; prefix reuse of cached image embeddings/KV/recurrent state bit-for-bit; `ActionEngine` route (`include/ninfer/action.h`); WebSocket protocol version 106 msgpack + `POST /v1/step` HTTP JSON/msgpack + session endpoints; no artifact on disk, no serving/vision stack in RDNA2 tree |
 | **GLM-5.3-Flash** (`GLM5Next` upstream catalog) | upstream README/model catalog | Model architecture/runtime not implemented in RDNA2 tree and artifact absent locally; add as explicit family after reference implementation exists in `ninfer-all-RDNA`/artifacts available |
@@ -591,18 +591,18 @@ as-stored/lossless-default contract; **EV** = evaluated only, no runtime code.
 - **Qwen4-35B-A3B (`qwen4exp`)**: MTP drafting remains slower than plain decode on this card (default off); no Qwen4 DFlash2/DMTP companions; Qwen4 sparse QSA supports all flat codecs and ROT-paged, but paged INT8/NVFP4/FlagRot/QJL/SAW/KVLinC remain rejected; vision absent; multi-sequence path limited (no continuous batching/serving); real loop adapter support absent.
 - **Qwen3.5-35B / Tiel-Coder / Ornith (Qwen35-MoE)**: MTP companion/embedded nextn loads, but gains are modest and k>=2 often slower; Ornith DFlash2 companion loads opt-in but is slower than off for short prompts; full-layer MTP head streaming for larger embedded heads not implemented; vision absent; no serving.
 - **Qwen3-Coder-53B / K2-Horizon / Laguna / Inkling2 / DeepSeek-V4 / DeepSeek-V4.1 / GLM-4.7 / DeepSeek-Coder-V2**: KV modes remain opt-in and paged coverage is limited; host-backed KV streaming works only `k2-horizon`/`qwen3moe`; Inkling2 DSpark host-KV at 1M is ~4 GiB extra host RAM and long-active-context draft attention is PCIe-bound; Inkling2 LooM opt-in (`INK_LOOM=1`, modes `publish`/`mid`/`pair_*`/`overwrite`, per-layer filter) reduces unique layer caches but is approximate on the existing per-visit-KV checkpoint (NLL +0.126 best `mid`, +0.679 `publish`; ROT4 KV quantization is better on both quality and memory) and lacks path search/planner/SWA replay; DeepSeek-V4 preview MTP only first draft accepted and neutral/slower; DS4.1 replay is opt-in approximate at boundary; vision towers/vision/model-specific tool-call dialects/serving/TP/pipeline all absent in RDNA2 tree.
-- **TQ1/TQ2 artifacts** (`E:/qwen-tq1*.gguf`, `qwen-tq2-fixed.gguf`): codec kernels pass oracle tests, but those on-disk artifacts are misquantized or missing tokenizer metadata (`diagnose-6700xt.m` Â§2.5); fix artifacts or regenerate, do not weaken loader.
+- **TQ1/TQ2 artifacts** (`E:/qwen-tq1*.gguf`, `qwen-tq2-fixed.gguf`): codec kernels pass oracle tests, but those on-disk artifacts are misquantized or missing tokenizer metadata (`diagnose-6700xt.m` §2.5); fix artifacts or regenerate, do not weaken loader.
 - **All models**: `.ninfer` v3/v4 artifacts, HTTP/OpenAI/Anthropic/WebSocket serving, structured output, tool-calling output parsers, vision/video, tensor parallelism, pipeline stages, distributed multi-GPU, and CPU expert share remain missing.
 
 ### 3.3 Pending per-model items for models not yet implemented
 
-- **Gemma 4 26B-A4B / 31B** (text validated on real 26B Q2_K_XL/Q4_0 and 31B Q4_0 GGUFs at declared 262,144, KV quant matrix and host KV tested; final 26B Q2_K_XL 1,533 prefill / ~127.8 tool decode): pending Google Assistant MTP (`gemma4-assistant` GGUF) drafter; Gemma 4 DFlash/DSpark drafters; vision mmproj tower (`gemma4v`, 16 heads Ã— 72, patch 16, pooling, soft tokens); tool-call dialect `<|tool_call>call:NAME{...}<tool_call|>` response parsing; thinking channel; quantized KV + host KV combinations; long-context host-KV decode speed; TP expert/weight split; performance targets.
+- **Gemma 4 26B-A4B / 31B** (text validated on real 26B Q2_K_XL/Q4_0 and 31B Q4_0 GGUFs at declared 262,144, KV quant matrix and host KV tested; final 26B Q2_K_XL 1,533 prefill / ~127.8 tool decode): pending Google Assistant MTP (`gemma4-assistant` GGUF) drafter; Gemma 4 DFlash/DSpark drafters; vision mmproj tower (`gemma4v`, 16 heads × 72, patch 16, pooling, soft tokens); tool-call dialect `<|tool_call>call:NAME{...}<tool_call|>` response parsing; thinking channel; quantized KV + host KV combinations; long-context host-KV decode speed; TP expert/weight split; performance targets.
 - **Gemma 4 E2B / E4B / 12B (`gemma4_unified`)**: per-layer input embeddings (`hidden_size_per_layer_input`, `embedding_length_per_layer_input`, per-layer token tables, per-layer projection/norm/scales), shared-KV layers (`num_kv_shared_layers`, `kv_shared_layer_index`), `Gemma4UnifiedForConditionalGeneration` config and audio/vision unified components; not supported by reference NInfer converter either (`tools/convert/gemma4.py` refuses per-layer embeddings/shared KV), so this is a separate expansion.
 - **Flint** (real `E:\flint-q4_1.gguf` validated through declared 262,144): exact `flint` pre-tokenizer conformance on whitespace/punctuation edge cases; GLM-style `<tool_call>` parser, typed decisions, reasoning closing; KV dtype/paging/host-backed KV; DSpine/context lookup; multi-seq/serving/TP; real `Flint-UD-Q4_K_XL` artifact.
 - **Hy4-Flash** (text added): real artifact validation (tokenizer metadata/dialect, real load/prefill/decode/score); quantized/paged KV codecs (host-backed BF16 exists); async overlapped host staging; Engram table residency modes (`disk`/`ram`/`ram-hot` separate table); prefix cache/context reuse; packed/grouped unpinned MLA projections and faster indexer selection; fixed-budget Latent MoE; serving/multi-seq/TP; real Engram token map hash checks.
-- **Dense Qwen4**: everything in Â§3.1, including dense-MLP MTP block, no-PLE config validation, `qwen4_dense` synthetic checkpoints; no public weights.
-- **Edge0**: everything in Â§3.1, including 8-group latent expert/encoder/decoder loading, per-layer column scaling, FP8 n-gram table, vision, MTP, and `.ninfer`/pack conversion or a GGUF artifact pipeline.
-- **Dexter-1**: everything in Â§3.1, including action protocol server and bit-exact cached prefix state reuse.
+- **Dense Qwen4**: everything in §3.1, including dense-MLP MTP block, no-PLE config validation, `qwen4_dense` synthetic checkpoints; no public weights.
+- **Edge0**: everything in §3.1, including 8-group latent expert/encoder/decoder loading, per-layer column scaling, FP8 n-gram table, vision, MTP, and `.ninfer`/pack conversion or a GGUF artifact pipeline.
+- **Dexter-1**: everything in §3.1, including action protocol server and bit-exact cached prefix state reuse.
 - **DSpine / DMTP / Qwen4 DFlash2 / Gemma 4 drafters**: companion artifact loaders, inference kernels and acceptance gates not implemented in RDNA2 tree.
 
 ## 4. Pending platform / optimization work
@@ -658,7 +658,7 @@ as-stored/lossless-default contract; **EV** = evaluated only, no runtime code.
 4. Extend the opt-in MoE top-k cap to remaining models and add screened-head
    option with quality gates and Veltra-style prefix state snapshots for
    hybrid models.
-5. Implement dense Qwen4 next (reuse Qwen4exp GDN/QSA blocks with dense SwiGLU MLP and no PLE, synthetic reference parity), then Edge0, Dexter-1 and the missing serving/vision/TP/platform surfaces. Hy4-Flash text runtime is now implemented and synthetic-verified; its real artifact/KV/serving work is in item 1/2 and Â§3.1.
+5. Implement dense Qwen4 next (reuse Qwen4exp GDN/QSA blocks with dense SwiGLU MLP and no PLE, synthetic reference parity), then Edge0, Dexter-1 and the missing serving/vision/TP/platform surfaces. Hy4-Flash text runtime is now implemented and synthetic-verified; its real artifact/KV/serving work is in item 1/2 and §3.1.
 
 ## llama.cpp ROCm vs NInfer-RDNA2 (barebones pp32 / tg8, RX 6700 XT)
 
