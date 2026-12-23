@@ -2790,6 +2790,9 @@ struct Qwen35DenseConfig {
         rope_dim = 0, vocab = 0;
     int gdn_k_heads = 0, gdn_v_heads = 0, gdn_head_dim = 0, gdn_conv = 0;
     bool gdn_v_grouped = false;
+    // Prism-rotated artifacts carry Hadamard metadata and the runtime rotates
+    // activations around every matmul; plain GGUFs of the same architecture do not.
+    bool rotated = false;
     float eps = 1e-6f, rope_theta = 1e7f;
     std::vector<bool> recurrent;
 };
@@ -10416,11 +10419,16 @@ struct GenericRuntime::Impl {
             c.recurrent[static_cast<std::size_t>(l)] = !has_qsa;
         }
 
-        // Hadamard metadata and signs.
-        if (!gguf.contains("prism.hadamard.block_size") ||
-            gguf.value("prism.hadamard.block_size").require_u64("prism.hadamard.block_size") != 1024)
-            throw std::runtime_error("qwen35 dense: expected Hadamard block 1024");
-        {
+        // Hadamard metadata and signs. Prism-rotated artifacts carry them; a plain
+        // GGUF of the same architecture runs without the activation rotations.
+        if (gguf.contains("prism.hadamard.block_size") ||
+            gguf.contains("prism.hadamard.sign_values")) {
+            c.rotated = true;
+            if (!gguf.contains("prism.hadamard.block_size") ||
+                gguf.value("prism.hadamard.block_size").require_u64("prism.hadamard.block_size") !=
+                    1024)
+                throw std::runtime_error("qwen35 dense: expected Hadamard block 1024");
+            {
             const auto& widths = gguf.value("prism.hadamard.sign_widths")
                                      .require_ints("prism.hadamard.sign_widths");
             if (widths.size() != 3 || static_cast<int>(widths[0]) != c.hidden ||
@@ -10446,6 +10454,7 @@ struct GenericRuntime::Impl {
             NINFER_HIP_CHECK(hipMemcpyAsync(q35d_sign_dev.data(), pin.data(), sign_total * 4,
                                             hipMemcpyHostToDevice, stream.handle()));
             stream.synchronize();
+            }
         }
 
         q35d_tok_embd = &tensor("token_embd.weight");
@@ -10620,12 +10629,14 @@ struct GenericRuntime::Impl {
         auto* gated_grouped = q35d_gated_grouped.as<float>();
         auto* ffn_gate_buf = q35d_gate_buf.as<float>();
         auto* ffn_up_buf = q35d_up_buf.as<float>();
-        const float* signs_hidden = q35d_sign_dev.as<float>();
-        const float* signs_gdn = signs_hidden + H;
-        const float* signs_inter = signs_gdn + GDN_V;
+        const bool rotated = c.rotated;
+        const float* signs_hidden = rotated ? q35d_sign_dev.as<float>() : nullptr;
+        const float* signs_gdn = rotated ? signs_hidden + H : nullptr;
+        const float* signs_inter = rotated ? signs_gdn + GDN_V : nullptr;
 
         lookup_rows_dequant(*q35d_tok_embd, ids, x);
-        ops::qwen4::hadamard_f32(x, signs_hidden, x, T, H, /*inverse=*/true, stream_h);
+        if (rotated)
+            ops::qwen4::hadamard_f32(x, signs_hidden, x, T, H, /*inverse=*/true, stream_h);
         for (int l = 0; l < c.layers; ++l) {
             const Qwen35DenseLayer& w = q35d_layers[static_cast<std::size_t>(l)];
             ops::ggml::rmsnorm_f32(x, w.attn_norm_dev.as<float>(), c.eps, T, H, norm,
@@ -10635,9 +10646,11 @@ struct GenericRuntime::Impl {
                        nullptr, true);
                 linear(*w.ssm_alpha, 0, c.gdn_v_heads, H, norm, T, 2 * c.gdn_v_heads,
                        ba + c.gdn_v_heads, nullptr, true);
-                ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
-                linear(*w.attn_qkv, 0, GDN_QKV, H, rot, T, QKVZ, qkvz, nullptr, true);
-                linear(*w.attn_gate, 0, GDN_V, H, rot, T, QKVZ, qkvz + GDN_QKV, nullptr, true);
+                if (rotated)
+                    ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
+                const float* rot_in = rotated ? rot : norm;
+                linear(*w.attn_qkv, 0, GDN_QKV, H, rot_in, T, QKVZ, qkvz, nullptr, true);
+                linear(*w.attn_gate, 0, GDN_V, H, rot_in, T, QKVZ, qkvz + GDN_QKV, nullptr, true);
                 ops::qwen4::gdn_prep_f32(qkvz, w.ssm_conv_dev.as<float>(),
                                          w.conv_state.as<float>(), T, c.gdn_v_heads,
                                          c.gdn_k_heads, c.gdn_head_dim, QKVZ, c.eps, stream_h);
@@ -10647,19 +10660,22 @@ struct GenericRuntime::Impl {
                     w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
                     w.ssm_norm_dev.as<float>(), c.eps, stream_h, /*gate_silu=*/true);
                 float* act = gated;
-                if (c.gdn_v_grouped) {
+                if (rotated && c.gdn_v_grouped) {
                     ops::qwen4::gdn_reorder_v_heads_f32(gated, gated_grouped, T, c.gdn_k_heads,
                                                        c.gdn_v_heads, c.gdn_head_dim, stream_h);
                     act = gated_grouped;
                 }
-                ops::qwen4::hadamard_f32(act, signs_gdn, act, T, GDN_V, false, stream_h);
+                if (rotated)
+                    ops::qwen4::hadamard_f32(act, signs_gdn, act, T, GDN_V, false, stream_h);
                 linear(*w.ssm_out, 0, H, GDN_V, act, T, H, proj, nullptr, true);
             } else {
-                ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
-                linear(*w.attn_q, 0, 2 * Q, H, rot, T, 2 * Q, qg, nullptr, true);
+                if (rotated)
+                    ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
+                const float* rot_in = rotated ? rot : norm;
+                linear(*w.attn_q, 0, 2 * Q, H, rot_in, T, 2 * Q, qg, nullptr, true);
                 ops::qwen4::qsa_extract_qg_f32(qg, q, gate, T, c.heads, c.head_dim, stream_h);
-                linear(*w.attn_k, 0, KV, H, rot, T, KV, k, nullptr, true);
-                linear(*w.attn_v, 0, KV, H, rot, T, KV, v, nullptr, true);
+                linear(*w.attn_k, 0, KV, H, rot_in, T, KV, k, nullptr, true);
+                linear(*w.attn_v, 0, KV, H, rot_in, T, KV, v, nullptr, true);
                 ops::ggml::rmsnorm_heads_f32(q, w.q_norm_dev.as<float>(), c.eps, T, c.heads,
                                              c.head_dim, stream_h);
                 ops::ggml::rmsnorm_heads_f32(k, w.k_norm_dev.as<float>(), c.eps, T, c.kv_heads,
@@ -10688,19 +10704,23 @@ struct GenericRuntime::Impl {
                         stream_h, 1.0f / std::sqrt(float(c.head_dim)));
                 }
                 ops::qwen4::gate_mul_f32(attn_out, gate, std::int64_t(T) * Q, stream_h);
-                ops::qwen4::hadamard_f32(attn_out, signs_gdn, attn_out, T, Q, false, stream_h);
+                if (rotated)
+                    ops::qwen4::hadamard_f32(attn_out, signs_gdn, attn_out, T, Q, false, stream_h);
                 linear(*w.attn_output, 0, H, Q, attn_out, T, H, proj, nullptr, true);
             }
             ops::ggml::add_inplace_f32(x, proj, T * H, stream_h);
 
             ops::ggml::rmsnorm_f32(x, w.post_norm_dev.as<float>(), c.eps, T, H, norm,
                                    stream_h);
-            ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
-            linear(*w.ffn_gate, 0, I, H, rot, T, I, ffn_gate_buf, nullptr, true);
-            linear(*w.ffn_up, 0, I, H, rot, T, I, ffn_up_buf, nullptr, true);
+            if (rotated)
+                ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
+            const float* rot_in = rotated ? rot : norm;
+            linear(*w.ffn_gate, 0, I, H, rot_in, T, I, ffn_gate_buf, nullptr, true);
+            linear(*w.ffn_up, 0, I, H, rot_in, T, I, ffn_up_buf, nullptr, true);
             ops::ggml::silu_mul_f32(ffn_gate_buf, ffn_up_buf, T * I, ffn_gate_buf, stream_h);
-            ops::qwen4::hadamard_f32(ffn_gate_buf, signs_inter, ffn_gate_buf, T, I, false,
-                                     stream_h);
+            if (rotated)
+                ops::qwen4::hadamard_f32(ffn_gate_buf, signs_inter, ffn_gate_buf, T, I, false,
+                                         stream_h);
             linear(*w.ffn_down, 0, H, I, ffn_gate_buf, T, H, proj, nullptr, true);
             ops::ggml::add_inplace_f32(x, proj, T * H, stream_h);
         }
@@ -10712,9 +10732,13 @@ struct GenericRuntime::Impl {
         auto* rot = q35d_rot.as<float>();
         ops::ggml::rmsnorm_f32(hidden_rows, q35d_output_norm_dev.as<float>(), q35d.eps, rows,
                                q35d.hidden, norm, stream.handle());
-        ops::qwen4::hadamard_f32(norm, q35d_sign_dev.as<float>(), rot, rows, q35d.hidden, false,
-                                 stream.handle());
-        linear(*q35d_output, 0, q35d.vocab, q35d.hidden, rot, rows, q35d.vocab,
+        const float* head_in = norm;
+        if (q35d.rotated) {
+            ops::qwen4::hadamard_f32(norm, q35d_sign_dev.as<float>(), rot, rows, q35d.hidden,
+                                     false, stream.handle());
+            head_in = rot;
+        }
+        linear(*q35d_output, 0, q35d.vocab, q35d.hidden, head_in, rows, q35d.vocab,
                logits_buf.as<float>(), nullptr, true);
     }
 
@@ -25682,7 +25706,8 @@ struct GenericRuntime::Impl {
                << " gdn_k_heads=" << q35d.gdn_k_heads
                << " gdn_v_heads=" << q35d.gdn_v_heads
                << " nextn=" << q35d.nextn << " vocab=" << q35d.vocab
-               << " rotated_hadamard=1024 gdn_v_grouped=" << int(q35d.gdn_v_grouped);
+               << " rotated_hadamard=" << (q35d.rotated ? 1024 : 0)
+            << " gdn_v_grouped=" << int(q35d.gdn_v_grouped);
         } else if (arch == "k2-horizon") {
             os << " layers=" << k2.layers << " hidden=" << k2.hidden
                << " inter=" << k2.inter << " heads=" << k2.heads
