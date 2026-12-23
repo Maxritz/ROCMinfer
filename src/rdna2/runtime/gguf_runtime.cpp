@@ -806,12 +806,11 @@ public:
                     const std::uint64_t elems = cfg.sbpe[k2] / sbb * sbe;
                     if (elems == 0 || elems % dbe != 0) continue;
                     const std::uint64_t conv = elems / dbe * dbb;
-                    // Byte-shrinking targets are gated. Bisect result (temporary
-                    // per-slice mask, since removed): gate-only and up-only runs are
-                    // clean, but gate+up together and down alone produce out-of-range
-                    // route ids - the fused gate/up kernel and the down kernel do not
-                    // tolerate converted slices, while the codec pairs themselves probe
-                    // fine (Q4_K->Q2_K rms 0.157). Un-gating needs kernel-level work.
+                    // Byte-shrinking targets remain gated: with all slices converted the
+                    // runtime still raises out-of-range route ids, and a mask bisect is
+                    // contradictory (NO_FUSED_MOE + mask 3/4 runs clean, but forcing the
+                    // non-fused path for equal-byte conversion regressed -RQ 4). Equal-
+                    // byte targets only until that is resolved.
                     if (conv != cfg.sbpe[k2]) continue;
                     const std::uint64_t probe_n = std::max(sbe, dbe);
                     if (!requant_blocks(st, dst, probe_in, probe_out, probe_n)) continue;
