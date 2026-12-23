@@ -31,6 +31,7 @@ int main(int argc, char** argv) {
         int decode_n = 32;
         int repeats = 5;
         int warmup = 1;
+        int requests_n = 1;
         std::vector<int> seed_ids;
         EngineOptions opt;
         opt.model_path = model_path;
@@ -57,6 +58,10 @@ int main(int argc, char** argv) {
                     seed_ids.push_back(std::atoi(list.substr(pos, comma - pos).c_str()));
                     pos = comma == std::string::npos ? list.size() : comma + 1;
                 }
+            }
+            else if (a == "--requests" && i + 1 < argc) {
+                requests_n = next_int();
+                opt.max_sequences = requests_n;
             }
             else if (a == "--a8") opt.linear_policy = LinearPolicy::AllowA8;
             else if (a == "--requant" && i + 1 < argc) opt.requant_bits = next_int();
@@ -90,15 +95,33 @@ int main(int argc, char** argv) {
 
         std::vector<double> pre, dec, tot;
         GenerationResult last;
+        std::vector<GenerationResult> last_multi;
         for (int r = -warmup; r < repeats; ++r) {
             const auto t0 = std::chrono::steady_clock::now();
-            auto res = engine.generate_tokens(prompt, go);
-            const auto t1 = std::chrono::steady_clock::now();
-            if (r < 0) continue;
-            pre.push_back(res.prefill_seconds);
-            dec.push_back(res.decode_seconds);
-            tot.push_back(std::chrono::duration<double>(t1 - t0).count());
-            last = std::move(res);
+            if (requests_n > 1) {
+                std::vector<std::vector<int>> prompts(static_cast<std::size_t>(requests_n), prompt);
+                std::vector<GenerationOptions> gos(static_cast<std::size_t>(requests_n), go);
+                auto res = engine.generate_multi_tokens(prompts, gos);
+                const auto t1 = std::chrono::steady_clock::now();
+                if (r < 0) continue;
+                double p = 0.0, dr = 0.0;
+                for (const auto& x : res) {
+                    p = std::max(p, x.prefill_seconds);
+                    dr = std::max(dr, x.decode_seconds);
+                }
+                pre.push_back(p);
+                dec.push_back(dr);
+                tot.push_back(std::chrono::duration<double>(t1 - t0).count());
+                last_multi = std::move(res);
+            } else {
+                auto res = engine.generate_tokens(prompt, go);
+                const auto t1 = std::chrono::steady_clock::now();
+                if (r < 0) continue;
+                pre.push_back(res.prefill_seconds);
+                dec.push_back(res.decode_seconds);
+                tot.push_back(std::chrono::duration<double>(t1 - t0).count());
+                last = std::move(res);
+            }
         }
         const double pre_med = median(pre), dec_med = median(dec), tot_med = median(tot);
         std::cout << std::fixed << std::setprecision(6)
@@ -107,7 +130,7 @@ int main(int argc, char** argv) {
                   << " max_context=" << opt.max_context
                   << " policy=" << (opt.linear_policy == LinearPolicy::A16Only ? "a16" : "a8")
                   << " construct_s=" << construct_s << " warmup=" << warmup
-                  << " repeats=" << repeats << "\n";
+                  << " repeats=" << repeats << " requests=" << requests_n << "\n";
         std::cout << std::fixed << std::setprecision(9)
                   << "prefill_median_s=" << pre_med << " prefill_tps=" << (prompt_n / pre_med)
                   << " decode_median_s=" << dec_med
@@ -119,10 +142,24 @@ int main(int argc, char** argv) {
         std::cout << "\ndecode_runs_s=";
         for (std::size_t i = 0; i < dec.size(); ++i) std::cout << (i ? "," : "") << dec[i];
         std::cout << "\n";
-        std::cout << "generated_ids=";
-        for (std::size_t i = 0; i < last.output_token_ids.size(); ++i)
-            std::cout << (i ? "," : "") << last.output_token_ids[i];
-        std::cout << "\n";
+        if (requests_n > 1) {
+            std::cout << std::fixed << std::setprecision(9)
+                      << "requests_agg=" << requests_n
+                      << " prefill_tps_agg=" << (requests_n * prompt_n / pre_med)
+                      << " decode_tps_agg=" << (requests_n * (decode_n - 1) / dec_med)
+                      << " decode_tps_per_req=" << ((decode_n - 1) / dec_med) << "\n";
+            for (std::size_t q = 0; q < last_multi.size(); ++q) {
+                std::cout << "generated_ids_req" << q << "=";
+                for (std::size_t i = 0; i < last_multi[q].output_token_ids.size(); ++i)
+                    std::cout << (i ? "," : "") << last_multi[q].output_token_ids[i];
+                std::cout << "\n";
+            }
+        } else {
+            std::cout << "generated_ids=";
+            for (std::size_t i = 0; i < last.output_token_ids.size(); ++i)
+                std::cout << (i ? "," : "") << last.output_token_ids[i];
+            std::cout << "\n";
+        }
         if (std::getenv("NINFER_BENCH_REPORT"))
             std::cout << engine.startup_report() << "\n";
         engine.write_trace();
