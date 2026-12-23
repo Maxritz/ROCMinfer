@@ -24,6 +24,7 @@ static std::uint32_t type_id(int t) {
     case 14: return 14;
     case 16: return 16;
     case 17: return 17;
+    case 18: return 18;
     case 20: return 20;
     case 29: return 29;
     case 30: return 30;
@@ -44,6 +45,7 @@ static double row_bytes_of(int t, int k) {
     case 14: return double(k / 256) * 210.0;
     case 16: return double(k / 256) * 66.0;
     case 17: return double(k / 256) * 74.0;
+    case 18: return double(k / 256) * 98.0;
     case 29: return double(k / 256) * 56.0;
     default: return 0.0;
     }
@@ -93,6 +95,9 @@ int main() {
             {"q4k_row1408_T37", 12, 1408, 2048, 37, 5},
             {"f32_hc_T37", 0, 260, 8192, 37, 10},
             {"q4k_dense_T37", 12, 10944, 2048, 37, 3},
+            {"iq3_xxs_exp_T1", 18, 512, 2048, 1, 80},
+            {"iq3_xxs_exp_T8", 18, 512, 2048, 8, 20},
+            {"iq3_xxs_down_T1", 18, 2048, 512, 1, 80},
         };
         std::printf("device=%s cu=%d\n", device.facts().name.c_str(), device.facts().compute_units);
         for (const Case& c : cases) {
