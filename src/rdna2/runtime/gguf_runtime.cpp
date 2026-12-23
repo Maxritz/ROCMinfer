@@ -16543,7 +16543,21 @@ struct GenericRuntime::Impl {
                             c.head_dim, max_context, stream_h);
                         if (qsa_pruned) {
                             const int q_per_kv = c.q_heads / c.kv_heads;
-                            if (q4_verify_nodes > 0) {
+                            const bool grouped_ok =
+                                c.head_dim <= 256 && (c.head_dim & 3) == 0 &&
+                                c.q_heads % c.kv_heads == 0 && q_per_kv >= 8 && q_per_kv <= 32;
+                            if (q4_verify_nodes > 0 && grouped_ok) {
+                                // Tree verification on the grouped path Qwen3.8 uses.
+                                ops::qwen4::qsa_sparse_attention_bf16_grouped_tree_f32(
+                                    q, w.k_cache.as<std::uint16_t>(),
+                                    w.v_cache.as<std::uint16_t>(),
+                                    q4_idx_selected.as<std::int32_t>(),
+                                    q4_idx_counts.as<std::int32_t>(),
+                                    q4_verify_parent.as<int>(), T, pos0, max_context,
+                                    c.q_heads, c.kv_heads, c.head_dim, q4_idx_budget_blocks,
+                                    q4_attn_out.as<float>(), stream_h,
+                                    1.0f / std::sqrt(float(c.head_dim)), 0);
+                            } else if (q4_verify_nodes > 0) {
                                 // Tree verification: ancestor-masked QSA variant.
                                 ops::qwen4::qsa_sparse_attention_bf16_tree_f32(
                                     q, w.k_cache.as<std::uint16_t>(),

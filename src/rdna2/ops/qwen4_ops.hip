@@ -1928,6 +1928,161 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_bf16_kernel(
     }
 }
 
+// Tree-masked head-grouped QSA attention: the grouped kernel's shared KV staging is
+// gated by an ancestor validity flag (one token per block, so the mask is uniform).
+// A chain parent array reproduces the grouped causal kernel exactly.
+__launch_bounds__(1024) __global__ void qsa_sparse_attention_bf16_grouped_tree_kernel(
+    const float* __restrict__ q, const std::uint16_t* __restrict__ k_cache,
+    const std::uint16_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, const int* __restrict__ parent, int tokens, int pos0,
+    int max_context, int q_heads, int kv_heads, int head_dim, int block_budget,
+    float* __restrict__ out, float score_scale, int cache_rows,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kBatch = 16;
+    constexpr int kMaxC = 2;
+    __shared__ int s_ok[kBatch];
+    extern __shared__ __align__(16) float smem[];
+    const int task = int(blockIdx.x);
+    const int t = task / kv_heads;
+    const int kvh = task - t * kv_heads;
+    if (t >= tokens) return;
+    unsigned int anc_mask = 0;
+    for (int a2 = t; a2 >= 0 && a2 < 8;) {
+        anc_mask |= (1u << a2);
+        a2 = parent[a2];
+    }
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int q_per_kv = q_heads / kv_heads;
+    if (warp >= q_per_kv || head_dim > 256) return;
+    const int qh = kvh * q_per_kv + warp;
+    const int qpos = pos0 + t;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    const int chunks = (head_dim + 127) / 128;
+    float4 qreg[kMaxC];
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) qreg[c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float* qrow = q + (std::uint64_t(t) * q_heads + qh) * head_dim;
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) {
+        const int d = c * 128 + lane * 4;
+        if (c < chunks && d + 3 < head_dim)
+            qreg[c] = *reinterpret_cast<const float4*>(qrow + d);
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc[kMaxC];
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) acc[c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i0 = 0; i0 < total; i0 += kBatch) {
+        __syncthreads();
+        const int nb = min(kBatch, total - i0);
+        const int elems = 2 * head_dim;
+        for (int p = 0; p < nb; ++p) {
+            const int ii = i0 + p;
+            int pos;
+            if (ii < count * 4) {
+                const int b = sel[ii >> 2];
+                pos = b * 4 + (ii & 3);
+            } else {
+                pos = tail_begin + (ii - count * 4);
+            }
+            bool tree_ok = true;
+            if (pos >= pos0) {
+                const int node = pos - pos0;
+                tree_ok = node < 8 && ((anc_mask >> node) & 1u) != 0;
+            }
+            const bool valid = tree_ok && pos >= 0 && pos < max_context;
+            const int row = valid ? (cache_rows > 0 ? (pos % cache_rows) : pos) : -1;
+            const bool row_ok = row >= 0 && row < max_context;
+            if (tid == 0) s_ok[p] = row_ok ? 1 : 0;
+            const std::uint64_t rowoff =
+                row_ok ? (std::uint64_t(row) * kv_heads + kvh) * head_dim : 0;
+            for (int e = tid; e < elems; e += int(blockDim.x)) {
+                const int side = (e >= head_dim) ? 1 : 0;
+                const int d = e - side * head_dim;
+                float val = 0.0f;
+                if (row_ok) {
+                    const std::uint16_t* cache = (side == 0) ? k_cache : v_cache;
+                    val = dev::bf16_to_f32(cache[rowoff + d]);
+                }
+                smem[(p * 2 + side) * head_dim + d] = val;
+            }
+        }
+        __syncthreads();
+        for (int p = 0; p < nb; ++p) {
+            if (s_ok[p] == 0) continue;
+            const float* kp = smem + (p * 2) * head_dim;
+            const float* vp = smem + (p * 2 + 1) * head_dim;
+            float dot = 0.0f;
+#pragma unroll
+            for (int c = 0; c < kMaxC; ++c) {
+                const int d = c * 128 + lane * 4;
+                if (c < chunks && d + 3 < head_dim) {
+                    const float4 kv = *reinterpret_cast<const float4*>(kp + d);
+                    dot = fmaf(qreg[c].x, kv.x, dot);
+                    dot = fmaf(qreg[c].y, kv.y, dot);
+                    dot = fmaf(qreg[c].z, kv.z, dot);
+                    dot = fmaf(qreg[c].w, kv.w, dot);
+                }
+            }
+            dot = dev::warp_sum_32(dot);
+            const float scaled = dot * score_scale;
+            if (scaled > m) {
+                const float alpha = expf(m - scaled);
+                l = l * alpha + 1.0f;
+#pragma unroll
+                for (int c = 0; c < kMaxC; ++c) {
+                    const int d = c * 128 + lane * 4;
+                    if (c < chunks && d + 3 < head_dim) {
+                        const float4 vv = *reinterpret_cast<const float4*>(vp + d);
+                        acc[c].x = fmaf(acc[c].x, alpha, vv.x);
+                        acc[c].y = fmaf(acc[c].y, alpha, vv.y);
+                        acc[c].z = fmaf(acc[c].z, alpha, vv.z);
+                        acc[c].w = fmaf(acc[c].w, alpha, vv.w);
+                    }
+                }
+                m = scaled;
+            } else {
+                const float w = expf(scaled - m);
+                l += w;
+#pragma unroll
+                for (int c = 0; c < kMaxC; ++c) {
+                    const int d = c * 128 + lane * 4;
+                    if (c < chunks && d + 3 < head_dim) {
+                        const float4 vv = *reinterpret_cast<const float4*>(vp + d);
+                        acc[c].x = fmaf(w, vv.x, acc[c].x);
+                        acc[c].y = fmaf(w, vv.y, acc[c].y);
+                        acc[c].z = fmaf(w, vv.z, acc[c].z);
+                        acc[c].w = fmaf(w, vv.w, acc[c].w);
+                    }
+                }
+            }
+        }
+    }
+    const float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+    float* orow = out + (std::uint64_t(t) * q_heads + qh) * head_dim;
+#pragma unroll
+    for (int c = 0; c < kMaxC; ++c) {
+        const int d = c * 128 + lane * 4;
+        if (c < chunks && d + 3 < head_dim) {
+            float4 o;
+            o.x = acc[c].x * inv;
+            o.y = acc[c].y * inv;
+            o.z = acc[c].z * inv;
+            o.w = acc[c].w * inv;
+            *reinterpret_cast<float4*>(orow + d) = o;
+        }
+    }
+}
+
 // Tree-masked QSA sparse attention for verification rows: identical to
 // qsa_sparse_attention_bf16_kernel except that positions inside the verify batch are
 // visible only to their descendants. `parent` is a device int array in topological
@@ -4251,6 +4406,32 @@ void qsa_sparse_attention_bf16_grouped_f32(
         q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
         kv_heads, head_dim, block_budget, out, score_scale, cache_rows, ts.slot,
         ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void qsa_sparse_attention_bf16_grouped_tree_f32(
+    const float* q, const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+    const int* selected, const int* counts, const int* parent, int tokens, int pos0,
+    int max_context, int q_heads, int kv_heads, int head_dim, int block_budget, float* out,
+    hipStream_t stream, float score_scale, int cache_rows) {
+    if (tokens <= 0 || tokens > 8) return;
+    if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const int q_per_kv = q_heads / kv_heads;
+    const int tasks = tokens * kv_heads;
+    const unsigned threads = static_cast<unsigned>(q_per_kv * 32);
+    const int smem = 16 * 2 * head_dim * int(sizeof(float));
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_qsa_sparse_attention_grouped_tree", static_cast<unsigned>(tasks), 1, 1, threads,
+        1, 1, static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull +
+            std::uint64_t(tokens) * std::uint64_t(block_budget * 4 + 3) * kv_heads *
+                head_dim * 2ull,
+        std::uint64_t(tokens) * q_heads * head_dim * 4ull);
+    qsa_sparse_attention_bf16_grouped_tree_kernel<<<static_cast<unsigned>(tasks), threads,
+                                                    smem, stream>>>(
+        q, k_cache, v_cache, selected, counts, parent, tokens, pos0, max_context, q_heads,
+        kv_heads, head_dim, block_budget, out, score_scale, cache_rows, ts.slot, ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }

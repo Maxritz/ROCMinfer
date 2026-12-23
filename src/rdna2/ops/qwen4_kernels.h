@@ -175,6 +175,13 @@ void qsa_sparse_attention_bf16_grouped_f32(
     const int* selected, const int* counts, int tokens, int pos0, int max_context,
     int q_heads, int kv_heads, int head_dim, int block_budget, float* out,
     hipStream_t stream, float score_scale, int cache_rows);
+// Tree-masked variant of qsa_sparse_attention_bf16_grouped_f32 (the path Qwen3.8 uses at
+// q_per_kv in [8, 32]): the shared KV staging is gated by an ancestor validity flag.
+void qsa_sparse_attention_bf16_grouped_tree_f32(
+    const float* q, const std::uint16_t* k_cache, const std::uint16_t* v_cache,
+    const int* selected, const int* counts, const int* parent, int tokens, int pos0,
+    int max_context, int q_heads, int kv_heads, int head_dim, int block_budget, float* out,
+    hipStream_t stream, float score_scale, int cache_rows);
 // Tree-masked variant of qsa_sparse_attention_bf16_f32 for verification rows (tokens <= 8):
 // `parent` is a device int array in topological order and inside the verify batch only
 // ancestors are visible. A chain parent array reproduces the causal kernel exactly.

@@ -7716,6 +7716,33 @@ bool test_qsa_sparse_quantized(Device& device, Stream& stream) {
         std::printf("qsa_tree chain vs causal max_abs=%.3g %s\n", tmax,
                     tmax == 0.0 ? "BITWISE" : (tmax < 1e-6 ? "PASS" : "FAIL"));
     }
+    // Grouped tree variant (the path Qwen3.8 uses): a chain must match the grouped kernel.
+    {
+        const int nt = 8;
+        std::vector<int> parent(static_cast<std::size_t>(nt));
+        for (int t = 0; t < nt; ++t) parent[std::size_t(t)] = t - 1;
+        DeviceBuffer pd = DeviceBuffer::allocate(parent.size() * 4, "qsa_sq_par2");
+        h2d(pd, parent, stream);
+        DeviceBuffer out_g = DeviceBuffer::allocate(out_elems * 4, "qsa_sq_out_g");
+        DeviceBuffer out_gt = DeviceBuffer::allocate(out_elems * 4, "qsa_sq_out_gt");
+        ops::qwen4::qsa_sparse_attention_bf16_grouped_f32(
+            qd.as<float>(), kb.as<std::uint16_t>(), vb.as<std::uint16_t>(), seld.as<int>(),
+            cntd.as<int>(), nt, 0, maxctx, qh, kvh, hd, budget, out_g.as<float>(), h, scale,
+            0);
+        ops::qwen4::qsa_sparse_attention_bf16_grouped_tree_f32(
+            qd.as<float>(), kb.as<std::uint16_t>(), vb.as<std::uint16_t>(), seld.as<int>(),
+            cntd.as<int>(), pd.as<int>(), nt, 0, maxctx, qh, kvh, hd, budget,
+            out_gt.as<float>(), h, scale, 0);
+        NINFER_HIP_CHECK(hipStreamSynchronize(h));
+        const auto gr = d2h<float>(out_g, out_elems, stream);
+        const auto gt = d2h<float>(out_gt, out_elems, stream);
+        double gmax = 0.0;
+        const std::size_t cmp = std::size_t(nt) * qh * hd;
+        for (std::size_t i = 0; i < cmp; ++i)
+            gmax = std::max(gmax, std::fabs(double(gr[i]) - double(gt[i])));
+        std::printf("qsa_grouped_tree chain vs grouped max_abs=%.3g %s\n", gmax,
+                    gmax == 0.0 ? "BITWISE" : (gmax < 1e-6 ? "PASS" : "FAIL"));
+    }
 
     struct QMode {
         int kb, vb;
