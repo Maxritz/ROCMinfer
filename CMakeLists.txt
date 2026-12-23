@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+﻿cmake_minimum_required(VERSION 3.24)
 
 # RocmInfer: AMD-native LLM inference engine for ROCm/HIP on RDNA2-class GPUs.
 # Every target is explicit; nothing is discovered at runtime except the device.
@@ -160,3 +160,20 @@ if(ROCMINFER_BUILD_TESTS)
   target_link_libraries(rocminfer_test_chat_template PRIVATE rocminfer_text)
   add_test(NAME text_chat_template COMMAND rocminfer_test_chat_template)
 endif()
+
+# Ops: closed mathematical kernels over the type registry.
+add_library(rocminfer_ops
+  src/ops/types.cpp
+)
+target_include_directories(rocminfer_ops PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+)
+target_link_libraries(rocminfer_ops PUBLIC rocminfer_core)
+
+if(ROCMINFER_BUILD_TESTS)
+  add_executable(rocminfer_test_types tests/ops/test_types.cpp)
+  target_link_libraries(rocminfer_test_types PRIVATE rocminfer_ops)
+  add_test(NAME ops_types COMMAND rocminfer_test_types)
+endif()
+
