@@ -60,6 +60,7 @@ endfunction()
 # Core: device, streams, memory tiers, tracing. No model knowledge.
 add_library(rocminfer_core
   src/core/device.cpp
+  src/core/trace.cpp
   src/core/fill.hip
 )
 target_include_directories(rocminfer_core PUBLIC

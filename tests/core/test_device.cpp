@@ -1,9 +1,12 @@
-// Core smoke test: device discovery, stream, device/pinned buffers and the first
-// kernel round-trip. Exits non-zero on any mismatch.
+// Core smoke test: device discovery, stream, device/pinned buffers, the first
+// kernel round-trip, and the trace output contract. Exits non-zero on mismatch.
 #include "core/device.h"
 #include "core/fill.h"
+#include "core/trace.h"
 
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 int main() {
@@ -29,6 +32,33 @@ int main() {
         }
         auto pin = rocminfer::PinnedBuffer::allocate(4096);
         std::printf("fill PASS pinned=%zu bytes\n", pin.bytes());
+
+        const char* trace_path = "rocminfer_test_device_trace.jsonl";
+        std::remove(trace_path);
+        {
+            rocminfer::Trace trace;
+            trace.open(trace_path);
+            trace.set_step("test", 0);
+            rocminfer::fill(stream, buf.as<float>(), kN, 1.0f, &trace);
+            trace.note_transfer("H2D", 4096);
+            trace.note_sync();
+            trace.write();
+        }
+        std::ifstream in(trace_path);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        const std::string text = ss.str();
+        const bool kernel_ok = text.find("\"kind\":\"kernel\"") != std::string::npos &&
+                               text.find("\"op\":\"fill\"") != std::string::npos &&
+                               text.find("\"block\":[256,1,1]") != std::string::npos &&
+                               text.find("\"write_bytes\":1024") != std::string::npos;
+        const bool transfer_ok = text.find("\"transfer\":\"H2D\"") != std::string::npos;
+        const bool sync_ok = text.find("\"kind\":\"sync\"") != std::string::npos;
+        if (!kernel_ok || !transfer_ok || !sync_ok) {
+            std::fprintf(stderr, "FAIL: trace output incomplete\n%s\n", text.c_str());
+            return 1;
+        }
+        std::printf("trace PASS (%zu bytes of JSONL)\n", text.size());
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());
