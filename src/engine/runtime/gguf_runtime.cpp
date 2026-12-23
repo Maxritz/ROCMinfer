@@ -10319,7 +10319,12 @@ struct GenericRuntime::Impl {
         route_ids_pin = PinnedBuffer::allocate(routes * 4, 0);
         route_weights_pin = PinnedBuffer::allocate(routes * 4, 0);
         configure_grouped_moe(routes);
-        configure_quant_i8(static_cast<int>(T), c.hidden, static_cast<int>(routes),
+        // Size the A8 activation workspace for the widest dense reduction, not just
+        // the hidden width: the attention output projection has k = heads * head_dim.
+        const int dense_k = std::max({c.hidden, c.heads * c.head_dim,
+                                      c.kv_heads * c.head_dim,
+                                      c.gdn_v_heads * c.gdn_head_dim, c.shared_ff});
+        configure_quant_i8(static_cast<int>(T), dense_k, static_cast<int>(routes),
                            c.expert_ff);
         kv_bytes_total = kv_bytes;
         workspace_bytes_total =
@@ -15441,7 +15446,12 @@ struct GenericRuntime::Impl {
         // Multi-token batches keep the H-wide activation scratch: widening it to W=4H enabled
         // A8 for the wide hyper-connection projections but added one quantize launch per such
         // linear per verify batch, which measured slower overall on this path.
-        configure_quant_i8(static_cast<int>(T), c.hidden, static_cast<int>(routes),
+        // Size the A8 activation workspace for the widest dense reduction, not just
+        // the hidden width: the attention output projection has k = q_heads * head_dim.
+        const int dense_k = std::max({c.hidden, c.q_heads * c.head_dim,
+                                      c.kv_heads * c.head_dim,
+                                      c.gdn_v_heads * c.gdn_head_dim, c.shared_ff});
+        configure_quant_i8(static_cast<int>(T), dense_k, static_cast<int>(routes),
                            c.expert_ff);
         const std::size_t logits_rows_cap = std::max<std::size_t>(
             static_cast<std::size_t>(q4_verify_max_rows),
