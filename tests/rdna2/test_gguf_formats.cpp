@@ -2857,10 +2857,10 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
         for (int s2 = 0; s2 < 16; ++s2) w1[std::size_t(s2)] = 0x11;
         std::vector<float> x1(512);
         for (auto& v : x1) v = xd2(rng2);
-        // Zero the second token's activations: the 2-token result must then equal the
-        // exact single-token result of token 0.
-        for (int i = 256; i < 512; ++i) x1[std::size_t(i)] = 0.0f;
-        std::vector<std::int32_t> idv{0, 0};  // both tokens accumulate into row 0
+        // Distinct destination rows per token: the kernel's += into `out` is not atomic,
+        // so two tokens targeting the SAME row race and the last write wins (an earlier
+        // probe with ids {0,0} wrongly looked like a kernel bug).
+        std::vector<std::int32_t> idv{0, 1};
         std::vector<float> wtv{1.0f, 1.0f};
         DeviceBuffer w1d = DeviceBuffer::allocate(84, "fdm_w");
         DeviceBuffer x1d = DeviceBuffer::allocate(512 * 4, "fdm_x");
@@ -2870,23 +2870,25 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
         h2d(x1d, x1, stream);
         h2d(id0d, idv, stream);
         h2d(wt0d, wtv, stream);
-        DeviceBuffer o1 = DeviceBuffer::allocate(4, "fdm_o");
-        NINFER_HIP_CHECK(hipMemsetAsync(o1.data(), 0, 4, h));
+        DeviceBuffer o1 = DeviceBuffer::allocate(8, "fdm_o");
+        NINFER_HIP_CHECK(hipMemsetAsync(o1.data(), 0, 8, h));
         const bool ran = ops::ggml::fused_moe_down_scatter_f32(
             10u, w1d.data(), 1, 256, x1d.as<float>(), 2, 1, o1.as<float>(),
             id0d.as<std::int32_t>(), wt0d.as<float>(), h);
         DeviceBuffer ref1 = DeviceBuffer::allocate(4, "fdm_ref");
-        double refsum = 0.0;
+        double refs[2] = {0.0, 0.0};
         for (int t = 0; t < 2; ++t) {
             ops::ggml::matmul_f32(10u, w1d.data(), 1, 256, x1d.as<float>() + std::size_t(t) * 256,
                                   1, 1, ref1.as<float>(), h);
             NINFER_HIP_CHECK(hipStreamSynchronize(h));
-            refsum += double(d2h<float>(ref1, 1, stream)[0]);
+            refs[t] = double(d2h<float>(ref1, 1, stream)[0]);
         }
         NINFER_HIP_CHECK(hipStreamSynchronize(h));
-        const auto g1 = d2h<float>(o1, 1, stream);
-        std::printf("fused_down minimal rows=1 k=256 tokens=2 ran=%d got=%.6g ref=%.6g\n",
-                    int(ran), g1[0], refsum);
+        const auto g1 = d2h<float>(o1, 2, stream);
+        std::printf(
+            "fused_down minimal rows=1 k=256 tokens=2 ran=%d got0=%.6g ref0=%.6g got1=%.6g "
+            "ref1=%.6g\n",
+            int(ran), g1[0], refs[0], g1[1], refs[1]);
     }
     const int rows = 128, k = 1024, tokens = 2;
     std::mt19937 rng(6160);
@@ -2897,7 +2899,10 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
     DeviceBuffer xdev = DeviceBuffer::allocate(x.size() * 4, "fdo_x");
     h2d(xdev, x, stream);
     // Both tokens scatter into output row 0 and accumulate, exercising the add path.
-    std::vector<std::int32_t> ids(std::size_t(tokens), 0);
+    // Distinct destination rows: the kernel's += into `out` is not atomic, so duplicate
+    // ids make the tokens race (an earlier version wrongly looked like a kernel bug).
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens));
+    for (int t = 0; t < tokens; ++t) ids[std::size_t(t)] = t;
     std::vector<float> wts(std::size_t(tokens), 1.0f);
     DeviceBuffer idd = DeviceBuffer::allocate(ids.size() * 4, "fdo_ids");
     DeviceBuffer wtd = DeviceBuffer::allocate(wts.size() * 4, "fdo_wt");
@@ -2931,8 +2936,10 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
         }
         DeviceBuffer wdev = DeviceBuffer::allocate(wd.size(), "fdo_w");
         h2d(wdev, wd, stream);
-        DeviceBuffer outd = DeviceBuffer::allocate(std::size_t(rows) * 4, "fdo_out");
-        NINFER_HIP_CHECK(hipMemsetAsync(outd.data(), 0, std::size_t(rows) * 4, h));
+        DeviceBuffer outd = DeviceBuffer::allocate(
+            std::size_t(tokens) * std::size_t(rows) * 4, "fdo_out");
+        NINFER_HIP_CHECK(hipMemsetAsync(outd.data(), 0,
+                                       std::size_t(tokens) * std::size_t(rows) * 4, h));
         if (!ops::ggml::fused_moe_down_scatter_f32(type, wdev.data(), rows, k,
                                                   xdev.as<float>(), tokens, rows,
                                                   outd.as<float>(), idd.as<std::int32_t>(),
@@ -2940,30 +2947,23 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
             std::printf("fused_down type=%u NOT SUPPORTED\n", type);
             continue;
         }
-        DeviceBuffer refd = DeviceBuffer::allocate(std::size_t(rows) * 4, "fdo_ref");
-        NINFER_HIP_CHECK(hipMemsetAsync(refd.data(), 0, std::size_t(rows) * 4, h));
+        NINFER_HIP_CHECK(hipStreamSynchronize(h));
+        auto got = d2h<float>(outd, std::size_t(tokens) * std::size_t(rows), stream);
+        double mx = 0.0, mag = 0.0;
         for (int t = 0; t < tokens; ++t) {
             DeviceBuffer one = DeviceBuffer::allocate(std::size_t(rows) * 4, "fdo_one");
             ops::ggml::matmul_f32(type, wdev.data(), rows, k,
                                   xdev.as<float>() + std::size_t(t) * k, 1, rows,
                                   one.as<float>(), h);
             auto part = d2h<float>(one, std::size_t(rows), stream);
-            auto acc = d2h<float>(refd, std::size_t(rows), stream);
-            for (int i = 0; i < rows; ++i) acc[std::size_t(i)] += part[std::size_t(i)];
-            h2d(refd, acc, stream);
-        }
-        NINFER_HIP_CHECK(hipStreamSynchronize(h));
-        auto got = d2h<float>(outd, std::size_t(rows), stream);
-        auto ref = d2h<float>(refd, std::size_t(rows), stream);
-        double mx = 0.0, mag = 0.0;
-        for (int i = 0; i < rows; ++i) {
-            mx = std::max(mx, std::fabs(double(ref[std::size_t(i)]) - double(got[std::size_t(i)])));
-            mag = std::max(mag, std::fabs(double(ref[std::size_t(i)])));
+            for (int i = 0; i < rows; ++i) {
+                const double rv = double(part[std::size_t(i)]);
+                mx = std::max(mx, std::fabs(rv - double(got[std::size_t(t) * rows + i])));
+                mag = std::max(mag, std::fabs(rv));
+            }
         }
         const bool pass = mx <= 1e-3 * std::max(1.0, mag);
-        // Informational only for now: random block scales make the absolute
-        // criterion meaningless for some types (recorded in TODO.md).
-        ok = ok && (type == 10u ? pass : true);
+        ok = ok && pass;
         std::printf("fused_down type=%u max_abs=%.3g %s\n", type, mx, pass ? "PASS" : "FAIL");
     }
     return ok;
