@@ -3718,6 +3718,10 @@ struct GenericRuntime::Impl {
     // protected set. Decides whether a late-miss device path is viable.
     std::uint64_t prof_routes_total = 0;
     std::uint64_t prof_routes_protected = 0;
+    // Decode-only split: the delayed-miss device path would serve decode, where the
+    // routed set is top-k of one token rather than a whole prefill chunk.
+    std::uint64_t prof_routes_total_dec = 0;
+    std::uint64_t prof_routes_protected_dec = 0;
     bool moe_i8_enabled_ = true;
     std::uint64_t prof_spec_batches = 0;
     std::uint64_t prof_spec_verified = 0;
@@ -16604,7 +16608,11 @@ struct GenericRuntime::Impl {
                     if (e < 0 || e >= E || j >= 32)
                         throw std::runtime_error("qwen4 route id out of range");
                     ++prof_routes_total;
-                    if (cache->expert_protected(l, e)) ++prof_routes_protected;
+                    ++prof_routes_total_dec;
+                    if (cache->expert_protected(l, e)) {
+                        ++prof_routes_protected;
+                        ++prof_routes_protected_dec;
+                    }
                     sort_e[j] = e;
                     sort_j[j] = j;
                 }
@@ -24999,7 +25007,9 @@ struct GenericRuntime::Impl {
            << " spec_batches=" << prof_spec_batches
            << " spec_verified=" << prof_spec_verified
            << " spec_accepted=" << prof_spec_accepted
-            << " route_coverage=" << prof_routes_protected << "/" << prof_routes_total;
+            << " route_coverage=" << prof_routes_protected << "/" << prof_routes_total
+            << " route_coverage_dec=" << prof_routes_protected_dec << "/"
+            << prof_routes_total_dec;
         return os.str();
     }
 };
