@@ -79,6 +79,27 @@ __global__ void k_dot8(int* out, int iters) {
     out[blockIdx.x * blockDim.x + threadIdx.x] = a0^a1^a2^a3^a4^a5^a6^a7;
 }
 
+// Controlled-operand probe for V_DOT8_I32_I4 semantics (positional pairing, signedness).
+__global__ void k_probe_sdot8(int* out) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const unsigned A[8] = {0x11111111u, 0x00000001u, 0x00000001u, 0x88888888u,
+                           0xFFFFFFFFu, 0x0000000Fu, 0x11111111u, 0x01234567u};
+    const unsigned B[8] = {0x11111111u, 0x11111111u, 0x00000001u, 0x11111111u,
+                           0x11111111u, 0x11111111u, 0x0000000Fu, 0x11111111u};
+    for (int i = 0; i < 8; ++i) out[i] = __builtin_amdgcn_sdot8(A[i], B[i], 0, false);
+    // 8x8 excitation matrix: out[8 + i*8 + j] = sdot8(a=1 at nibble i, b=1 at nibble j).
+    for (int i = 0; i < 8; ++i)
+        for (int j = 0; j < 8; ++j)
+            out[8 + i * 8 + j] = __builtin_amdgcn_sdot8(1u << (4 * i), 1u << (4 * j), 0, false);
+    // pack_i4 (byte -> nibble compression) followed by sdot8: four -7 bytes packed to
+    // nibbles 0x9999 dotted with all-ones must give 4 * (-7) = -28.
+    unsigned t = 0xF9F9F9F9u & 0x0F0F0F0Fu;
+    t = (t | (t >> 4)) & 0x00FF00FFu;
+    t = (t | (t >> 8)) & 0x0000FFFFu;
+    out[72] = int(t);
+    out[73] = __builtin_amdgcn_sdot8(t | (t << 16), 0x11111111u, 0, false);
+}
+
 // V_PERM_B32: byte permute across two source dwords.
 __global__ void k_perm(unsigned* out, int iters) {
     unsigned b = 0xF0E0D0C0u;
@@ -314,6 +335,25 @@ int main() {
         const double ms_one = bench([&]{ k_fma<<<small, threads>>>(of, iters / 64); }, e0, e1);
         std::printf("launch  batched=%d x %d blocks=%.5f one_launch=%.5f overhead=%.2fx\n",
                     small / per, per, ms_batch, ms_one, ms_batch / ms_one);
+    }
+    {
+        // Controlled operands pin down V_DOT8_I32_I4 semantics.
+        int host[8 + 64 + 2] = {};
+        k_probe_sdot8<<<1, 1>>>(oi);
+        CHECK(hipMemcpy(host, oi, sizeof(host), hipMemcpyDeviceToHost));
+        const char* what[8] = {"ones * ones", "nib0=1 * ones", "nib0=1 * nib0=1",
+                               "all=-8 * ones", "all=-1 * ones", "nib0=-1 * ones",
+                               "ones * nib0=-1", "0x01234567 * ones"};
+        for (int i = 0; i < 8; ++i)
+            std::printf("sdot8 probe %-22s = %d\n", what[i], host[i]);
+        std::printf("sdot8 pairing matrix (row = a nibble, col = b nibble):\n");
+        for (int i = 0; i < 8; ++i) {
+            std::printf("  a%d:", i);
+            for (int j = 0; j < 8; ++j) std::printf(" %d", host[8 + i * 8 + j]);
+            std::printf("\n");
+        }
+        std::printf("sdot8 pack probe packed=0x%04x dot=%d (expect 0x9999, -28)\n", host[72],
+                    host[73]);
     }
     return 0;
 }
