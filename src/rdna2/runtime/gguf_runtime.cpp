@@ -806,11 +806,13 @@ public:
                     const std::uint64_t elems = cfg.sbpe[k2] / sbb * sbe;
                     if (elems == 0 || elems % dbe != 0) continue;
                     const std::uint64_t conv = elems / dbe * dbb;
-                    // Byte-shrinking targets stay disabled: with the linear() type fix
-                    // the equal-byte path is fully verified, but shrinking still fails
-                    // at runtime (mixed stored types mean even -RQ 4 shrinks the Q6_K
-                    // slices), so at least one more stored-size consumer remains.
-                    if (conv != cfg.sbpe[k2]) continue;
+                    // Never grow a slice. Shrinking is allowed: every fill path
+                    // (staging, prefetch host tier, prefetch ring, direct host fill)
+                    // writes the converted layout at the stored plane offsets, and the
+                    // slot keeps the stored layout, so stored offsets and the acquire
+                    // bounds checks stay valid while the kernels read converted blocks
+                    // from each plane's start.
+                    if (conv > cfg.sbpe[k2]) continue;
                     const std::uint64_t probe_n = std::max(sbe, dbe);
                     if (!requant_blocks(st, dst, probe_in, probe_out, probe_n)) continue;
                     // The slot keeps the stored layout: the converted bytes sit at the
@@ -1036,9 +1038,23 @@ public:
         gate_off = c.off[0];
         up_off = c.off[1];
         down_off = c.off[2];
-        gate_bytes = c.bpe[0];
-        up_bytes = c.bpe[1];
-        down_bytes = c.bpe[2];
+        // The planes hold the kernel-visible layout: converted bytes when the layer
+        // requantizes (opt-in -RQ), stored bytes otherwise.
+        const ExpertLayerSpec& sp = specs_[std::size_t(layer)];
+        const GgufTensor* pt[3] = {sp.gate, sp.up, sp.down};
+        std::uint64_t pb[3] = {c.bpe[0], c.bpe[1], c.bpe[2]};
+        for (int k = 0; k < 3; ++k) {
+            if (c.tgt[k] == 0) continue;
+            using namespace ops::host;
+            const std::uint64_t elems = c.sbpe[k] /
+                                        std::uint64_t(requant_block_bytes(pt[k]->type)) *
+                                        std::uint64_t(requant_block_elems(pt[k]->type));
+            pb[k] = elems / std::uint64_t(requant_block_elems(c.tgt[k])) *
+                    std::uint64_t(requant_block_bytes(c.tgt[k]));
+        }
+        gate_bytes = pb[0];
+        up_bytes = pb[1];
+        down_bytes = pb[2];
         return host_slot_ptr(static_cast<std::size_t>(hs), layer);
     }
 
@@ -1857,11 +1873,14 @@ private:
                                 ? host_slot_ptr(static_cast<std::size_t>(task.slot), task.layer)
                                 : static_cast<std::uint8_t*>(
                                       prefetch_ring_buf_[task.slot].data());
+                // The host tier and the VRAM ring hold the same kernel-visible layout as
+                // the staging path, converted when the layer requantizes (opt-in -RQ);
+                // workers are concurrent, so each keeps its own read scratch.
+                static thread_local std::vector<std::uint8_t> scratch;
                 for (int k = 0; k < (two ? 2 : 3); ++k) {
-                    const std::uint64_t off = std::uint64_t(task.expert) * c.bpe[k];
-                    files_.read_at(ts[k]->part, ts[k]->file_offset + off, dst + c.off[k],
-                                   c.bpe[k]);
-                    read_bytes += c.bpe[k];
+                    if (scratch.size() < c.sbpe[k]) scratch.resize(c.sbpe[k]);
+                    read_plane_into(task.layer, k, task.expert, *ts[k], dst, scratch.data());
+                    read_bytes += c.sbpe[k];
                 }
             } catch (...) {
                 ok = false;
@@ -2064,9 +2083,8 @@ private:
         std::uint8_t* dst = host_slot_ptr(slot, layer);
         std::uint64_t read_bytes = 0;
         for (int k = 0; k < (two ? 2 : 3); ++k) {
-            const std::uint64_t off = std::uint64_t(expert) * c.bpe[k];
-            files_.read_at(ts[k]->part, ts[k]->file_offset + off, dst + c.off[k], c.bpe[k]);
-            read_bytes += c.bpe[k];
+            read_plane_into(layer, k, expert, *ts[k], dst, requant_in_.data());
+            read_bytes += c.sbpe[k];
         }
         commit_host_slot(layer, expert, slot, read_bytes);
     }
@@ -2154,6 +2172,38 @@ private:
         upload_bytes_ += copy_bytes;
     }
 
+    // Fill one plane of an expert's slot from the file in the kernel-visible layout: the
+    // stored bytes verbatim, or the requantized target layout when the layer converts
+    // (opt-in -RQ). `scratch` holds the stored slice and must be caller-owned: prefetch
+    // workers run concurrently with the main path, so requant_in_ is not shared with them.
+    // The slot keeps the stored layout (converted bytes at the start of each plane), so
+    // every stored offset and the acquire bounds checks stay valid.
+    void read_plane_into(int layer, int which, int expert, const GgufTensor& t,
+                         std::uint8_t* dst, std::uint8_t* scratch) {
+        const LayerConfig& c = layer_cfg_[std::size_t(layer)];
+        const std::uint64_t off = std::uint64_t(expert) * c.sbpe[which];
+        if (c.tgt[which] == 0) {
+            files_.read_at(t.part, t.file_offset + off, dst + c.off[which], c.sbpe[which]);
+            return;
+        }
+        using namespace ops::host;
+        files_.read_at(t.part, t.file_offset + off, scratch, c.sbpe[which]);
+        const int sbe = requant_block_elems(t.type);
+        const int sbb = requant_block_bytes(t.type);
+        const int dbe = requant_block_elems(c.tgt[which]);
+        const int dbb = requant_block_bytes(c.tgt[which]);
+        const std::uint64_t elems = c.sbpe[which] / std::uint64_t(sbb) * std::uint64_t(sbe);
+        std::uint8_t* seg = dst + c.off[which];
+        for (std::uint64_t done = 0; done < elems;) {
+            const std::uint64_t n = std::min<std::uint64_t>(4096, elems - done);
+            const std::uint64_t in_off = done / std::uint64_t(sbe) * std::uint64_t(sbb);
+            const std::uint64_t out_off = done / std::uint64_t(dbe) * std::uint64_t(dbb);
+            if (!requant_blocks(t.type, c.tgt[which], scratch + in_off, seg + out_off, n))
+                throw std::runtime_error("WeightCache: expert requantization failed");
+            done += n;
+        }
+    }
+
     void load_via_staging(int layer, int expert, std::size_t vram_slot) {
         const LayerConfig& c = layer_cfg_[std::size_t(layer)];
         const ExpertLayerSpec& sp = specs_[std::size_t(layer)];
@@ -2162,34 +2212,8 @@ private:
         const bool two = c.two_bank;
         const GgufTensor* ts[3] = {two ? sp.gate_up : sp.gate, two ? sp.down : sp.up,
                                    sp.down};
-        for (int k = 0; k < (two ? 2 : 3); ++k) {
-            const std::uint64_t off = std::uint64_t(expert) * c.sbpe[k];
-            if (c.tgt[k] == 0) {
-                files_.read_at(ts[k]->part, ts[k]->file_offset + off, dst + c.off[k],
-                               c.sbpe[k]);
-                continue;
-            }
-            // Opt-in -RQ: read the stored slice into the read buffer, then re-encode
-            // it into the (possibly smaller) slot layout block by block.
-            using namespace ops::host;
-            std::uint8_t* tin = requant_in_.data();
-            files_.read_at(ts[k]->part, ts[k]->file_offset + off, tin, c.sbpe[k]);
-            const int sbe = requant_block_elems(ts[k]->type);
-            const int sbb = requant_block_bytes(ts[k]->type);
-            const int dbe = requant_block_elems(c.tgt[k]);
-            const int dbb = requant_block_bytes(c.tgt[k]);
-            const std::uint64_t elems =
-                c.sbpe[k] / std::uint64_t(sbb) * std::uint64_t(sbe);
-            std::uint8_t* seg = dst + c.off[k];
-            for (std::uint64_t done = 0; done < elems;) {
-                const std::uint64_t n = std::min<std::uint64_t>(4096, elems - done);
-                const std::uint64_t in_off = done / std::uint64_t(sbe) * std::uint64_t(sbb);
-                const std::uint64_t out_off = done / std::uint64_t(dbe) * std::uint64_t(dbb);
-                if (!requant_blocks(ts[k]->type, c.tgt[k], tin + in_off, seg + out_off, n))
-                    throw std::runtime_error("WeightCache: expert requantization failed");
-                done += n;
-            }
-        }
+        for (int k = 0; k < (two ? 2 : 3); ++k)
+            read_plane_into(layer, k, expert, *ts[k], dst, requant_in_.data());
         launch_staging_to_vram(layer, s, vram_slot);
     }
 
