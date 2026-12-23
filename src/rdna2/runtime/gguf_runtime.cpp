@@ -16788,8 +16788,12 @@ struct GenericRuntime::Impl {
                     }
                     std::fprintf(stderr,
                                  "[moe] prefill layer=%d tokens=%d routes=%zu active=%d/%d "
-                                 "max_count=%d\n",
-                                 l, T, routes, act, E, mx);
+                                 "max_count=%d stored g/u/d=%u/%u/%u resolved=%u/%u/%u\n",
+                                 l, T, routes, act, E, mx, w.ffn_gate_exps->type,
+                                 w.ffn_up_exps->type, w.ffn_down_exps->type,
+                                 cache->expert_type(l, *w.ffn_gate_exps),
+                                 cache->expert_type(l, *w.ffn_up_exps),
+                                 cache->expert_type(l, *w.ffn_down_exps));
                 }
                 std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
                 for (int e = 0; e < E; ++e)
