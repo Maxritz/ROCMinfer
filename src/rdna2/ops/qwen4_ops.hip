@@ -573,7 +573,7 @@ __launch_bounds__(512) __global__ void gdn_chunk_prefill_kernel(
     __shared__ float Wm[kC][128];
     __shared__ float Um[kC][128];
     __shared__ float WSm[kC][128];
-    __shared__ float Osh[128];
+    __shared__ float Oshm[kC][128];
     __shared__ float bsh[kC];
     __shared__ float Gsh[kC];
     __shared__ float lGsh[kC];
@@ -715,21 +715,25 @@ __launch_bounds__(512) __global__ void gdn_chunk_prefill_kernel(
         }
         // Output rows: O_t = Gamma_t Q_t S0 + sum_j Gamma_t/Gamma_j (q_t.k_j) U_j
         //                          - Gamma_t sum_j (q_t.k_j) (W_j S0).
-        for (int t = 0; t < rows; ++t) {
-            if (tid < 128) {
-                float acc = Gsh[t] * vsh[t][tid];
-                float accw = 0.0f;
-                for (int j = 0; j <= t; ++j) {
-                    acc = fmaf(expf(lGsh[t] - lGsh[j]) * Am[t][j], Um[j][tid], acc);
-                    accw = fmaf(Am[t][j], WSm[j][tid], accw);
-                }
-                Osh[tid] = acc - Gsh[t] * accw;
+        // All rows are computed first and normalized in one pass: two barriers per
+        // CHUNK instead of two per row.
+        for (int idx2 = tid; idx2 < rows * 128; idx2 += 512) {
+            const int t = idx2 / 128;
+            const int dd = idx2 % 128;
+            float acc = Gsh[t] * vsh[t][dd];
+            float accw = 0.0f;
+            for (int j = 0; j <= t; ++j) {
+                acc = fmaf(expf(lGsh[t] - lGsh[j]) * Am[t][j], Um[j][dd], acc);
+                accw = fmaf(Am[t][j], WSm[j][dd], accw);
             }
-            __syncthreads();
-            if (warp == 0) {
+            Oshm[t][dd] = acc - Gsh[t] * accw;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            for (int t = 0; t < rows; ++t) {
                 float sum = 0.0f;
                 for (int dd = lane; dd < head_dim; dd += 32) {
-                    const float val = Osh[dd];
+                    const float val = Oshm[t][dd];
                     sum = fmaf(val, val, sum);
                 }
                 sum = warp_sum_32(sum);
@@ -739,11 +743,11 @@ __launch_bounds__(512) __global__ void gdn_chunk_prefill_kernel(
                                          std::size_t(s) * head_dim + dd];
                     const float gate = gate_silu ? silu_f32(zv) : sigmoid_f32(zv);
                     out[std::uint64_t(c0 + t) * v_heads * head_dim +
-                        std::size_t(s) * head_dim + dd] = Osh[dd] * inv * norm_w[dd] * gate;
+                        std::size_t(s) * head_dim + dd] = Oshm[t][dd] * inv * norm_w[dd] * gate;
                 }
             }
-            __syncthreads();
         }
+        __syncthreads();
     }
 #pragma unroll
     for (int i = 0; i < 32; ++i) state[state_base + std::size_t(i) * 512 + tid] = S[i];
