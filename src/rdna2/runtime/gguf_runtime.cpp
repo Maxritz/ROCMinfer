@@ -4166,6 +4166,203 @@ struct GenericRuntime::Impl {
         q35m_verify_max_rows = 8;
     }
 
+    // Qwen4-35B-A3B DFlash2 companion (a `dflash` GGUF beside a qwen4exp text model): validate
+    // the drafter against the target's geometry and reserve its weights, context rings, tap
+    // capture and workspace from the WeightCache budget before the cache is sized.
+    void prepare_qwen4exp_dflash2() {
+        Q4Df2& d = q4_df2;
+        d.gguf = std::make_unique<GgufFile>(artifact::parse_gguf_file(options.mtp_model_path));
+        d.files = std::make_unique<MappedFiles>(d.gguf->part_paths());
+        GgufFile& mg = *d.gguf;
+        const std::string darch =
+            mg.value("general.architecture").require_string("general.architecture");
+        if (darch != "dflash")
+            throw std::runtime_error("qwen4exp DFlash2: expected general.architecture=dflash, got '" +
+                                     darch + "'");
+        auto MU = [&](const char* key) -> std::uint64_t {
+            const std::string k = std::string("dflash.") + key;
+            return mg.value(k).require_u64(k.c_str());
+        };
+        auto MF = [&](const char* key) -> double {
+            const std::string k = std::string("dflash.") + key;
+            return mg.value(k).require_f64(k.c_str());
+        };
+        d.layers = static_cast<int>(MU("block_count"));
+        d.hidden = static_cast<int>(MU("embedding_length"));
+        d.ff = static_cast<int>(MU("feed_forward_length"));
+        d.q_heads = static_cast<int>(MU("attention.head_count"));
+        d.kv_heads = static_cast<int>(MU("attention.head_count_kv"));
+        d.head_dim = static_cast<int>(MU("attention.key_length"));
+        const int value_dim = static_cast<int>(MU("attention.value_length"));
+        d.eps = static_cast<float>(MF("attention.layer_norm_rms_epsilon"));
+        d.theta = MF("rope.freq_base");
+        d.window = static_cast<int>(MU("attention.sliding_window"));
+        d.block = static_cast<int>(MU("block_size"));
+        const int conv_kernel = static_cast<int>(MU("conv_kernel_size"));
+        const int conv_group = static_cast<int>(MU("conv_group_size"));
+        d.rank = static_cast<int>(MU("selector_rank"));
+        d.topk = static_cast<int>(MU("selector_top_k"));
+        d.causal = true;
+        if (mg.contains("dflash.attention.causal"))
+            d.causal =
+                mg.value("dflash.attention.causal").require_bool("dflash.attention.causal");
+        if (mg.contains("dflash.selector_softcap"))
+            d.softcap = static_cast<float>(MF("selector_softcap"));
+        const int t_layers = static_cast<int>(
+            gguf.value("qwen4exp.block_count").require_u64("qwen4exp.block_count"));
+        const int t_hidden = static_cast<int>(
+            gguf.value("qwen4exp.embedding_length").require_u64("qwen4exp.embedding_length"));
+        const int t_q = static_cast<int>(
+            gguf.value("qwen4exp.attention.head_count").require_u64("qwen4exp.attention.head_count"));
+        const int t_kv = static_cast<int>(gguf.value("qwen4exp.attention.head_count_kv")
+                                             .require_u64("qwen4exp.attention.head_count_kv"));
+        if (!gguf.has_tensor("token_embd.weight"))
+            throw std::runtime_error("qwen4exp DFlash2: target has no token_embd.weight");
+        const auto& te = gguf.tensor("token_embd.weight");
+        if (te.dims.size() != 2 || static_cast<int>(te.dims[0]) != t_hidden)
+            throw std::runtime_error("qwen4exp DFlash2: target token_embd shape invalid");
+        const int t_vocab = static_cast<int>(te.dims[1]);
+        if (d.layers < 1 || d.layers > 8 || d.hidden != t_hidden || d.hidden % 16 != 0 ||
+            d.ff <= 0 || d.ff % 32 != 0 || d.q_heads != t_q || d.kv_heads != t_kv ||
+            d.q_heads % d.kv_heads != 0 || d.q_heads / d.kv_heads > 8 || d.head_dim != 128 ||
+            value_dim != 128 || d.block < 2 || d.block > 16 || d.window < 1 || d.window > 8192 ||
+            conv_kernel != 2 || conv_group != 16 || d.rank != 256 || d.topk != 16 ||
+            d.theta <= 0.0)
+            throw std::runtime_error("qwen4exp DFlash2: unsupported drafter geometry");
+        d.q_width = d.q_heads * d.head_dim;
+        d.kv_width = d.kv_heads * d.head_dim;
+        d.groups = d.hidden / conv_group;
+        d.target_vocab = t_vocab;
+        d.domain = static_cast<int>(tokenizer.public_token_count());
+        d.mask_id = static_cast<int>(
+            mg.value("tokenizer.ggml.mask_token_id")
+                .require_u64("tokenizer.ggml.mask_token_id"));
+        if (d.domain < d.topk || d.domain > d.target_vocab || d.mask_id < 0 ||
+            d.mask_id >= d.target_vocab)
+            throw std::runtime_error("qwen4exp DFlash2: token domain or mask id invalid");
+        const auto& tl = mg.value("dflash.target_layers").require_ints("dflash.target_layers");
+        d.target_layers.clear();
+        for (std::uint64_t v : tl) d.target_layers.push_back(static_cast<int>(v));
+        d.taps = static_cast<int>(d.target_layers.size());
+        if (d.taps < 1 || d.taps > 8)
+            throw std::runtime_error("qwen4exp DFlash2: target_layers must hold 1..8 taps");
+        for (int j = 0; j < d.taps; ++j)
+            if (d.target_layers[static_cast<std::size_t>(j)] < 0 ||
+                d.target_layers[static_cast<std::size_t>(j)] >= t_layers ||
+                (j > 0 && d.target_layers[static_cast<std::size_t>(j)] <=
+                              d.target_layers[static_cast<std::size_t>(j - 1)]))
+                throw std::runtime_error("qwen4exp DFlash2: target_layers invalid");
+        // The last tap's attention read is the next block's, so the last tap cannot be the
+        // final block.
+        if (d.target_layers.back() >= t_layers - 1)
+            throw std::runtime_error("qwen4exp DFlash2: last tap must leave a block after it");
+        d.tap_slot_of_layer.assign(static_cast<std::size_t>(t_layers), -1);
+        for (int j = 0; j < d.taps; ++j)
+            d.tap_slot_of_layer[static_cast<std::size_t>(d.target_layers[static_cast<std::size_t>(j)])] =
+                j;
+        d.target_layers_count = t_layers;
+        d.tap_rows_cap = std::max(8, chunk_capacity);
+        d.ctx_batch = std::max(1, std::min(d.tap_rows_cap, 64));
+        d.max_k = std::min(7, d.block - 1);
+        if (d.max_k < 1) throw std::runtime_error("qwen4exp DFlash2: block too small");
+
+        auto need = [&](const std::string& name) -> const GgufTensor& {
+            if (!mg.has_tensor(name))
+                throw std::runtime_error("qwen4exp DFlash2: missing tensor '" + name + "'");
+            return mg.tensor(name);
+        };
+        auto check_vec = [&](const std::string& name, std::uint64_t len) {
+            const auto& t = need(name);
+            const bool flat = t.dims.size() == 1 && t.dims[0] == len;
+            const bool column = t.dims.size() == 2 && t.dims[0] == len && t.dims[1] == 1;
+            if (t.type != 0 || !(flat || column))
+                throw std::runtime_error("qwen4exp DFlash2: unexpected F32 vector '" + name + "'");
+        };
+        auto check_mat = [&](const std::string& name, std::uint64_t k, std::uint64_t rows) {
+            const auto& t = need(name);
+            if (t.dims.size() != 2 || t.dims[0] != k || t.dims[1] != rows)
+                throw std::runtime_error("qwen4exp DFlash2: unexpected matrix '" + name + "'");
+            (void)gemm_type_id(t.type);
+        };
+        auto check_base = [&](const std::string& name) {
+            const auto& t = need(name);
+            if (t.type != 0 || t.dims.size() != 3 ||
+                t.dims[0] != static_cast<std::uint64_t>(d.hidden) || t.dims[1] != 2 ||
+                t.dims[2] != 2 || t.nbytes != static_cast<std::uint64_t>(d.hidden) * 4ull * 4ull)
+                throw std::runtime_error("qwen4exp DFlash2: unexpected conv base '" + name + "'");
+        };
+        const std::uint64_t H = static_cast<std::uint64_t>(d.hidden);
+        const std::uint64_t QW = static_cast<std::uint64_t>(d.q_width);
+        const std::uint64_t KVW = static_cast<std::uint64_t>(d.kv_width);
+        const std::uint64_t FF = static_cast<std::uint64_t>(d.ff);
+        const std::uint64_t G4 = static_cast<std::uint64_t>(4 * d.groups);
+        check_mat("fc.weight", static_cast<std::uint64_t>(d.taps) * H, H);
+        check_vec("enc.output_norm.weight", H);
+        check_vec("output_norm.weight", H);
+        check_mat("selector_hidden.weight", H, static_cast<std::uint64_t>(d.rank));
+        for (const char* name : {"selector_predecessor.weight", "selector_successor.weight"}) {
+            const auto& t = need(name);
+            const std::uint64_t row_bytes =
+                t.type == 8 ? 272ull : (t.type == 12 ? 144ull : (t.type == 42 ? 72ull : 0ull));
+            if (row_bytes == 0 || t.dims.size() != 2 ||
+                t.dims[0] != static_cast<std::uint64_t>(d.rank) ||
+                t.dims[1] != static_cast<std::uint64_t>(d.target_vocab) ||
+                t.nbytes != static_cast<std::uint64_t>(d.target_vocab) * row_bytes)
+                throw std::runtime_error(
+                    std::string("qwen4exp DFlash2: codebooks must be Q8_0, Q4_K or Q2_0 "
+                                "[256, vocab] (got ") + name + ")");
+        }
+        if (need("selector_predecessor.weight").type != need("selector_successor.weight").type)
+            throw std::runtime_error(
+                "qwen4exp DFlash2: predecessor/successor codebook types differ");
+        for (int l = 0; l < d.layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            check_vec(p + "attn_norm.weight", H);
+            check_vec(p + "ffn_norm.weight", H);
+            check_vec(p + "attn_q_norm.weight", static_cast<std::uint64_t>(d.head_dim));
+            check_vec(p + "attn_k_norm.weight", static_cast<std::uint64_t>(d.head_dim));
+            check_base(p + "attn_conv_base");
+            check_base(p + "ffn_conv_base");
+            check_mat(p + "attn_conv_proj.weight", H, G4);
+            check_mat(p + "ffn_conv_proj.weight", H, G4);
+            check_mat(p + "attn_q.weight", H, QW);
+            check_mat(p + "attn_k.weight", H, KVW);
+            check_mat(p + "attn_v.weight", H, KVW);
+            check_mat(p + "attn_output.weight", QW, H);
+            check_mat(p + "ffn_gate.weight", H, FF);
+            check_mat(p + "ffn_up.weight", H, FF);
+            check_mat(p + "ffn_down.weight", FF, H);
+        }
+
+        std::uint64_t bytes = 0;
+        for (const auto& t : mg.tensors) bytes += (t.nbytes + 255ull) & ~255ull;
+        const std::uint64_t W = static_cast<std::uint64_t>(d.block);
+        const std::uint64_t taps = static_cast<std::uint64_t>(d.taps);
+        const std::uint64_t kv = static_cast<std::uint64_t>(d.kv_heads);
+        const std::uint64_t D = static_cast<std::uint64_t>(d.head_dim);
+        const std::uint64_t win = static_cast<std::uint64_t>(d.window);
+        const std::uint64_t tapcap = static_cast<std::uint64_t>(d.tap_rows_cap);
+        const std::uint64_t cb = static_cast<std::uint64_t>(d.ctx_batch);
+        const std::uint64_t K = static_cast<std::uint64_t>(d.max_k);
+        const std::uint64_t rank = static_cast<std::uint64_t>(d.rank);
+        const std::uint64_t vocab = static_cast<std::uint64_t>(d.target_vocab);
+        const std::uint64_t topk = static_cast<std::uint64_t>(d.topk);
+        bytes += static_cast<std::uint64_t>(d.layers) * 2ull * win * kv * D * 2ull; // rings
+        bytes += 2ull * kv * W * D * 2ull;                                          // block K/V
+        bytes += taps * tapcap * H * 4ull;                                          // tap capture
+        bytes += cb * taps * H * 4ull;                                              // packed features
+        bytes += 2ull * cb * H * 4ull;                                              // ctx proj/norm
+        bytes += cb * 2ull * KVW * 4ull;                                            // inject KV
+        bytes += 4ull * W * H * 4ull;                                               // x/normed/prepared/proj
+        bytes += W * G4 * 4ull + W * QW * 4ull + W * 2ull * KVW * 4ull + W * QW * 4ull;
+        bytes += 2ull * W * FF * 4ull;
+        bytes += K * H * 4ull + K * rank * 4ull + K * vocab * 4ull + 2ull * K * topk * 4ull +
+                 80ull;
+        bytes += 32ull << 20;
+        q4_df2_vram_estimate = dflash_align_up(bytes, 4096);
+        q4_df2_planned = true;
+    }
+
     void prepare_qwen35moe_mtp() {
         const bool embedded = options.mtp_model_path.empty();
         q35m_mtp_embedded = embedded;
@@ -5114,6 +5311,37 @@ struct GenericRuntime::Impl {
     bool q35m_df2_active = false;
     std::uint64_t q35m_df2_vram_estimate = 0;
 
+    // Qwen4-35B-A3B DFlash2 drafter (the `dflash2` companion of a qwen4exp text model):
+    // causal sliding-window layers with dynamic grouped two-tap convolutions around
+    // attention and MLP, conditioned on the attention read of the hyper-connection streams
+    // entering the tapped blocks, then the target head's top-16 and the rank-256 selector.
+    struct Q4Df2 {
+        std::unique_ptr<GgufFile> gguf;
+        std::unique_ptr<MappedFiles> files;
+        std::unordered_map<std::string, Q35MtPTensor> tensors;
+        int layers = 0, hidden = 0, ff = 0, q_heads = 0, kv_heads = 0, head_dim = 0;
+        int q_width = 0, kv_width = 0, block = 0, window = 0, taps = 0, groups = 0;
+        int rank = 0, topk = 0, mask_id = 0, target_vocab = 0, domain = 0;
+        int tap_rows_cap = 0, ctx_batch = 0, max_k = 0, target_layers_count = 0;
+        bool causal = true;
+        float eps = 1e-6f, softcap = 0.0f;
+        double theta = 1e7;
+        std::vector<int> target_layers;
+        std::vector<int> tap_slot_of_layer;
+        DeviceBuffer ctx_k[8], ctx_v[8];
+        DeviceBuffer blk_k, blk_v;
+        DeviceBuffer tap_buf, feat, ctx_proj, ctx_norm, inj_kv;
+        DeviceBuffer x, normed, prepared, proj, coeff, q, kv, attn_out, gate, up;
+        DeviceBuffer hidden_buf, g, logits, cand_ids, cand_scores, prev, drafts;
+        PinnedBuffer host;
+        int last_rows = 0, last_pos = 0;
+    };
+    Q4Df2 q4_df2;
+    bool q4_df2_planned = false;
+    bool q4_df2_available = false;
+    bool q4_df2_active = false;
+    std::uint64_t q4_df2_vram_estimate = 0;
+
     // Dense Qwen3.5 27B (rotated, Hybrid GDN + full attention)
     Qwen35DenseConfig q35d;
     std::vector<Qwen35DenseLayer> q35d_layers;
@@ -5732,16 +5960,19 @@ struct GenericRuntime::Impl {
             prepare_dflash();
         }
         if (!options.mtp_model_path.empty()) {
-            if (arch != "qwen35moe" && arch != "inkling2_loop" && arch != "deepseek4")
+            if (arch != "qwen35moe" && arch != "inkling2_loop" && arch != "deepseek4" &&
+                arch != "qwen4exp")
                 throw std::runtime_error(
-                    "MTP companion file is only supported for qwen35moe, inkling2_loop and "
-                    "deepseek4 targets");
+                    "MTP companion file is only supported for qwen35moe, inkling2_loop, "
+                    "deepseek4 and qwen4exp targets");
         }
         if (arch == "qwen35moe" &&
             (!options.mtp_model_path.empty() ||
              (options.mtp_draft_tokens > 0 && q35m_mtp_target_has_block))) {
             prepare_qwen35moe_mtp();
         }
+        if (arch == "qwen4exp" && !options.mtp_model_path.empty())
+            prepare_qwen4exp_dflash2();
         if (arch == "inkling2_loop" && !options.mtp_model_path.empty())
             prepare_inkling_dspark();
         if (arch == "deepseek4" && !options.mtp_model_path.empty())
@@ -6448,6 +6679,13 @@ struct GenericRuntime::Impl {
                 throw std::runtime_error(
                     "qwen35moe DFlash2: VRAM weight cache budget is too small for the drafter");
             budget = (budget - q35m_df2_vram_estimate) & ~4095ull;
+            cache_budget_mib = budget >> 20;
+        }
+        if (q4_df2_planned) {
+            if (budget <= q4_df2_vram_estimate + (64ull << 20))
+                throw std::runtime_error(
+                    "qwen4exp DFlash2: VRAM weight cache budget is too small for the drafter");
+            budget = (budget - q4_df2_vram_estimate) & ~4095ull;
             cache_budget_mib = budget >> 20;
         }
         if (ink_ds_planned) {
@@ -15353,6 +15591,12 @@ struct GenericRuntime::Impl {
             }
         }
         q4_mtp_active = q4_mtp_available && options.mtp_draft_tokens > 0;
+        // The DFlash2 companion, when given, is the drafter; the embedded MTP block stands
+        // down so that only one drafter runs.
+        if (q4_df2_planned) {
+            load_qwen4exp_dflash2();
+            if (q4_df2_active) q4_mtp_active = false;
+        }
         if (q4_mtp_active) {
             const Qwen4Layer& mw = q4_mtp_layer;
             cache->pin_tensor(*q4_mtp_eh_proj);
@@ -15592,6 +15836,8 @@ struct GenericRuntime::Impl {
             sec_last = now;
         };
         const bool q4_multi = static_cast<bool>(multi_seq_kv);
+        q4_df2.last_rows = T;
+        q4_df2.last_pos = pos0;
         if (q4_vram_prefetch && !q4_pred_counts.empty()) {
             q4_pred_prev_routes.assign(
                 static_cast<std::size_t>(T) * static_cast<std::size_t>(c.top_k), -1);
@@ -15875,6 +16121,17 @@ struct GenericRuntime::Impl {
                 ops::qwen4::hc_read_combine_f32(xn, hc_gate, hc_down, T, S, H, LR, mixed,
                                                 w_inj, true, stream_h);
             });
+            // DFlash2 tap: block (l - 1)'s feature is this block's attention read of the
+            // streams, the BF16 input of its attention.
+            if (q4_df2_available && q4_df2_active && l >= 1 && T <= q4_df2.tap_rows_cap) {
+                const int slot = q4_df2.tap_slot_of_layer[static_cast<std::size_t>(l - 1)];
+                if (slot >= 0)
+                    NINFER_HIP_CHECK(hipMemcpyAsync(
+                        q4_df2.tap_buf.as<float>() +
+                            static_cast<std::size_t>(slot) * q4_df2.tap_rows_cap * H,
+                        mixed, static_cast<std::size_t>(T) * H * 4u, hipMemcpyDeviceToDevice,
+                        stream_h));
+            }
             if (l == 0) {
                 q4_dbg_sum("hc_mixed", mixed, std::size_t(T) * H);
                 q4_dbg_sum("hc_w_inj", w_inj, std::size_t(T) * S);
@@ -22854,6 +23111,269 @@ struct GenericRuntime::Impl {
         return out;
     }
 
+    const Q35MtPTensor& q4_df2_t(const std::string& name) const {
+        const auto it = q4_df2.tensors.find(name);
+        if (it == q4_df2.tensors.end())
+            throw std::runtime_error("qwen4exp DFlash2: missing loaded tensor '" + name + "'");
+        return it->second;
+    }
+
+    void q4_df2_linear(const Q35MtPTensor& w, int tokens, int k, int rows, const float* x,
+                       int out_stride, float* out, const char* opname) {
+        const TensorMeta m = meta_of(w.meta);
+        if (static_cast<int>(w.meta.dims[0]) != k)
+            throw std::runtime_error(std::string("qwen4exp DFlash2: ") + opname + " k mismatch");
+        const std::uint64_t bytes = std::uint64_t(rows) * m.row_bytes;
+        if (bytes > w.meta.nbytes)
+            throw std::runtime_error(std::string("qwen4exp DFlash2: ") + opname + " overflow");
+        const std::uint32_t type = gemm_type_id(w.meta.type);
+        traced(opname, "qwen4exp-dflash2", tokens, rows, k, bytes,
+               bytes + std::uint64_t(tokens) * k * 4ull,
+               std::uint64_t(tokens) * rows * 4ull, 2.0 * rows * k * tokens, [&]() {
+                   ops::ggml::matmul_f32(type, w.dev.data(), rows, k, x, tokens, out_stride, out,
+                                         stream.handle(), nullptr);
+               });
+    }
+
+    void load_qwen4exp_dflash2() {
+        Q4Df2& d = q4_df2;
+        const Qwen4Config& c = q4;
+        if (c.hidden != d.hidden || c.vocab != d.target_vocab)
+            throw std::runtime_error("qwen4exp DFlash2: target geometry mismatch");
+        GgufFile& mg = *d.gguf;
+        MappedFiles& src = *d.files;
+        std::uint64_t max_nbytes = 1;
+        for (const auto& t : mg.tensors) max_nbytes = std::max(max_nbytes, t.nbytes);
+        const std::uint64_t stage_bytes =
+            std::max<std::uint64_t>(1, std::min<std::uint64_t>(32ull << 20, max_nbytes));
+        PinnedBuffer stage = PinnedBuffer::allocate(static_cast<std::size_t>(stage_bytes), 0);
+        d.tensors.reserve(mg.tensors.size() * 2 + 1);
+        for (const auto& t : mg.tensors) {
+            Q35MtPTensor out;
+            out.meta = t;
+            const std::uint64_t alloc = (t.nbytes + 255ull) & ~255ull;
+            out.dev = DeviceBuffer::allocate(
+                std::max<std::size_t>(static_cast<std::size_t>(alloc), 256), t.name.c_str());
+            std::uint64_t done = 0;
+            while (done < t.nbytes) {
+                const std::uint64_t chunk = std::min<std::uint64_t>(stage_bytes, t.nbytes - done);
+                src.read_at(t.part, t.file_offset + done, stage.data(), chunk);
+                NINFER_HIP_CHECK(hipMemcpyAsync(static_cast<std::uint8_t*>(out.dev.data()) + done,
+                                                stage.data(), static_cast<std::size_t>(chunk),
+                                                hipMemcpyHostToDevice, stream.handle()));
+                stream.synchronize();
+                done += chunk;
+            }
+            d.tensors.emplace(t.name, std::move(out));
+        }
+        const std::size_t H = static_cast<std::size_t>(d.hidden);
+        const std::size_t W = static_cast<std::size_t>(d.block);
+        const std::size_t Q = static_cast<std::size_t>(d.q_width);
+        const std::size_t KV = static_cast<std::size_t>(d.kv_width);
+        const std::size_t FF = static_cast<std::size_t>(d.ff);
+        const std::size_t G4 = 4ull * static_cast<std::size_t>(d.groups);
+        const std::size_t K = static_cast<std::size_t>(d.max_k);
+        for (int l = 0; l < d.layers; ++l) {
+            const std::size_t bytes = 2ull * static_cast<std::size_t>(d.window) *
+                                      static_cast<std::size_t>(d.kv_heads) *
+                                      static_cast<std::size_t>(d.head_dim) * 2ull;
+            d.ctx_k[l] = DeviceBuffer::allocate(bytes, "q4_df2_ctx_k");
+            d.ctx_v[l] = DeviceBuffer::allocate(bytes, "q4_df2_ctx_v");
+            d.ctx_k[l].zero(stream);
+            d.ctx_v[l].zero(stream);
+        }
+        d.blk_k = DeviceBuffer::allocate(
+            2ull * static_cast<std::size_t>(d.kv_heads) * W * static_cast<std::size_t>(d.head_dim) *
+                2ull,
+            "q4_df2_blk_k");
+        d.blk_v = DeviceBuffer::allocate(
+            2ull * static_cast<std::size_t>(d.kv_heads) * W * static_cast<std::size_t>(d.head_dim) *
+                2ull,
+            "q4_df2_blk_v");
+        d.tap_buf = DeviceBuffer::allocate(static_cast<std::size_t>(d.taps) *
+                                                static_cast<std::size_t>(d.tap_rows_cap) * H * 4ull,
+                                            "q4_df2_taps");
+        const std::size_t cb = static_cast<std::size_t>(d.ctx_batch);
+        d.feat = DeviceBuffer::allocate(cb * static_cast<std::size_t>(d.taps) * H * 4ull,
+                                        "q4_df2_feat");
+        d.ctx_proj = DeviceBuffer::allocate(cb * H * 4ull, "q4_df2_ctx_proj");
+        d.ctx_norm = DeviceBuffer::allocate(cb * H * 4ull, "q4_df2_ctx_norm");
+        d.inj_kv = DeviceBuffer::allocate(cb * 2ull * KV * 4ull, "q4_df2_inj_kv");
+        d.x = DeviceBuffer::allocate(W * H * 4ull, "q4_df2_x");
+        d.normed = DeviceBuffer::allocate(W * H * 4ull, "q4_df2_normed");
+        d.prepared = DeviceBuffer::allocate(W * H * 4ull, "q4_df2_prepared");
+        d.proj = DeviceBuffer::allocate(W * H * 4ull, "q4_df2_proj");
+        d.coeff = DeviceBuffer::allocate(W * G4 * 4ull, "q4_df2_coeff");
+        d.q = DeviceBuffer::allocate(W * Q * 4ull, "q4_df2_q");
+        d.kv = DeviceBuffer::allocate(W * 2ull * KV * 4ull, "q4_df2_kv");
+        d.attn_out = DeviceBuffer::allocate(W * Q * 4ull, "q4_df2_attn_out");
+        d.gate = DeviceBuffer::allocate(W * FF * 4ull, "q4_df2_gate");
+        d.up = DeviceBuffer::allocate(W * FF * 4ull, "q4_df2_up");
+        d.hidden_buf = DeviceBuffer::allocate(K * H * 4ull, "q4_df2_hidden");
+        d.g = DeviceBuffer::allocate(K * static_cast<std::size_t>(d.rank) * 4ull, "q4_df2_g");
+        d.logits = DeviceBuffer::allocate(
+            K * static_cast<std::size_t>(d.target_vocab) * 4ull, "q4_df2_logits");
+        d.cand_ids = DeviceBuffer::allocate(K * static_cast<std::size_t>(d.topk) * 4ull,
+                                            "q4_df2_cand_ids");
+        d.cand_scores = DeviceBuffer::allocate(K * static_cast<std::size_t>(d.topk) * 4ull,
+                                               "q4_df2_cand_scores");
+        d.prev = DeviceBuffer::allocate(4, "q4_df2_prev");
+        d.drafts = DeviceBuffer::allocate(W * 4ull, "q4_df2_drafts");
+        d.host = PinnedBuffer::allocate(64, 0);
+        d.last_rows = 0;
+        d.last_pos = 0;
+        q4_df2_active = options.mtp_draft_tokens > 0;
+        q4_df2_available = true;
+    }
+
+    // Materialize the committed rows [pos0, pos0 + rows) of the last forward into the
+    // drafter's context rings: project the captured taps, normalize, then each layer's own
+    // context K/V with key norm and rope at the absolute position.
+    void q4_df2_inject(int rows, int pos0) {
+        if (!q4_df2_available || !q4_df2_active) return;
+        Q4Df2& d = q4_df2;
+        if (rows <= 0) return;
+        if (rows > d.last_rows || pos0 != d.last_pos)
+            throw std::runtime_error("qwen4exp DFlash2: inject does not match the target forward");
+        const auto sh = stream.handle();
+        const int H = d.hidden;
+        for (int r0 = 0; r0 < rows; r0 += d.ctx_batch) {
+            const int n = std::min(d.ctx_batch, rows - r0);
+            ops::dflash2::pack_features_f32(d.tap_buf.as<float>(), d.tap_rows_cap, r0, n, d.taps,
+                                            H, d.feat.as<float>(), sh);
+            q4_df2_linear(q4_df2_t("fc.weight"), n, d.taps * H, H, d.feat.as<float>(), H,
+                          d.ctx_proj.as<float>(), "df2.fc");
+            ops::inkling2::rmsnorm_rows_f32(d.ctx_proj.as<float>(),
+                                            q4_df2_t("enc.output_norm.weight").dev.as<float>(), n,
+                                            H, d.eps, d.ctx_norm.as<float>(), sh);
+            for (int l = 0; l < d.layers; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                q4_df2_linear(q4_df2_t(p + "attn_k.weight"), n, H, d.kv_width,
+                              d.ctx_norm.as<float>(), 2 * d.kv_width, d.inj_kv.as<float>(),
+                              "df2.ctx_k");
+                q4_df2_linear(q4_df2_t(p + "attn_v.weight"), n, H, d.kv_width,
+                              d.ctx_norm.as<float>(), 2 * d.kv_width,
+                              d.inj_kv.as<float>() + d.kv_width, "df2.ctx_v");
+                ops::inkling2::ds_store_kv_f32(
+                    d.inj_kv.as<float>(), q4_df2_t(p + "attn_k_norm.weight").dev.as<float>(), n,
+                    d.kv_heads, d.head_dim, 2 * d.kv_width, pos0 + r0, d.eps,
+                    static_cast<float>(d.theta), 0, n, d.ctx_k[l].as<std::uint16_t>(),
+                    d.ctx_v[l].as<std::uint16_t>(), d.window, d.window, sh);
+            }
+        }
+    }
+
+    std::vector<int> q4_df2_draft(int anchor, int pos, int want) {
+        if (!q4_df2_available || !q4_df2_active)
+            throw std::logic_error("qwen4exp DFlash2: drafter is not active");
+        Q4Df2& d = q4_df2;
+        const int k = std::max(0, std::min({want, d.block - 1, d.max_k}));
+        if (k <= 0) return {};
+        const auto sh = stream.handle();
+        const int H = d.hidden, W = k + 1, D = d.head_dim, Q = d.q_width, KV = d.kv_width,
+                  FF = d.ff, G4 = 4 * d.groups, F = pos;
+        std::vector<int> ids(static_cast<std::size_t>(W), d.mask_id);
+        ids[0] = anchor;
+        lookup_rows_dequant(*q4.tok_embd, ids, d.x.as<float>());
+        for (int l = 0; l < d.layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const float* attn_base = q4_df2_t(p + "attn_conv_base").dev.as<float>();
+            const float* ffn_base = q4_df2_t(p + "ffn_conv_base").dev.as<float>();
+            ops::inkling2::rmsnorm_rows_f32(d.x.as<float>(),
+                                            q4_df2_t(p + "attn_norm.weight").dev.as<float>(), W, H,
+                                            d.eps, d.normed.as<float>(), sh);
+            q4_df2_linear(q4_df2_t(p + "attn_conv_proj.weight"), W, H, G4, d.normed.as<float>(),
+                          G4, d.coeff.as<float>(), "df2.conv_a");
+            ops::dflash2::conv2_f32(d.normed.as<float>(), d.coeff.as<float>(), attn_base, W, H,
+                                    d.groups, 0, d.prepared.as<float>(), sh);
+            q4_df2_linear(q4_df2_t(p + "attn_q.weight"), W, H, Q, d.prepared.as<float>(), Q,
+                          d.q.as<float>(), "df2.q");
+            q4_df2_linear(q4_df2_t(p + "attn_k.weight"), W, H, KV, d.prepared.as<float>(),
+                          2 * KV, d.kv.as<float>(), "df2.k");
+            q4_df2_linear(q4_df2_t(p + "attn_v.weight"), W, H, KV, d.prepared.as<float>(),
+                          2 * KV, d.kv.as<float>() + KV, "df2.v");
+            ops::inkling2::ds_rotate_q_f32(d.q.as<float>(),
+                                           q4_df2_t(p + "attn_q_norm.weight").dev.as<float>(), W,
+                                           d.q_heads, D, F, d.eps, static_cast<float>(d.theta),
+                                           sh);
+            ops::dflash2::store_block_kv_f32(
+                d.kv.as<float>(), q4_df2_t(p + "attn_k_norm.weight").dev.as<float>(), W,
+                d.kv_heads, D, 2 * KV, F, d.eps, static_cast<float>(d.theta),
+                d.blk_k.as<std::uint16_t>(), d.blk_v.as<std::uint16_t>(), sh);
+            ops::dflash2::attention_f32(
+                d.q.as<float>(), d.ctx_k[l].as<std::uint16_t>(),
+                d.ctx_v[l].as<std::uint16_t>(), d.window, d.blk_k.as<std::uint16_t>(),
+                d.blk_v.as<std::uint16_t>(), d.attn_out.as<float>(), W, d.q_heads, d.kv_heads, D,
+                F, d.window, 1.0f / std::sqrt(static_cast<float>(D)), d.causal, sh);
+            q4_df2_linear(q4_df2_t(p + "attn_output.weight"), W, Q, H, d.attn_out.as<float>(), H,
+                          d.proj.as<float>(), "df2.o");
+            ops::dflash2::conv2_f32(d.proj.as<float>(), d.coeff.as<float>(), attn_base, W, H,
+                                    d.groups, 1, d.x.as<float>(), sh);
+            ops::inkling2::rmsnorm_rows_f32(d.x.as<float>(),
+                                            q4_df2_t(p + "ffn_norm.weight").dev.as<float>(), W, H,
+                                            d.eps, d.normed.as<float>(), sh);
+            q4_df2_linear(q4_df2_t(p + "ffn_conv_proj.weight"), W, H, G4, d.normed.as<float>(),
+                          G4, d.coeff.as<float>(), "df2.conv_f");
+            ops::dflash2::conv2_f32(d.normed.as<float>(), d.coeff.as<float>(), ffn_base, W, H,
+                                    d.groups, 0, d.prepared.as<float>(), sh);
+            q4_df2_linear(q4_df2_t(p + "ffn_gate.weight"), W, H, FF, d.prepared.as<float>(), FF,
+                          d.gate.as<float>(), "df2.gate");
+            q4_df2_linear(q4_df2_t(p + "ffn_up.weight"), W, H, FF, d.prepared.as<float>(), FF,
+                          d.up.as<float>(), "df2.up");
+            ops::ggml::silu_mul_f32(d.gate.as<float>(), d.up.as<float>(), W * FF,
+                                    d.gate.as<float>(), sh);
+            q4_df2_linear(q4_df2_t(p + "ffn_down.weight"), W, FF, H, d.gate.as<float>(), H,
+                          d.proj.as<float>(), "df2.down");
+            ops::dflash2::conv2_f32(d.proj.as<float>(), d.coeff.as<float>(), ffn_base, W, H,
+                                    d.groups, 1, d.x.as<float>(), sh);
+        }
+        ops::inkling2::rmsnorm_rows_f32(d.x.as<float>() + H,
+                                        q4_df2_t("output_norm.weight").dev.as<float>(), k, H,
+                                        d.eps, d.hidden_buf.as<float>(), sh);
+        linear(*q4.output, 0, d.target_vocab, H, d.hidden_buf.as<float>(), k, d.target_vocab,
+               d.logits.as<float>(), nullptr, true);
+        ops::dflash2::topk_f32(d.logits.as<float>(), k, d.target_vocab, d.domain, d.topk,
+                               d.cand_ids.as<std::int32_t>(), d.cand_scores.as<float>(), sh);
+        q4_df2_linear(q4_df2_t("selector_hidden.weight"), k, H, d.rank, d.hidden_buf.as<float>(),
+                      d.rank, d.g.as<float>(), "df2.sel");
+        int tmp = anchor;
+        std::memcpy(d.host.data(), &tmp, 4);
+        NINFER_HIP_CHECK(hipMemcpyAsync(d.prev.data(), d.host.data(), 4, hipMemcpyHostToDevice,
+                                        sh));
+        const auto* pred = q4_df2_t("selector_predecessor.weight").dev.as<std::uint8_t>();
+        const auto* succ = q4_df2_t("selector_successor.weight").dev.as<std::uint8_t>();
+        const std::uint32_t cb_type = q4_df2_t("selector_predecessor.weight").meta.type;
+        for (int i = 0; i < k; ++i) {
+            const float* gi = d.g.as<float>() + static_cast<std::size_t>(i) * d.rank;
+            const auto* ci = d.cand_ids.as<std::int32_t>() + static_cast<std::size_t>(i) * d.topk;
+            const auto* si = d.cand_scores.as<float>() + static_cast<std::size_t>(i) * d.topk;
+            auto* di = d.drafts.as<std::int32_t>() + static_cast<std::size_t>(i);
+            if (cb_type == 12) {
+                ops::dflash2::selector_step_q4k_f32(pred, succ, gi, ci, si,
+                                                    d.prev.as<std::int32_t>(), di, d.rank,
+                                                    d.topk, d.softcap, sh);
+            } else if (cb_type == 42) {
+                ops::dflash2::selector_step_q2_0_f32(pred, succ, gi, ci, si,
+                                                     d.prev.as<std::int32_t>(), di, d.rank,
+                                                     d.topk, d.softcap, sh);
+            } else if (cb_type == 8) {
+                ops::dflash2::selector_step_q8_0_f32(pred, succ, gi, ci, si,
+                                                     d.prev.as<std::int32_t>(), di, d.rank,
+                                                     d.topk, d.softcap, sh);
+            } else {
+                throw std::runtime_error("qwen4exp DFlash2: unsupported codebook type");
+            }
+        }
+        NINFER_HIP_CHECK(hipMemcpyAsync(d.host.data(), d.drafts.data(),
+                                        static_cast<std::size_t>(k) * 4u, hipMemcpyDeviceToHost,
+                                        sh));
+        stream.synchronize();
+        if (trace.enabled()) trace.note_sync();
+        std::vector<int> out(static_cast<std::size_t>(k));
+        std::memcpy(out.data(), d.host.data(), static_cast<std::size_t>(k) * 4u);
+        return out;
+    }
+
     const Q35MtPTensor& ds_t(const std::string& name) const {
         const auto it = ink_ds.tensors.find(name);
         if (it == ink_ds.tensors.end())
@@ -25021,6 +25541,10 @@ struct GenericRuntime::Impl {
             if (dense.bitnet) os << " bitnet=1";
         } else if (arch == "qwen4exp") {
             os << " layers=" << q4.layers << " mtp=" << (q4_mtp_available ? 1 : 0)
+               << " df2=" << (q4_df2_available ? 1 : 0)
+               << " df2_active=" << int(q4_df2_active)
+               << " df2_taps=" << q4_df2.taps << " df2_block=" << q4_df2.block
+               << " df2_vram_mib=" << (q4_df2_vram_estimate >> 20)
                << " hidden=" << q4.hidden
                << " hc_streams=" << q4.hc_streams << " hc_rank=" << q4.hc_lowrank
                << " heads=" << q4.q_heads << " kv_heads=" << q4.kv_heads
@@ -25400,10 +25924,14 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     const bool q35_df2_use = im.arch == "qwen35moe" && im.q35m_df2_available &&
                              im.q35m_df2_active && im.options.mtp_draft_tokens > 0 &&
                              go.max_new_tokens > 1;
+    const bool q4_df2_use = im.arch == "qwen4exp" && im.q4_df2_available &&
+                            im.q4_df2_active && im.options.mtp_draft_tokens > 0 &&
+                            go.max_new_tokens > 1;
     const bool ds4_mtp_use = im.arch == "deepseek4" && im.ds4_mtp_available &&
                              im.ds4_mtp_active && im.options.mtp_draft_tokens > 0 &&
                              go.max_new_tokens > 1;
-    const bool mtp_use = q4_mtp_use || q35_mtp_use || ink_ds_use || q35_df2_use || ds4_mtp_use;
+    const bool mtp_use =
+        q4_mtp_use || q35_mtp_use || ink_ds_use || q35_df2_use || q4_df2_use || ds4_mtp_use;
     // Prefill touches the combined prompt+decode distribution; decode benefits from keeping
     // the decode-only hot set protected and the remaining slots free as a live LRU cache.
     const bool pin_phases =
@@ -25437,15 +25965,16 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             im.dflash_process_captured(T, pos);
         }
         if (mtp_use) {
-            if (im.arch == "qwen4exp")
-                im.q4_mtp_feed_prompt_chunk(ids, pos);
-            else if (im.arch == "qwen35moe")
+            if (im.arch == "qwen4exp") {
+                if (q4_mtp_use) im.q4_mtp_feed_prompt_chunk(ids, pos);
+            } else if (im.arch == "qwen35moe")
                 im.q35m_mtp_feed_prompt_chunk(ids, pos);
             else if (im.arch == "deepseek4")
                 im.ds4_mtp_capture_hidden(pos, T);
         }
         if (ink_ds_use) im.ink_ds_inject(T, pos);
         if (q35_df2_use) im.q35m_df2_inject(T, pos);
+        if (q4_df2_use) im.q4_df2_inject(T, pos);
         last_row = T - 1;
         pos += T;
     }
@@ -25653,7 +26182,10 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                                                    im.options.max_context - pos - 1}));
             std::vector<int> drafts;
             std::vector<int> tree_parent;
-            if (want > 0 && use_mtp_drafts && im.arch == "qwen4exp") {
+            if (want > 0 && use_mtp_drafts && im.arch == "qwen4exp" && im.q4_df2_active) {
+                im.trace.set_step("draft", decode_step);
+                drafts = im.q4_df2_draft(token, pos, want);
+            } else if (want > 0 && use_mtp_drafts && im.arch == "qwen4exp") {
                 im.trace.set_step("draft", decode_step);
                 const int base = im.q4_mtp_pos;
                 if (base != pos - 1)
@@ -25911,7 +26443,9 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                 else if (accepted < K && im.arch == "qwen35moe" &&
                          (q35_mtp_use || q35_df2_use))
                     im.qwen35moe_restore_verified_state(accepted, batch);
-                if (use_mtp_drafts && im.arch == "qwen4exp") {
+                if (use_mtp_drafts && im.arch == "qwen4exp" && im.q4_df2_active) {
+                    im.q4_df2_inject(accepted, pos);
+                } else if (use_mtp_drafts && im.arch == "qwen4exp") {
                     const int j = accepted - 1;
                     const int Hm = im.q4.hidden;
                     const int Sm = im.q4.hc_streams;
@@ -25991,8 +26525,9 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
         im.forward({token}, pos);
         if (ink_ds_use) im.ink_ds_inject(1, pos);
         if (q35_df2_use) im.q35m_df2_inject(1, pos);
+        if (q4_df2_use) im.q4_df2_inject(1, pos);
         if (ds4_mtp_use) im.ds4_mtp_commit(std::vector<int>{token}, 1, pos);
-        if (use_mtp_drafts && im.arch == "qwen4exp") {
+        if (use_mtp_drafts && im.arch == "qwen4exp" && im.q4_mtp_active) {
             // Keep the head's history row for the eagerly decoded token: streams at pos-1
             // paired with token at pos, then carry streams at pos.
             std::vector<const float*> rows{im.q4_mtp_carry.as<float>()};
