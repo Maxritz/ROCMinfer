@@ -175,5 +175,6 @@ if(ROCMINFER_BUILD_TESTS)
   add_executable(rocminfer_test_types tests/ops/test_types.cpp)
   target_link_libraries(rocminfer_test_types PRIVATE rocminfer_ops)
   add_test(NAME ops_types COMMAND rocminfer_test_types)
+  add_test(NAME pure_rocm COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_pure_rocm.cmake)
 endif()
 
