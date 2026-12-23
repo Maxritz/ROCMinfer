@@ -22,10 +22,11 @@ fresh work), not a copy target.
 | `.ninfer` v3/v4 package reader | (in gguf.cpp) | official NInfer artifact loads | TODO |
 
 ## Stage 3 - Text frontend
-| component | old | oracle |
-|---|---|---|
-| GGUF tokenizer (BPE/SentencePiece variants, byte fallback, added tokens) | 30 KB | encode/decode round-trip on a real vocab matches the old engine |
-| chat templates (jinja) + tool-call dialects | 9 KB inc + jinja | rendered prompt equals the old engine's for the same messages |
+| component | old | oracle | state |
+|---|---|---|---|
+| GGUF tokenizer, GPT-2 byte-level BPE + merges + specials + byte fallback | 30 KB | round-trip 15/15 on a real 128k vocab; exact-match vs `llama-tokenize` 13/15 | **PARTIAL** - remaining: Unicode category classification (`\p{L}`/`\p{N}`) for non-ASCII pre-tokenization |
+| SentencePiece ("llama" tokenizer model) | in 30 KB | SPM artifact round-trip | TODO (no local artifact yet) |
+| chat templates (jinja) + tool-call dialects | 9 KB inc + jinja | rendered prompt equals the old engine's for the same messages | TODO |
 
 ## Stage 4 - Ops (the bulk)
 | component | old | oracle |

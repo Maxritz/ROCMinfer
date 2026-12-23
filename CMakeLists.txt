@@ -116,6 +116,19 @@ target_include_directories(rocminfer_artifact PUBLIC
   src
 )
 
+# Text frontend: tokenizer and chat templates. Pure host code.
+add_library(rocminfer_text
+  src/text/tokenizer.cpp
+)
+target_include_directories(rocminfer_text PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+)
+target_link_libraries(rocminfer_text PUBLIC rocminfer_artifact)
+
+add_executable(rocminfer_tokenize tools/tokenize.cpp)
+target_link_libraries(rocminfer_tokenize PRIVATE rocminfer_text)
+
 if(ROCMINFER_BUILD_TESTS)
   enable_testing()
   add_executable(rocminfer_test_device tests/core/test_device.cpp)
@@ -126,4 +139,8 @@ if(ROCMINFER_BUILD_TESTS)
   add_executable(rocminfer_test_gguf tests/artifact/test_gguf.cpp)
   target_link_libraries(rocminfer_test_gguf PRIVATE rocminfer_artifact)
   add_test(NAME artifact_gguf COMMAND rocminfer_test_gguf)
+
+  add_executable(rocminfer_test_tokenizer tests/text/test_tokenizer.cpp)
+  target_link_libraries(rocminfer_test_tokenizer PRIVATE rocminfer_text)
+  add_test(NAME text_tokenizer COMMAND rocminfer_test_tokenizer)
 endif()
