@@ -98,6 +98,13 @@ int main() {
             {"iq3_xxs_exp_T1", 18, 512, 2048, 1, 80},
             {"iq3_xxs_exp_T8", 18, 512, 2048, 8, 20},
             {"iq3_xxs_down_T1", 18, 2048, 512, 1, 80},
+            // Amortized variants: the 512-row cases above are small enough that
+            // launch/setup cost is a large share of the 5 us timing. 8192 rows keeps
+            // the same weight format and k while making the kernel cost dominant.
+            {"q4k_exp_T1_big", 12, 8192, 2048, 1, 40},
+            {"iq3_xxs_exp_T1_big", 18, 8192, 2048, 1, 40},
+            {"iq3_xxs_exp_T8_big", 18, 8192, 2048, 8, 10},
+            {"iq3_xxs_down_T1_big", 18, 8192, 512, 1, 40},
         };
         std::printf("device=%s cu=%d\n", device.facts().name.c_str(), device.facts().compute_units);
         for (const Case& c : cases) {
