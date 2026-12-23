@@ -4451,6 +4451,14 @@ struct GenericRuntime::Impl {
     void prepare_qwen35moe_mtp() {
         const bool embedded = options.mtp_model_path.empty();
         q35m_mtp_embedded = embedded;
+        bool companion_nextn = false;
+        const int block_count = static_cast<int>(
+            gguf.value("qwen35moe.block_count").require_u64("qwen35moe.block_count"));
+        const int nextn = gguf.contains("qwen35moe.nextn_predict_layers")
+                              ? static_cast<int>(gguf.value("qwen35moe.nextn_predict_layers")
+                                                     .require_u64("qwen35moe.nextn_predict_layers"))
+                              : 0;
+        const int layers = block_count - nextn;
         if (embedded) {
             if (!q35m_mtp_target_has_block)
                 throw std::runtime_error(
@@ -4465,22 +4473,26 @@ struct GenericRuntime::Impl {
                 prepare_qwen35moe_dflash2();
                 return;
             }
-            if (march != "qwen35moe-mtp")
-                throw std::runtime_error("qwen35moe MTP: expected general.architecture="
-                                         "qwen35moe-mtp or a DFlash2 dflash companion, got '" +
-                                         march + "'");
+            if (march != "qwen35moe-mtp") {
+                // Some companions ship the nextn block in the embedded layout
+                // (blk.<layer>.nextn.*) while keeping the base architecture string.
+                if (march == "qwen35moe" && layers > 0 &&
+                    q35m_mtp_gguf->has_tensor("blk." + std::to_string(layers) +
+                                             ".nextn.eh_proj.weight")) {
+                    companion_nextn = true;
+                } else {
+                    throw std::runtime_error(
+                        "qwen35moe MTP: expected general.architecture="
+                        "qwen35moe-mtp or a DFlash2 dflash companion, got '" +
+                        march + "'");
+                }
+            }
         }
         GgufFile& mg = embedded ? const_cast<GgufFile&>(gguf) : *q35m_mtp_gguf;
-        const int block_count = static_cast<int>(
-            gguf.value("qwen35moe.block_count").require_u64("qwen35moe.block_count"));
-        const int nextn = gguf.contains("qwen35moe.nextn_predict_layers")
-                              ? static_cast<int>(gguf.value("qwen35moe.nextn_predict_layers")
-                                                     .require_u64("qwen35moe.nextn_predict_layers"))
-                              : 0;
-        const int layers = block_count - nextn;
+        q35m_mtp_nextn_layout = embedded || companion_nextn;
         if (layers <= 0 || nextn < 0 || nextn > 1)
             throw std::runtime_error("qwen35moe MTP: target geometry invalid");
-        if (embedded) {
+        if (embedded || companion_nextn) {
             q35m_mtp_layer = layers;
         } else {
             q35m_mtp_layer = static_cast<int>(
@@ -4506,7 +4518,7 @@ struct GenericRuntime::Impl {
                                         "ffn_gate_exps.weight", "ffn_up_exps.weight",
                                         "ffn_down_exps.weight"};
         std::vector<const GgufTensor*> source_tensors;
-        if (embedded) {
+        if (embedded || companion_nextn) {
             for (const char* n : required_embedded_top) {
                 const std::string key = lp + n;
                 if (!mg.has_tensor(key))
@@ -5344,6 +5356,9 @@ struct GenericRuntime::Impl {
     std::unordered_map<std::string, Q35MtPTensor> q35m_mtp_tensors;
     bool q35m_mtp_planned = false;
     bool q35m_mtp_embedded = false;
+    // The MTP head uses the nextn.* tensor layout (embedded block, or a companion
+    // shipped in that layout) rather than the standalone mtp.* layout.
+    bool q35m_mtp_nextn_layout = false;
     bool q35m_mtp_target_has_block = false;
     bool q35m_mtp_available = false;
     bool q35m_mtp_active = false;
@@ -22870,6 +22885,7 @@ struct GenericRuntime::Impl {
     void load_qwen35moe_mtp() {
         const Qwen35MoeConfig& c = q35m;
         const bool embedded = q35m_mtp_embedded;
+        const bool nextn_layout = q35m_mtp_nextn_layout;
         GgufFile& mg = embedded ? const_cast<GgufFile&>(gguf) : *q35m_mtp_gguf;
         MappedFiles& src_files = embedded ? files : *q35m_mtp_files;
         const int H = c.hidden;
@@ -22884,7 +22900,7 @@ struct GenericRuntime::Impl {
             std::string key;
         };
         std::vector<SrcEntry> entries;
-        if (embedded) {
+        if (nextn_layout) {
             const char* top_src[] = {"nextn.enorm.weight", "nextn.hnorm.weight",
                                      "nextn.shared_head_norm.weight", "nextn.eh_proj.weight"};
             const char* top_key[] = {"mtp.norm_emb.weight", "mtp.norm_hid.weight",
@@ -22979,7 +22995,7 @@ struct GenericRuntime::Impl {
         check_vec("mtp.norm_emb.weight", H);
         check_vec("mtp.norm_hid.weight", H);
         check_vec("mtp.output_norm.weight", H);
-        if (embedded) {
+        if (nextn_layout) {
             check_mat("mtp.fc_eh.weight", 2 * H, H);
         } else {
             check_mat("mtp.fc_emb.weight", H, H);
@@ -23047,7 +23063,7 @@ struct GenericRuntime::Impl {
         alloc(q35m_mtp_hnorm, T * Hn * 4, "q35m_mtp_hnorm");
         alloc(q35m_mtp_e_proj, T * Hn * 4, "q35m_mtp_e_proj");
         alloc(q35m_mtp_h_proj, T * Hn * 4, "q35m_mtp_h_proj");
-        if (embedded) alloc(q35m_mtp_eh_cat, T * 2u * Hn * 4, "q35m_mtp_eh_cat");
+        if (nextn_layout) alloc(q35m_mtp_eh_cat, T * 2u * Hn * 4, "q35m_mtp_eh_cat");
         alloc(q35m_mtp_h, T * Hn * 4, "q35m_mtp_h");
         alloc(q35m_mtp_xnorm, T * Hn * 4, "q35m_mtp_xnorm");
         alloc(q35m_mtp_qg, T * 2 * Qn * 4, "q35m_mtp_qg");
@@ -24037,7 +24053,7 @@ struct GenericRuntime::Impl {
         ops::ggml::rmsnorm_f32(
             hidden_rows, q35m_mtp_t("mtp.norm_hid.weight").dev.as<float>(), c.eps, T, H,
             q35m_mtp_hnorm.as<float>(), stream_h);
-        if (q35m_mtp_embedded) {
+        if (q35m_mtp_nextn_layout) {
             // Embedded nextn.eh_proj takes concat([enorm, hnorm]) per row in one projection.
             float* cat = q35m_mtp_eh_cat.as<float>();
             const std::size_t row_bytes = std::size_t(H) * sizeof(float);

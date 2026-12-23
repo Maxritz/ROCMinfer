@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
             else if (a == "--lookup" && i + 1 < argc) opt.lookup_draft_tokens = next_int();
             else if (a == "--spec" && i + 1 < argc) opt.mtp_draft_tokens = next_int();
             else if (a == "--mtp" && i + 1 < argc) opt.mtp_model_path = argv[++i];
+            else if (a == "--dflash" && i + 1 < argc) opt.dflash_model_path = argv[++i];
             else if (a == "--trace" && i + 1 < argc) {
                 opt.trace.enabled = true;
                 opt.trace.path = argv[++i];
