@@ -159,6 +159,11 @@ target_link_libraries(rocminfer_text PUBLIC rocminfer_artifact)
 add_executable(rocminfer_tokenize tools/tokenize.cpp)
 target_link_libraries(rocminfer_tokenize PRIVATE rocminfer_text)
 
+# First end-to-end executable of the new tree: prompt text -> generated text.
+add_executable(rocminfer_run tools/run.cpp)
+target_link_libraries(rocminfer_run PRIVATE rocminfer_engine)
+rocminfer_stage_runtime(rocminfer_run)
+
 # Ported RDNA2 engine: the verified working implementation, namespace
 # rocminfer::engine. It keeps its internal structure under src/engine and is
 # folded into the proper layers stage by stage (docs/MIGRATION-PLAN.md).
@@ -175,6 +180,11 @@ target_include_directories(rocminfer_engine PUBLIC
   "${ROCM_PATH}/include"
 )
 target_link_libraries(rocminfer_engine PUBLIC "${ROCMINFER_AMD_HIP64}")
+# clang's compiler-rt builtins (__cpu_model, 128-bit division helpers).
+file(GLOB ROCMINFER_CLANG_RT "${ROCM_PATH}/lib/llvm/lib/clang/*/lib/windows/clang_rt.builtins-x86_64.lib")
+if(ROCMINFER_CLANG_RT)
+  target_link_libraries(rocminfer_engine PUBLIC ${ROCMINFER_CLANG_RT})
+endif()
 target_compile_definitions(rocminfer_engine PUBLIC
   ROCMINFER_ROCM_ROOT_STRING="${ROCM_PATH}"
   NINFER_ROCM_ROOT_STRING="${ROCM_PATH}"
