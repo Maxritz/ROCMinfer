@@ -3050,6 +3050,66 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
     return ok;
 }
 
+bool test_gdn_chunk_prefill(Device& device, Stream& stream) {
+    (void)device;
+    const auto h = stream.handle();
+    const int nodes = 20, vh = 2, kh = 1, hd = 128;  // one 16-chunk + 4-row tail
+    const int qdim = kh * hd, kdim = kh * hd, vdim = vh * hd, zdim = vh * hd;
+    const int q_off = 0, k_off = qdim, v_off = qdim + kdim, z_off = qdim + kdim + vdim;
+    const int stride = qdim + kdim + vdim + zdim;
+    std::mt19937 rng(9121);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<float> qkvz(std::size_t(nodes) * stride);
+    for (auto& v : qkvz) v = dist(rng);
+    std::vector<float> ba(std::size_t(nodes) * 2 * vh);
+    for (auto& v : ba) v = dist(rng);
+    std::vector<float> dtb(vh), ssma(vh), nw(hd), state(std::size_t(vh) * hd * hd);
+    for (auto& v : dtb) v = 0.1f + 0.2f * std::fabs(dist(rng));
+    for (auto& v : ssma) v = -0.5f - std::fabs(dist(rng));
+    for (auto& v : nw) v = 1.0f + 0.1f * dist(rng);
+    for (auto& v : state) v = 0.1f * dist(rng);
+    DeviceBuffer qd = DeviceBuffer::allocate(qkvz.size() * 4, "cp_q");
+    DeviceBuffer bad = DeviceBuffer::allocate(ba.size() * 4, "cp_ba");
+    DeviceBuffer dtbd = DeviceBuffer::allocate(dtb.size() * 4, "cp_dtb");
+    DeviceBuffer ssad = DeviceBuffer::allocate(ssma.size() * 4, "cp_ssma");
+    DeviceBuffer nwd = DeviceBuffer::allocate(nw.size() * 4, "cp_nw");
+    DeviceBuffer st_serial = DeviceBuffer::allocate(state.size() * 4, "cp_st_s");
+    DeviceBuffer st_chunk = DeviceBuffer::allocate(state.size() * 4, "cp_st_c");
+    DeviceBuffer o_serial = DeviceBuffer::allocate(std::size_t(nodes) * vh * hd * 4, "cp_o_s");
+    DeviceBuffer o_chunk = DeviceBuffer::allocate(std::size_t(nodes) * vh * hd * 4, "cp_o_c");
+    h2d(qd, qkvz, stream);
+    h2d(bad, ba, stream);
+    h2d(dtbd, dtb, stream);
+    h2d(ssad, ssma, stream);
+    h2d(nwd, nw, stream);
+    h2d(st_serial, state, stream);
+    h2d(st_chunk, state, stream);
+    ops::qwen4::gdn_recurrent_norm_f32(
+        qd.as<float>(), st_serial.as<float>(), o_serial.as<float>(), nodes, vh, kh, hd, q_off,
+        k_off, v_off, z_off, stride, bad.as<float>(), dtbd.as<float>(), ssad.as<float>(),
+        nwd.as<float>(), 1e-6f, h, true);
+    ops::qwen4::gdn_chunk_prefill_f32(
+        qd.as<float>(), st_chunk.as<float>(), o_chunk.as<float>(), nodes, vh, kh, hd, q_off,
+        k_off, v_off, z_off, stride, bad.as<float>(), dtbd.as<float>(), ssad.as<float>(),
+        nwd.as<float>(), 1e-6f, h, true);
+    NINFER_HIP_CHECK(hipStreamSynchronize(h));
+    auto a = d2h<float>(o_serial, std::size_t(nodes) * vh * hd, stream);
+    auto b = d2h<float>(o_chunk, std::size_t(nodes) * vh * hd, stream);
+    auto sa = d2h<float>(st_serial, state.size(), stream);
+    auto sb = d2h<float>(st_chunk, state.size(), stream);
+    double omax = 0.0, smax = 0.0, smag = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        omax = std::max(omax, std::fabs(double(a[i]) - double(b[i])));
+    for (std::size_t i = 0; i < sa.size(); ++i) {
+        smax = std::max(smax, std::fabs(double(sa[i]) - double(sb[i])));
+        smag = std::max(smag, std::fabs(double(sa[i])));
+    }
+    const bool ok = omax < 1e-3 && smax < 1e-3 * std::max(1.0, smag);
+    std::printf("gdn_chunk_prefill out max_abs=%.3g state max_abs=%.3g (mag %.3g) %s\n", omax,
+                smax, smag, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool test_gdn_tree_verify(Device& device, Stream& stream) {
     (void)device;
     const auto h = stream.handle();
@@ -9281,7 +9341,7 @@ int main() {
                         test_argmax_prob(device, *stream) &&
                         test_attention_grouped_oracle(device, *stream) &&
                         test_short_decode_oracles(device, *stream) &&
-                        test_matmul_multi_types(device, *stream) && test_splitk_matmul(device, *stream) && test_requant_codecs() && test_gdn_fused(device, *stream) && test_gdn_chunk_reference() && test_fused_gate_up_oracle(device, *stream) && test_fused_down_oracle(device, *stream) && test_gdn_tree_verify(device, *stream) &&
+                        test_matmul_multi_types(device, *stream) && test_splitk_matmul(device, *stream) && test_requant_codecs() && test_gdn_fused(device, *stream) && test_gdn_chunk_reference() && test_fused_gate_up_oracle(device, *stream) && test_fused_down_oracle(device, *stream) && test_gdn_chunk_prefill(device, *stream) && test_gdn_tree_verify(device, *stream) &&
                         test_fused_moe(device, *stream) && test_grouped_moe(device, *stream) &&
                         test_grouped_moe_situ(device, *stream) &&
                         test_grouped_moe_small(device, *stream, false) &&
@@ -9301,6 +9361,7 @@ int main() {
         return 1;
     }
 }
+
 
 
 

@@ -65,6 +65,13 @@ void gdn_recurrent_norm_f32(const float* qkvz, float* state, float* out, int tok
 // exactly from one immutable pre-tree state (`state_pre` is not modified) using the
 // ancestor-masked (I+G)^-1 Neumann solve, and writes the gated output per node. `parent`
 // is a device int array in topological order; `nodes` <= 8; `head_dim` must be 128.
+// Chunkwise GDN prefill (WY/UT form), chunk 16, head_dim 128. Algebra validated on the
+// host with a nonzero initial state; the serial GDN kernel is the GPU oracle.
+void gdn_chunk_prefill_f32(const float* qkvz, float* state, float* out, int tokens,
+                           int v_heads, int k_heads, int head_dim, int q_offset, int k_offset,
+                           int v_offset, int z_offset, int stride, const float* ba,
+                           const float* dt_bias, const float* ssm_a, const float* norm_w,
+                           float eps, hipStream_t stream, bool gate_silu = false);
 // `u_out` [node][v_heads][head_dim] and `p_out` [node][v_heads] (both optional) receive
 // the solved factors for gdn_tree_commit_f32.
 void gdn_tree_verify_f32(const float* qkvz, const float* state_pre, const int* parent,

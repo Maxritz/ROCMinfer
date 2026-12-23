@@ -543,6 +543,204 @@ __launch_bounds__(512) __global__ void gdn_recurrent_norm_kernel(
     for (int i = 0; i < 32; ++i) state[state_base + std::size_t(i) * 512 + tid] = S[i];
 }
 
+// Chunkwise GDN prefill (WY/UT form of the gated delta rule): chunk C = 16,
+// head_dim = 128, one block per v-head, the serial kernel's state layout (thread (d,p)
+// owns k = 32p+i of v column d). The algebra is validated on the host to 1.1e-16 with a
+// NONZERO initial state (chunk_algebra sweep):
+//   Aw = strictLower(diag(beta) K K^T)            Tw = (I + Aw)^-1 diag(beta)  W = Tw K
+//   Au = strictLower(diag(beta) Gamma K K^T Gamma^-1) Tu = (I + Au)^-1 diag(beta)  U = Tu V
+//   P_t = U_t/Gamma_t - W_t S0
+//   S'  = Gamma_C (S0 + sum_t K_t P_t)
+//   O_t = Gamma_t Q_t S0 + Gamma_t sum_{j<=t} (q_t.k_j) P_j
+__launch_bounds__(512) __global__ void gdn_chunk_prefill_kernel(
+    const float* __restrict__ qkvz, float* __restrict__ state, float* __restrict__ out,
+    int tokens, int v_heads, int k_heads, int head_dim, int q_offset, int k_offset,
+    int v_offset, int z_offset, int stride, const float* __restrict__ ba,
+    const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
+    const float* __restrict__ norm_w, float eps, bool gate_silu,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kC = 16;
+    __shared__ float qsh[kC][132];
+    __shared__ float ksh[kC][132];
+    __shared__ float vsh[kC][128];
+    __shared__ float Am[kC][kC];
+    __shared__ float Awm[kC][kC];
+    __shared__ float Tm[kC][kC];
+    __shared__ float Twm[kC][kC];
+    __shared__ float Wm[kC][128];
+    __shared__ float Um[kC][128];
+    __shared__ float Osh[128];
+    __shared__ float bsh[kC];
+    __shared__ float Gsh[kC];
+    __shared__ float lGsh[kC];
+    const int s = int(blockIdx.x);
+    if (s >= v_heads || head_dim != 128) return;
+    const int tid = int(threadIdx.x);
+    const int p = tid & 3;
+    const int d = tid >> 2;
+    const int kh = s % k_heads;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const std::size_t state_base = std::size_t(s) * head_dim * head_dim;
+    float S[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) S[i] = state[state_base + std::size_t(i) * 512 + tid];
+    auto kat = [&](int row, int x) { return ksh[row][(x >> 5) * 33 + (x & 31)]; };
+    for (int c0 = 0; c0 < tokens; c0 += kC) {
+        const int rows = min(kC, tokens - c0);
+        for (int t = 0; t < rows; ++t) {
+            if (tid < head_dim) {
+                const std::uint64_t base = std::uint64_t(c0 + t) * stride;
+                const int pd = (tid >> 5) * 33 + (tid & 31);
+                qsh[t][pd] = qkvz[base + q_offset + std::size_t(kh) * head_dim + tid];
+                ksh[t][pd] = qkvz[base + k_offset + std::size_t(kh) * head_dim + tid];
+                vsh[t][tid] = qkvz[base + v_offset + std::size_t(s) * head_dim + tid];
+            }
+            if (tid == 0) {
+                bsh[t] = sigmoid_f32(ba[std::size_t(c0 + t) * 2 * v_heads + s]);
+                const float a =
+                    ba[std::size_t(c0 + t) * 2 * v_heads + v_heads + s] + dt_bias[s];
+                const float dec = std::max(expf(ssm_a[s] * softplus_f32(a)), 1e-30f);
+                // Log-space path products: Gamma_i/Gamma_j = exp(lG_i - lG_j) is bounded
+                // by 1 for j <= i and cannot blow up when a long path underflows.
+                lGsh[t] = logf(dec) + (t > 0 ? lGsh[t - 1] : 0.0f);
+                Gsh[t] = expf(lGsh[t]);
+            }
+        }
+        __syncthreads();
+        // Pairwise K K^T: Am carries the Gamma ratio (delta correction), Awm is plain
+        // (state transition, since the decay multiplies the state, not the correction).
+        {
+            const int pp = tid & 3;
+            for (int pair = tid >> 2; pair < rows * (rows - 1) / 2; pair += 128) {
+                int i = 0;
+                while ((i + 1) * i / 2 <= pair) ++i;
+                const int j = pair - i * (i - 1) / 2;
+                float kk = 0.0f;
+#pragma unroll
+                for (int x = 0; x < 32; ++x)
+                    kk = fmaf(ksh[i][pp * 33 + x], ksh[j][pp * 33 + x], kk);
+                kk += __shfl_xor(kk, 1, 32);
+                kk += __shfl_xor(kk, 2, 32);
+                if (pp == 0) {
+                    Am[i][j] = bsh[i] * expf(lGsh[i] - lGsh[j]) * kk;
+                    Awm[i][j] = bsh[i] * kk;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            for (int c2 = 0; c2 < rows; ++c2) {
+                Tm[c2][c2] = bsh[c2];
+                Twm[c2][c2] = bsh[c2];
+                for (int i = c2 + 1; i < rows; ++i) {
+                    float acc = 0.0f;
+                    float accw = 0.0f;
+                    for (int j = c2; j < i; ++j) {
+                        acc = fmaf(Am[i][j], Tm[j][c2], acc);
+                        accw = fmaf(Awm[i][j], Twm[j][c2], accw);
+                    }
+                    Tm[i][c2] = -acc;
+                    Twm[i][c2] = -accw;
+                }
+            }
+        }
+        __syncthreads();
+        // W = Tw K (transition), U = Tu V (delta correction).
+        for (int idx2 = tid; idx2 < rows * 128; idx2 += 512) {
+            const int i = idx2 / 128;
+            const int dd = idx2 % 128;
+            float wv = 0.0f;
+            float uv = 0.0f;
+            for (int j = 0; j <= i; ++j) {
+                wv = fmaf(Twm[i][j], kat(j, dd), wv);
+                uv = fmaf(Tm[i][j], vsh[j][dd], uv);
+            }
+            Wm[i][dd] = wv;
+            Um[i][dd] = uv;
+        }
+        __syncthreads();
+        // W S0 into vsh (V rows are consumed by now).
+        for (int t = 0; t < rows; ++t) {
+            float pf = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) pf = fmaf(Wm[t][p * 32 + i], S[i], pf);
+            pf += __shfl_xor(pf, 1, 32);
+            pf += __shfl_xor(pf, 2, 32);
+            if (p == 0) vsh[t][d] = pf;
+        }
+        __syncthreads();
+        if (tid < 128)
+            for (int t = 0; t < rows; ++t)
+                Um[t][tid] = Um[t][tid] / Gsh[t] - vsh[t][tid];
+        __syncthreads();
+        // Q S0 into vsh again, and Q K^T into Am for the intra-chunk mask.
+        for (int t = 0; t < rows; ++t) {
+            float pf = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) pf = fmaf(qsh[t][p * 33 + i], S[i], pf);
+            pf += __shfl_xor(pf, 1, 32);
+            pf += __shfl_xor(pf, 2, 32);
+            if (p == 0) vsh[t][d] = pf;
+        }
+        {
+            const int pp = tid & 3;
+            const int npairs = rows * (rows + 1) / 2;
+            for (int pair = tid >> 2; pair < npairs; pair += 128) {
+                int i = 0;
+                while ((i + 1) * (i + 2) / 2 <= pair) ++i;
+                const int j = pair - i * (i + 1) / 2;
+                float qk = 0.0f;
+#pragma unroll
+                for (int x = 0; x < 32; ++x)
+                    qk = fmaf(qsh[i][pp * 33 + x], ksh[j][pp * 33 + x], qk);
+                qk += __shfl_xor(qk, 1, 32);
+                qk += __shfl_xor(qk, 2, 32);
+                if (pp == 0) Am[i][j] = qk;
+            }
+        }
+        __syncthreads();
+        // State: S = Gamma_C (S0 + sum_t K_t P_t).
+        const float gC = Gsh[rows - 1];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            float acc = 0.0f;
+            for (int t = 0; t < rows; ++t) acc = fmaf(kat(t, p * 32 + i), Um[t][d], acc);
+            S[i] = gC * (S[i] + acc);
+        }
+        // Output rows: O_t = Gamma_t Q_t S0 + Gamma_t sum_{j<=t} (q_t.k_j) P_j.
+        for (int t = 0; t < rows; ++t) {
+            if (tid < 128) {
+                float acc = Gsh[t] * vsh[t][tid];
+                for (int j = 0; j <= t; ++j)
+                    acc = fmaf(Gsh[t] * Am[t][j], Um[j][tid], acc);
+                Osh[tid] = acc;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                float sum = 0.0f;
+                for (int dd = lane; dd < head_dim; dd += 32) {
+                    const float val = Osh[dd];
+                    sum = fmaf(val, val, sum);
+                }
+                sum = warp_sum_32(sum);
+                const float inv = rsqrtf(sum / float(head_dim) + eps);
+                for (int dd = lane; dd < head_dim; dd += 32) {
+                    const float zv = qkvz[std::uint64_t(c0 + t) * stride + z_offset +
+                                         std::size_t(s) * head_dim + dd];
+                    const float gate = gate_silu ? silu_f32(zv) : sigmoid_f32(zv);
+                    out[std::uint64_t(c0 + t) * v_heads * head_dim +
+                        std::size_t(s) * head_dim + dd] = Osh[dd] * inv * norm_w[dd] * gate;
+                }
+            }
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) state[state_base + std::size_t(i) * 512 + tid] = S[i];
+}
+
 // Tree verification of the gated delta rule (Twig): every proposal node is solved
 // exactly from ONE immutable pre-tree state instead of replaying the chain. With the
 // parent array pi(t) and path decay products P_t = prod_{r in anc(t) u {t}} gamma_r,
@@ -1242,6 +1440,25 @@ void gdn_recurrent_norm_f32(const float* qkvz, float* state, float* out, int tok
             std::uint64_t(tokens) * v_heads * head_dim * 20ull,
         std::uint64_t(tokens) * v_heads * head_dim * 4ull);
     gdn_recurrent_norm_kernel<<<grid, 512, 0, stream>>>(
+        qkvz, state, out, tokens, v_heads, k_heads, head_dim, q_offset, k_offset, v_offset,
+        z_offset, stride, ba, dt_bias, ssm_a, norm_w, eps, gate_silu, ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void gdn_chunk_prefill_f32(const float* qkvz, float* state, float* out, int tokens,
+                           int v_heads, int k_heads, int head_dim, int q_offset, int k_offset,
+                           int v_offset, int z_offset, int stride, const float* ba,
+                           const float* dt_bias, const float* ssm_a, const float* norm_w,
+                           float eps, hipStream_t stream, bool gate_silu) {
+    if (tokens <= 0 || head_dim != 128) return;
+    const unsigned grid = static_cast<unsigned>(v_heads);
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "qwen4_gdn_chunk_prefill", grid, 1, 1, 512, 1, 1, 0,
+        std::uint64_t(v_heads) * head_dim * head_dim * 8ull +
+            std::uint64_t(tokens) * v_heads * head_dim * 20ull,
+        std::uint64_t(tokens) * v_heads * head_dim * 4ull);
+    gdn_chunk_prefill_kernel<<<grid, 512, 0, stream>>>(
         qkvz, state, out, tokens, v_heads, k_heads, head_dim, q_offset, k_offset, v_offset,
         z_offset, stride, ba, dt_bias, ssm_a, norm_w, eps, gate_silu, ts.slot, ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
