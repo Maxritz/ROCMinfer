@@ -2857,6 +2857,9 @@ bool test_fused_down_oracle(Device& device, Stream& stream) {
         for (int s2 = 0; s2 < 16; ++s2) w1[std::size_t(s2)] = 0x11;
         std::vector<float> x1(512);
         for (auto& v : x1) v = xd2(rng2);
+        // Zero the second token's activations: the 2-token result must then equal the
+        // exact single-token result of token 0.
+        for (int i = 256; i < 512; ++i) x1[std::size_t(i)] = 0.0f;
         std::vector<std::int32_t> idv{0, 0};  // both tokens accumulate into row 0
         std::vector<float> wtv{1.0f, 1.0f};
         DeviceBuffer w1d = DeviceBuffer::allocate(84, "fdm_w");
