@@ -22786,7 +22786,7 @@ struct GenericRuntime::Impl {
                 d.q.as<float>(), d.ctx_k[l].as<std::uint16_t>(),
                 d.ctx_v[l].as<std::uint16_t>(), d.window, d.blk_k.as<std::uint16_t>(),
                 d.blk_v.as<std::uint16_t>(), d.attn_out.as<float>(), W, d.q_heads, d.kv_heads, D,
-                F, d.window, 1.0f / std::sqrt(static_cast<float>(D)), sh);
+                F, d.window, 1.0f / std::sqrt(static_cast<float>(D)), false, sh);
             df2_linear(df2_t(p + "attn_output.weight"), W, Q, H, d.attn_out.as<float>(), H,
                        d.proj.as<float>(), "df2.o");
             ops::dflash2::conv2_f32(d.proj.as<float>(), d.coeff.as<float>(), attn_base, W, H,

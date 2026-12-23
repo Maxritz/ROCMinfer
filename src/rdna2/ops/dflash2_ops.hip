@@ -105,12 +105,12 @@ __launch_bounds__(128) __global__ void store_block_kv_kernel(
     }
 }
 
-__launch_bounds__(128) __global__ void attention_kernel(
+__launch_bounds__(256) __global__ void attention_kernel(
     const float* __restrict__ q, const std::uint16_t* __restrict__ ctx_k,
     const std::uint16_t* __restrict__ ctx_v, int ctx_slots,
     const std::uint16_t* __restrict__ blk_k, const std::uint16_t* __restrict__ blk_v,
     float* __restrict__ out, int rows, int q_heads, int kv_heads, int D, int frontier,
-    int window, float scale, TraceSlot* __restrict__ trace_slot,
+    int window, float scale, int causal, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     const int task = int(blockIdx.x);
@@ -153,6 +153,9 @@ __launch_bounds__(128) __global__ void attention_kernel(
     }
     const std::int64_t blk_head = std::int64_t(kvh) * rows * D;
     for (int j = 0; j < rows; ++j) {
+        // Causal proposal blocks (Qwen4's DFlash2): a block row sees the block rows at or
+        // before it. The context term above stays the symmetric window.
+        if (causal != 0 && j > t) break;
         const std::int64_t at = blk_head + std::int64_t(j) * D;
         step(blk_k + at, blk_v + at);
     }
@@ -277,7 +280,16 @@ __device__ __forceinline__ float q2_0_row_value(const std::uint8_t* row, int idx
     return float(code - 1) * d;
 }
 
-template <bool Q2>
+__device__ __forceinline__ float q8_0_row_value(const std::uint8_t* row, int idx) {
+    const int blk_i = idx >> 5;
+    const int off = idx & 31;
+    const std::uint8_t* blk = row + std::int64_t(blk_i) * 34;
+    const float d = fp16_to_f32(std::uint16_t(blk[0]) | (std::uint16_t(blk[1]) << 8));
+    return d * float(static_cast<std::int8_t>(blk[2 + off]));
+}
+
+// CB: 0 = Q4_K rows (144 B / 256), 1 = Q2_0 rows (72 B / 256), 2 = Q8_0 rows (272 B / 256).
+template <int CB>
 __launch_bounds__(256) __global__ void selector_step_kernel(
     const std::uint8_t* __restrict__ pred_cb, const std::uint8_t* __restrict__ succ_cb,
     const float* __restrict__ g, const std::int32_t* __restrict__ cand_ids,
@@ -290,17 +302,19 @@ __launch_bounds__(256) __global__ void selector_step_kernel(
     __shared__ float red[8];
     const int tid = int(threadIdx.x);
     const int p = *prev;
-    constexpr int kRowBytes = 144;
-    constexpr int kQ2RowBytes = 72;
-    const int row_bytes = Q2 ? kQ2RowBytes : kRowBytes;
-    const float pv = Q2 ? q2_0_row_value(pred_cb + std::int64_t(p) * row_bytes, tid)
-                        : q4k_row_value(pred_cb + std::int64_t(p) * row_bytes, tid);
+    constexpr int kRowBytes[3] = {144, 72, 272};
+    const int row_bytes = kRowBytes[CB];
+    auto row_value = [](const std::uint8_t* base, int idx) {
+        if constexpr (CB == 1) return q2_0_row_value(base, idx);
+        else if constexpr (CB == 2) return q8_0_row_value(base, idx);
+        else return q4k_row_value(base, idx);
+    };
+    const float pv = row_value(pred_cb + std::int64_t(p) * row_bytes, tid);
     prod[tid] = pv * g[tid];
     __syncthreads();
     for (int c = 0; c < count; ++c) {
         const int id = cand_ids[c];
-        const float v = Q2 ? q2_0_row_value(succ_cb + std::int64_t(id) * row_bytes, tid)
-                           : q4k_row_value(succ_cb + std::int64_t(id) * row_bytes, tid);
+        const float v = row_value(succ_cb + std::int64_t(id) * row_bytes, tid);
         const float total = block_sum(prod[tid] * v, red, 8);
         if (tid == 0) {
             float e = cand_scores[c] + total;
@@ -377,19 +391,20 @@ void store_block_kv_f32(const float* kv, const float* key_norm, int rows, int kv
 void attention_f32(const float* q, const std::uint16_t* ctx_k, const std::uint16_t* ctx_v,
                    int ctx_slots, const std::uint16_t* blk_k, const std::uint16_t* blk_v,
                    float* out, int rows, int q_heads, int kv_heads, int head_dim, int frontier,
-                   int window, float scale, hipStream_t stream) {
+                   int window, float scale, bool causal, hipStream_t stream) {
     if (rows <= 0 || q_heads <= 0 || kv_heads <= 0) return;
-    if (head_dim != 128 || q_heads % kv_heads != 0 || q_heads / kv_heads > 4 || window < 1 ||
+    if (head_dim != 128 || q_heads % kv_heads != 0 || q_heads / kv_heads > 8 || window < 1 ||
         ctx_slots < 1)
         throw std::invalid_argument("dflash2::attention_f32: invalid geometry");
+    const int group = q_heads / kv_heads;
     const unsigned grid = static_cast<unsigned>(rows * kv_heads);
     auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
-        "df2.attention", grid, 1, 1, 128, 1, 1, 0,
+        "df2.attention", grid, 1, 1, 32 * group, 1, 1, 0,
         std::uint64_t(rows) * q_heads * head_dim * 4ull,
         std::uint64_t(rows) * q_heads * head_dim * 4ull);
-    attention_kernel<<<grid, 128, 0, stream>>>(
+    attention_kernel<<<grid, 32 * group, 0, stream>>>(
         q, ctx_k, ctx_v, ctx_slots, blk_k, blk_v, out, rows, q_heads, kv_heads, head_dim,
-        frontier, window, scale, ts.slot, ts.block_end);
+        frontier, window, scale, causal ? 1 : 0, ts.slot, ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }
@@ -418,9 +433,25 @@ void selector_step_q4k_f32(const std::uint8_t* pred_codebook, const std::uint8_t
     auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
         "df2.selector", 1, 1, 1, 256, 1, 1, 0,
         std::uint64_t(count) * 2ull * 144ull, 8ull);
-    selector_step_kernel<false><<<1, 256, 0, stream>>>(pred_codebook, succ_codebook, g, cand_ids,
-                                                       cand_scores, prev, draft, count, softcap,
-                                                       ts.slot, ts.block_end);
+    selector_step_kernel<0><<<1, 256, 0, stream>>>(pred_codebook, succ_codebook, g, cand_ids,
+                                                   cand_scores, prev, draft, count, softcap,
+                                                   ts.slot, ts.block_end);
+    ::ninfer::rdna2::detail::trace_end_kernel();
+    NINFER_HIP_CHECK(hipGetLastError());
+}
+
+void selector_step_q8_0_f32(const std::uint8_t* pred_codebook, const std::uint8_t* succ_codebook,
+                            const float* g, const std::int32_t* cand_ids,
+                            const float* cand_scores, std::int32_t* prev, std::int32_t* draft,
+                            int rank, int count, float softcap, hipStream_t stream) {
+    if (rank != 256 || count < 1 || count > 16)
+        throw std::invalid_argument("dflash2::selector_step_q8_0_f32: rank 256 and 1..16 candidates");
+    auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
+        "df2.selector_q8_0", 1, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(count) * 2ull * 272ull, 8ull);
+    selector_step_kernel<2><<<1, 256, 0, stream>>>(pred_codebook, succ_codebook, g, cand_ids,
+                                                   cand_scores, prev, draft, count, softcap,
+                                                   ts.slot, ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }
@@ -434,9 +465,9 @@ void selector_step_q2_0_f32(const std::uint8_t* pred_codebook, const std::uint8_
     auto ts = ::ninfer::rdna2::detail::trace_begin_kernel(
         "df2.selector_q2_0", 1, 1, 1, 256, 1, 1, 0,
         std::uint64_t(count) * 2ull * 72ull, 8ull);
-    selector_step_kernel<true><<<1, 256, 0, stream>>>(pred_codebook, succ_codebook, g, cand_ids,
-                                                      cand_scores, prev, draft, count, softcap,
-                                                      ts.slot, ts.block_end);
+    selector_step_kernel<1><<<1, 256, 0, stream>>>(pred_codebook, succ_codebook, g, cand_ids,
+                                                   cand_scores, prev, draft, count, softcap,
+                                                   ts.slot, ts.block_end);
     ::ninfer::rdna2::detail::trace_end_kernel();
     NINFER_HIP_CHECK(hipGetLastError());
 }

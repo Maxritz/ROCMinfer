@@ -31,11 +31,13 @@ void store_block_kv_f32(const float* kv, const float* key_norm, int rows, int kv
 // Non-causal symmetric-window GQA attention over a context ring [kv_heads][ctx_slots][D] and
 // the current block [kv_heads][rows][D], both F16. Query row t has position frontier + t;
 // context keys are visible for |pos_key - pos_query| < window, block keys for all j.</br>
-// q/out layout [rows][q_heads * head_dim] F32. group = q_heads / kv_heads must be 1..4.
+// q/out layout [rows][q_heads * head_dim] F32. group = q_heads / kv_heads must be 1..8.
+// causal: block row t sees block rows j <= t only (Qwen4's DFlash2); the window term is
+// unchanged.
 void attention_f32(const float* q, const std::uint16_t* ctx_k, const std::uint16_t* ctx_v,
                    int ctx_slots, const std::uint16_t* blk_k, const std::uint16_t* blk_v,
                    float* out, int rows, int q_heads, int kv_heads, int head_dim, int frontier,
-                   int window, float scale, hipStream_t stream);
+                   int window, float scale, bool causal, hipStream_t stream);
 
 // Top-k candidates per row of mutable FP32 logits [rows][vocab], over columns [0, valid),
 // descending score with lower id first on ties (NaN skipped). Selected columns are set to
@@ -54,6 +56,11 @@ void selector_step_q4k_f32(const std::uint8_t* pred_codebook, const std::uint8_t
                            float softcap, hipStream_t stream);
 // Same selector over Q2_0 (type 42) codebook rows: 256 values = 4 x 64-value blocks x 18 B.
 void selector_step_q2_0_f32(const std::uint8_t* pred_codebook, const std::uint8_t* succ_codebook,
+                            const float* g, const std::int32_t* cand_ids,
+                            const float* cand_scores, std::int32_t* prev, std::int32_t* draft,
+                            int rank, int count, float softcap, hipStream_t stream);
+// Same selector over Q8_0 (type 8) codebook rows: 256 values = 8 x 32-value blocks x 34 B.
+void selector_step_q8_0_f32(const std::uint8_t* pred_codebook, const std::uint8_t* succ_codebook,
                             const float* g, const std::int32_t* cand_ids,
                             const float* cand_scores, std::int32_t* prev, std::int32_t* draft,
                             int rank, int count, float softcap, hipStream_t stream);

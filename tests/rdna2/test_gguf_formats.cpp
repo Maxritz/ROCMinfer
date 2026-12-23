@@ -9293,6 +9293,93 @@ bool test_dflash2_ops(Device& device, Stream& stream) {
             std::printf("dflash2_selector_q2_0 id=%d edge=%.5f PASS\n", expect, best);
         }
     }
+    // Selector step over Q8_0 (type 8) codebook rows: 8 x 32-value blocks x 34 B = 272 B.
+    {
+        const int vocab = 32, rank = 256;
+        const std::size_t row_bytes = 272;
+        std::vector<std::uint8_t> pred(std::size_t(vocab) * row_bytes),
+            succ(std::size_t(vocab) * row_bytes);
+        std::uniform_int_distribution<int> bd(0, 255);
+        for (auto& b : pred) b = static_cast<std::uint8_t>(bd(rng));
+        for (auto& b : succ) b = static_cast<std::uint8_t>(bd(rng));
+        const __half half_scale = __float2half_rn(0.25f);
+        std::uint16_t half_bits = 0;
+        std::memcpy(&half_bits, &half_scale, 2);
+        for (int r = 0; r < vocab; ++r) {
+            for (auto* cb : {&pred, &succ}) {
+                for (int blk_i = 0; blk_i < 8; ++blk_i) {
+                    std::uint8_t* blk = cb->data() + std::size_t(r) * row_bytes + blk_i * 34;
+                    blk[0] = static_cast<std::uint8_t>(half_bits & 0xFFu);
+                    blk[1] = static_cast<std::uint8_t>(half_bits >> 8);
+                }
+            }
+        }
+        auto dec = [](const std::uint8_t* row, float* out) {
+            auto f16 = [](std::uint16_t bits) {
+                __half hh;
+                std::memcpy(&hh, &bits, 2);
+                return __half2float(hh);
+            };
+            for (int idx = 0; idx < 256; ++idx) {
+                const int bi = idx >> 5;
+                const int off = idx & 31;
+                const std::uint8_t* blk = row + bi * 34;
+                const float d = f16(std::uint16_t(blk[0]) | (std::uint16_t(blk[1]) << 8));
+                out[idx] = d * float(static_cast<std::int8_t>(blk[2 + off]));
+            }
+        };
+        std::vector<float> g(rank);
+        for (auto& v : g) v = dist(rng);
+        std::vector<std::int32_t> cands(16);
+        std::vector<float> unary(16);
+        for (int i = 0; i < 16; ++i) cands[std::size_t(i)] = (i * 4 + 3) % vocab;
+        for (auto& v : unary) v = dist(rng);
+        DeviceBuffer pd = DeviceBuffer::allocate(pred.size(), "df2q8_pred");
+        DeviceBuffer sd = DeviceBuffer::allocate(succ.size(), "df2q8_succ");
+        DeviceBuffer gd = DeviceBuffer::allocate(g.size() * 4, "df2q8_g");
+        DeviceBuffer cid = DeviceBuffer::allocate(16 * 4, "df2q8_cid");
+        DeviceBuffer cs = DeviceBuffer::allocate(16 * 4, "df2q8_cs");
+        DeviceBuffer prev = DeviceBuffer::allocate(4, "df2q8_prev");
+        DeviceBuffer draft = DeviceBuffer::allocate(4, "df2q8_draft");
+        h2d(pd, pred, stream);
+        h2d(sd, succ, stream);
+        h2d(gd, g, stream);
+        h2d(cid, cands, stream);
+        h2d(cs, unary, stream);
+        const std::int32_t anchor = 5;
+        NINFER_HIP_CHECK(hipMemcpyAsync(prev.data(), &anchor, 4, hipMemcpyHostToDevice, h));
+        ops::dflash2::selector_step_q8_0_f32(
+            pd.as<std::uint8_t>(), sd.as<std::uint8_t>(), gd.as<float>(),
+            cid.as<std::int32_t>(), cs.as<float>(), prev.as<std::int32_t>(),
+            draft.as<std::int32_t>(), rank, 16, 0.0f, h);
+        NINFER_HIP_CHECK(hipStreamSynchronize(h));
+        const auto got_draft = d2h<std::int32_t>(draft, 1, stream);
+        const auto got_prev = d2h<std::int32_t>(prev, 1, stream);
+        std::vector<float> pv(256), prod(256);
+        dec(pred.data() + std::size_t(anchor) * row_bytes, pv.data());
+        for (int r = 0; r < 256; ++r) prod[std::size_t(r)] = pv[std::size_t(r)] * g[std::size_t(r)];
+        float best = -INFINITY;
+        int bc = 0;
+        for (int c = 0; c < 16; ++c) {
+            std::vector<float> sv(256);
+            dec(succ.data() + std::size_t(cands[std::size_t(c)]) * row_bytes, sv.data());
+            float dot = 0.0f;
+            for (int r = 0; r < 256; ++r) dot += prod[std::size_t(r)] * sv[std::size_t(r)];
+            const float e = unary[std::size_t(c)] + dot;
+            if (e > best) {
+                best = e;
+                bc = c;
+            }
+        }
+        const int expect = cands[std::size_t(bc)];
+        if (got_draft[0] != expect || got_prev[0] != expect) {
+            std::fprintf(stderr, "dflash2_selector_q8_0 mismatch got=%d/%d expect=%d\n",
+                         got_draft[0], got_prev[0], expect);
+            ok = false;
+        } else {
+            std::printf("dflash2_selector_q8_0 id=%d edge=%.5f PASS\n", expect, best);
+        }
+    }
     // Symmetric-window attention over a ring and the block vs host oracle.
     {
         const int rows = 4, qh = 8, kvh = 2, D = 128, slots = 8;
@@ -9326,73 +9413,82 @@ bool test_dflash2_ops(Device& device, Stream& stream) {
         h2d(bvd, blkv, stream);
         h2d(qd, q, stream);
         const float scale = 1.0f / std::sqrt(float(D));
-        ops::dflash2::attention_f32(
-            qd.as<float>(), ckd.as<std::uint16_t>(), cvd.as<std::uint16_t>(), slots,
-            bkd.as<std::uint16_t>(), bvd.as<std::uint16_t>(), od.as<float>(), rows, qh, kvh, D,
-            frontier, window, scale, h);
-        NINFER_HIP_CHECK(hipStreamSynchronize(h));
-        const auto got = d2h<float>(od, q.size(), stream);
         auto hf = [](std::uint16_t bits) {
             __half hh;
             std::memcpy(&hh, &bits, 2);
             return __half2float(hh);
         };
-        double max_abs = 0.0, mag = 0.0;
-        for (int t = 0; t < rows; ++t)
-            for (int hd = 0; hd < qh; ++hd) {
-                const int kh = hd / group;
-                const int pos = frontier + t;
-                int lo = std::max(0, pos - window + 1);
-                std::vector<float> sc;
-                float mx = -INFINITY;
-                for (int p = lo; p < frontier; ++p) {
-                    const int slot = p % slots;
-                    const std::size_t kb = (std::size_t(kh) * slots + slot) * D;
-                    const float* qr = q.data() + (std::size_t(t) * qh + hd) * D;
-                    float dot = 0.0f;
-                    for (int d = 0; d < D; ++d)
-                        dot += qr[d] * hf(ctxk[kb + d]) * scale;
-                    sc.push_back(dot);
-                    mx = std::max(mx, dot);
+        // The causal run is the same oracle with the block rows bounded by t (Qwen4's
+        // DFlash2 proposal blocks); the context term keeps the symmetric window.
+        auto check = [&](bool causal) {
+            ops::dflash2::attention_f32(
+                qd.as<float>(), ckd.as<std::uint16_t>(), cvd.as<std::uint16_t>(), slots,
+                bkd.as<std::uint16_t>(), bvd.as<std::uint16_t>(), od.as<float>(), rows, qh, kvh,
+                D, frontier, window, scale, causal, h);
+            NINFER_HIP_CHECK(hipStreamSynchronize(h));
+            const auto got = d2h<float>(od, q.size(), stream);
+            double max_abs = 0.0, mag = 0.0;
+            for (int t = 0; t < rows; ++t)
+                for (int hd = 0; hd < qh; ++hd) {
+                    const int kh = hd / group;
+                    const int pos = frontier + t;
+                    int lo = std::max(0, pos - window + 1);
+                    std::vector<float> sc;
+                    float mx = -INFINITY;
+                    for (int p = lo; p < frontier; ++p) {
+                        const int slot = p % slots;
+                        const std::size_t kb = (std::size_t(kh) * slots + slot) * D;
+                        const float* qr = q.data() + (std::size_t(t) * qh + hd) * D;
+                        float dot = 0.0f;
+                        for (int d = 0; d < D; ++d)
+                            dot += qr[d] * hf(ctxk[kb + d]) * scale;
+                        sc.push_back(dot);
+                        mx = std::max(mx, dot);
+                    }
+                    const int jmax = causal ? t + 1 : rows;
+                    for (int j = 0; j < jmax; ++j) {
+                        const std::size_t kb = (std::size_t(kh) * rows + j) * D;
+                        const float* qr = q.data() + (std::size_t(t) * qh + hd) * D;
+                        float dot = 0.0f;
+                        for (int d = 0; d < D; ++d) dot += qr[d] * hf(blkk[kb + d]) * scale;
+                        sc.push_back(dot);
+                        mx = std::max(mx, dot);
+                    }
+                    float sum = 0.0f;
+                    for (float& v : sc) {
+                        v = std::exp(v - mx);
+                        sum += v;
+                    }
+                    float* ref = new float[D]();
+                    for (std::size_t i = 0; i < sc.size(); ++i) {
+                        const float w = sc[i] / sum;
+                        const std::size_t kb =
+                            i < std::size_t(frontier - lo)
+                                ? (std::size_t(kh) * slots + (lo + int(i)) % slots) * D
+                                : (std::size_t(kh) * rows + (int(i) - (frontier - lo))) * D;
+                        const std::uint16_t* vv = i < std::size_t(frontier - lo)
+                                                     ? ctxv.data() + kb
+                                                     : blkv.data() + kb;
+                        for (int d = 0; d < D; ++d) ref[d] += w * hf(vv[d]);
+                    }
+                    const float* gp = got.data() + (std::size_t(t) * qh + hd) * D;
+                    for (int d = 0; d < D; ++d) {
+                        max_abs = std::max(max_abs, std::fabs(double(ref[d]) - double(gp[d])));
+                        mag = std::max(mag, std::fabs(double(ref[d])));
+                    }
+                    delete[] ref;
                 }
-                for (int j = 0; j < rows; ++j) {
-                    const std::size_t kb = (std::size_t(kh) * rows + j) * D;
-                    const float* qr = q.data() + (std::size_t(t) * qh + hd) * D;
-                    float dot = 0.0f;
-                    for (int d = 0; d < D; ++d) dot += qr[d] * hf(blkk[kb + d]) * scale;
-                    sc.push_back(dot);
-                    mx = std::max(mx, dot);
-                }
-                float sum = 0.0f;
-                for (float& v : sc) {
-                    v = std::exp(v - mx);
-                    sum += v;
-                }
-                float* ref = new float[D]();
-                for (std::size_t i = 0; i < sc.size(); ++i) {
-                    const float w = sc[i] / sum;
-                    const std::size_t kb = i < std::size_t(frontier - lo)
-                                               ? (std::size_t(kh) * slots + (lo + int(i)) % slots) * D
-                                               : (std::size_t(kh) * rows +
-                                                  (int(i) - (frontier - lo))) * D;
-                    const std::uint16_t* vv = i < std::size_t(frontier - lo) ? ctxv.data() + kb
-                                                                             : blkv.data() + kb;
-                    for (int d = 0; d < D; ++d) ref[d] += w * hf(vv[d]);
-                }
-                const float* gp = got.data() + (std::size_t(t) * qh + hd) * D;
-                for (int d = 0; d < D; ++d) {
-                    max_abs = std::max(max_abs, std::fabs(double(ref[d]) - double(gp[d])));
-                    mag = std::max(mag, std::fabs(double(ref[d])));
-                }
-                delete[] ref;
+            if (max_abs > 1e-3 + 1e-3 * mag) {
+                std::fprintf(stderr, "dflash2_attention%s mismatch max_abs=%.6g mag=%.6g\n",
+                             causal ? "_causal" : "", max_abs, mag);
+                ok = false;
+            } else {
+                std::printf("dflash2_attention%s max_abs=%.4g mag=%.4g PASS\n",
+                            causal ? "_causal" : "", max_abs, mag);
             }
-        if (max_abs > 1e-3 + 1e-3 * mag) {
-            std::fprintf(stderr, "dflash2_attention mismatch max_abs=%.6g mag=%.6g\n", max_abs,
-                         mag);
-            ok = false;
-        } else {
-            std::printf("dflash2_attention max_abs=%.4g mag=%.4g PASS\n", max_abs, mag);
-        }
+        };
+        check(false);
+        check(true);
     }
     return ok;
 }
