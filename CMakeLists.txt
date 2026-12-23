@@ -9,6 +9,7 @@ set(ROCMINFER_GPU_ARCHS "gfx1031" CACHE STRING "HIP offload architectures")
 # ROCm ships its own clang; use it for C++ and for HIP sources (compiled with -x hip).
 if(EXISTS "${ROCM_PATH}")
   set(CMAKE_CXX_COMPILER "${ROCM_PATH}/lib/llvm/bin/clang++.exe" CACHE FILEPATH "C++ compiler")
+  set(CMAKE_C_COMPILER "${ROCM_PATH}/lib/llvm/bin/clang.exe" CACHE FILEPATH "C compiler")
   list(APPEND CMAKE_PREFIX_PATH "${ROCM_PATH}")
 endif()
 
@@ -22,7 +23,7 @@ if(WIN32 AND NOT CMAKE_RC_COMPILER)
   endif()
 endif()
 
-project(rocminfer LANGUAGES CXX)
+project(rocminfer LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,6 +38,31 @@ option(ROCMINFER_USE_ROCBLAS "Link rocBLAS for dense GEMM dispatch" OFF)
 option(ROCMINFER_USE_HIPBLASLT "Link hipBLASLt for dense GEMM dispatch" OFF)
 option(ROCMINFER_USE_HIPCUB "Use hipCUB for device reductions" OFF)
 option(ROCMINFER_USE_ROCRAND "Use rocRAND for sampling" OFF)
+
+# llama-jinja: pure C++ Jinja engine used by the ported text frontend.
+add_library(rocminfer_jinja
+  third_party/llama-jinja/jinja/json.cpp
+  third_party/llama-jinja/jinja/lexer.cpp
+  third_party/llama-jinja/jinja/parser.cpp
+  third_party/llama-jinja/jinja/runtime.cpp
+  third_party/llama-jinja/jinja/string.cpp
+  third_party/llama-jinja/jinja/unicode.cpp
+  third_party/llama-jinja/jinja/value.cpp
+)
+target_include_directories(rocminfer_jinja PUBLIC third_party/llama-jinja)
+target_include_directories(rocminfer_jinja PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+# MSVC has no localtime_r; the shim maps it (same one the ported engine uses).
+if(WIN32)
+  target_compile_options(rocminfer_jinja PRIVATE
+    -include "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/text/win_time_shim.h")
+endif()
+
+# utf8proc: pure C unicode tables used by the ported text frontend.
+add_library(rocminfer_utf8proc third_party/utf8proc/utf8proc.c)
+target_include_directories(rocminfer_utf8proc PUBLIC third_party/utf8proc)
+target_compile_definitions(rocminfer_utf8proc PUBLIC UTF8PROC_STATIC)
 
 set(ROCMINFER_HIP_FLAGS
     "-x;hip;--offload-arch=${ROCMINFER_GPU_ARCHS}"
@@ -133,6 +159,40 @@ target_link_libraries(rocminfer_text PUBLIC rocminfer_artifact)
 add_executable(rocminfer_tokenize tools/tokenize.cpp)
 target_link_libraries(rocminfer_tokenize PRIVATE rocminfer_text)
 
+# Ported RDNA2 engine: the verified working implementation, namespace
+# rocminfer::engine. It keeps its internal structure under src/engine and is
+# folded into the proper layers stage by stage (docs/MIGRATION-PLAN.md).
+file(GLOB_RECURSE ROCMINFER_ENGINE_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/*.hip")
+add_library(rocminfer_engine ${ROCMINFER_ENGINE_SOURCES})
+target_link_libraries(rocminfer_engine PUBLIC rocminfer_utf8proc)
+target_link_libraries(rocminfer_engine PUBLIC rocminfer_jinja)
+target_include_directories(rocminfer_engine PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+  "${ROCM_PATH}/include"
+)
+target_link_libraries(rocminfer_engine PUBLIC "${ROCMINFER_AMD_HIP64}")
+target_compile_definitions(rocminfer_engine PUBLIC
+  ROCMINFER_ROCM_ROOT_STRING="${ROCM_PATH}"
+  NINFER_ROCM_ROOT_STRING="${ROCM_PATH}"
+  __HIP_PLATFORM_AMD__=1
+)
+# The MSVC C library headers expect the CRT linkage macros when compiled by clang.
+if(WIN32)
+  target_compile_definitions(rocminfer_engine PUBLIC _DLL _MT)
+  target_compile_options(rocminfer_engine PUBLIC -Xclang --dependent-lib=msvcrt)
+endif()
+foreach(_eng_src IN LISTS ROCMINFER_ENGINE_SOURCES)
+  if(_eng_src MATCHES "\\.hip$")
+    set_source_files_properties(${_eng_src} PROPERTIES
+      LANGUAGE CXX
+      COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
+  endif()
+endforeach()
+
 if(ROCMINFER_BUILD_TESTS)
   enable_testing()
   add_executable(rocminfer_test_device tests/core/test_device.cpp)
@@ -177,4 +237,8 @@ if(ROCMINFER_BUILD_TESTS)
   add_test(NAME ops_types COMMAND rocminfer_test_types)
   add_test(NAME pure_rocm COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_pure_rocm.cmake)
 endif()
+
+
+
+
 
