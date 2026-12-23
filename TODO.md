@@ -699,3 +699,16 @@ Measured 2026-12-23: `C:\Users\rr\Desktop\llamabins\rocm` (llama.cpp build 06a0b
 | `DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf` | 4.30 | 2.00 | 5.9 | 6.4 | 137% | 320% |
 
 Read: prefill is 3-32% of llama.cpp nearly everywhere (median ~9%) - the idle/sync chain is the gap; decode is mixed (38-186% typical, above 100% on several large MoE models: Gemma 4 26B 108%, Tiel 106%, Qwen4-35B 158%, Qwen3.8 159%, DeepSeek-V4-Flash 320%).
+
+## GEMM dispatch contract (determinism audit - 2609.11356 / 2610.36623)
+
+The reduction order of every dense GEMM route is a function of (type, rows, tokens) through `launch_matmul_type` in `src/rdna2/ops/ggml_ops.hip`. This is the auditable descriptor the determinism papers argue for: changing any row is a contract change that must re-run `test_batch_invariance` and `test_splitk_matmul`.
+
+| route | selected when (dense GEMM) | K block | split | reduce order | measured invariance |
+|---|---|---|---|---|---|
+| tile64x128 | block-256 type, tokens >= 128, blocks64 >= 40 | 128 | none | fixed tile order | not audited |
+| tile8_128 | tokens >= 33 and (rows >= 2048 or blocks8 >= 24) | 128 | none | fixed tile order | not audited |
+| tile4s | everything else | 128 (block-256) / 64 | optional split-K | ascending z | `matmul_q4k` nr=4 BITWISE, nr=64 DIFFERS 3.66e-4 (kernel selection), q8_0 vs double oracle 2.74e-05 |
+| decode multirow | tokens == 1, Q5_K/Q6_K, specific shapes | per type | none | fixed | not audited |
+
+Split-K (tile4s only) engages when scratch is present, `k >= 1024`, and `blocks = gx*gy < 40`: `split` = 8/4/2 by `blocks*8/4/2 <= 40`, halved while `ksteps < 2*split`, then dropped if the scratch cannot hold `split*blocks*2048` floats. The reduce is deterministic ascending z, but `split` depends on the token count, so results are reproducible per shape and NOT batch-invariant (the audit above measures this). Attention paths: `attention_gqa` BF16 differs 1.79e-07 at batch >= 8, KIVI attention 0.373 (residual window boundary) - both documented, non-default properties.
