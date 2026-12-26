@@ -289,7 +289,7 @@ GgufTokenizer::GgufTokenizer(const artifact::GgufFile& gguf) {
         split_pattern = ::rocminfer::text::kDeepseek3Pattern;
     } else if (pre == "laguna") {
         split_pattern = ::rocminfer::text::kLagunaSplitPattern;
-    } else if (pre == "inkling2") {
+    } else if (pre == "inkling2" || pre == "llama4") {
         split_pattern = ::rocminfer::text::kO200kSplitPattern;
     } else if (pre == "glm4" || pre == "llama-bpe" || pre == "smollm" || pre == "minicpm5" ||
                pre == "k2-horizon") {

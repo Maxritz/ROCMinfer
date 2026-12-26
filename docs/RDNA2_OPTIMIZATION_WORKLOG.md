@@ -443,6 +443,58 @@ Full verification after this change: `cmake --build build -j 9` RC=0;
 Full verification after this change: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 16/16 passed.
 
+26. **Laguna-XS.2 support** (`src/families/laguna/forward.cpp`,
+    `src/families/laguna/config.h`):
+    - `E:\Laguna-XS.2-IQ4_XS.gguf` (18.09 GB, 40 layers, hidden 2048, 48/64
+      heads per layer, 8 KV heads, 256 experts top-8, shared expert 512, window 512,
+      SWA pattern every 4th layer global) stores `laguna.attention.head_count_kv` as a
+      40-element integer array (all 8) and `laguna.attention.sliding_window_pattern` as a
+      bool array. `init_laguna` required a scalar and threw
+      `GGUF key 'laguna.attention.head_count_kv' is not an integer`.
+    - Now accepts scalar or array for `head_count_kv` (arrays must be uniform) and uses
+      `sliding_window_pattern` when present (falling back to the 4-layer period).
+    - Greedy output matches llama.cpp ROCm exactly: ours
+      `ids: 350 378 29653 17218` = `## Submission Guidelines\n\nI'm looking`;
+      llama.cpp `llama-completion -no-cnv` prints the same text.
+    - Warm benchmarks (RX 6700 XT): ours p12 **118.5 tok/s prefill / 42.01 decode**
+      (IDs `350 378 29653 17218 350 110 1919 4433`), p333 **271.9 / 32.12**; llama.cpp
+      ROCm `llama-bench -fa 1` pp12 121.85, pp333 494.48, tg32 36.65. Cold first-run
+      (12 + 4 tokens, 8 GiB host cache, no warmup) was 4.3 / 6.07 tok/s because the
+      model streams experts from disk on first use. Full details in `benchmark.md`.
+
+27. **Muse-Glimmer support** (`src/families/registry.cpp`,
+    `src/families/dense/{config,layers,forward}.cpp`, `src/runtime/gguf_runtime_impl.h`,
+    `src/text/gguf_tokenizer.cpp`, `src/ops/ggml_{kernels.h,ops.hip}`,
+    `tools/tokenize.cpp`):
+    - `E:\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` (13.44 GB, arch `muse-glimmer`,
+      52 layers, hidden 6656, 32 Q heads / 2 KV heads / head 128, FFN 19968, vocab 202048,
+      3:1 SWA 2048 pattern, `tokenizer.ggml.pre=llama4`).
+    - Implemented per llama.cpp's `models/muse-glimmer.cpp`: weightless RMSNorm of
+      embeddings; RMSNorm pre-attention/FFN; per-head QK RMSNorm; RoPE only on SWA layers
+      (theta 500000, full head_dim); attention output gate
+      `attn_out *= sigmoid(attn_gate @ normed_input)`; RMSNorm (eps 1e-8, learned weight)
+      on the output projection and down projection before the residual adds; final
+      `logits = softcap(limit=20) * tanh(logits * logit_scale / softcap)` with
+      `logit_scale=0.1961161345`. Added `attn_gate_sigmoid_mul_f32` kernel and the
+      `llama4` pre-tokenizer (same o200k/GPT-4o split regex as llama.cpp).
+    - Fixed `tools/tokenize.cpp` to actually parse the GGUF
+      (`parse_gguf_file`); it previously aggregate-initialized `GgufFile` with the path and
+      reported missing metadata. Our tokens for the test prompt match `llama-tokenize`:
+      `200000,10064,262,4243,8428,1509,262,18209,7600,328,12602,26`.
+    - Correctness: greedy output matches llama.cpp ROCm. Ours emits
+      `200007 200022 140680 328 76976 200023 592 262`
+      (`<|eom|><|start|>assistant to=user<|message|>In a`); llama.cpp hides the leading EOG
+      `<|eom|>` and prints `<|start|>assistant to=user<|message|>In a`.
+      `llama-bench -fa 1` on this card: pp12 **90.76**, tg8 **19.47**.
+    - Current performance before the dense-residency fix: prefill 4.1-5.4 tok/s, decode
+      1.56-1.72 tok/s. Startup reports `pinned_slots=10416 cache_slots=0` because the
+      13.44 GB of weights exceed the 10.48 GiB VRAM cache budget; the remaining ~0.3 GB is
+      served from the 16 MiB fallback dense ring (disk/H2D on every token). This is the
+      next optimization target.
+
+Full verification after this change: `cmake --build build -j 9` RC=0;
+`ctest --test-dir build --output-on-failure` = 16/16 passed.
+
 ## Measured comparisons (CPU vs GPU, same artifacts)
 
 All runs were exclusive on the RX 6700 XT with default engine settings unless noted.
@@ -502,7 +554,9 @@ All runs used one process at a time with the default auto VRAM budget.
 | K2-Horizon-MoVA-36B-A4B-Q4_K_M | k2-horizon | PASS | ids `13 373 3037 7433` |
 | Whittle-Next-27B-A3B-v4.4-Q5_K_M | qwen4exp | PASS | ids `11 353 1044 264` |
 | Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI | qwen4exp | PASS after matmul fix | Task A IDs `6065 417` |
-| hy4 / laguna | — | NOT TESTED | no complete artifact for these families on D:/E: |
+| Laguna-XS.2-IQ4_XS | laguna | PASS | head_count_kv array fix; greedy output matches llama.cpp (`## Submission Guidelines\n\nI'm looking`), ids `350 378 29653 17218`; warm p12 118.5/42.01, p333 271.9/32.12 |
+| Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S | muse-glimmer | PASS | dense family extension + llama4 pre-tokenizer; greedy output matches llama.cpp (ours `200007 200022 140680 328 76976 200023 592 262`, llama hides leading `<|eom|>`); performance pre-optimization 4-5/1.6 tok/s due to unpinned weights |
+| hy4 | hy_v4_flash | NOT TESTED | no complete artifact on D:/E: |
 
 Note: `cache_slots`/VRAM auto budget intentionally uses close to the whole 12 GB card
 (about 10.2 GiB on the short smoke run) because it is a weight cache. Use `--vram-mib N` to

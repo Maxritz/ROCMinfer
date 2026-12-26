@@ -16,7 +16,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        rocminfer::artifact::GgufFile gguf(argv[1]);
+        rocminfer::artifact::GgufFile gguf = rocminfer::artifact::parse_gguf_file(argv[1]);
         rocminfer::text::GgufTokenizer tok(gguf);
         std::vector<std::string> inputs;
         for (int i = 2; i < argc; ++i) inputs.emplace_back(argv[i]);

@@ -303,7 +303,9 @@ void attention_gqa_paged_rows_f32(const float* q, const std::uint64_t* const* pa
                                   int cache_rows = 0);
 // Per-head softplus attention output gate: out[t, h, d] *= softplus(gate[t, h]).
 void attn_gate_softplus_mul_f32(float* out, const float* gate, int tokens, int heads,
-                                int head_dim, hipStream_t stream);
+                                 int head_dim, hipStream_t stream);
+// Elementwise attention output gate: out[i] *= sigmoid(gate[i]) for n elements.
+void attn_gate_sigmoid_mul_f32(float* out, const float* gate, int n, hipStream_t stream);
 void row_store_bf16(std::uint16_t* dst, const float* src, int tokens, int pos0, int width,
                     int max_context, hipStream_t stream);
 // DeepSeek-V2 MLA: q_absorbed[t,h,0..512) = W_k[h]^T q_nope[t,h] using Q4_K rows of

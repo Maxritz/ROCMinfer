@@ -16,7 +16,9 @@ FamilyKind family_kind(std::string_view architecture) noexcept {
     if (architecture == "k2-horizon") return FamilyKind::k2;
     if (architecture == "deepseek2") return FamilyKind::deepseek2;
     if (architecture == "deepseek4") return FamilyKind::deepseek4;
-    if (architecture == "llama" || architecture == "qwen2" || architecture == "bitnet") return FamilyKind::dense;
+    if (architecture == "llama" || architecture == "qwen2" || architecture == "bitnet" ||
+        architecture == "muse-glimmer")
+        return FamilyKind::dense;
     return FamilyKind::unknown;
 }
 

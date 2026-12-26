@@ -8123,6 +8123,15 @@ __launch_bounds__(128) __global__ void attn_gate_softplus_mul_kernel(
     for (int d = int(threadIdx.x); d < head_dim; d += 128) p[d] *= sp;
 }
 
+__launch_bounds__(256) __global__ void attn_gate_sigmoid_mul_kernel(
+    float* __restrict__ out, const float* __restrict__ gate, int n,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i >= n) return;
+    out[i] *= 1.0f / (1.0f + expf(-gate[i]));
+}
+
 // ---------------------------------------------------------------------------
 // MoE routing and scatter/gather
 // ---------------------------------------------------------------------------
@@ -8361,9 +8370,24 @@ __launch_bounds__(256) __global__ void row_store_bf16_kernel(std::uint16_t* __re
     dst[std::uint64_t(pos) * width + col] = f32_to_bf16_rne(src[i]);
 }
 
-// One block (8 warps) per (token, head): q_abs = W_k^T * q_nope using Q4_K rows of attn_kv_b.
-// Row layout of attn_kv_b: 512 input columns (2 Q4_K superblocks), 4096 output rows ordered by
-// head (256 rows/head: first 128 k_nope, next 128 v). Connected to q_proj layout [T, heads*192].
+/**
+ * @brief Batched MLA K absorption: q_cat[t, h, 0..kv_rank) = W_k(h) * q_nope[t, h].
+ *
+ * `attn_kv_b` is Q4_K with 512 input columns (288 bytes/row) and 256 rows per head (first 128
+ * rows are k_nope, next 128 v). `q_proj` is laid out as [T, q_row_stride] with each head's
+ * q_nope at `h * head_dim_q` and q_pe at `h * head_dim_q + nope_dim`; the rotary tail is
+ * copied into q_cat[t, h, kv_rank..kv_rank+rope_dim).
+ *
+ * The original kernel launched one block per (token, head) and re-decoded the same
+ * `nope_dim x 288` weight block for every token. This version processes up to `NT`
+ * consecutive tokens per block: each decoded weight value is multiplied by `NT` query rows,
+ * so weight reads/decodes drop by up to `NT`x. One block has 8 warps; warp `w` accumulates
+ * the partial dot over output rows `i = w, w + 8, ...` for every token, then the per-token
+ * partials are reduced across the 8 warps.
+ *
+ * @tparam NT Maximum tokens per block (1, 4 or 8).
+ */
+template <int NT>
 __launch_bounds__(256) __global__ void mla_absorb_q4k_kernel(
     const std::uint8_t* __restrict__ kv_b, int tokens, int heads, int nope_dim, int kv_rank,
     int rope_dim, const float* __restrict__ q_proj, int q_row_stride, int head_dim_q,
@@ -8371,55 +8395,82 @@ __launch_bounds__(256) __global__ void mla_absorb_q4k_kernel(
     unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     extern __shared__ float smem[];
-    // smem layout: [8 warps][512] partials, then 128 q_nope values.
+    // smem layout: [8 warps][512] partials, then [NT][256] staged q_nope.
     constexpr int kWarps = 8;
     constexpr int kMaxKv = 512;
+    constexpr int kMaxNope = 256;
     float* partial = smem;
     float* qn = smem + kWarps * kMaxKv;
-    const int t = int(blockIdx.x);
+    const int t0 = int(blockIdx.x) * NT;
     const int h = int(blockIdx.y);
-    if (t >= tokens || h >= heads) return;
+    if (t0 >= tokens || h >= heads) return;
+    const int nt = min(NT, tokens - t0);
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    if (tid < nope_dim)
-        qn[tid] = q_proj[std::uint64_t(t) * q_row_stride + std::uint64_t(h) * head_dim_q + tid];
     const int qk_width = kv_rank + rope_dim;
-    float* qrow = q_cat + (std::uint64_t(t) * heads + h) * qk_width;
-    if (tid < rope_dim) {
-        qrow[kv_rank + tid] =
-            q_proj[std::uint64_t(t) * q_row_stride + std::uint64_t(h) * head_dim_q +
-                   nope_dim + tid];
+    const int row_base = h * 256;
+    for (int j = tid; j < nt * nope_dim; j += 256) {
+        const int ti = j / nope_dim;
+        const int d = j - ti * nope_dim;
+        qn[ti * kMaxNope + d] =
+            q_proj[std::uint64_t(t0 + ti) * q_row_stride +
+                    std::uint64_t(h) * head_dim_q + d];
+    }
+    if (tid < nt * rope_dim) {
+        const int ti = tid / rope_dim;
+        const int d = tid - ti * rope_dim;
+        float* qrow = q_cat + (std::uint64_t(t0 + ti) * heads + h) * qk_width;
+        qrow[kv_rank + d] =
+            q_proj[std::uint64_t(t0 + ti) * q_row_stride +
+                    std::uint64_t(h) * head_dim_q + nope_dim + d];
     }
     __syncthreads();
     constexpr int kRowBytes = 288; // 512 values as two Q4_K blocks
-    const int row_base = h * 256;
-    float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc0[NT][8];
+    float acc1[NT][8];
+#pragma unroll
+    for (int ti = 0; ti < NT; ++ti) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc0[ti][j] = 0.0f;
+            acc1[ti][j] = 0.0f;
+        }
+    }
     int idx0[8], idx1[8];
     for (int i = warp; i < nope_dim; i += kWarps) {
         const std::uint8_t* row = kv_b + std::uint64_t(row_base + i) * kRowBytes;
         float v0[8], v1[8];
         decode256<kQ4_K>(row, lane, v0, idx0);
         decode256<kQ4_K>(row + 144, lane, v1, idx1);
-        const float qv = qn[i];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            acc0[j] = fmaf(qv, v0[j], acc0[j]);
-            acc1[j] = fmaf(qv, v1[j], acc1[j]);
+        for (int ti = 0; ti < NT; ++ti) {
+            if (ti >= nt) break;
+            const float qv = qn[ti * kMaxNope + i];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc0[ti][j] = fmaf(qv, v0[j], acc0[ti][j]);
+                acc1[ti][j] = fmaf(qv, v1[j], acc1[ti][j]);
+            }
         }
     }
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        partial[warp * kMaxKv + idx0[j]] = acc0[j];
-        partial[warp * kMaxKv + 256 + idx1[j]] = acc1[j];
-    }
-    __syncthreads();
-    for (int j = tid; j < kv_rank; j += 256) {
-        float sum = 0.0f;
+    for (int ti = 0; ti < NT; ++ti) {
+        if (ti >= nt) break;
+        __syncthreads();
 #pragma unroll
-        for (int w = 0; w < kWarps; ++w) sum += partial[w * kMaxKv + j];
-        qrow[j] = sum;
+        for (int j = 0; j < 8; ++j) {
+            partial[warp * kMaxKv + idx0[j]] = acc0[ti][j];
+            partial[warp * kMaxKv + 256 + idx1[j]] = acc1[ti][j];
+        }
+        __syncthreads();
+        float* qrow = q_cat + (std::uint64_t(t0 + ti) * heads + h) * qk_width;
+        for (int j = tid; j < kv_rank; j += 256) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) sum += partial[w * kMaxKv + j];
+            qrow[j] = sum;
+        }
     }
 }
 
@@ -17375,6 +17426,17 @@ void attn_gate_softplus_mul_f32(float* out, const float* gate, int tokens, int h
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 
+void attn_gate_sigmoid_mul_f32(float* out, const float* gate, int n, hipStream_t stream) {
+    if (n <= 0) return;
+    const unsigned grid = static_cast<unsigned>((n + 255) / 256);
+    const std::uint64_t bytes = std::uint64_t(n) * 8ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel("attn_gate_sigmoid_mul_kernel", grid, 1,
+                                                       1, 256, 1, 1, 0, bytes, bytes);
+    attn_gate_sigmoid_mul_kernel<<<grid, 256, 0, stream>>>(out, gate, n, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
 void route_sigmoid_topk_f32(const float* logits, const float* bias, int tokens, int n_experts,
                             int top_k, bool normalize, float scale, std::int32_t* out_ids,
                             float* out_weights, hipStream_t stream) {
@@ -17504,15 +17566,30 @@ void mla_absorb_q4k(const void* kv_b_dev, int tokens, int heads, int nope_dim, i
                     int rope_dim, const float* q_proj, int q_row_stride, int head_dim_q,
                     float* q_cat, hipStream_t stream) {
     if (tokens <= 0) return;
-    dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(heads), 1);
-    const int smem = (8 * 512 + 128) * int(sizeof(float));
+    const char* nt_env = std::getenv("ROCMINFER_RDNA2_MLA_ABSORB_NT");
+    int nt = nt_env ? std::atoi(nt_env) : 4;
+    if (nt != 1 && nt != 4 && nt != 8) nt = 4;
+    if (nt == 8 && tokens < 8) nt = tokens >= 4 ? 4 : 1;
+    if (nt == 4 && tokens < 4) nt = 1;
+    dim3 grid(static_cast<unsigned>((tokens + nt - 1) / nt), static_cast<unsigned>(heads), 1);
+    const int smem = (8 * 512 + nt * 256) * int(sizeof(float));
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "mla_absorb_q4k_kernel", grid.x, grid.y, 1, 256, 1, 1, static_cast<unsigned>(smem),
         std::uint64_t(tokens) * heads * std::uint64_t(nope_dim) * 288ull,
         std::uint64_t(tokens) * heads * std::uint64_t(kv_rank + rope_dim) * 4ull);
-    mla_absorb_q4k_kernel<<<grid, 256, smem, stream>>>(
-        static_cast<const std::uint8_t*>(kv_b_dev), tokens, heads, nope_dim, kv_rank, rope_dim,
-        q_proj, q_row_stride, head_dim_q, q_cat, ts.slot, ts.block_end);
+    if (nt == 8) {
+        mla_absorb_q4k_kernel<8><<<grid, 256, smem, stream>>>(
+            static_cast<const std::uint8_t*>(kv_b_dev), tokens, heads, nope_dim, kv_rank,
+            rope_dim, q_proj, q_row_stride, head_dim_q, q_cat, ts.slot, ts.block_end);
+    } else if (nt == 4) {
+        mla_absorb_q4k_kernel<4><<<grid, 256, smem, stream>>>(
+            static_cast<const std::uint8_t*>(kv_b_dev), tokens, heads, nope_dim, kv_rank,
+            rope_dim, q_proj, q_row_stride, head_dim_q, q_cat, ts.slot, ts.block_end);
+    } else {
+        mla_absorb_q4k_kernel<1><<<grid, 256, smem, stream>>>(
+            static_cast<const std::uint8_t*>(kv_b_dev), tokens, heads, nope_dim, kv_rank,
+            rope_dim, q_proj, q_row_stride, head_dim_q, q_cat, ts.slot, ts.block_end);
+    }
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }

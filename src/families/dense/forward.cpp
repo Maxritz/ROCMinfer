@@ -7,6 +7,7 @@ void GenericRuntime::Impl::init_dense() {
         const std::string& a = arch;
         c.bitnet = (a == "bitnet");
         c.qwen2 = (a == "qwen2");
+        c.muse = (a == "muse-glimmer");
         c.layers = static_cast<int>(gguf.value(a + ".block_count").require_u64((a + ".block_count").c_str()));
         c.hidden = static_cast<int>(gguf.value(a + ".embedding_length").require_u64((a + ".embedding_length").c_str()));
         c.heads = static_cast<int>(gguf.value(a + ".attention.head_count").require_u64((a + ".attention.head_count").c_str()));
@@ -14,6 +15,31 @@ void GenericRuntime::Impl::init_dense() {
         c.inter = static_cast<int>(gguf.value(a + ".feed_forward_length").require_u64((a + ".feed_forward_length").c_str()));
         c.eps = static_cast<float>(gguf.value(a + ".attention.layer_norm_rms_epsilon")
                                        .require_f64((a + ".attention.layer_norm_rms_epsilon").c_str()));
+        if (c.muse) {
+            // Muse-Glimmer: hybrid SWA/global layers, embedding RMSNorm, QK norm, sigmoid
+            // attention gate, post-attn/post-FFN RMSNorm and scaled/softcapped logits.
+            if (gguf.contains(a + ".attention.sliding_window"))
+                c.window = static_cast<int>(gguf.value(a + ".attention.sliding_window")
+                                                 .require_u64((a + ".attention.sliding_window").c_str()));
+            if (gguf.contains(a + ".attention.sliding_window_pattern")) {
+                const auto& pat = gguf.value(a + ".attention.sliding_window_pattern");
+                if (pat.type != artifact::GgufValueType::Array ||
+                    static_cast<int>(pat.bools.size()) != c.layers)
+                    throw std::runtime_error("muse-glimmer: sliding_window_pattern length mismatch");
+                c.swa_pattern = pat.bools;
+            } else {
+                c.swa_pattern.assign(static_cast<std::size_t>(c.layers), 0);
+                for (int l = 0; l < c.layers; ++l)
+                    c.swa_pattern[static_cast<std::size_t>(l)] = ((l % 4) != 3) ? 1 : 0;
+            }
+            if (gguf.contains(a + ".logit_scale"))
+                c.logit_scale = static_cast<float>(gguf.value(a + ".logit_scale")
+                                                        .require_f64((a + ".logit_scale").c_str()));
+            if (gguf.contains(a + ".final_logit_softcapping"))
+                c.logit_softcap = static_cast<float>(
+                    gguf.value(a + ".final_logit_softcapping")
+                        .require_f64((a + ".final_logit_softcapping").c_str()));
+        }
         c.rope_theta = gguf.contains(a + ".rope.freq_base")
                            ? static_cast<float>(gguf.value(a + ".rope.freq_base")
                                                     .require_f64((a + ".rope.freq_base").c_str()))
@@ -64,6 +90,21 @@ void GenericRuntime::Impl::init_dense() {
                 copy_tensor_f32_to_device(*w.ffn_norm, w.ffn_norm_dev);
             } else {
                 fill_ones_to_device(c.hidden, w.ffn_norm_dev);
+            }
+            if (c.muse) {
+                // Muse-Glimmer per-layer pieces: QK RMSNorm weights, post-attention and
+                // post-FFN RMSNorm weights (eps 1e-8), and the sigmoid attention gate.
+                w.swa = static_cast<std::size_t>(l) < c.swa_pattern.size() &&
+                        c.swa_pattern[static_cast<std::size_t>(l)] != 0;
+                w.attn_q_norm = &tensor(p + "attn_q_norm.weight");
+                w.attn_k_norm = &tensor(p + "attn_k_norm.weight");
+                w.attn_post_norm = &tensor(p + "post_attention_norm.weight");
+                w.ffn_post_norm = &tensor(p + "post_ffw_norm.weight");
+                w.attn_gate = &tensor(p + "attn_gate.weight");
+                copy_tensor_f32_to_device(*w.attn_q_norm, w.q_norm_dev);
+                copy_tensor_f32_to_device(*w.attn_k_norm, w.k_norm_dev);
+                copy_tensor_f32_to_device(*w.attn_post_norm, w.attn_post_norm_dev);
+                copy_tensor_f32_to_device(*w.ffn_post_norm, w.ffn_post_norm_dev);
             }
             if (gguf.has_tensor(p + "attn_q.bias")) w.attn_q_bias = &tensor(p + "attn_q.bias");
             if (gguf.has_tensor(p + "attn_k.bias")) w.attn_k_bias = &tensor(p + "attn_k.bias");
@@ -189,6 +230,7 @@ void GenericRuntime::Impl::init_dense() {
                      dense_route_weights_dev.bytes() + dense_gather_ids_dev.bytes() +
                      dense_gather_w_dev.bytes() : 0);
         // Pin dense weights: head first (tied head shares token_embd), then every layer matrix.
+        if (c.muse) fill_ones_to_device(c.hidden, dense_embed_ones_dev);
         cache->pin_tensor(*dense_output);
         if (dense_output != dense_tok_embd)
             cache->pin_tensor(*dense_tok_embd);
@@ -200,6 +242,7 @@ void GenericRuntime::Impl::init_dense() {
             cache->pin_tensor(*w.attn_k);
             cache->pin_tensor(*w.attn_v);
             cache->pin_tensor(*w.attn_output);
+            if (c.muse) cache->pin_tensor(*w.attn_gate);
             if (c.moe) {
                 cache->pin_tensor(*w.ffn_gate_inp);
                 cache->pin_tensor(*w.ffn_gate_exps);

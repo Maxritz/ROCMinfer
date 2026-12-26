@@ -4849,6 +4849,7 @@ struct GenericRuntime::Impl {
     const GgufTensor* dense_output = nullptr;
     const GgufTensor* dense_output_norm = nullptr;
     DeviceBuffer dense_output_norm_dev;
+    DeviceBuffer dense_embed_ones_dev;
     DeviceBuffer dense_q_buf, dense_k_buf, dense_v_buf, dense_attn_out_buf;
     DeviceBuffer dense_gate_buf, dense_up_buf, dense_down_buf;
     DeviceBuffer dense_route_logits_buf, dense_route_ids_dev, dense_route_weights_dev;
@@ -10032,6 +10033,13 @@ struct GenericRuntime::Impl {
         } else {
             lookup_rows_dequant(*dense_tok_embd, ids, x);
         }
+        if (c.muse) {
+            // Muse-Glimmer normalizes the embedding rows (weightless RMSNorm) before layer 0.
+            ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(
+                                     x, dense_embed_ones_dev.as<float>(), c.eps, T, H, x,
+                                     stream.handle()),
+                                 "ggml.rmsnorm", T, H, H);
+        }
         for (int l = 0; l < c.layers; ++l) {
             const rocminfer::families::dense::DenseLayer& w = dense_layers[static_cast<std::size_t>(l)];
             const bool qkv_a8 = dense_a8_candidate(*w.attn_q, T, H) &&
@@ -10056,6 +10064,17 @@ struct GenericRuntime::Impl {
             if (c.has_v_bias)
                 ROCMINFER_TRACE_CALL(ops::ggml::add_bias_rows_f32(v, w.v_bias_dev.as<float>(), T, KV, stream.handle()),
                                   "ggml.add_bias_rows", T, KV, 0);
+            if (c.muse) {
+                // Per-head QK RMSNorm (weight `[head_dim]`), applied before RoPE.
+                ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_heads_f32(
+                                         q, w.q_norm_dev.as<float>(), c.eps, T, c.heads,
+                                         c.head_dim, stream.handle()),
+                                     "ggml.rmsnorm_heads", T, Q, c.head_dim);
+                ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_heads_f32(
+                                         k, w.k_norm_dev.as<float>(), c.eps, T, c.kv_heads,
+                                         c.head_dim, stream.handle()),
+                                     "ggml.rmsnorm_heads", T, KV, c.head_dim);
+            }
             // GGUF Qwen2 and BitNet keep HF's split-half (NEOX) rotation; the llama
             // converter permutes Q/K rows into consecutive-pair layout.
             const bool rope_interleaved = !(c.qwen2 || c.bitnet);
@@ -10066,14 +10085,19 @@ struct GenericRuntime::Impl {
                                                   hipMemcpyHostToDevice, stream.handle()));
             }
             const int* pos_use = pos_dev_override ? pos_dev_override : decode_pos_dev.as<int>();
-            ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_dev_f32(q, pos_use, T, c.heads, c.head_dim, 0,
-                                                      c.rope_dim, inv_freq_dev.as<float>(), rope_interleaved,
-                                                      stream.handle()),
-                              "ggml.rope", T, Q, c.rope_dim);
-            ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_dev_f32(k, pos_use, T, c.kv_heads, c.head_dim, 0,
-                                                      c.rope_dim, inv_freq_dev.as<float>(), rope_interleaved,
-                                                      stream.handle()),
-                              "ggml.rope", T, KV, c.rope_dim);
+            // Muse-Glimmer applies RoPE only on sliding-window layers; global layers use none.
+            const bool muse_rope = !c.muse || w.swa;
+            if (muse_rope) {
+                ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_dev_f32(q, pos_use, T, c.heads, c.head_dim, 0,
+                                                          c.rope_dim, inv_freq_dev.as<float>(), rope_interleaved,
+                                                          stream.handle()),
+                                  "ggml.rope", T, Q, c.rope_dim);
+                ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_dev_f32(k, pos_use, T, c.kv_heads, c.head_dim, 0,
+                                                          c.rope_dim, inv_freq_dev.as<float>(), rope_interleaved,
+                                                          stream.handle()),
+                                  "ggml.rope", T, KV, c.rope_dim);
+            }
+            const int window = (c.muse && w.swa) ? c.window : 0;
             if (generic_kv_rot4) {
                 auto* kb = w.k_cache.as<std::uint8_t>();
                 auto* vb = w.v_cache.as<std::uint8_t>();
@@ -10085,7 +10109,7 @@ struct GenericRuntime::Impl {
                 ROCMINFER_TRACE_CALL(ops::ggml::attention_gqa_rot_f32(
                                       generic_rot_k_bits, generic_rot_v_bits, q, kb, vb, T,
                                       pos0, max_context, c.heads, c.kv_heads, c.head_dim,
-                                      attn_out, stream.handle()),
+                                      attn_out, stream.handle(), 0.0f, window),
                                   "ggml.attention_gqa", T, Q, c.head_dim);
             } else {
                 auto* kc = w.k_cache.as<std::uint16_t>();
@@ -10096,9 +10120,16 @@ struct GenericRuntime::Impl {
                                   "ggml.kv_store", T, KV, 0);
                 ROCMINFER_TRACE_CALL(ops::ggml::attention_gqa_f32(
                                       q, kc, vc, T, pos0, max_context, c.heads, c.kv_heads,
-                                      c.head_dim, attn_out, stream.handle(), 0.0f, 0, 0, nullptr, 0,
-                                      pos_use),
+                                      c.head_dim, attn_out, stream.handle(), 0.0f, window, 0,
+                                      nullptr, 0, pos_use),
                                   "ggml.attention_gqa", T, Q, c.head_dim);
+            }
+            if (c.muse) {
+                // gate = sigmoid(attn_gate @ pre-attn-normed input); attn_out *= gate.
+                linear(*w.attn_gate, 0, Q, H, norm, T, Q, gate, nullptr, true);
+                ROCMINFER_TRACE_CALL(ops::ggml::attn_gate_sigmoid_mul_f32(
+                                          attn_out, gate, T * Q, stream.handle()),
+                                      "muse.attn_gate", T, Q, 0);
             }
             const bool attn_out_a8 = dense_a8_candidate(*w.attn_output, T, Q);
             const float* attn_in = attn_out;
@@ -10118,8 +10149,16 @@ struct GenericRuntime::Impl {
             }
             linear(*w.attn_output, 0, H, Q, attn_in, T, H, proj, nullptr, true,
                    -1, attn_out_a8);
-            ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, proj, T * H, stream.handle()),
-                              "ggml.add_inplace", T, H, 0);
+            if (c.muse) {
+                // Muse-Glimmer post-attention RMSNorm (eps 1e-8) before the residual add.
+                ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_add_inplace_f32(
+                                          proj, w.attn_post_norm_dev.as<float>(),
+                                          c.post_eps, x, T, H, stream.handle()),
+                                      "ggml.rmsnorm_add", T, H, H);
+            } else {
+                ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, proj, T * H, stream.handle()),
+                                  "ggml.add_inplace", T, H, 0);
+            }
             const bool ffn_pair_a8 = !c.moe &&
                                      dense_a8_candidate(*w.ffn_gate, T, H) &&
                                      dense_a8_candidate(*w.ffn_up, T, H);
@@ -10160,8 +10199,16 @@ struct GenericRuntime::Impl {
                 }
                 linear(*w.ffn_down, 0, H, FF, down_in, T, H, proj, nullptr, true,
                        -1, ffn_down_a8);
-                ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, proj, T * H, stream.handle()),
-                                  "ggml.add_inplace", T, H, 0);
+                if (c.muse) {
+                    // Muse-Glimmer post-FFN RMSNorm (eps 1e-8) before the residual add.
+                    ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_add_inplace_f32(
+                                              proj, w.ffn_post_norm_dev.as<float>(),
+                                              c.post_eps, x, T, H, stream.handle()),
+                                          "ggml.rmsnorm_add", T, H, H);
+                } else {
+                    ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, proj, T * H, stream.handle()),
+                                      "ggml.add_inplace", T, H, 0);
+                }
             } else {
                 const int E = c.experts;
                 const int topk = c.top_k;
@@ -10234,6 +10281,20 @@ struct GenericRuntime::Impl {
                           "ggml.rmsnorm", rows, c.hidden, c.hidden);
         linear(*dense_output, 0, c.vocab, c.hidden, norm, rows, c.vocab,
                logits_buf.as<float>(), nullptr, true);
+        if (c.muse) {
+            if (c.logit_scale != 1.0f) {
+                ROCMINFER_TRACE_CALL(ops::ggml::scale_inplace_f32(
+                                           logits_buf.as<float>(), rows * c.vocab,
+                                           c.logit_scale, stream.handle()),
+                                       "muse.logit_scale", rows, c.vocab, 0);
+            }
+            if (c.logit_softcap > 0.0f) {
+                ROCMINFER_TRACE_CALL(ops::ggml::softcap_f32(
+                                           logits_buf.as<float>(), rows * c.vocab,
+                                           c.logit_softcap, stream.handle()),
+                                       "muse.logit_softcap", rows, c.vocab, 0);
+            }
+        }
     }
     void dense_logits(const float* hidden_row) { dense_logits_rows(hidden_row, 1); }
 
