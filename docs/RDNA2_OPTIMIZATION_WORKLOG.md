@@ -285,6 +285,33 @@ the same IDs.
     `ROCMINFER_RDNA2_CACHE_DEBUG` startup still uses the JSON routing profile to pin
     decode-hot experts; using the JSON as a stronger prefetch hint remains future work.
 
+21. **128-token A8 tiled64 for all four K-quants, and a Q6_K/Q8_0 token-stride bug fix**
+    (`src/ops/ggml_ops.hip`, `matmul_i8_tiled64_kernel` and
+    `matmul_i8_tiled_dense_f32`): the kernel already supported Q4_K/Q5_K/Q6_K/Q8_0, but
+    `use128` was hard-coded to `Type == kQ5_K`. Enabling `TOKS=128` for every supported type
+    exposed a latent bug in the Q6_K and Q8_0 compute loops: they indexed activation tokens as
+    `tt + 16 * j` instead of `tt + kNT * j`. `kNT = TOKS / 4`, so the hard-coded 16 was only
+    correct for the 64-token instantiation; at 128 tokens those types repeated tokens 0..79
+    and never read tokens 80..127. Fixed at the two sites (Q6_K and Q8_0 compute loops). Evidence
+    after the fix:
+    - `ops_matmul_oracles`: Q4_K/Q5_K/Q6_K/Q8_0 all pass at `rows=64 k=256 tokens=128`
+      (previously Q8_0 `max_abs=1.25e+03` and Q6_K `max_abs=2.79e+04` FAILed); full
+      `matmul oracles PASS`.
+    - Qwen3.5-9B Q4_K_M p333/tg16: 813.5 tok/s prefill / 38.87 decode, IDs
+      `7314 7673 1440 321 1970 9191 13 561 27510 12669 369 264 4618 5792 12669 314`
+      (identical to the pre-change baseline); p28: 321.7 / 38.94, IDs
+      `271 248068 198 8160 579 264 7047 1817 421 11177 310 279 3255 3294 25 271`.
+    - Llama-3.2-1B-Instruct-Q8_0, 2241-token prompt: 1393.5 tok/s prefill / 63.96 decode,
+      IDs `9842 264 2875 3446 922 264 12585 6975` (unchanged).
+    - Only formats whose weight codes are exact integers and whose scales are applied after the
+      int8 dot are in this A8 kernel: Q4_K, Q5_K, Q6_K, Q8_0. Q2_K/Q3_K/IQ1/IQ2/IQ3/TQ/float
+      types are not implemented in the A8 tiled path (they stay on the A16 prefill path).
+      The 64-token instantiation (`TOKS=64`, 256 threads) is used when the number of 64-token
+      groups is odd (e.g. p28); the 128-token instantiation (`TOKS=128`, 512 threads) when it is
+      even. A 256-token instantiation is not currently present and cannot be a plain template
+      expansion: `sw` + `sxp` would need ~87 KiB LDS for block-256 formats, above the 64 KiB
+      workgroup LDS limit on gfx1031.
+
 Full verification after these changes: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 16/16 passed (including `ops_matmul_oracles`,
 `ops_kernel_policy` and `moe_streaming`).

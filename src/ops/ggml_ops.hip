@@ -13390,7 +13390,7 @@ __global__ void matmul_i8_tiled64_kernel(
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
                     xv[j] = *reinterpret_cast<const uint4*>(
-                        sxp + (tt + 16 * j) * kRowStride + g16 * 16);
+                        sxp + (tt + kNT * j) * kRowStride + g16 * 16);
                 int dot[4][4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
@@ -13433,7 +13433,7 @@ __global__ void matmul_i8_tiled64_kernel(
                 }
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const std::int8_t* p = sxp + (tt + 16 * j) * kRowStride + s * 32;
+                    const std::int8_t* p = sxp + (tt + kNT * j) * kRowStride + s * 32;
                     xv[j][0] = *reinterpret_cast<const uint4*>(p);
                     xv[j][1] = *reinterpret_cast<const uint4*>(p + 16);
                 }
@@ -13503,7 +13503,9 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
         auto launch64 = [&](auto type_tag) {
             constexpr std::uint32_t Type = decltype(type_tag)::value;
             const int g64 = (tokens + 63) / 64;
-            const bool use128 = Type == kQ5_K && ((g64 & 1) == 0);
+            // Every type handled by matmul_i8_tiled64_kernel (Q4_K/Q5_K/Q6_K/Q8_0) supports
+            // the 128-token template; use it whenever token groups pair up evenly.
+            const bool use128 = (g64 & 1) == 0;
             const unsigned gx = static_cast<unsigned>(use128 ? g64 / 2 : g64);
             const unsigned gy = static_cast<unsigned>((rows + 63) / 64);
             const std::uint64_t wbytes = std::uint64_t(rows) *
