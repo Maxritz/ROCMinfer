@@ -6322,21 +6322,25 @@ struct GenericRuntime::Impl {
                                    attn_layers * (pooled_slots * idx_dim + 3 * idx_dim) * 4;
             }
         }
+        // Workspace + driver headroom. Family workspace buffers scale with the prefill chunk
+        // (64 MiB base + 1 MiB/token covers measured Qwen4 0.92 MiB/token, Inkling-2 Mini
+        // 0.79, Qwen3.5-9B 0.38). The weight pool must not consume this or Windows spills
+        // VRAM into shared system memory and copies over PCIe.
+        const std::uint64_t workspace_reserve =
+            (64ull << 20) +
+            static_cast<std::uint64_t>(std::max(1, chunk_capacity)) * (1ull << 20);
         std::uint64_t budget = options.vram_weight_cache_mib * (1ull << 20);
         if (options.vram_weight_cache_mib == 0) {
             std::size_t free_bytes = 0, total_bytes = 0;
             if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
-                // At very large contexts with a small prefill chunk the workspace and driver
-                // overhead are small; keep 1 GiB of the 2 GiB general reserve available so
-                // models whose KV caches nearly fill VRAM (for example MLA at its declared
-                // context) still load with an automatic cache budget.
                 const bool tight_context =
                     max_context >= 131072 && chunk_capacity <= 128;
-                const std::uint64_t reserve =
-                    (tight_context ? 1024ull : 2048ull) << 20;
+                const std::uint64_t general_reserve = 1024ull << 20;
+                const std::uint64_t reserve = general_reserve + workspace_reserve;
                 const std::uint64_t by_total = total_bytes > reserve ? total_bytes - reserve
                                                                      : total_bytes / 2;
-                const std::uint64_t free_floor = (tight_context ? 384ull : 512ull) << 20;
+                const std::uint64_t free_floor =
+                    ((tight_context ? 384ull : 512ull) << 20) + workspace_reserve;
                 const std::uint64_t by_free = free_bytes > free_floor ? free_bytes - free_floor
                                                                       : free_bytes / 2;
                 budget = std::min(by_total, by_free);
@@ -6357,18 +6361,19 @@ struct GenericRuntime::Impl {
             cache_budget_mib = budget >> 20;
         } else {
             // An explicit VRAM figure is the process's whole envelope, not just the
-            // weight cache: reserve the same max_context state the automatic path
-            // reserves, so --vram-mib cannot over-commit the card.
-            if (context_reserve > 0) {
-                if (budget <= context_reserve + (64ull << 20))
+            // weight cache: reserve the same max_context state and workspace estimate the
+            // automatic path reserves, so --vram-mib cannot over-commit the card.
+            const std::uint64_t aux_reserve = context_reserve + workspace_reserve;
+            if (aux_reserve > 0) {
+                if (budget <= aux_reserve + (64ull << 20))
                     throw std::runtime_error(
                         "VRAM envelope " + std::to_string(budget >> 20) +
                         " MiB cannot hold the estimated max_context=" +
-                        std::to_string(max_context) + " KV and multi-sequence state (" +
-                        std::to_string(context_reserve >> 20) +
+                        std::to_string(max_context) + " KV, multi-sequence state and "
+                        "workspace (" + std::to_string(aux_reserve >> 20) +
                         " MiB); reduce max_context, raise --vram-mib or use a compressed "
                         "KV mode");
-                budget -= context_reserve;
+                budget -= aux_reserve;
             }
             budget = (budget >> 20) << 20;
             cache_budget_mib = budget >> 20;
@@ -6597,6 +6602,7 @@ struct GenericRuntime::Impl {
         policy_in.env_no_moe_i8 = std::getenv("ROCMINFER_RDNA2_NO_MOE_I8") != nullptr;
         policy_in.env_force_moe_i8 =
             std::getenv("ROCMINFER_RDNA2_FORCE_MOE_I8") != nullptr;
+        policy_in.env_moe_a8 = std::getenv("ROCMINFER_RDNA2_MOE_A8") != nullptr;
         policy_in.env_a8_x2 = std::getenv("ROCMINFER_RDNA2_A8_X2") != nullptr;
         policy_in.env_no_a8_x2 = std::getenv("ROCMINFER_RDNA2_NO_A8_X2") != nullptr;
         {
@@ -6699,6 +6705,26 @@ struct GenericRuntime::Impl {
         if (std::getenv("ROCMINFER_RDNA2_SECTION_TIMER"))
             std::fprintf(stderr, "[sections] attn=%.1f moe=%.1f ple=%.1f hc=%.1f ms\n",
                          sec_attn_ms, sec_moe_ms, sec_ple_ms, sec_hc_ms);
+        if (cache && std::getenv("ROCMINFER_RDNA2_CACHE_DEBUG")) {
+            std::fprintf(stderr,
+                         "[cache-final] uploads=%llu hits=%llu misses=%llu "
+                         "host_hits=%llu host_misses=%llu host_filled=%zu/%zu "
+                         "host_read_bytes=%llu host_slab_bytes=%llu host_slabs=%llu "
+                         "prefetch_launched=%llu prefetch_consumed=%llu prefetch_failed=%llu\n",
+                         static_cast<unsigned long long>(cache->misses()),
+                         static_cast<unsigned long long>(cache->hits()),
+                         static_cast<unsigned long long>(cache->expert_misses()),
+                         static_cast<unsigned long long>(cache->host_hits()),
+                         static_cast<unsigned long long>(cache->host_misses()),
+                         static_cast<std::size_t>(cache->host_filled_slots()),
+                         static_cast<std::size_t>(cache->host_slot_count()),
+                         static_cast<unsigned long long>(cache->host_read_bytes()),
+                         static_cast<unsigned long long>(cache->host_slab_bytes_allocated()),
+                         static_cast<unsigned long long>(cache->host_slab_allocations()),
+                         static_cast<unsigned long long>(cache->prefetch_launched()),
+                         static_cast<unsigned long long>(cache->prefetch_consumed()),
+                         static_cast<unsigned long long>(cache->prefetch_failed()));
+        }
         if (route_log) {
             std::fclose(route_log);
             route_log = nullptr;
@@ -6742,7 +6768,11 @@ struct GenericRuntime::Impl {
         }
         // Insertion sort by priority, highest first. Priority is fetched once per
         // expert above (it used to be re-queried inside the comparison, O(n^2)).
-        if (n > 1 && adaptive_expert_priority) {
+        // ROCMINFER_RDNA2_NO_PREFETCH_PRIORITY keeps the router's ascending expert order
+        // (the order run_grouped_moe_layer consumes batches in) for A/B measurement.
+        const bool use_priority =
+            adaptive_expert_priority && std::getenv("ROCMINFER_RDNA2_NO_PREFETCH_PRIORITY") == nullptr;
+        if (n > 1 && use_priority) {
             for (int i = 1; i < n; ++i) {
                 int ae = active_experts[i], ac = active_counts[i], ap = active_prio[i];
                 int j = i - 1;

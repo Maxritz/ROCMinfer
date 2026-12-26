@@ -256,6 +256,35 @@ the same IDs.
       decode 15.40/16.14/15.74/15.87 vs default 15.94/16.45/17.33/16.77 (-4%);
       IDs identical. Kept opt-in.
 
+19. **Reserve workspace in the VRAM budget** (`src/runtime/gguf_runtime_impl.h`): the
+    automatic and explicit budgets now reserve `64 MiB + 1 MiB * effective_chunk` for
+    family workspace buffers, in addition to KV/context state and a 1 GiB general reserve.
+    Measured on Qwen4 Task A (auto chunk 2048, context 8192) with a live Windows GPU
+    counter probe:
+    - Before: `maxDedicatedMB=12195.1`, `maxTotalCommittedMB=22289.3`, process pool
+      `cache_budget_mib=9784`; dedicated VRAM hit the 12.0 GB ceiling.
+    - After: `maxDedicatedMB=11606.6`, `maxTotalCommittedMB=21160.7`, process pool
+      `cache_budget_mib=8696`; startup reports `cache_slots=2792 pinned_slots=3124`.
+    - Qwen4 Task A after the reserve (3 clean runs): prefill **144.8 / 144.3 / 148.6 tok/s**
+      (median **144.8**), decode **14.73 / 18.24 / 18.86 tok/s** (median **18.24**),
+      IDs `6065 417` on all runs.
+    - The ~9 GB "Shared GPU memory" in Task Manager is the bounded pinned host cache, not
+      VRAM spill: with `--host-mib 2048` the same probe measured `maxSharedMB=2747.6`; with
+      the auto ~8.4 GiB host tier it measured `maxSharedMB=9316.3`.
+20. **End-of-run cache counters and MoE A8 control**
+    (`ROCMINFER_RDNA2_CACHE_DEBUG`, `ROCMINFER_RDNA2_MOE_A8`,
+    `ROCMINFER_RDNA2_NO_PREFETCH_PRIORITY`): prints final uploads/hits/host hits/misses/
+    host read bytes/slab bytes/prefetch launched-consumed-failed. Qwen4 Task A showed
+    `uploads=23740 hits=56252 host_hits=2121 host_misses=21197 host_read_bytes=47950668800
+    host_slab_bytes=9043013632 prefetch_launched=8455 prefetch_consumed=6267
+    prefetch_failed=0`. Qwen4 `ROCMINFER_RDNA2_MOE_A8=1` (dense stays A16, interleaved
+    333-token runs): prefill 45.0/46.9/46.4/45.1 vs default 45.6/45.7/44.0/45.7,
+    decode 16.19/16.29/15.99/16.31 vs default 10.30/16.14/17.00/16.13, identical IDs —
+    no clear win, kept opt-in. `ROCMINFER_RDNA2_NO_PREFETCH_PRIORITY` showed similar
+    prefill/decode and slightly fewer launched/unconsumed prefetches; left as diagnostic.
+    `ROCMINFER_RDNA2_CACHE_DEBUG` startup still uses the JSON routing profile to pin
+    decode-hot experts; using the JSON as a stronger prefetch hint remains future work.
+
 Full verification after these changes: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 16/16 passed (including `ops_matmul_oracles`,
 `ops_kernel_policy` and `moe_streaming`).

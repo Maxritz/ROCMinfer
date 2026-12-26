@@ -96,6 +96,25 @@ int main() {
     }
     {
         KernelPolicyInputs in;
+        in.family = FamilyKind::qwen4exp;
+        in.env_moe_a8 = true;
+        const KernelPolicy p = select_kernel_policy(in);
+        expect(!p.dense_a8_dot4 && p.moe_a8_dot4,
+               "MOE_A8 enables MoE A8 alone without dense A8");
+        expect(std::string(p.dense_route) == "a16-fp32" &&
+                   std::string(p.moe_route) == "i8-dot4",
+               "MOE_A8 route labels");
+    }
+    {
+        KernelPolicyInputs in;
+        in.family = FamilyKind::qwen35moe;
+        in.env_moe_a8 = true;
+        const KernelPolicy p = select_kernel_policy(in);
+        expect(!p.dense_a8_dot4 && p.moe_a8_dot4,
+               "qwen35moe MOE_A8 opts into MoE A8 alone");
+    }
+    {
+        KernelPolicyInputs in;
         in.family = FamilyKind::gemma4;
         in.env_dot4 = true;
         const KernelPolicy p = select_kernel_policy(in);

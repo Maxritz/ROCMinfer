@@ -34,6 +34,7 @@ struct KernelPolicyInputs {
     bool env_no_dense_a8 = false;   // ROCMINFER_RDNA2_NO_DENSE_A8
     bool env_no_moe_i8 = false;     // ROCMINFER_RDNA2_NO_MOE_I8
     bool env_force_moe_i8 = false;  // ROCMINFER_RDNA2_FORCE_MOE_I8
+    bool env_moe_a8 = false;        // ROCMINFER_RDNA2_MOE_A8 (MoE A8 without dense A8)
     bool env_a8_x2 = false;         // ROCMINFER_RDNA2_A8_X2
     bool env_no_a8_x2 = false;      // ROCMINFER_RDNA2_NO_A8_X2
     bool dense_q8_only = false;     // every large dense matrix in this artifact is Q8_0
@@ -69,11 +70,14 @@ struct KernelPolicy {
 
     const bool moe_i8_family =
         !in.env_no_moe_i8 &&
-        (in.family != families::FamilyKind::qwen4exp || in.env_force_moe_i8);
-    p.moe_a8_dot4 = p.dense_a8_dot4 && moe_i8_family;
+        (in.family != families::FamilyKind::qwen4exp || in.env_force_moe_i8 ||
+         in.env_moe_a8);
+    p.moe_a8_dot4 = (p.dense_a8_dot4 || in.env_moe_a8) && !in.env_no_dense_a8 &&
+                     moe_i8_family;
     // Only qwen35moe/other MoE families are affected by the MoE flag; for qwen35 dense it
     // is unused. Keep MoE A8 opt-in when the dense default (not the user) enabled A8.
-    if (!dot4_opt_in && in.family != families::FamilyKind::dense) p.moe_a8_dot4 = false;
+    if (!dot4_opt_in && !in.env_moe_a8 && in.family != families::FamilyKind::dense)
+        p.moe_a8_dot4 = false;
 
     p.a8_x2 = in.env_a8_x2 ||
               ((in.family == families::FamilyKind::laguna ||
