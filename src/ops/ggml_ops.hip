@@ -8616,7 +8616,7 @@ __launch_bounds__(32 * HPB) __global__ void mla_attention_shared_kernel(
 }
 
 /**
- * @brief Head-shared MLA decode attention with position-split warps.
+ * @brief Head-shared MLA decode attention with position-split warps and optional KV split.
  *
  * The prefill head-shared kernel gives every warp all positions and relies on prompt
  * length for parallelism. Decode has one token, so dropping from `heads * 4` warps to
@@ -8625,14 +8625,24 @@ __launch_bounds__(32 * HPB) __global__ void mla_attention_shared_kernel(
  * `pg, pg + 4, ...`. In each iteration the whole workgroup stages the four positions
  * `4*it + 0..3` once into a double-buffered shared tile, so `HPB` heads share every KV load.
  * The per-warp online-softmax order and the four-way merge match `mla_attention_kernel`
- * exactly, so the output is bit-identical for the same input.
+ * exactly, so the output is bit-identical for the non-split case.
+ *
+ * With `chunks > 1`, `blockIdx.x` enumerates `(token, head group, chunk)` and each block
+ * processes a contiguous slice of the 4-position iterations. The per-head partial state
+ * `(max, sum, unnormalized accumulator)` is written to `state` and combined by
+ * `mla_attention_decode_merge_kernel`. This is the split-KV pattern that raises the decode
+ * grid from `tokens * groups` blocks (4 for DeepSeek-V2-Lite) to `tokens * groups * chunks`.
+ *
+ * @param chunks Number of KV position chunks per (token, head group); 1 writes `out` directly.
+ * @param state  Partial-state buffer `[tokens][groups][chunks][HPB][2 + v_dim]`, only read
+ *               when `chunks > 1`.
  */
 template <int HPB>
 __launch_bounds__(32 * HPB * 4) __global__ void mla_attention_decode_shared_kernel(
     const float* __restrict__ q_cat, const std::uint16_t* __restrict__ k_cache, int tokens,
     int pos0, int max_context, int heads, int qk_dim, int v_dim, float score_scale,
-    float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
-    unsigned int* __restrict__ trace_block_end) {
+    int chunks, float* __restrict__ state, float* __restrict__ out,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr int kMaxQK = 576;
     constexpr int kMaxV = 512;
@@ -8644,9 +8654,11 @@ __launch_bounds__(32 * HPB * 4) __global__ void mla_attention_decode_shared_kern
     float* part_l = part_m + HPB * kPosWarps;
     float* part_out = part_l + HPB * kPosWarps;
     const int block = int(blockIdx.x);
+    const int chunk = block % chunks;
+    const int tg = block / chunks;
     const int groups = (heads + HPB - 1) / HPB;
-    const int t = block / groups;
-    const int h0 = (block % groups) * HPB;
+    const int t = tg / groups;
+    const int h0 = (tg % groups) * HPB;
     if (t >= tokens || qk_dim > kMaxQK || v_dim > kMaxV) return;
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
@@ -8669,7 +8681,9 @@ __launch_bounds__(32 * HPB * 4) __global__ void mla_attention_decode_shared_kern
     float m = -INFINITY;
     float l = 0.0f;
     const int iters = (qpos + kPosWarps) / kPosWarps;
-    for (int it = 0; it < iters; ++it) {
+    const int it_begin = (iters * chunk) / chunks;
+    const int it_end = (iters * (chunk + 1)) / chunks;
+    for (int it = it_begin; it < it_end; ++it) {
         const int base = it * kPosWarps;
         float* sbuf = stage + (it & 1) * kPosWarps * kMaxQK;
 #pragma unroll
@@ -8716,7 +8730,7 @@ __launch_bounds__(32 * HPB * 4) __global__ void mla_attention_decode_shared_kern
     __syncthreads();
     if (!active || pg != 0) return;
     const int slot0 = h_local * kPosWarps;
-    const int valid = min(kPosWarps, qpos + 1);
+    const int valid = kPosWarps;
     float gm = -INFINITY;
     for (int w = 0; w < valid; ++w) gm = fmaxf(gm, part_m[slot0 + w]);
     float gl = 0.0f;
@@ -8728,6 +8742,69 @@ __launch_bounds__(32 * HPB * 4) __global__ void mla_attention_decode_shared_kern
         gl += part_l[slot0 + w] * scale;
         const float* src = part_out + (slot0 + w) * kMaxV;
         for (int r = 0; r < v_per_lane; ++r) gout[r] += scale * src[lane + 32 * r];
+    }
+    if (chunks > 1) {
+        const int group = h0 / HPB;
+        const std::size_t base =
+            std::size_t(((t * groups + group) * chunks + chunk) * HPB + h_local) *
+            std::size_t(2 + v_dim);
+        if (lane == 0) {
+            state[base] = gm;
+            state[base + 1] = gl;
+        }
+        for (int r = 0; r < v_per_lane; ++r)
+            state[base + 2 + lane + 32 * r] = gout[r];
+        return;
+    }
+    const float inv = gl > 0.0f ? 1.0f / gl : 0.0f;
+    float* orow = out + (std::uint64_t(h) * tokens + t) * v_dim;
+    for (int r = 0; r < v_per_lane; ++r) orow[lane + 32 * r] = gout[r] * inv;
+}
+
+/**
+ * @brief Deterministic merge for split-KV head-shared MLA decode attention.
+ *
+ * Combines the partial states written by `mla_attention_decode_shared_kernel` in chunk order
+ * `0..chunks-1` using the same online-softmax recurrence, then normalizes and writes the
+ * latent output. One warp per `(token, head)`; each lane owns `v_dim / 32` latent channels.
+ *
+ * @param state Partial-state buffer `[tokens][groups][chunks][hpb][2 + v_dim]`.
+ */
+__launch_bounds__(32) __global__ void mla_attention_decode_merge_kernel(
+    const float* __restrict__ state, int tokens, int groups, int chunks, int heads, int hpb,
+    int v_dim, float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxV = 512;
+    const int block = int(blockIdx.x);
+    const int t = block / heads;
+    const int h = block % heads;
+    if (t >= tokens || h >= heads) return;
+    const int lane = int(threadIdx.x) & 31;
+    const int v_per_lane = v_dim / 32;
+    const int group = h / hpb;
+    const int h_local = h % hpb;
+    const std::size_t stride = std::size_t(2 + v_dim);
+    float gm = -INFINITY;
+    float gl = 0.0f;
+    float gout[kMaxV / 32];
+    for (int r = 0; r < v_per_lane; ++r) gout[r] = 0.0f;
+    for (int c = 0; c < chunks; ++c) {
+        const std::size_t base =
+            std::size_t(((t * groups + group) * chunks + c) * hpb + h_local) * stride;
+        const float cm = state[base];
+        const float cl = state[base + 1];
+        if (!(cl > 0.0f)) continue;
+        if (cm > gm) {
+            const float alpha = (gm == -INFINITY) ? 0.0f : expf(gm - cm);
+            gl *= alpha;
+            for (int r = 0; r < v_per_lane; ++r) gout[r] *= alpha;
+            gm = cm;
+        }
+        const float w = expf(cm - gm);
+        gl += cl * w;
+        for (int r = 0; r < v_per_lane; ++r)
+            gout[r] += w * state[base + 2 + lane + 32 * r];
     }
     const float inv = gl > 0.0f ? 1.0f / gl : 0.0f;
     float* orow = out + (std::uint64_t(h) * tokens + t) * v_dim;
@@ -17490,7 +17567,7 @@ void mla_absorb_wk_f32(std::uint32_t type, const void* wk_b_dev, int tokens, int
 
 void mla_attention_f32(const float* q_cat, const std::uint16_t* k_cache, int tokens, int pos0,
                        int max_context, int heads, int qk_dim, int v_dim, float score_scale,
-                       float* out, hipStream_t stream) {
+                       float* out, hipStream_t stream, float* split_state, int split_chunks) {
     (void)max_context;
     if (tokens <= 0) return;
     // Head-shared MLA removes the per-head re-read of the same latent KV rows. It is enabled
@@ -17548,7 +17625,20 @@ void mla_attention_f32(const float* q_cat, const std::uint16_t* k_cache, int tok
         const int want_dh = dh_env ? std::atoi(dh_env) : 4;
         const int hpb = want_dh <= 2 ? 2 : 4;
         const int groups = (heads + hpb - 1) / hpb;
-        const int blocks = tokens * groups;
+        // Split-KV: decode has only tokens * groups blocks (4 for DeepSeek-V2-Lite), far
+        // below the 40-CU grid. Split the 4-position iterations across `chunks` blocks and
+        // merge deterministically. Keep at least two iterations per block so the extra
+        // launches do not cost more than the parallelism they add.
+        const char* split_env = std::getenv("ROCMINFER_RDNA2_MLA_DECODE_SPLIT");
+        int chunks = 1;
+        if (split_state != nullptr && split_chunks > 1) {
+            const int env_want = split_env ? std::atoi(split_env) : split_chunks;
+            const int want = std::min(env_want, split_chunks);
+            const int max_iters = ((pos0 + tokens - 1) + 4) / 4;
+            if (want > 1 && max_iters >= 4)
+                chunks = std::min(want, std::max(1, max_iters / 2));
+        }
+        const int blocks = tokens * groups * chunks;
         const int smem =
             (2 * 4 * 576 + 2 * hpb * 4 + hpb * 4 * 512) * int(sizeof(float));
         const std::uint64_t wbytes =
@@ -17557,25 +17647,42 @@ void mla_attention_f32(const float* q_cat, const std::uint16_t* k_cache, int tok
                 (std::uint64_t(tokens) * std::uint64_t(pos0 + 1) +
                  std::uint64_t(tokens) * std::uint64_t(tokens - 1) / 2) *
                 std::uint64_t(qk_dim) * 2ull;
+        const std::uint64_t state_bytes = chunks > 1
+            ? std::uint64_t(tokens) * std::uint64_t(groups) *
+                  std::uint64_t(chunks) * std::uint64_t(hpb) *
+                  std::uint64_t(2 + v_dim) * 4ull
+            : 0ull;
+        const char* kname = chunks > 1 ? "mla_attention_decode_split_kernel"
+                                        : "mla_attention_decode_shared_kernel";
         if (hpb == 2) {
             auto ts = ::rocminfer::detail::trace_begin_kernel(
-                "mla_attention_decode_shared_kernel", static_cast<unsigned>(blocks), 1, 1, 256,
-                1, 1, static_cast<unsigned>(smem), wbytes,
+                kname, static_cast<unsigned>(blocks), 1, 1, 256, 1, 1,
+                static_cast<unsigned>(smem), wbytes + state_bytes,
                 std::uint64_t(tokens) * std::uint64_t(heads) * std::uint64_t(v_dim) * 4ull);
             mla_attention_decode_shared_kernel<2>
                 <<<static_cast<unsigned>(blocks), 256, smem, stream>>>(
                     q_cat, k_cache, tokens, pos0, max_context, heads, qk_dim, v_dim,
-                    score_scale, out, ts.slot, ts.block_end);
+                    score_scale, chunks, split_state, out, ts.slot, ts.block_end);
             ::rocminfer::detail::trace_end_kernel();
         } else {
             auto ts = ::rocminfer::detail::trace_begin_kernel(
-                "mla_attention_decode_shared_kernel", static_cast<unsigned>(blocks), 1, 1, 512,
-                1, 1, static_cast<unsigned>(smem), wbytes,
+                kname, static_cast<unsigned>(blocks), 1, 1, 512, 1, 1,
+                static_cast<unsigned>(smem), wbytes + state_bytes,
                 std::uint64_t(tokens) * std::uint64_t(heads) * std::uint64_t(v_dim) * 4ull);
             mla_attention_decode_shared_kernel<4>
                 <<<static_cast<unsigned>(blocks), 512, smem, stream>>>(
                     q_cat, k_cache, tokens, pos0, max_context, heads, qk_dim, v_dim,
-                    score_scale, out, ts.slot, ts.block_end);
+                    score_scale, chunks, split_state, out, ts.slot, ts.block_end);
+            ::rocminfer::detail::trace_end_kernel();
+        }
+        if (chunks > 1) {
+            const unsigned mblocks = static_cast<unsigned>(tokens * heads);
+            auto ts = ::rocminfer::detail::trace_begin_kernel(
+                "mla_attention_decode_merge_kernel", mblocks, 1, 1, 32, 1, 1, 0, state_bytes,
+                std::uint64_t(tokens) * std::uint64_t(heads) * std::uint64_t(v_dim) * 4ull);
+            mla_attention_decode_merge_kernel<<<mblocks, 32, 0, stream>>>(
+                split_state, tokens, groups, chunks, heads, hpb, v_dim, out, ts.slot,
+                ts.block_end);
             ::rocminfer::detail::trace_end_kernel();
         }
         ROCMINFER_HIP_CHECK(hipGetLastError());

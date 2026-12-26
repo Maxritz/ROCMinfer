@@ -5008,6 +5008,7 @@ struct GenericRuntime::Impl {
     DeviceBuffer ds2_k_b, ds2_v_b;
     DeviceBuffer ds2_kv_cache;
     DeviceBuffer ds2_q_proj_buf, ds2_kv_pe_buf, ds2_q_cat_buf, ds2_latent_buf, ds2_v_buf;
+    DeviceBuffer ds2_attn_split;
     DeviceBuffer ds2_router_buf;
     DeviceBuffer ds2_route_ids_dev, ds2_route_weights_dev, ds2_grouped_ids_dev,
         ds2_grouped_weights_dev, ds2_grouped_gate, ds2_grouped_down;
@@ -15923,6 +15924,10 @@ struct GenericRuntime::Impl {
         auto* up = q3_up_buf.as<float>();
         auto* down = q3_down_buf.as<float>();
         auto* router = ds2_router_buf.as<float>();
+        // Split-KV decode state is only used for small batches (tokens <= 8); the buffer is
+        // sized for 8 tokens x ceil(heads/4) groups x 16 chunks x 4 heads.
+        const int mla_decode_split = (T <= 8 && ds2_attn_split.data() != nullptr) ? 16 : 0;
+        float* mla_split_state = mla_decode_split > 0 ? ds2_attn_split.as<float>() : nullptr;
 
         lookup_rows_dequant(*ds2_tok_embd, ids, x);
 
@@ -15977,7 +15982,9 @@ struct GenericRuntime::Impl {
                 ROCMINFER_TRACE_CALL(ops::ggml::mla_attention_f32(q_cat, cache_layer, T, pos0,
                                                                max_context, na, kvw,
                                                                ds2.kv_rank, ds2.score_scale,
-                                                               latent, stream.handle()),
+                                                               latent, stream.handle(),
+                                                               mla_split_state,
+                                                               mla_decode_split),
                                   "ggml.mla_attention", T, na * kvw, ds2.kv_rank);
                 const void* vb_ptr = v_b_base + w.v_b_offset;
                 if (!v_b_base) throw std::runtime_error("deepseek2: attn_v_b is not resident");
@@ -16027,7 +16034,8 @@ struct GenericRuntime::Impl {
                 ROCMINFER_TRACE_CALL(ops::ggml::mla_attention_f32(q_cat, cache_layer, T, pos0,
                                                                max_context, na, kvw, ds2.kv_rank,
                                                                ds2.score_scale, latent,
-                                                               stream.handle()),
+                                                               stream.handle(), mla_split_state,
+                                                               mla_decode_split),
                                   "ggml.mla_attention", T, na * kvw, ds2.kv_rank);
                 if (T <= 8) {
                     ROCMINFER_TRACE_CALL(ops::ggml::mla_v_q4k_batched_f32(

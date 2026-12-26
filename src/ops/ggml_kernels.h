@@ -326,9 +326,14 @@ void mla_absorb_wk_f32(std::uint32_t type, const void* wk_b_dev, int tokens, int
                        int q_row_stride, int head_dim_q, float* q_cat, hipStream_t stream);
 // DeepSeek-V2 MLA attention: q_cat [T, heads, 576] against BF16 cache [max_context, 576];
 // output latent [heads, T, 512] with the attention score scale applied.
+// When `split_state` is non-null and `split_chunks > 1`, decode (tokens < 8) splits the KV
+// position range across `chunks` blocks per (token, head group) and merges the partial
+// online-softmax states deterministically via a second kernel. `split_state` must hold at
+// least tokens * ceil(heads/4) * split_chunks * 4 * (2 + v_dim) floats.
 void mla_attention_f32(const float* q_cat, const std::uint16_t* k_cache, int tokens, int pos0,
                        int max_context, int heads, int qk_dim, int v_dim, float score_scale,
-                       float* out, hipStream_t stream);
+                       float* out, hipStream_t stream, float* split_state = nullptr,
+                       int split_chunks = 0);
 // Softmax over all experts then top-k (descending); optionally renormalize top-k to sum 1.
 void route_topk_f32(const float* logits, int tokens, int n_experts, int top_k, bool normalize,
                     std::int32_t* out_ids, float* out_weights, hipStream_t stream);

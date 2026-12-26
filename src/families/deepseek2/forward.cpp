@@ -260,6 +260,12 @@ void GenericRuntime::Impl::init_deepseek2() {
         q3_gate_buf = DeviceBuffer::allocate(T * FFMAX * 4, "gate_f32");
         q3_up_buf = DeviceBuffer::allocate(T * FFMAX * 4, "up_f32");
         q3_down_buf = DeviceBuffer::allocate(T * H * 4, "down_f32");
+        // Split-KV decode workspace for MLA attention: up to 8 tokens, HPB=4, 16 chunks.
+        const std::size_t ds2_mla_groups = std::size_t((ds2.heads + 3) / 4);
+        const std::size_t ds2_mla_split_floats =
+            std::size_t(8) * ds2_mla_groups * std::size_t(16) * std::size_t(4) *
+            std::size_t(2 + ds2.kv_rank);
+        ds2_attn_split = DeviceBuffer::allocate(ds2_mla_split_floats * 4, "ds2_mla_split");
         ds2_router_buf = DeviceBuffer::allocate(T * std::size_t(ds2.experts) * 4, "ds2_router_f32");
         const std::size_t routes = T * std::size_t(ds2.top_k);
         ds2_route_ids_dev = DeviceBuffer::allocate(routes * 4, "ds2_route_ids");
@@ -285,7 +291,7 @@ void GenericRuntime::Impl::init_deepseek2() {
                                 ds2_q_proj_buf.bytes() + ds2_kv_pe_buf.bytes() +
                                 ds2_q_cat_buf.bytes() + ds2_latent_buf.bytes() +
                                 ds2_v_buf.bytes() + q3_gate_buf.bytes() + q3_up_buf.bytes() +
-                                q3_down_buf.bytes() + ds2_router_buf.bytes() +
+                                q3_down_buf.bytes() + ds2_attn_split.bytes() + ds2_router_buf.bytes() +
                                 ds2_route_ids_dev.bytes() + ds2_route_weights_dev.bytes() +
                                 ds2_grouped_ids_dev.bytes() + ds2_grouped_weights_dev.bytes() +
                                 ds2_grouped_gate.bytes() + ds2_grouped_down.bytes() +

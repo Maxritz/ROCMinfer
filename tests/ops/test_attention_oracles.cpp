@@ -73,9 +73,10 @@ void set_env_var(const char* name, const char* value) {
 }
 
 // MLA attention oracle: compares the original per-(token, head) kernel, the head-shared
-// prefill kernel, and the head-shared decode kernel (mode 0/1/2) against a CPU softmax
-// reference. Mode 1 forces the prefill shared kernel even for a single token; mode 2 forces
-// the decode shared kernel.
+// prefill kernel, the head-shared decode kernel and the split-KV decode kernel (mode 0/1/2/3)
+// against a CPU softmax reference. Mode 1 forces the prefill shared kernel even for a single
+// token; mode 2 forces the decode shared kernel; mode 3 forces the decode shared kernel with
+// split-KV chunks and the deterministic merge kernel.
 bool run_mla_case(const char* label, int heads, int tokens, int pos0, int qk_dim, int v_dim,
                    int hpb, int mode) {
     const int max_context = pos0 + tokens + 2;
@@ -95,6 +96,12 @@ bool run_mla_case(const char* label, int heads, int tokens, int pos0, int qk_dim
     DeviceBuffer qd = DeviceBuffer::allocate(std::max<std::size_t>(qsz * 4, 16), "mla_q");
     DeviceBuffer kd = DeviceBuffer::allocate(std::max<std::size_t>(ksz * 2, 16), "mla_k");
     DeviceBuffer od = DeviceBuffer::allocate(std::max<std::size_t>(osz * 4, 16), "mla_o");
+    const int split_chunks = 8;
+    const std::size_t ssz = mode == 3
+        ? std::size_t(tokens) * std::size_t((heads + 3) / 4) * std::size_t(split_chunks) *
+              std::size_t(4) * std::size_t(2 + v_dim)
+        : 0;
+    DeviceBuffer sd = DeviceBuffer::allocate(std::max<std::size_t>(ssz * 4, 16), "mla_split");
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(qd.data(), q.data(), qsz * 4, hipMemcpyHostToDevice,
                                         stream->handle()));
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(kd.data(), kc.data(), ksz * 2, hipMemcpyHostToDevice,
@@ -111,15 +118,18 @@ bool run_mla_case(const char* label, int heads, int tokens, int pos0, int qk_dim
         set_env_var("ROCMINFER_RDNA2_MLA_SHARE", "decode");
         set_env_var("ROCMINFER_RDNA2_MLA_DECODE_SHARE", "1");
     }
+    set_env_var("ROCMINFER_RDNA2_MLA_DECODE_SPLIT", mode == 3 ? "8" : "0");
     set_env_var("ROCMINFER_RDNA2_MLA_HEADS", hpb <= 4 ? "4" : "8");
     set_env_var("ROCMINFER_RDNA2_MLA_DECODE_HEADS", hpb <= 2 ? "2" : "4");
     const float scale = 1.0f / std::sqrt(float(qk_dim));
     ops::ggml::mla_attention_f32(qd.as<float>(), kd.as<std::uint16_t>(), tokens, pos0,
                                    max_context, heads, qk_dim, v_dim, scale, od.as<float>(),
-                                   stream->handle());
+                                   stream->handle(), mode == 3 ? sd.as<float>() : nullptr,
+                                   mode == 3 ? split_chunks : 0);
     stream->synchronize();
     set_env_var("ROCMINFER_RDNA2_MLA_SHARE", nullptr);
     set_env_var("ROCMINFER_RDNA2_MLA_DECODE_SHARE", nullptr);
+    set_env_var("ROCMINFER_RDNA2_MLA_DECODE_SPLIT", nullptr);
     set_env_var("ROCMINFER_RDNA2_MLA_HEADS", nullptr);
     set_env_var("ROCMINFER_RDNA2_MLA_DECODE_HEADS", nullptr);
 
@@ -809,6 +819,10 @@ int main() {
     ok = run_mla_case("mla-decode-h2-partial", 5, 3, 4, 96, 64, 2, 2) && ok;
     ok = run_mla_case("mla-decode-h4-t2", 16, 2, 15, 64, 32, 4, 2) && ok;
     ok = run_mla_case("mla-decode-full", 16, 1, 5, 576, 512, 4, 2) && ok;
+    ok = run_mla_case("mla-split-h4-t1", 16, 1, 33, 64, 32, 4, 3) && ok;
+    ok = run_mla_case("mla-split-h2-partial", 5, 3, 40, 96, 64, 2, 3) && ok;
+    ok = run_mla_case("mla-split-h4-multi", 16, 2, 21, 64, 32, 4, 3) && ok;
+    ok = run_mla_case("mla-split-full", 16, 1, 50, 576, 512, 4, 3) && ok;
 
     std::printf("%s\n", ok ? "attention oracles PASS" : "attention oracles FAIL");
     return ok ? 0 : 1;
