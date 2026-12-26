@@ -133,11 +133,13 @@ struct Rdna2Engine::Impl {
           gguf(artifact::parse_gguf_file(options.model_path)) {
         if (options.max_context <= 0 || options.max_context > 1048576)
             throw std::invalid_argument("max_context must be in [1, 1048576]");
-        if (options.prefill_chunk <= 0)
-            throw std::invalid_argument("prefill_chunk must be positive");
+        if (options.prefill_chunk < 0)
+            throw std::invalid_argument("prefill_chunk must be non-negative");
         if (options.lanes_per_row != 8 && options.lanes_per_row != 16)
             throw std::invalid_argument("lanes_per_row must be 8 or 16");
-        chunk_capacity = std::min(options.max_context, options.prefill_chunk);
+        chunk_capacity =
+            std::min(options.max_context, options.prefill_chunk > 0 ? options.prefill_chunk
+                                                                     : 1024);
         lanes_per_row = options.lanes_per_row;
         {
             const char* mode = std::getenv("ROCMINFER_RDNA2_KV_ROT_MODE");

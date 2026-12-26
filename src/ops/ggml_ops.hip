@@ -132,7 +132,12 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
             }
             for (int g = 0; g < ngroups; ++g) {
                 const int kbase_g = g * 256;
-                if constexpr (NT > 1) {
+                // The single-token, non-Q8_0 path consumes the swizzled activation tile from
+                // s_x, so stage it for NT == 1 as well. Previously only NT > 1 staged it,
+                // leaving s_x uninitialized for Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL/MXFP4 when
+                // tokens == 1 and rows >= 1024 (matmul_decode_kernel SK=1). Q8_0 reads xp
+                // directly when NT == 1, so it skips the staging.
+                if constexpr (NT > 1 || Type != kQ8_0) {
                     const int chunk = min(256, k - kbase_g);
                     const int curbuf = (g & 1) * NT * 256;
                     __syncthreads();

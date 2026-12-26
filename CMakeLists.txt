@@ -358,6 +358,11 @@ if(ROCMINFER_BUILD_TESTS)
   rocminfer_stage_runtime(rocminfer_test_attention_oracles)
   add_test(NAME ops_attention_oracles COMMAND rocminfer_test_attention_oracles)
 
+  add_executable(rocminfer_test_matmul_oracles tests/ops/test_matmul_oracles.cpp)
+  target_link_libraries(rocminfer_test_matmul_oracles PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_matmul_oracles)
+  add_test(NAME ops_matmul_oracles COMMAND rocminfer_test_matmul_oracles)
+
   add_executable(rocminfer_test_moe_streaming tests/moe/test_moe_streaming.cpp)
   target_link_libraries(rocminfer_test_moe_streaming PRIVATE rocminfer_moe)
   target_include_directories(rocminfer_test_moe_streaming PRIVATE

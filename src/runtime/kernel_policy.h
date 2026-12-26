@@ -12,6 +12,20 @@
 
 namespace rocminfer {
 
+/// @brief Default prefill chunk when the caller leaves `EngineOptions::prefill_chunk` at
+///        0 (auto), selected per model family.
+/// @param family Model family resolved from the GGUF architecture string.
+/// @return Chunk size in tokens.
+///
+/// Qwen4 streams its whole 34.7 GB expert set per prefill chunk. A 2048-token chunk
+/// halves the number of full expert passes for typical long prompts. Measured on Task A
+/// (Qwen3.8-Flash-Next, 3864 tokens, KV INT8, default policy, three runs each):
+/// chunk 1024 median 108.9 tok/s prefill / 22.68 decode; chunk 2048 median 137.8 /
+/// 21.26; chunk 4096 median 129.1 / 21.08; all produced the same greedy IDs.
+inline int default_prefill_chunk(families::FamilyKind family) {
+    return family == families::FamilyKind::qwen4exp ? 2048 : 1024;
+}
+
 /// Inputs used to select kernels once per runtime instance.
 struct KernelPolicyInputs {
     families::FamilyKind family = families::FamilyKind::unknown;

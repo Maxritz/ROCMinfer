@@ -118,6 +118,11 @@ The prefill problem is **expert traffic and staging serialization**, not the GEM
 
 Qwen4 Task A full prompt 3864 tokens:
 
+> **Correction (2026-12-27):** the `6065 0` IDs below were produced before the
+> `matmul_decode_kernel` block-32 single-token staging fix. The corrected greedy IDs are
+> `6065 417`; see `docs/RDNA2_OPTIMIZATION_WORKLOG.md`. Throughput meanings are unchanged,
+> though the pre-fix decode work was numerically wrong.
+
 | Config | Prefill tok/s | Decode tok/s | Notes |
 | --- | ---: | ---: | --- |
 | host path, chunk 1024, bounded host | 123.4 | 5.84 | correct IDs `6065 0` |

@@ -67,6 +67,19 @@ with the same IDs.
 | after `read_batch` plane reads (trace run) | 104.6 traced | 20.12 traced | `6065 0` |
 | final clean runs (no trace) | 109.2 / 110.4 / 110.6 (median 110.4) | 20.72 / 23.03 / 22.94 (median 22.94) | `6065 0` |
 
+> **ID correction (2026-12-27):** the rows above were measured before the
+> `matmul_decode_kernel` shared-memory staging fix described below. `6065 0` was produced by
+> a buggy single-token IQ4_NL matmul (`output_hc_down.weight`, rows=10240) that read
+> uninitialized shared memory. With the fixed kernel the Task A greedy output is
+> `6065 417` in repeated default auto-chunk runs (both with and without trace). The speed
+> numbers are unchanged by the fix.
+
+Measurements after the MXFP4/IQ4_NL staging fix (default auto chunk 2048, Task A, KV INT8,
+three clean runs): prefill **133.3 / 137.9 / 138.2 tok/s** (median **137.9**), decode
+**19.74 / 21.32 / 21.86 tok/s** (median **21.32**), IDs `6065 417` in all runs. The traced
+run gave prefill 99.0 tok/s, decode 19.23 tok/s, IDs `6065 417`. Llama-3.2-1B Q8_0
+rechecked after the fix: prefill 2558.6 tok/s, decode 210.52 tok/s, IDs unchanged.
+
 Traced A/B (same command, trace enabled) on the 3864-token Task A run:
 
 | Trace metric | after P0 fixes | after grouped INT8 + read_batch |
@@ -83,6 +96,24 @@ Traced A/B (same command, trace enabled) on the 3864-token Task A run:
 
 The remaining Qwen4 wall-time cost is dominated by idle gaps (23.3 s) from host-side
 expert staging/disk reads (93 GB H2D) and by the grouped MoE/matmul kernels, not attention.
+
+**Prefill chunk sweep** (same Task A command, sequential exclusive runs, 3 runs each,
+default policy, `ROCMINFER_RDNA2_KV_INT8=1`):
+
+| `--chunk` | Prefill tok/s (3 runs) | Median | Decode tok/s (3 runs) | Median | IDs |
+| ---: | --- | ---: | --- | ---: | --- |
+| 1024 | 98.2 / 108.9 / 109.8 | 108.9 | 19.39 / 22.68 / 23.13 | 22.68 | `6065 0` |
+| 2048 | 138.3 / 137.8 / 137.5 | **137.8** | 20.39 / 21.40 / 21.26 | 21.26 | `6065 0` |
+| 4096 | 135.7 / 128.9 / 129.1 | 129.1 | 21.04 / 21.08 / 21.12 | 21.08 | `6065 0` |
+
+2048 is the best prefill setting (+26.5% over 1024) with a small decode cost. `EngineOptions::
+prefill_chunk` now defaults to 0 = auto, resolved by `default_prefill_chunk()` (qwen4exp
+2048, other families 1024); explicit `--chunk` still wins. Verified default auto run:
+`prefill_chunk=2048 effective_chunk=2048`, prefill 134.3 tok/s, decode 19.35
+tok/s (the ID column above predates the matmul staging fix; see the ID correction below —
+the fixed auto-2048 run yields IDs `6065 417`). Llama Q8_0 after the change still reports `effective_chunk=1024`: short prompt
+2476.4 tok/s prefill / 210.28 decode with the same IDs; 2241-token prompt 1391.3 / 77.32 with
+the same IDs.
 
 ## Changes landed
 
@@ -123,6 +154,61 @@ expert staging/disk reads (93 GB H2D) and by the grouped MoE/matmul kernels, not
    `ops_attention_oracles`): CPU-softmax oracles for dense GQA prefill, dense GQA INT8
    grouped, QSA grouped tree, QSA INT8 grouped; also asserts kernel selection through a
    trace. All cases `max_abs <= 4.77e-7`, `cosine=1.000000000`.
+10. **Per-family auto prefill chunk** (`include/engine/engine.h`,
+    `src/runtime/kernel_policy.h`, `src/runtime/gguf_runtime_impl.h`,
+    `src/runtime/engine.cpp`): `EngineOptions::prefill_chunk` default is 0 (auto);
+    `default_prefill_chunk(qwen4exp)` = 2048, others 1024. Explicit positive `--chunk`
+    values are unchanged. Evidence: Task A median prefill 108.9 -> 137.8 tok/s, decode
+    22.68 -> 21.26 tok/s.
+11. **Block-32 single-token matmul staging fix** (`src/ops/ggml_ops.hip`,
+    `matmul_decode_kernel`): when `SK == 1` (rows >= 1024) and `tokens == 1` (`NT == 1`),
+    the non-Q8_0 block-32 path read `s_x` from shared memory without staging it. This
+    affected Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL and MXFP4 and produced Inf/NaN or garbage.
+    Staging now runs for `NT > 1 || Type != kQ8_0`. Evidence:
+    - `Qwen3.5-35B-A3B-UD-Q4_K_XL` (qwen35moe with MXFP4 first-layer weights) failed
+      before with `qwen35moe route id out of range: layer=0 route=0 value=2147483647`
+      (router logits all non-finite). After: RC=0, output `, I am a`, IDs
+      `11 353 1044 264`.
+    - `tests/ops/test_matmul_oracles.cpp` (`ops_matmul_oracles`) compares F32, F16, BF16,
+      Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL and MXFP4 against a CPU decoder over 9 shapes
+      including `rows=1024, tokens=1`; all 90 cases pass, e.g. MXFP4 rows=1024 tokens=1
+      `max_abs=2.38e-6`, IQ4_NL rows=1024 tokens=1 `max_abs=0.000854`.
+    - Qwen4 Task A default IDs are now `6065 417` (previously `6065 0` through the buggy
+      IQ4_NL `output_hc_down.weight` decode path).
+
+Full verification after these changes: `cmake --build build -j 9` RC=0;
+`ctest --test-dir build --output-on-failure` = 15/15 passed (adding `ops_matmul_oracles`).
+
+## Per-family smoke matrix (short prompt, context 512, 4 tokens)
+
+All runs used one process at a time with the default auto VRAM budget.
+
+| Model | arch | Result | Note |
+| --- | --- | --- | --- |
+| Llama-3.2-1B-Instruct-Q8_0 | llama | PASS | 4k context parity and throughput recorded above |
+| Tiny-Moe.Q4_K_M | llama | PASS | ids `4036 265 262 4035` |
+| Bitnet-SmolLM-135M.Q8_0 | llama | PASS | not re-run after matmul fix |
+| MiniCPM5-2B-Q4_K_M | llama | PASS | ids `5 7 1974 394` |
+| bitnet-b1.58-2B-4T-TQ2_0 | bitnet | PASS | 190.0 prefill / 160.52 decode tok/s, ids `11 358 1097 264` |
+| caden-sql-1.5b-q4_k_m | qwen2 | PASS | ids `8948 25 10751 1469` |
+| qwen-tq2-fixed | qwen2 | INVALID ARTIFACT | missing `tokenizer.ggml.tokens` metadata; not an engine bug |
+| Ternary-Bonsai-2-2B-PTQ1_0 | qwen35 | PASS | ids `11 353 2688 264` |
+| Qwen3.5-9B-Q4_K_M | qwen35 | PASS | ids `11 353 1044 4313` |
+| Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | PASS after MXFP4 fix | ids `11 353 1044 264` |
+| Qwen_Qwen3.6-35B-A3B-Q4_K_L | qwen35moe | PASS | ids `11 271 40 1044` |
+| gemma-4-26B-A4B-it-UD-Q2_K_XL | gemma4 | PASS | ids `236761 2088 659 611` |
+| DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M | deepseek2 | PASS | ids `57657 62 11666 62` |
+| Inkling-2-Mini-GSQ-RCO-IQ3_S | inkling2_loop | PASS | ids `11 68014 40 150087` |
+| Qwen3-Coder-53B-A3B-…-Q4_K_M | qwen3moe | PASS | ids `25 358 614 264` |
+| Flint-v1.1-abliterated-Mix-22G-loom | flint | PASS | ids `332 819 332 260` |
+| K2-Horizon-MoVA-36B-A4B-Q4_K_M | k2-horizon | PASS | ids `13 373 3037 7433` |
+| Whittle-Next-27B-A3B-v4.4-Q5_K_M | qwen4exp | PASS | ids `11 353 1044 264` |
+| Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI | qwen4exp | PASS after matmul fix | Task A IDs `6065 417` |
+| deepseek4 / deepseek41 / hy4 / laguna | — | NOT TESTED | no complete artifact for these families on D:/E: |
+
+Note: `cache_slots`/VRAM auto budget intentionally uses close to the whole 12 GB card
+(about 10.2 GiB on the short smoke run) because it is a weight cache. Use `--vram-mib N` to
+lower it when other apps need VRAM.
 
 Full verification after these changes: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 14/14 passed

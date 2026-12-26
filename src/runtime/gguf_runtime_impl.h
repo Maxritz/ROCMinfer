@@ -5557,7 +5557,12 @@ struct GenericRuntime::Impl {
                 if (generic_kv_rot4) generic_kv_mode_name = m;
             }
         }
-        chunk_capacity = std::min(options.max_context, options.prefill_chunk);
+        const int requested_chunk =
+            options.prefill_chunk > 0
+                ? options.prefill_chunk
+                : default_prefill_chunk(families::family_kind(arch));
+        chunk_capacity = std::min(options.max_context, requested_chunk);
+        options.prefill_chunk = requested_chunk;
         max_context = options.max_context;
         if (const char* lv = std::getenv("ROCMINFER_RDNA2_INK_LOOM"))
             ink_loom = *lv && std::string(lv) != "0";
@@ -17206,6 +17211,22 @@ struct GenericRuntime::Impl {
         auto* up_buf = q35m_up_buf.as<float>();
         auto* down_buf = q35m_down_buf.as<float>();
         auto* router_logits = route_logits_buf.as<float>();
+        auto moe_dbg = [&](int layer_idx, const char* stage, const float* ptr, std::size_t n) {
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG") == nullptr) return;
+            std::vector<float> tmp(n);
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(tmp.data(), ptr, n * 4, hipMemcpyDeviceToHost,
+                                                stream_h));
+            stream.synchronize();
+            int bad = 0;
+            float mn = INFINITY, mx = -INFINITY;
+            for (float v : tmp) {
+                if (!std::isfinite(v)) ++bad;
+                else { mn = std::min(mn, v); mx = std::max(mx, v); }
+            }
+            std::fprintf(stderr,
+                         "[qwen35moe] layer=%d stage=%s bad=%d min=%.5g max=%.5g\n",
+                         layer_idx, stage, bad, mn, mx);
+        };
 
         if (q35m_df2_available && q35m_df2_active) {
             q35m_df2.last_rows = T;
@@ -17231,6 +17252,7 @@ struct GenericRuntime::Impl {
         }
 
         lookup_rows_dequant(*q35m_tok_embd, ids, x);
+        moe_dbg(-1, "embed", x, static_cast<std::size_t>(T) * H);
 
         for (int l = 0; l < c.layers; ++l) {
             const rocminfer::families::qwen35moe::Qwen35MoeLayer& w = q35m_layers[static_cast<std::size_t>(l)];
@@ -17239,11 +17261,13 @@ struct GenericRuntime::Impl {
                               "ggml.rmsnorm", T, H, H);
             if (w.recurrent) {
                 linear(*w.attn_qkv, 0, GDN_QKV, H, norm, T, QKVZ, qkvz, nullptr, true);
+                if (l == 0) moe_dbg(l, "attn_qkv", qkvz, static_cast<std::size_t>(T) * GDN_QKV);
                 linear(*w.attn_gate, 0, GDN_V, H, norm, T, QKVZ, qkvz + GDN_QKV, nullptr, true);
                 linear(*w.ssm_beta, 0, c.gdn_v_heads, H, norm, T, 2 * c.gdn_v_heads, ba,
                        nullptr, true);
                 linear(*w.ssm_alpha, 0, c.gdn_v_heads, H, norm, T, 2 * c.gdn_v_heads,
                        ba + c.gdn_v_heads, nullptr, true);
+                if (l == 0) moe_dbg(l, "ba", ba, static_cast<std::size_t>(T) * 2 * c.gdn_v_heads);
                 if (q4_record_state && (q35m_mtp_active || q35m_df2_active)) {
                     const std::size_t rowbase =
                         std::size_t(l) * static_cast<std::size_t>(q35m_verify_max_rows);
@@ -17260,12 +17284,15 @@ struct GenericRuntime::Impl {
                 ops::qwen4::gdn_prep_f32(qkvz, w.ssm_conv_dev.as<float>(),
                                          w.conv_state.as<float>(), T, c.gdn_v_heads,
                                          c.gdn_k_heads, c.gdn_head_dim, QKVZ, c.eps, stream_h);
+                if (l == 0) moe_dbg(l, "gdn_prep", qkvz, static_cast<std::size_t>(T) * QKVZ);
                 ops::qwen4::gdn_recurrent_norm_f32(
                     qkvz, w.recurrent_state.as<float>(), gated, T, c.gdn_v_heads,
                     c.gdn_k_heads, c.gdn_head_dim, 0, GDN_K, 2 * GDN_K, GDN_QKV, QKVZ, ba,
                     w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
                     w.ssm_norm_dev.as<float>(), c.eps, stream_h, /*gate_silu=*/true);
+                if (l == 0) moe_dbg(l, "gated", gated, static_cast<std::size_t>(T) * GDN_V);
                 linear(*w.ssm_out, 0, H, GDN_V, gated, T, H, proj, nullptr, true);
+                if (l == 0) moe_dbg(l, "ssm_out", proj, static_cast<std::size_t>(T) * H);
             } else {
                 linear(*w.attn_q, 0, 2 * Q, H, norm, T, 2 * Q, qg, nullptr, true);
                 ops::qwen4::qsa_extract_qg_f32(qg, q, gate, T, c.heads, c.head_dim, stream_h);
@@ -17302,11 +17329,14 @@ struct GenericRuntime::Impl {
                 linear(*w.attn_output, 0, H, Q, attn_out, T, H, proj, nullptr, true);
             }
             ops::ggml::add_inplace_f32(x, proj, T * H, stream_h);
+            if (l == 0) moe_dbg(l, "x_after_attn", x, static_cast<std::size_t>(T) * H);
 
             // MoE block.
             ops::ggml::rmsnorm_f32(x, w.post_norm_dev.as<float>(), c.eps, T, H, norm,
                                    stream_h);
+            if (l == 0) moe_dbg(l, "post_norm", norm, static_cast<std::size_t>(T) * H);
             linear(*w.ffn_gate_inp, 0, E, H, norm, T, E, router_logits, nullptr, true);
+            if (l == 0) moe_dbg(l, "router_logits", router_logits, static_cast<std::size_t>(T) * E);
             ops::ggml::route_topk_f32(router_logits, T, E, topk, true,
                                       route_ids_dev.as<std::int32_t>(),
                                       route_weights_dev.as<float>(), stream_h);
@@ -17326,7 +17356,12 @@ struct GenericRuntime::Impl {
             std::vector<int> counts(static_cast<std::size_t>(E), 0);
             for (std::size_t i = 0; i < routes; ++i) {
                 const int e = r_ids[i];
-                if (e < 0 || e >= E) throw std::runtime_error("qwen35moe route id out of range");
+                if (e < 0 || e >= E)
+                    throw std::runtime_error("qwen35moe route id out of range: layer=" +
+                                             std::to_string(l) + " route=" + std::to_string(i) +
+                                             " value=" + std::to_string(e) +
+                                             " experts=" + std::to_string(E) +
+                                             " tokens=" + std::to_string(T));
                 ++counts[static_cast<std::size_t>(e)];
             }
             // CPU expert share (ROCMINFER_RDNA2_CPU_SHARE = percent of the host-resident misses):

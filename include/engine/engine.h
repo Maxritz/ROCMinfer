@@ -16,11 +16,9 @@ struct EngineOptions {
     std::filesystem::path model_path; // direct GGUF path (no .ninfer conversion prerequisite)
     LinearPolicy linear_policy = LinearPolicy::A16Only;
     int max_context = 4096;
-    // Prefill chunk. Each architecture caps it (qwen4exp 1024, most others 64-512).
-    // Measured on Qwen3.8-Flash-Next (RX 6700 XT, host-streamed experts): a 2048-token
-    // prompt prefills at 199 tok/s with chunk 1024 vs 60 tok/s with 512 (3.3x - each
-    // expert read serves twice the tokens), decode unchanged, and 2048 adds nothing.
-    int prefill_chunk = 1024;
+    // Prefill chunk. 0 selects the per-family auto default (see default_prefill_chunk():
+    // qwen4exp 2048, others 1024). A positive value is used as-is.
+    int prefill_chunk = 0;
     int lanes_per_row = 16; // 8 or 16, compile-time-stable row reduction width
     // Opt-in lossless greedy context-lookup speculative decoding: maximum draft tokens
     // verified per step (0 disables; 1..8 enabled). Default off preserves eager decode.

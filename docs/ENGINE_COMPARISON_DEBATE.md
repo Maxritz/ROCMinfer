@@ -301,7 +301,9 @@ What X rejects:
 
 What X requires for acceptance:
 
-- All changes must preserve greedy IDs (`6065 0` Task A) and pass `ctest` (currently
+- All changes must preserve greedy IDs (`6065 417` Task A after the 2026-12-27
+  `matmul_decode_kernel` staging fix; the earlier `6065 0` came from the buggy IQ4_NL
+  single-token path) and pass `ctest` (currently
   12/12, including `moe_streaming` and `pure_rocm`).
 - Each change must report 3-run medians, prefill/decode tok/s, IDs, H2D bytes/ops, syncs,
   idle gap, kernel sum, per-kernel grid/block/bytes/GB/s.
