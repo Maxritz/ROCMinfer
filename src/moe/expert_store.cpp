@@ -31,6 +31,9 @@ void ExpertStore::read_expert(int layer, int expert, std::uint8_t* dst,
     check_range(layer, expert);
     if (!dst) throw std::invalid_argument("ExpertStore::read_expert: null destination");
     const auto& l = layers_[static_cast<std::size_t>(layer)];
+    artifact::MultiReadRequest reqs[8];
+    int n = 0;
+    if (l.planes > 8) throw std::out_of_range("ExpertStore: too many planes");
     for (int p = 0; p < l.planes; ++p) {
         const auto& plane = l.plane[static_cast<std::size_t>(p)];
         if (!plane.tensor || plane.slice_bytes == 0)
@@ -41,10 +44,14 @@ void ExpertStore::read_expert(int layer, int expert, std::uint8_t* dst,
         if (file_offset > t.file_offset + t.nbytes ||
             plane.slice_bytes > t.nbytes - (file_offset - t.file_offset))
             throw std::out_of_range("ExpertStore: expert slice exceeds tensor bytes");
-        files_.read_at(t.part, file_offset,
-                       dst + l.slot_offset[static_cast<std::size_t>(p)],
-                       plane.slice_bytes);
+        reqs[n].part = t.part;
+        reqs[n].offset = file_offset;
+        reqs[n].dst = dst + l.slot_offset[static_cast<std::size_t>(p)];
+        reqs[n].bytes = plane.slice_bytes;
+        ++n;
     }
+    // One concurrent read_batch for all planes (2-3 overlapped reads per expert).
+    files_.read_batch(reqs, n);
 }
 
 void ExpertStore::read_expert_direct(int layer, int expert, std::uint8_t* dst) const {

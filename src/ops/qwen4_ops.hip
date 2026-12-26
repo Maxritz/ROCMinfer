@@ -2996,6 +2996,166 @@ __launch_bounds__(128) __global__ void qsa_sparse_attention_int8_kernel(
     for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = gout[r] * inv;
 }
 
+/**
+ * @brief Grouped GQA QSA sparse attention for INT8 KV caches.
+ *
+ * One workgroup per (token, KV head); each warp owns one query head of that KV group.
+ * Selected key rows and their int8 scales are staged once into shared memory in batches, so
+ * all query heads in the KV group reuse each staged row instead of re-reading it from global
+ * memory. Supports the optional verification tree (`parent`), where verify-batch positions
+ * are visible only to descendants.
+ */
+template <int R>
+__launch_bounds__(1024) __global__ void qsa_sparse_attention_int8_grouped_kernel(
+    const float* __restrict__ q, const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache, const int* __restrict__ selected,
+    const int* __restrict__ counts, int tokens, int pos0, int max_context, int q_heads,
+    int kv_heads, int block_budget, float* __restrict__ out, float score_scale,
+    int cache_rows, const int* __restrict__ parent, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kD = R * 32;
+    constexpr int kBatch = 16;
+    __shared__ std::int8_t sk[kBatch * kD];
+    __shared__ std::int8_t sv[kBatch * kD];
+    __shared__ float sks[kBatch];
+    __shared__ float svs[kBatch];
+    __shared__ int s_pos[kBatch];
+    const int task = int(blockIdx.x);
+    const int t = task / kv_heads;
+    const int kvh = task - t * kv_heads;
+    if (t >= tokens) return;
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int q_per_kv = q_heads / kv_heads;
+    const bool active = warp < q_per_kv;
+    const int qh = kvh * q_per_kv + warp;
+    const int qpos = pos0 + t;
+    const int count = counts[t];
+    const int* sel = selected + std::size_t(t) * block_budget;
+    const int vt = (qpos + 1) / 4;
+    const int tail_begin = vt * 4;
+    const int tail_count = qpos + 1 - tail_begin;
+    const int total = count * 4 + tail_count;
+    const int rows = (cache_rows > 0) ? cache_rows : max_context;
+    const std::uint64_t data_bytes =
+        (std::uint64_t(rows) * std::uint64_t(kv_heads) * std::uint64_t(kD) + 3ull) & ~3ull;
+    const float* k_scales = reinterpret_cast<const float*>(k_cache + data_bytes);
+    const float* v_scales = reinterpret_cast<const float*>(v_cache + data_bytes);
+    float qreg[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) qreg[r] = 0.0f;
+    if (active) {
+        const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+        for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
+    }
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (int i0 = 0; i0 < total; i0 += kBatch) {
+        __syncthreads();
+        const int nb = min(kBatch, total - i0);
+        if (tid < nb) {
+            const int ii = i0 + tid;
+            int pos;
+            if (ii < count * 4) {
+                const int b = sel[ii >> 2];
+                pos = b * 4 + (ii & 3);
+            } else {
+                pos = tail_begin + (ii - count * 4);
+            }
+            bool ok = pos >= 0 && pos < max_context;
+            if (ok && parent != nullptr && pos >= pos0) {
+                const int node = pos - pos0;
+                bool vis = false;
+                for (int a2 = t; a2 >= 0 && a2 < 8; a2 = parent[a2]) {
+                    if (a2 == node) {
+                        vis = true;
+                        break;
+                    }
+                }
+                ok = vis;
+            }
+            if (ok) {
+                const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+                ok = row >= 0 && row < rows;
+            }
+            s_pos[tid] = ok ? pos : -1;
+        }
+        __syncthreads();
+        const int elems = nb * kD;
+        for (int idx = tid; idx < elems; idx += int(blockDim.x)) {
+            const int p = idx / kD;
+            const int d = idx - p * kD;
+            const int pos = s_pos[p];
+            if (pos < 0) {
+                sk[idx] = 0;
+                sv[idx] = 0;
+            } else {
+                const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+                const std::size_t kvrow =
+                    std::size_t(row) * std::size_t(kv_heads) + std::size_t(kvh);
+                sk[idx] =
+                    reinterpret_cast<const std::int8_t*>(k_cache)[kvrow * kD + d];
+                sv[idx] =
+                    reinterpret_cast<const std::int8_t*>(v_cache)[kvrow * kD + d];
+            }
+        }
+        if (tid < nb) {
+            const int pos = s_pos[tid];
+            if (pos < 0) {
+                sks[tid] = 0.0f;
+                svs[tid] = 0.0f;
+            } else {
+                const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+                const std::size_t kvrow =
+                    std::size_t(row) * std::size_t(kv_heads) + std::size_t(kvh);
+                sks[tid] = k_scales[kvrow];
+                svs[tid] = v_scales[kvrow];
+            }
+        }
+        __syncthreads();
+        if (active) {
+            for (int p = 0; p < nb; ++p) {
+                if (s_pos[p] < 0) continue;
+                float dot = 0.0f;
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    dot = fmaf(qreg[r], float(sk[p * kD + lane + 32 * r]), dot);
+                dot = warp_sum_32(dot);
+                const float scaled = dot * score_scale * sks[p];
+                const float vscale = svs[p];
+                if (scaled > m) {
+                    const float alpha = expf(m - scaled);
+                    l = l * alpha + 1.0f;
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        acc[r] = acc[r] * alpha +
+                                 float(sv[p * kD + lane + 32 * r]) * vscale;
+                    m = scaled;
+                } else {
+                    const float w = expf(scaled - m);
+                    l += w;
+                    const float wv = w * vscale;
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        acc[r] = fmaf(wv, float(sv[p * kD + lane + 32 * r]), acc[r]);
+                }
+            }
+        }
+    }
+    if (active) {
+        const float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+        float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+        for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = acc[r] * inv;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sparse QSA attention over the remaining flat ops::ggml::kv_store_rot codecs:
 // NVFP4/FlagRot (K 16/32/96, V 16), QJL-corrected NVFP4 K (64/16), SAW-INT4
@@ -4753,12 +4913,32 @@ void launch_qsa_sparse_attention_int8(const float* q, const std::uint8_t* k_cach
                                       int max_context, int q_heads, int kv_heads,
                                       int block_budget, float* out, float score_scale,
                                       int cache_rows, const int* parent, hipStream_t stream) {
-    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
-    const int smem = (4 * 512 + 8) * int(sizeof(float));
     const std::uint64_t kv_elems =
         std::uint64_t(tokens) *
         (std::uint64_t(block_budget) * 4ull + 3ull) * std::uint64_t(kv_heads) *
         std::size_t(R * 32);
+    const int q_per_kv = (kv_heads > 0) ? (q_heads / kv_heads) : 0;
+    if (tokens >= 8 && kv_heads > 0 && q_heads % kv_heads == 0 && q_per_kv >= 4 &&
+        q_per_kv <= 32) {
+        const unsigned blocks = static_cast<unsigned>(tokens * kv_heads);
+        const unsigned threads = static_cast<unsigned>(q_per_kv * 32);
+        const int smem = 2 * 16 * (R * 32) + 2 * 16 * int(sizeof(float)) +
+                          16 * int(sizeof(int));
+        auto ts = ::rocminfer::detail::trace_begin_kernel(
+            "qwen4_qsa_sparse_attention_int8_grouped", blocks, 1, 1, threads, 1, 1,
+            static_cast<unsigned>(smem),
+            std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull + kv_elems * 2ull,
+            std::uint64_t(tokens) * q_heads * std::size_t(R * 32) * 4ull);
+        qsa_sparse_attention_int8_grouped_kernel<R><<<blocks, threads, 0, stream>>>(
+            q, k_cache, v_cache, selected, counts, tokens, pos0, max_context, q_heads,
+            kv_heads, block_budget, out, score_scale, cache_rows, parent, ts.slot,
+            ts.block_end);
+        ::rocminfer::detail::trace_end_kernel();
+        ROCMINFER_HIP_CHECK(hipGetLastError());
+        return;
+    }
+    const unsigned blocks = static_cast<unsigned>(tokens * q_heads);
+    const int smem = (4 * 512 + 8) * int(sizeof(float));
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "qwen4_qsa_sparse_attention_int8", blocks, 1, 1, 128, 1, 1,
         static_cast<unsigned>(smem),

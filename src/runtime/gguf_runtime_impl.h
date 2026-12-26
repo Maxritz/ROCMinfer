@@ -2060,23 +2060,21 @@ private:
             std::uint64_t read_bytes = 0;
             try {
                 const LayerConfig& c = layer_cfg_[std::size_t(task.layer)];
-                const ExpertLayerSpec& sp = specs_[std::size_t(task.layer)];
-                const bool two = c.two_bank;
-                const GgufTensor* ts[3] = {two ? sp.gate_up : sp.gate,
-                                           two ? sp.down : sp.up, sp.down};
                 auto* dst = task.kind == 0
                                 ? host_slot_ptr(static_cast<std::size_t>(task.slot), task.layer)
                                 : static_cast<std::uint8_t*>(
                                       prefetch_ring_buf_[task.slot].data());
                 // The host tier and the VRAM ring hold the same kernel-visible layout as
                 // the staging path, converted when the layer requantizes (opt-in -RQ);
-                // workers are concurrent, so each keeps its own read scratch.
+                // workers are concurrent, so each keeps its own read scratch. Plain layers
+                // issue all planes in one concurrent read_batch.
                 static thread_local std::vector<std::uint8_t> scratch;
-                for (int k = 0; k < (two ? 2 : 3); ++k) {
-                    if (scratch.size() < c.sbpe[k]) scratch.resize(c.sbpe[k]);
-                    read_plane_into(task.layer, k, task.expert, *ts[k], dst, scratch.data());
-                    read_bytes += c.sbpe[k];
-                }
+                std::uint64_t max_plane = 0;
+                for (int k = 0; k < (c.two_bank ? 2 : 3); ++k)
+                    max_plane = std::max(max_plane, c.sbpe[k]);
+                if (scratch.size() < max_plane) scratch.resize(static_cast<std::size_t>(max_plane));
+                read_planes_into(task.layer, task.expert, dst, scratch.data());
+                for (int k = 0; k < (c.two_bank ? 2 : 3); ++k) read_bytes += c.sbpe[k];
             } catch (...) {
                 ok = false;
             }
@@ -2269,18 +2267,53 @@ private:
         ++host_misses_;
     }
 
-    void read_expert_into_host_slot(int layer, int expert, std::size_t slot) {
+    /**
+     * @brief Fill a host-tier / prefetch-ring slot with all planes of one expert.
+     * @param layer Model layer index.
+     * @param expert Expert index within the layer.
+     * @param dst Destination slot base (plane offsets are in `layer_cfg_`).
+     * @param scratch Per-caller scratch for native/requantized plane conversion.
+     *
+     * For plain stored layouts all planes are issued as one concurrent
+     * MappedFiles::read_batch (2-3 overlapped reads per call); native conversion and
+     * requantization fall back to the per-plane path.
+     */
+    void read_planes_into(int layer, int expert, std::uint8_t* dst, std::uint8_t* scratch) {
         const LayerConfig& c = layer_cfg_[std::size_t(layer)];
         const ExpertLayerSpec& sp = specs_[std::size_t(layer)];
         const bool two = c.two_bank;
         const GgufTensor* ts[3] = {two ? sp.gate_up : sp.gate, two ? sp.down : sp.up,
                                    sp.down};
+        const int nplanes = two ? 2 : 3;
+        bool plain = true;
+        for (int k = 0; k < nplanes; ++k) {
+            if (c.native[k] || c.tgt[k] != 0) {
+                plain = false;
+                break;
+            }
+        }
+        if (plain) {
+            artifact::MultiReadRequest reqs[3];
+            for (int k = 0; k < nplanes; ++k) {
+                const GgufTensor& t = *ts[k];
+                reqs[k].part = t.part;
+                reqs[k].offset = t.file_offset + std::uint64_t(expert) * c.sbpe[k];
+                reqs[k].dst = dst + c.off[k];
+                reqs[k].bytes = c.sbpe[k];
+            }
+            files_.read_batch(reqs, nplanes);
+            return;
+        }
+        for (int k = 0; k < nplanes; ++k)
+            read_plane_into(layer, k, expert, *ts[k], dst, scratch);
+    }
+
+    void read_expert_into_host_slot(int layer, int expert, std::size_t slot) {
+        const LayerConfig& c = layer_cfg_[std::size_t(layer)];
         std::uint8_t* dst = host_slot_ptr(slot, layer);
         std::uint64_t read_bytes = 0;
-        for (int k = 0; k < (two ? 2 : 3); ++k) {
-            read_plane_into(layer, k, expert, *ts[k], dst, requant_in_.data());
-            read_bytes += c.sbpe[k];
-        }
+        for (int k = 0; k < (c.two_bank ? 2 : 3); ++k) read_bytes += c.sbpe[k];
+        read_planes_into(layer, expert, dst, requant_in_.data());
         commit_host_slot(layer, expert, slot, read_bytes);
     }
 
@@ -2421,15 +2454,9 @@ private:
     }
 
     void load_via_staging(int layer, int expert, std::size_t vram_slot) {
-        const LayerConfig& c = layer_cfg_[std::size_t(layer)];
-        const ExpertLayerSpec& sp = specs_[std::size_t(layer)];
         const int s = acquire_staging();
         std::uint8_t* dst = static_cast<std::uint8_t*>(staging_buf_[s].data());
-        const bool two = c.two_bank;
-        const GgufTensor* ts[3] = {two ? sp.gate_up : sp.gate, two ? sp.down : sp.up,
-                                   sp.down};
-        for (int k = 0; k < (two ? 2 : 3); ++k)
-            read_plane_into(layer, k, expert, *ts[k], dst, requant_in_.data());
+        read_planes_into(layer, expert, dst, requant_in_.data());
         launch_staging_to_vram(layer, s, vram_slot);
     }
 
@@ -6415,28 +6442,6 @@ struct GenericRuntime::Impl {
                                                               : 0;
         host_budget = (host_budget >> 12) << 12;
         host_budget_configured_bytes = host_budget;
-        // Reserve VRAM for prepacked Q8_0 weights
-        {
-            std::uint64_t prepack_reserve = 0;
-            for (const GgufTensor& t : gguf.tensors) {
-                if (gemm_type_id(t.type) != 8u || t.dims.size() != 2) continue;
-                if (t.name.find("token_embd") != std::string::npos ||
-                    t.name.find("output") != std::string::npos ||
-                    t.name.find("expert") != std::string::npos)
-                    continue;
-                const std::uint64_t k = t.dims[0];
-                const std::uint64_t rows = t.dims[1];
-                if (rows == 0 || k == 0 || (k & 31) != 0) continue;
-                if (rows * (k >> 5) * 34ull != t.nbytes) continue;
-                prepack_reserve += rows * ((k >> 5) * 32ull + 32ull) +
-                                   rows * ((k >> 5) + 1ull) * 4ull;
-            }
-            prepack_reserve = (prepack_reserve + 4095ull) & ~4095ull;
-            if (budget > prepack_reserve + (64ull << 20)) {
-                budget -= prepack_reserve;
-                cache_budget_mib = budget >> 20;
-            }
-        }
         // Reserve VRAM for prepacked Q8_0 weights
         {
             std::uint64_t prepack_reserve = 0;

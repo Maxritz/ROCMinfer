@@ -324,6 +324,296 @@ bool run_qsa_tree_case(const char* label, int q_heads, int kv_heads, int head_di
     return pass;
 }
 
+template <class Fn>
+bool run_traced(Device& device, Stream& stream, int tokens, int q_heads, int head_dim,
+                 const char* expect_kernel, Fn&& fn) {
+    const std::string path =
+        (std::filesystem::temp_directory_path() / "rocminfer_test_attn_trace.jsonl").string();
+    std::remove(path.c_str());
+    TraceOptions topts;
+    topts.enabled = true;
+    topts.path = path;
+    topts.format = TraceFormat::Jsonl;
+    {
+        Trace trace(topts, device, stream.handle());
+        {
+            auto scope = trace.op(stream.handle(), "test.attention", "rdna2", tokens, q_heads,
+                                   head_dim, 1, 0, 0, 0, 0.0);
+            fn();
+        }
+        trace.finish();
+    }
+    std::ifstream tf(path);
+    std::stringstream buf;
+    buf << tf.rdbuf();
+    const bool ok = buf.str().find(expect_kernel) != std::string::npos;
+    tf.close();
+    std::remove(path.c_str());
+    return ok;
+}
+
+bool run_gqa_int8_case(const char* label, int q_heads, int kv_heads, int head_dim, int tokens,
+                        int pos0, int max_context, int window, int cache_rows) {
+    const int rows = cache_rows > 0 ? cache_rows : max_context;
+    const std::size_t qsz = std::size_t(tokens) * q_heads * head_dim;
+    const std::size_t kvrows = std::size_t(rows) * kv_heads;
+    const std::size_t data_bytes =
+        (kvrows * std::size_t(head_dim) + 3ull) & ~std::size_t(3ull);
+    const std::size_t cache_bytes = data_bytes + kvrows * 4;
+
+    std::mt19937 rng(0x19A7u + q_heads * 131 + kv_heads * 17 + head_dim * 3 + tokens * 7 +
+                      pos0 * 11 + window * 5 + cache_rows);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> idist(-127, 127);
+    std::uniform_real_distribution<float> sdist(0.002f, 0.02f);
+    std::vector<float> q(qsz);
+    for (auto& v : q) v = fdist(rng);
+    std::vector<std::uint8_t> kbuf(cache_bytes, 0), vbuf(cache_bytes, 0);
+    for (std::size_t i = 0; i < data_bytes; ++i) {
+        kbuf[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(idist(rng)));
+        vbuf[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(idist(rng)));
+    }
+    auto* ksc = reinterpret_cast<float*>(kbuf.data() + data_bytes);
+    auto* vsc = reinterpret_cast<float*>(vbuf.data() + data_bytes);
+    for (std::size_t i = 0; i < kvrows; ++i) {
+        ksc[i] = sdist(rng);
+        vsc[i] = sdist(rng);
+    }
+
+    Device device;
+    auto stream = device.create_stream();
+    DeviceBuffer qd = DeviceBuffer::allocate(qsz * 4, "gqa8_q");
+    DeviceBuffer kd = DeviceBuffer::allocate(cache_bytes, "gqa8_k");
+    DeviceBuffer vd = DeviceBuffer::allocate(cache_bytes, "gqa8_v");
+    DeviceBuffer od = DeviceBuffer::allocate(qsz * 4, "gqa8_o");
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(qd.data(), q.data(), qsz * 4, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(kd.data(), kbuf.data(), cache_bytes, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(vd.data(), vbuf.data(), cache_bytes, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    stream->synchronize();
+
+    const bool traced = tokens >= 8;
+    bool kernel_ok = true;
+    auto launch = [&]() {
+        ops::ggml::attention_gqa_int8_f32(
+            qd.as<float>(), kd.as<std::uint8_t>(), vd.as<std::uint8_t>(), tokens, pos0,
+            max_context, q_heads, kv_heads, head_dim, od.as<float>(), stream->handle(), 0.0f,
+            window, cache_rows);
+    };
+    if (traced) {
+        kernel_ok = run_traced(device, *stream, tokens, q_heads, head_dim,
+                                "attention_gqa_int8_grouped_kernel", launch);
+    } else {
+        launch();
+    }
+    stream->synchronize();
+
+    std::vector<float> got(qsz);
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(got.data(), od.data(), qsz * 4, hipMemcpyDeviceToHost,
+                                        stream->handle()));
+    stream->synchronize();
+
+    std::vector<float> ref(qsz, 0.0f);
+    const int q_per_kv = q_heads / kv_heads;
+    const double scale = 1.0 / std::sqrt(double(head_dim));
+    for (int t = 0; t < tokens; ++t) {
+        const int qpos = pos0 + t;
+        const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
+        for (int qh = 0; qh < q_heads; ++qh) {
+            const int kvh = qh / q_per_kv;
+            const float* qrow = q.data() + (std::size_t(t) * q_heads + qh) * head_dim;
+            std::vector<int> cand;
+            std::vector<double> scores;
+            for (int s = s_begin; s <= qpos; ++s) {
+                if (s < 0 || s >= max_context) continue;
+                const int row = cache_rows > 0 ? (s % cache_rows) : s;
+                if (row < 0 || row >= max_context) continue;
+                const std::size_t kvrow = std::size_t(row) * kv_heads + kvh;
+                const std::int8_t* krow = reinterpret_cast<const std::int8_t*>(kbuf.data()) +
+                                           kvrow * head_dim;
+                double dot = 0.0;
+                for (int d = 0; d < head_dim; ++d) dot += double(qrow[d]) * float(krow[d]);
+                cand.push_back(s);
+                scores.push_back(dot * scale * double(ksc[kvrow]));
+            }
+            double m = -INFINITY;
+            for (double sc : scores) m = std::max(m, sc);
+            double l = 0.0;
+            for (double sc : scores) l += std::exp(sc - m);
+            float* orow = ref.data() + (std::size_t(t) * q_heads + qh) * head_dim;
+            for (std::size_t i = 0; i < cand.size(); ++i) {
+                const double p = std::exp(scores[i] - m) / l;
+                const int row = cache_rows > 0 ? (cand[i] % cache_rows) : cand[i];
+                const std::size_t kvrow = std::size_t(row) * kv_heads + kvh;
+                const std::int8_t* vrow = reinterpret_cast<const std::int8_t*>(vbuf.data()) +
+                                           kvrow * head_dim;
+                const double vscale = double(vsc[kvrow]);
+                for (int d = 0; d < head_dim; ++d)
+                    orow[d] += float(p * double(vrow[d]) * vscale);
+            }
+        }
+    }
+
+    const DiffStats st = compare_vectors(ref, got);
+    const bool pass = std::isfinite(st.max_abs) && st.max_abs <= 5e-4 &&
+                       st.cosine > 0.999999 && kernel_ok;
+    std::printf("GQA-int8 %-18s q=%2d kv=%2d D=%3d tok=%2d pos0=%2d win=%2d rows=%2d max_abs=%.3g cosine=%.9f%s %s\n",
+                label, q_heads, kv_heads, head_dim, tokens, pos0, window, cache_rows,
+                st.max_abs, st.cosine, traced ? (kernel_ok ? " kernel=PASS" : " kernel=FAIL") : "",
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+bool run_qsa_int8_case(const char* label, int q_heads, int kv_heads, int head_dim, int tokens,
+                        int pos0, int max_context, int block_budget,
+                        const std::vector<int>& counts, const std::vector<int>& selected,
+                        const std::vector<int>& parent) {
+    const int rows = max_context;
+    const std::size_t qsz = std::size_t(tokens) * q_heads * head_dim;
+    const std::size_t kvrows = std::size_t(rows) * kv_heads;
+    const std::size_t data_bytes =
+        (kvrows * std::size_t(head_dim) + 3ull) & ~std::size_t(3ull);
+    const std::size_t cache_bytes = data_bytes + kvrows * 4;
+
+    std::mt19937 rng(0x51A8u + q_heads * 97 + kv_heads * 13 + head_dim * 5 + tokens * 3 +
+                      pos0 * 19 + block_budget * 7);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> idist(-127, 127);
+    std::uniform_real_distribution<float> sdist(0.002f, 0.02f);
+    std::vector<float> q(qsz);
+    for (auto& v : q) v = fdist(rng);
+    std::vector<std::uint8_t> kbuf(cache_bytes, 0), vbuf(cache_bytes, 0);
+    for (std::size_t i = 0; i < data_bytes; ++i) {
+        kbuf[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(idist(rng)));
+        vbuf[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(idist(rng)));
+    }
+    auto* ksc = reinterpret_cast<float*>(kbuf.data() + data_bytes);
+    auto* vsc = reinterpret_cast<float*>(vbuf.data() + data_bytes);
+    for (std::size_t i = 0; i < kvrows; ++i) {
+        ksc[i] = sdist(rng);
+        vsc[i] = sdist(rng);
+    }
+
+    Device device;
+    auto stream = device.create_stream();
+    DeviceBuffer qd = DeviceBuffer::allocate(qsz * 4, "qsa8_q");
+    DeviceBuffer kd = DeviceBuffer::allocate(cache_bytes, "qsa8_k");
+    DeviceBuffer vd = DeviceBuffer::allocate(cache_bytes, "qsa8_v");
+    DeviceBuffer sd = DeviceBuffer::allocate(selected.size() * 4, "qsa8_sel");
+    DeviceBuffer cd = DeviceBuffer::allocate(counts.size() * 4, "qsa8_cnt");
+    DeviceBuffer pd = DeviceBuffer::allocate(parent.size() * 4, "qsa8_parent");
+    DeviceBuffer od = DeviceBuffer::allocate(qsz * 4, "qsa8_out");
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(qd.data(), q.data(), qsz * 4, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(kd.data(), kbuf.data(), cache_bytes, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(vd.data(), vbuf.data(), cache_bytes, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(sd.data(), selected.data(), selected.size() * 4,
+                                        hipMemcpyHostToDevice, stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(cd.data(), counts.data(), counts.size() * 4,
+                                        hipMemcpyHostToDevice, stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(pd.data(), parent.data(), parent.size() * 4,
+                                        hipMemcpyHostToDevice, stream->handle()));
+    stream->synchronize();
+
+    const bool traced = tokens >= 8;
+    bool kernel_ok = true;
+    auto launch = [&]() {
+        ops::qwen4::qsa_sparse_attention_int8_f32(
+            qd.as<float>(), kd.as<std::uint8_t>(), vd.as<std::uint8_t>(),
+            sd.as<std::int32_t>(), cd.as<std::int32_t>(), tokens, pos0, max_context, q_heads,
+            kv_heads, head_dim, block_budget, od.as<float>(), stream->handle(), 0.0f, 0,
+            pd.as<std::int32_t>());
+    };
+    if (traced) {
+        kernel_ok = run_traced(device, *stream, tokens, q_heads, head_dim,
+                                "qwen4_qsa_sparse_attention_int8_grouped", launch);
+    } else {
+        launch();
+    }
+    stream->synchronize();
+
+    std::vector<float> got(qsz);
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(got.data(), od.data(), qsz * 4, hipMemcpyDeviceToHost,
+                                        stream->handle()));
+    stream->synchronize();
+
+    std::vector<float> ref(qsz, 0.0f);
+    const int q_per_kv = q_heads / kv_heads;
+    const double scale = 1.0 / std::sqrt(double(head_dim));
+    for (int t = 0; t < tokens; ++t) {
+        unsigned int anc_mask = 0;
+        for (int a = t; a >= 0 && a < 8;) {
+            anc_mask |= (1u << a);
+            const int p = parent[static_cast<std::size_t>(a)];
+            if (p == a) break;
+            a = p;
+        }
+        const int qpos = pos0 + t;
+        const int count = counts[static_cast<std::size_t>(t)];
+        const int* sel = selected.data() + std::size_t(t) * block_budget;
+        const int vt = (qpos + 1) / 4;
+        const int tail_begin = vt * 4;
+        const int tail_count = qpos + 1 - tail_begin;
+        const int total = count * 4 + tail_count;
+        std::vector<int> pos_list;
+        for (int ii = 0; ii < total; ++ii) {
+            int pos;
+            if (ii < count * 4) {
+                const int b = sel[ii >> 2];
+                pos = b * 4 + (ii & 3);
+            } else {
+                pos = tail_begin + (ii - count * 4);
+            }
+            if (pos < 0 || pos >= max_context) continue;
+            if (pos >= pos0) {
+                const int node = pos - pos0;
+                if (node >= 8 || ((anc_mask >> node) & 1u) == 0) continue;
+            }
+            pos_list.push_back(pos);
+        }
+        for (int qh = 0; qh < q_heads; ++qh) {
+            const int kvh = qh / q_per_kv;
+            const float* qrow = q.data() + (std::size_t(t) * q_heads + qh) * head_dim;
+            std::vector<double> scores;
+            for (int pos : pos_list) {
+                const std::size_t kvrow = std::size_t(pos) * kv_heads + kvh;
+                const std::int8_t* krow = reinterpret_cast<const std::int8_t*>(kbuf.data()) +
+                                           kvrow * head_dim;
+                double dot = 0.0;
+                for (int d = 0; d < head_dim; ++d) dot += double(qrow[d]) * float(krow[d]);
+                scores.push_back(dot * scale * double(ksc[kvrow]));
+            }
+            double m = -INFINITY;
+            for (double sc : scores) m = std::max(m, sc);
+            double l = 0.0;
+            for (double sc : scores) l += std::exp(sc - m);
+            float* orow = ref.data() + (std::size_t(t) * q_heads + qh) * head_dim;
+            for (std::size_t i = 0; i < pos_list.size(); ++i) {
+                const double p = std::exp(scores[i] - m) / l;
+                const std::size_t kvrow = std::size_t(pos_list[i]) * kv_heads + kvh;
+                const std::int8_t* vrow = reinterpret_cast<const std::int8_t*>(vbuf.data()) +
+                                           kvrow * head_dim;
+                const double vscale = double(vsc[kvrow]);
+                for (int d = 0; d < head_dim; ++d)
+                    orow[d] += float(p * double(vrow[d]) * vscale);
+            }
+        }
+    }
+
+    const DiffStats st = compare_vectors(ref, got);
+    const bool pass = std::isfinite(st.max_abs) && st.max_abs <= 5e-4 &&
+                       st.cosine > 0.999999 && kernel_ok;
+    std::printf("QSA-int8 %-18s q=%2d kv=%2d D=%3d tok=%2d pos0=%2d budget=%d max_abs=%.3g cosine=%.9f%s %s\n",
+                label, q_heads, kv_heads, head_dim, tokens, pos0, block_budget, st.max_abs,
+                st.cosine, traced ? (kernel_ok ? " kernel=PASS" : " kernel=FAIL") : "",
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 } // namespace
 
 int main() {
@@ -339,6 +629,37 @@ int main() {
     ok = run_gqa_case("qperkv8", 32, 4, 128, 12, 0, 64, 0, 0) && ok;
     ok = run_gqa_case("qwen4-window-ring", 24, 2, 256, 10, 8, 64, 12, 16) && ok;
     ok = run_gqa_case("qperkv4", 8, 2, 128, 9, 4, 32, 0, 0) && ok;
+
+    // INT8 dense KV attention: grouped GQA kernel for prefill (tokens >= 8), original
+    // per-head kernel for small decode batches.
+    ok = run_gqa_int8_case("qwen4-24q2kv-d256", 24, 2, 256, 10, 0, 64, 0, 0) && ok;
+    ok = run_gqa_int8_case("qwen4-window-ring", 24, 2, 256, 10, 8, 64, 12, 16) && ok;
+    ok = run_gqa_int8_case("d512-q16", 16, 1, 512, 9, 3, 32, 0, 0) && ok;
+    ok = run_gqa_int8_case("qperkv8", 32, 4, 128, 12, 0, 64, 0, 0) && ok;
+    ok = run_gqa_int8_case("decode-ungrouped", 24, 2, 256, 4, 0, 64, 0, 0) && ok;
+
+    // INT8 QSA sparse attention: grouped GQA kernel for prefill rows (tokens >= 8) with
+    // verification tree, plus the original per-head kernel below that threshold.
+    {
+        std::vector<int> c8 = {1, 1, 1, 2, 2, 2, 2, 3};
+        std::vector<int> s8;
+        for (int t = 0; t < 8; ++t) {
+            s8.push_back(0);
+            s8.push_back(1);
+            s8.push_back(2);
+        }
+        std::vector<int> parent8 = {-1, 0, 0, 1, 1, 2, 2, 3};
+        ok = run_qsa_int8_case("qwen4-8tok-tree", 24, 2, 256, 8, 4, 32, 3, c8, s8,
+                                parent8) && ok;
+        std::vector<int> c4 = {1, 1, 1, 1};
+        std::vector<int> s4 = {0, 0, 0, 0};
+        std::vector<int> parent4 = {-1, 0, 0, 2};
+        ok = run_qsa_int8_case("qwen4-4tok-tree", 24, 2, 256, 4, 4, 32, 1, c4, s4,
+                                parent4) && ok;
+        std::vector<int> parent8b = {-1, 0, 0, 1, 1, 2, 2, 3};
+        ok = run_qsa_int8_case("d128-qperkv4", 8, 2, 128, 8, 4, 32, 3, c8, s8,
+                                parent8b) && ok;
+    }
 
     // QSA grouped tree cases. Verify-batch positions (tail and selected blocks) must be
     // visible only to their descendants.

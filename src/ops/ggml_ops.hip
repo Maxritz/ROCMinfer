@@ -5577,6 +5577,141 @@ __launch_bounds__(128) __global__ void attention_gqa_int8_kernel(
     for (int r = 0; r < dr; ++r) ovec[lane + 32 * r] = gout[r] * inv;
 }
 
+/**
+ * @brief Grouped GQA attention for INT8 KV caches.
+ *
+ * One workgroup per (token, KV head); each warp owns one query head of that KV group.
+ * K/V rows and their per-(row, kv_head) scales are staged once into shared memory in
+ * batches of kBatch and reused by every warp, cutting K/V global traffic by q_per_kv.
+ * head_dim = 32 * R, R in {1, 2, 4, 8, 16}. Requires q_per_kv in [1, 32].
+ */
+template <int R>
+__launch_bounds__(1024) __global__ void attention_gqa_int8_grouped_kernel(
+    const float* __restrict__ q, const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache, int tokens, int pos0, int max_context,
+    int q_heads, int kv_heads, float* __restrict__ out, float score_scale, int window,
+    int cache_rows, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kD = R * 32;
+    constexpr int kBatch = 16;
+    __shared__ std::int8_t sk[kBatch * kD];
+    __shared__ std::int8_t sv[kBatch * kD];
+    __shared__ float sks[kBatch];
+    __shared__ float svs[kBatch];
+    const int task = int(blockIdx.x);
+    const int t = task / kv_heads;
+    const int kvh = task - t * kv_heads;
+    if (t >= tokens) return;
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int q_per_kv = q_heads / kv_heads;
+    const bool active = warp < q_per_kv;
+    const int qh = kvh * q_per_kv + warp;
+    const int qpos = pos0 + t;
+    const int rows = (cache_rows > 0) ? cache_rows : max_context;
+    const std::uint64_t data_bytes =
+        (std::uint64_t(rows) * std::uint64_t(kv_heads) * std::uint64_t(kD) + 3ull) & ~3ull;
+    const float* ks = reinterpret_cast<const float*>(k_cache + data_bytes);
+    const float* vs = reinterpret_cast<const float*>(v_cache + data_bytes);
+    float qreg[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) qreg[r] = 0.0f;
+    if (active) {
+        const float* qvec = q + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+        for (int r = 0; r < R; ++r) qreg[r] = qvec[lane + 32 * r];
+    }
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
+    for (int s0 = s_begin; s0 <= qpos; s0 += kBatch) {
+        __syncthreads();
+        const int nb = min(kBatch, qpos - s0 + 1);
+        const int elems = nb * kD;
+        for (int idx = tid; idx < elems; idx += int(blockDim.x)) {
+            const int p = idx / kD;
+            const int d = idx - p * kD;
+            const int s = s0 + p;
+            const int row = (cache_rows > 0) ? (s % cache_rows) : s;
+            const std::size_t kvrow =
+                std::size_t(row) * std::size_t(kv_heads) + std::size_t(kvh);
+            sk[idx] = reinterpret_cast<const std::int8_t*>(k_cache)[kvrow * kD + d];
+            sv[idx] = reinterpret_cast<const std::int8_t*>(v_cache)[kvrow * kD + d];
+        }
+        if (tid < nb) {
+            const int s = s0 + tid;
+            const int row = (cache_rows > 0) ? (s % cache_rows) : s;
+            const std::size_t kvrow =
+                std::size_t(row) * std::size_t(kv_heads) + std::size_t(kvh);
+            sks[tid] = ks[kvrow];
+            svs[tid] = vs[kvrow];
+        }
+        __syncthreads();
+        if (active) {
+            for (int p = 0; p < nb; ++p) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    dot = fmaf(qreg[r], float(sk[p * kD + lane + 32 * r]), dot);
+                dot = warp_sum_32(dot);
+                const float scaled = dot * score_scale * sks[p];
+                const float vscale = svs[p];
+                if (scaled > m) {
+                    const float alpha = expf(m - scaled);
+                    l = l * alpha + 1.0f;
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        acc[r] = acc[r] * alpha +
+                                 float(sv[p * kD + lane + 32 * r]) * vscale;
+                    m = scaled;
+                } else {
+                    const float w = expf(scaled - m);
+                    l += w;
+                    const float wv = w * vscale;
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        acc[r] = fmaf(wv, float(sv[p * kD + lane + 32 * r]), acc[r]);
+                }
+            }
+        }
+    }
+    if (active) {
+        const float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+        float* ovec = out + (std::uint64_t(t) * q_heads + qh) * kD;
+#pragma unroll
+        for (int r = 0; r < R; ++r) ovec[lane + 32 * r] = acc[r] * inv;
+    }
+}
+
+template <int R>
+void launch_attention_gqa_int8_grouped(const float* q, const std::uint8_t* k_cache,
+                                       const std::uint8_t* v_cache, int tokens, int pos0,
+                                       int max_context, int q_heads, int kv_heads,
+                                       float* out, float score_scale, int window,
+                                       int cache_rows, hipStream_t stream) {
+    const int q_per_kv = q_heads / kv_heads;
+    const unsigned blocks = static_cast<unsigned>(tokens * kv_heads);
+    const unsigned threads = static_cast<unsigned>(q_per_kv * 32);
+    const int smem = 2 * 16 * (R * 32) + 2 * 16 * int(sizeof(float));
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "attention_gqa_int8_grouped_kernel", blocks, 1, 1, threads, 1, 1,
+        static_cast<unsigned>(smem),
+        std::uint64_t(tokens) * q_heads * (R * 32) * 4ull +
+            std::uint64_t(tokens) * (pos0 + 1 + tokens / 2) * kv_heads *
+                (R * 32ull + 8ull),
+        std::uint64_t(tokens) * q_heads * (R * 32) * 4ull);
+    attention_gqa_int8_grouped_kernel<R><<<blocks, threads, 0, stream>>>(
+        q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out, score_scale,
+        window, cache_rows, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
 // ---------------------------------------------------------------------------
 // ROT KV cache: per-(token, head) normalized FWHT (orthogonal rotation), then symmetric
 // signed quantization with one scale per 32-element block. Bits=4 stores [-7,7] nibbles
@@ -14806,6 +14941,39 @@ void attention_gqa_int8_f32(const float* q, const std::uint8_t* k_cache,
                             int cache_rows) {
     if (tokens <= 0) return;
     if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    const int q_per_kv = (kv_heads > 0) ? (q_heads / kv_heads) : 0;
+    if (tokens >= 8 && kv_heads > 0 && q_heads % kv_heads == 0 && q_per_kv >= 4 &&
+        q_per_kv <= 32) {
+        switch (head_dim) {
+        case 32:
+            launch_attention_gqa_int8_grouped<1>(
+                q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
+                score_scale, window, cache_rows, stream);
+            return;
+        case 64:
+            launch_attention_gqa_int8_grouped<2>(
+                q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
+                score_scale, window, cache_rows, stream);
+            return;
+        case 128:
+            launch_attention_gqa_int8_grouped<4>(
+                q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
+                score_scale, window, cache_rows, stream);
+            return;
+        case 256:
+            launch_attention_gqa_int8_grouped<8>(
+                q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
+                score_scale, window, cache_rows, stream);
+            return;
+        case 512:
+            launch_attention_gqa_int8_grouped<16>(
+                q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
+                score_scale, window, cache_rows, stream);
+            return;
+        default:
+            break;
+        }
+    }
     const int blocks = tokens * q_heads;
     const int smem = (4 * 512 + 8) * int(sizeof(float));
     auto ts = ::rocminfer::detail::trace_begin_kernel(
