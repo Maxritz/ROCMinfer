@@ -1,11 +1,14 @@
 #include "moe/expert_layout.h"
 #include "moe/expert_residency.h"
+#include "moe/llru_policy.h"
 #include "moe/moe_group_plan.h"
 #include "moe/moe_logical_cache.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <vector>
 
 using rocminfer::moe::ExpertLayerLayout;
 using rocminfer::moe::ExpertResidency;
@@ -114,6 +117,64 @@ static void test_residency_per_layer_quota() {
     assert(cache.slot_of(1, 0) == 0);
 }
 
+static void test_llru_policy() {
+    using rocminfer::moe::LlruPage;
+    using rocminfer::moe::LlruPolicy;
+    LlruPolicy policy(4);
+
+    // At t=3 (requesting layer 3), pages from layers 0,1,2 were last used at 0,1,2.
+    // All have R=0; D = 1,2,3, so LLRU evicts layer 2 (farthest ahead), not the oldest
+    // page (layer 0) which plain LRU would evict.
+    const LlruPage p0{0, 0, 0}, p1{1, 0, 1}, p2{2, 0, 2};
+    assert(LlruPolicy::last_round_index(3, 0, 4) == 0);
+    assert(LlruPolicy::relative_layer_distance(3, 0, 4) == 1);
+    assert(LlruPolicy::relative_layer_distance(3, 1, 4) == 2);
+    assert(LlruPolicy::relative_layer_distance(3, 2, 4) == 3);
+    assert(policy.evict_before(p2, p0, 3));
+    assert(policy.evict_before(p2, p1, 3));
+    assert(!policy.evict_before(p0, p2, 3));
+
+    // Last-round index dominates relative layer distance.
+    assert(LlruPolicy::last_round_index(9, 0, 4) == 2);
+    assert(LlruPolicy::last_round_index(9, 8, 4) == 0);
+    assert(policy.evict_before(LlruPage{0, 0, 0}, LlruPage{3, 0, 8}, 9));
+
+    // Simulate the cyclic 4-layer / capacity-3 trace: LLRU gets 3 hits, plain LRU gets 0.
+    auto simulate = [&](bool use_llru) {
+        std::vector<LlruPage> cache;
+        int hits = 0;
+        for (int t = 0; t < 8; ++t) {
+            const int layer = t % 4;
+            auto it = std::find_if(cache.begin(), cache.end(),
+                                    [&](const LlruPage& p) { return p.layer == layer; });
+            if (it != cache.end()) {
+                ++hits;
+                it->last_request = static_cast<std::uint64_t>(t);
+                continue;
+            }
+            if (cache.size() < 3) {
+                cache.push_back(LlruPage{layer, 0, static_cast<std::uint64_t>(t)});
+                continue;
+            }
+            std::size_t victim = 0;
+            for (std::size_t i = 1; i < cache.size(); ++i) {
+                const bool before =
+                    use_llru
+                        ? policy.evict_before(cache[i], cache[victim],
+                                               static_cast<std::uint64_t>(t))
+                        : (cache[i].last_request < cache[victim].last_request);
+                if (before) victim = i;
+            }
+            cache[victim] = LlruPage{layer, 0, static_cast<std::uint64_t>(t)};
+        }
+        return hits;
+    };
+    const int lru_hits = simulate(false);
+    const int llru_hits = simulate(true);
+    assert(lru_hits == 0);
+    assert(llru_hits == 3);
+}
+
 static void test_grouped_route_and_windows() {
     // 3 tokens, top-2, 5 experts:
     // t0: [2,0], t1: [0,4], t2: [2,4]
@@ -155,6 +216,7 @@ int main() {
     test_layout_two_bank();
     test_residency_active_set_and_policy();
     test_residency_per_layer_quota();
+    test_llru_policy();
     test_grouped_route_and_windows();
     std::cout << "moe_streaming: all checks passed\n";
     return 0;

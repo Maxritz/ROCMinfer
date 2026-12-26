@@ -1,6 +1,7 @@
 // Matmul correctness oracles across stored block formats used by real GGUF artifacts.
-// Compares ops::ggml::matmul_f32 against an independent CPU decoder for F32/F16/BF16 and
-// block-32 formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4), across decode and prefill shapes.
+// Compares ops::ggml::matmul_f32 against an independent CPU decoder for dense
+// (F32/F16/BF16), block-32 (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL/MXFP4) and block-256
+// (Q4_K/Q5_K/Q6_K) formats, across decode and prefill shapes.
 #include "core/device.h"
 #include "core/hip_check.h"
 #include "ops/ggml_kernels.h"
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -25,12 +27,31 @@ constexpr std::uint32_t kQ4_1 = 3;
 constexpr std::uint32_t kQ5_0 = 6;
 constexpr std::uint32_t kQ5_1 = 7;
 constexpr std::uint32_t kQ8_0 = 8;
+constexpr std::uint32_t kQ4_K = 12;
+constexpr std::uint32_t kQ5_K = 13;
+constexpr std::uint32_t kQ6_K = 14;
 constexpr std::uint32_t kIQ4_NL = 20;
 constexpr std::uint32_t kMXFP4 = 39;
 
 const std::int8_t kIq4nl[16] = {-0x7f, -0x68, -0x53, -0x41, -0x31, -0x23,
                                   -0x16, -0xa,  1,     13,    25,    38,
                                   53,    69,    89,    113};
+
+void set_env(const char* n, const char* v) {
+#if defined(_WIN32)
+    if (_putenv_s(n, v) != 0) throw std::runtime_error("_putenv_s failed");
+#else
+    if (v == nullptr) unsetenv(n);
+    else setenv(n, v, 1);
+#endif
+}
+void clear_env(const char* n) {
+#if defined(_WIN32)
+    if (_putenv_s(n, "") != 0) throw std::runtime_error("_putenv_s failed");
+#else
+    unsetenv(n);
+#endif
+}
 
 float bits_to_f32(std::uint32_t u) {
     float f;
@@ -57,7 +78,12 @@ float mxfp4_e2m1(unsigned n) {
     return kVal[n & 15u];
 }
 
-int block_elems(std::uint32_t type) { return type == kF32 || type == kF16 || type == kBF16 ? 1 : 32; }
+int block_elems(std::uint32_t type) {
+    if (type == kF32 || type == kF16 || type == kBF16) return 1;
+    if (type == kQ4_K || type == kQ5_K || type == kQ6_K) return 256;
+    return 32;
+}
+
 int block_bytes(std::uint32_t type) {
     switch (type) {
     case kF32: return 4;
@@ -69,10 +95,24 @@ int block_bytes(std::uint32_t type) {
     case kQ8_0: return 34;
     case kIQ4_NL: return 18;
     case kMXFP4: return 17;
+    case kQ4_K: return 144;
+    case kQ5_K: return 176;
+    case kQ6_K: return 210;
     default: return 0;
     }
 }
 
+void get_scale_min_k4(const std::uint8_t* q, int j, int& sc, int& mn) {
+    if (j < 4) {
+        sc = q[j] & 63;
+        mn = q[j + 4] & 63;
+    } else {
+        sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        mn = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// Decodes one block of `type` into block_elems(type) floats.
 void decode_block(std::uint32_t type, const std::uint8_t* b, float* out) {
     auto half = [&](const std::uint8_t* p) {
         std::uint16_t h;
@@ -167,6 +207,61 @@ void decode_block(std::uint32_t type, const std::uint8_t* b, float* out) {
         }
         return;
     }
+    case kQ4_K: {
+        const float d = half(b), dmin = half(b + 2);
+        for (int seg = 0; seg < 4; ++seg) {
+            int sc0, mn0, sc1, mn1;
+            get_scale_min_k4(b + 4, 2 * seg, sc0, mn0);
+            get_scale_min_k4(b + 4, 2 * seg + 1, sc1, mn1);
+            const std::uint8_t* qs = b + 16 + seg * 32;
+            for (int l = 0; l < 32; ++l) {
+                out[seg * 64 + l] = d * float(sc0) * float(qs[l] & 15) - dmin * float(mn0);
+                out[seg * 64 + 32 + l] =
+                    d * float(sc1) * float(qs[l] >> 4) - dmin * float(mn1);
+            }
+        }
+        return;
+    }
+    case kQ5_K: {
+        const float d = half(b), dmin = half(b + 2);
+        const std::uint8_t* qh = b + 16;
+        for (int seg = 0; seg < 4; ++seg) {
+            int sc0, mn0, sc1, mn1;
+            get_scale_min_k4(b + 4, 2 * seg, sc0, mn0);
+            get_scale_min_k4(b + 4, 2 * seg + 1, sc1, mn1);
+            const std::uint8_t* qs = b + 48 + seg * 32;
+            for (int l = 0; l < 32; ++l) {
+                const int lo = int(qs[l] & 15) +
+                                (((qh[l] >> (2 * seg)) & 1u) != 0 ? 16 : 0);
+                const int hi = int(qs[l] >> 4) +
+                                (((qh[l] >> (2 * seg + 1)) & 1u) != 0 ? 16 : 0);
+                out[seg * 64 + l] = d * float(sc0) * float(lo) - dmin * float(mn0);
+                out[seg * 64 + 32 + l] = d * float(sc1) * float(hi) - dmin * float(mn1);
+            }
+        }
+        return;
+    }
+    case kQ6_K: {
+        const std::int8_t* sc = reinterpret_cast<const std::int8_t*>(b + 192);
+        const float d = half(b + 208);
+        for (int n = 0; n < 2; ++n) {
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const std::uint8_t ql0 = b[n * 64 + l];
+                const std::uint8_t ql1 = b[n * 64 + l + 32];
+                const std::uint8_t qh = b[128 + n * 32 + l];
+                const int q1 = int((ql0 & 0xF) | (((qh >> 0) & 3u) << 4)) - 32;
+                const int q2 = int((ql1 & 0xF) | (((qh >> 2) & 3u) << 4)) - 32;
+                const int q3 = int((ql0 >> 4) | (((qh >> 4) & 3u) << 4)) - 32;
+                const int q4 = int((ql1 >> 4) | (((qh >> 6) & 3u) << 4)) - 32;
+                out[n * 128 + l] = d * float(int(sc[8 * n + is + 0])) * float(q1);
+                out[n * 128 + l + 32] = d * float(int(sc[8 * n + is + 2])) * float(q2);
+                out[n * 128 + l + 64] = d * float(int(sc[8 * n + is + 4])) * float(q3);
+                out[n * 128 + l + 96] = d * float(int(sc[8 * n + is + 6])) * float(q4);
+            }
+        }
+        return;
+    }
     default:
         return;
     }
@@ -174,7 +269,8 @@ void decode_block(std::uint32_t type, const std::uint8_t* b, float* out) {
 
 std::uint32_t type_seed(std::uint32_t type) { return 0x9E3779B9u ^ (type * 2654435761u); }
 
-bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens) {
+bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens,
+               const char* env_label = "") {
     const int be = block_elems(type);
     const int bb = block_bytes(type);
     const std::size_t wbytes = std::size_t(rows) * (std::size_t(k) / be) * bb;
@@ -188,9 +284,9 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens)
 
     // Dense formats need valid float encodings (random bytes can be NaN/Inf).
     if (type == kF32 || type == kF16 || type == kBF16) {
-        for (std::size_t i = 0; i < wbytes / std::size_t(block_bytes(type)); ++i) {
+        for (std::size_t i = 0; i < wbytes / std::size_t(bb); ++i) {
             const float f = fdist(rng) * 0.25f;
-            std::uint8_t* p = w.data() + i * std::size_t(block_bytes(type));
+            std::uint8_t* p = w.data() + i * std::size_t(bb);
             if (type == kF32) {
                 std::memcpy(p, &f, 4);
             } else if (type == kBF16) {
@@ -219,7 +315,7 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens)
     for (int r = 0; r < rows; ++r) {
         for (std::size_t b = 0; b < blocks_per_row; ++b) {
             std::uint8_t* blk = w.data() + (std::size_t(r) * blocks_per_row + b) * bb;
-            const std::uint16_t one = 0x3c00u; // fp16 1.0
+            const std::uint16_t one = 0x3c00u;   // fp16 1.0
             const std::uint16_t small = 0x3400u; // fp16 0.25
             if (type == kQ4_0 || type == kQ5_0 || type == kQ8_0 || type == kIQ4_NL) {
                 std::memcpy(blk, &one, 2);
@@ -228,6 +324,11 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens)
                 std::memcpy(blk + 2, &small, 2);
             } else if (type == kMXFP4) {
                 blk[0] = static_cast<std::uint8_t>(120 + int((r + b) % 5)); // 2^-7 .. 2^-3
+            } else if (type == kQ4_K || type == kQ5_K) {
+                std::memcpy(blk, &one, 2);
+                std::memcpy(blk + 2, &small, 2);
+            } else if (type == kQ6_K) {
+                std::memcpy(blk + 208, &one, 2);
             }
         }
     }
@@ -253,7 +354,7 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens)
     stream->synchronize();
 
     std::vector<float> ref(std::size_t(tokens) * rows, 0.0f);
-    std::vector<float> wblock(32);
+    std::vector<float> wblock(256);
     for (int r = 0; r < rows; ++r) {
         for (std::size_t b = 0; b < blocks_per_row; ++b) {
             const std::uint8_t* blk = w.data() + (std::size_t(r) * blocks_per_row + b) * bb;
@@ -276,8 +377,8 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens)
     }
     const double tol = 1e-5 + 1e-5 * peak;
     const bool pass = bad == 0 && std::isfinite(max_abs) && max_abs <= tol;
-    std::printf("matmul %-5s %-10s rows=%4d k=%4d tokens=%3d bad=%d max_abs=%.3g peak=%.4g %s\n",
-                name, "", rows, k, tokens, bad, max_abs, peak, pass ? "PASS" : "FAIL");
+    std::printf("matmul %-6s %-4s rows=%4d k=%4d tokens=%3d bad=%d max_abs=%.3g peak=%.4g %s\n",
+                name, env_label, rows, k, tokens, bad, max_abs, peak, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -285,18 +386,31 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens)
 
 int main() {
     struct T { std::uint32_t id; const char* name; };
-    const T types[] = {{kF32, "F32"}, {kF16, "F16"}, {kBF16, "BF16"}, {kQ4_0, "Q4_0"},
-                        {kQ4_1, "Q4_1"}, {kQ5_0, "Q5_0"}, {kQ5_1, "Q5_1"},
-                        {kQ8_0, "Q8_0"}, {kIQ4_NL, "IQ4_NL"}, {kMXFP4, "MXFP4"}};
+    const T types[] = {{kF32, "F32"},     {kF16, "F16"},     {kBF16, "BF16"},
+                        {kQ4_0, "Q4_0"},   {kQ4_1, "Q4_1"},   {kQ5_0, "Q5_0"},
+                        {kQ5_1, "Q5_1"},   {kQ8_0, "Q8_0"},   {kIQ4_NL, "IQ4_NL"},
+                        {kMXFP4, "MXFP4"}, {kQ4_K, "Q4_K"},   {kQ5_K, "Q5_K"},
+                        {kQ6_K, "Q6_K"}};
     struct S { int rows, k, tokens; };
     const S shapes[] = {{16, 256, 1}, {1024, 256, 1}, {16, 256, 2}, {16, 256, 4},
-                          {16, 256, 8}, {64, 256, 9}, {64, 256, 32}, {64, 256, 128},
-                          {256, 512, 64}};
+                          {16, 256, 8}, {64, 256, 9},  {64, 256, 28}, {64, 256, 32},
+                          {64, 256, 128}, {256, 512, 64}};
     bool ok = true;
+    clear_env("ROCMINFER_RDNA2_PREFILL_TILE");
+    clear_env("ROCMINFER_RDNA2_TILE2_PREFILL");
     for (const auto& ty : types) {
         for (const auto& sh : shapes)
             ok = run_case(ty.name, ty.id, sh.rows, sh.k, sh.tokens) && ok;
     }
+    // Exercise the tile2 short-prefill route for the K-quants with tokens 9..32.
+    set_env("ROCMINFER_RDNA2_TILE2_PREFILL", "1");
+    const T ktypes[] = {{kQ4_K, "Q4_K"}, {kQ5_K, "Q5_K"}, {kQ6_K, "Q6_K"}};
+    const S tsp[] = {{64, 256, 9}, {64, 256, 28}, {64, 256, 32}, {1024, 512, 28}};
+    for (const auto& ty : ktypes) {
+        for (const auto& sh : tsp)
+            ok = run_case(ty.name, ty.id, sh.rows, sh.k, sh.tokens, "t2") && ok;
+    }
+    clear_env("ROCMINFER_RDNA2_TILE2_PREFILL");
     std::printf("%s\n", ok ? "matmul oracles PASS" : "matmul oracles FAIL");
     return ok ? 0 : 1;
 }

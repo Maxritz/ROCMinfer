@@ -303,6 +303,11 @@ void Trace::resolve_pending() {
             for (unsigned b = 0; b < k.block_count; ++b) {
                 const unsigned int e = bends[k.block_offset + b];
                 if (e == 0) continue; // inactive early-return block left its zero entry
+                // The GPU scheduler does not guarantee block 0 runs first, so a block may
+                // finish before block 0 wrote slot->start. Its 32-bit end tick is then
+                // "before" start_low and unsigned subtraction would wrap to ~42.9 s;
+                // treat that block as outside the measured interval instead.
+                if (e < start_low) continue;
                 const unsigned int delta = e - start_low; // wrap-safe 32-bit ticks (<42.9 s)
                 if (!any_block || delta > max_delta) {
                     max_delta = delta;

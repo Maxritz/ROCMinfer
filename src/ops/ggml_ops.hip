@@ -2972,6 +2972,39 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
         constexpr int kAlign = IsBlock256<Type>::value ? 256 : 32;
         const unsigned blocks8 =
             static_cast<unsigned>((rows + 63) / 64) * static_cast<unsigned>((tokens + 63) / 64);
+        if constexpr (IsBlock256<Type>::value) {
+            // Diagnostic/per-family tuning override for block-256 prefill kernel selection.
+            // Only affects prefill batches (tokens >= 9); output must remain identical.
+            const char* tile_mode = std::getenv("ROCMINFER_RDNA2_PREFILL_TILE");
+            if (tile_mode != nullptr && tokens >= 9) {
+                if (std::strcmp(tile_mode, "32x128") == 0) {
+                    launch_matmul_tile32x128<Type>(wb, rows, k, x, tokens, out_stride, out,
+                                                    stream, x_row_ids, wbytes, out_bytes);
+                    return;
+                }
+                if (std::strcmp(tile_mode, "8_128") == 0) {
+                    launch_matmul_tile8_128<Type>(wb, rows, k, x, tokens, out_stride, out,
+                                                   stream, x_row_ids, wbytes, out_bytes);
+                    return;
+                }
+                if (std::strcmp(tile_mode, "64x128") == 0) {
+                    launch_matmul_tile64x128<Type>(wb, rows, k, x, tokens, out_stride, out,
+                                                    stream, x_row_ids, wbytes, out_bytes);
+                    return;
+                }
+                if (std::strcmp(tile_mode, "tile2") == 0) {
+                    launch_matmul_tile2<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
+                                               x_row_ids, wbytes, out_bytes);
+                    return;
+                }
+                if (std::strcmp(tile_mode, "tile4s") == 0) {
+                    launch_matmul_tile4s<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
+                                                x_row_ids, wbytes, out_bytes, splitk_scratch,
+                                                splitk_floats);
+                    return;
+                }
+            }
+        }
         if (tokens <= 8 || (k & (kAlign - 1)) != 0) {
             launch_decode_range(0, tokens);
         } else if (IsBlock256<Type>::value && tokens >= 128) {
@@ -2995,10 +3028,11 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
             launch_matmul_tile8_128<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
                                           x_row_ids, wbytes, out_bytes);
         } else if (IsBlock256<Type>::value && tokens >= 9 && tokens <= 32 &&
-                   std::getenv("ROCMINFER_RDNA2_TILE2_PREFILL") != nullptr) {
-            // The normal short-tail branch used matmul_decode_kernel for T=9..24 even
-            // though this 64x32 LDS-tiled kernel already exists. Keep it opt-in until
-            // per-family A/B proves exact parity and a useful bandwidth gain.
+                   std::getenv("ROCMINFER_RDNA2_NO_TILE2_PREFILL") == nullptr) {
+            // Short-prompt (9..32 token) block-256 prefill: tile2 passed the CPU oracle for
+            // Q4_K/Q5_K/Q6_K (tests/ops/test_matmul_oracles.cpp) and measured 116.4 ->
+            // 141.2 tok/s on Qwen3.5-9B p28 with identical greedy IDs.
+            // Set ROCMINFER_RDNA2_NO_TILE2_PREFILL=1 to force the previous tile4s route.
             launch_matmul_tile2<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
                                       x_row_ids, wbytes, out_bytes);
         } else {

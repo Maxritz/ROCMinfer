@@ -176,8 +176,76 @@ the same IDs.
     - Qwen4 Task A default IDs are now `6065 417` (previously `6065 0` through the buggy
       IQ4_NL `output_hc_down.weight` decode path).
 
+11. **Tile2 default for short block-256 prefill** (`src/ops/ggml_ops.hip`): prompts of
+    9–32 tokens with Q4_K/Q5_K/Q6_K (and other block-256 formats) now use
+    `matmul_tile2_kernel` by default instead of `matmul_tile4s_kernel`;
+    `ROCMINFER_RDNA2_NO_TILE2_PREFILL=1` restores the old route. Evidence:
+    - `tests/ops/test_matmul_oracles.cpp` now covers F32, F16, BF16, Q4_0, Q4_1, Q5_0,
+      Q5_1, Q8_0, IQ4_NL, MXFP4, Q4_K, Q5_K and Q6_K over 10 shapes (130 cases), plus
+      tile2 on Q4_K/Q5_K/Q6_K (12 cases). All pass against the CPU decoder, including
+      `rows=1024 k=512 tokens=28` for tile2.
+    - Qwen3.5-9B, 28-token prompt, warm: prefill 116.4 -> **141.3 tok/s**, decode
+      47.68 -> 48.55 tok/s, identical greedy IDs.
+    - Qwen3.5-9B, 333-token prompt: 329.9 -> 336.5 tok/s, decode 47.38 -> 47.68,
+      identical IDs.
+12. **Block-256 prefill tile diagnostic switch** (`ROCMINFER_RDNA2_PREFILL_TILE` in
+    `src/ops/ggml_ops.hip`): lets us A/B the existing block-256 prefill schedules without
+    editing dispatch code. Qwen3.5-9B p333, identical IDs in every mode:
+    `64x128` 336.4 tok/s, `32x128` 269.1, `8_128` 207.4, `tile2` 193.3, `tile4s` 158.4.
+    The trace shows `matmul_tile64x128_kernel` is 982.9 ms of 991.8 ms prefill kernel time.
+    A 2× inner-loop unroll was tried and reverted: 321.5 tok/s vs 336.4.
+13. **Trace timestamp wrap fix** (`src/core/trace.cpp`): a block may finish before block 0
+    writes `slot->start`; unsigned 32-bit subtraction wrapped to ~42.95 s and inflated one
+    kernel's duration and `trace_kernel_sum_ms`. Blocks whose end tick is before the start
+    tick are now ignored. (Observed on a 216-launch `matmul_f32_rowblock_kernel` trace where
+    216 rows reported ~42,949,670 us.)
+14. **LLRU policy component** (`src/moe/llru_policy.h/.cpp`, `tests/moe/test_moe_streaming.cpp`):
+    implements the paper `arXiv:2509.02408v1` Section 4 rule: evict the page with the largest
+    last-round index `R = floor((t - tau) / layers)`, breaking ties by the largest relative
+    layer distance `D = (tau - t) mod layers`. The unit test checks exact `R`/`D` values,
+    that `R` dominates `D`, and simulates a 4-layer capacity-3 cyclic trace where LLRU gets
+    **3 hits** and plain LRU gets **0 hits**. Note: `WeightCache` uses static per-layer VRAM
+    and host quotas, so cross-layer LLRU applies to shared tiers; the policy component is
+    ready for the planned `tiered_weight_cache` shared pool.
+15. **Vertex/removed experiments (not kept):** overlapping next-batch host reads by adding
+    `WeightCache::prepare_host_expert` and deferring per-batch unpin regressed Qwen4 Task A
+    prefill from median 137.9 to 125.3 tok/s (decode 21.32 -> 20.52), so it was reverted.
+    `ROCMINFER_RDNA2_COPY_STREAM=1` was neutral (1024: 108.2/108.6 vs 108.9 median; 2048:
+    139.4/138.8 vs 137.5 median) and was not made default.
+
 Full verification after these changes: `cmake --build build -j 9` RC=0;
-`ctest --test-dir build --output-on-failure` = 15/15 passed (adding `ops_matmul_oracles`).
+`ctest --test-dir build --output-on-failure` = 15/15 passed (including `ops_matmul_oracles`
+and `moe_streaming`).
+
+## Measured comparisons (CPU vs GPU, same artifacts)
+
+All runs were exclusive on the RX 6700 XT with default engine settings unless noted.
+
+| Model | Workload | RocmInfer GPU (RX 6700 XT) | llama.cpp CPU (6 cores, 5600X) | llama.cpp ROCm (RX 6700 XT) |
+| --- | --- | ---: | ---: | ---: |
+| Qwen3.5-9B Q4_K_M | p28 / tg16 | 116.4 -> **141.3** prefill / 48.6 decode (tile2 default) | 42.03 / 6.60 | 451.03 / 58.76 |
+| Qwen3.5-9B Q4_K_M | p333 / tg16 | 329.9 -> **336.5** prefill / 47.7 decode | — | 788.13 / 60.23 |
+| Qwen3.5-35B-A3B Q4_K_XL | p28 / tg16 | 185.3 prefill / 26.12 decode | 47.81 / 13.06 | — |
+| Qwen3-Coder-53B-A3B Q4_K_M | p28 / tg16 | 32.2 prefill / 13.51 decode | 8.52 / 5.16 | — |
+| Qwen3.6-35B-A3B Q4_K_L | p28 / tg16 | 170.7 / 35.00 | — | — |
+| Qwen3.6-35B-A3B Q4_K_L | p333 / tg16 | 212.5 / 28.25 | — | — |
+
+Conclusion: CPU is not beating the GPU on any measured artifact. The remaining dense
+prefill gap is in the A16 tile matmul (`matmul_tile64x128_kernel`), which is the next
+kernel target (llama.cpp ROCm is ~2.3x faster on Qwen3.5-9B p333 while both produce the
+same work).
+
+## VRAM budget sensitivity (Qwen4 Task A, auto chunk 2048)
+
+| `--vram-mib` | `cache_slots` | `cache_budget_mib` | Prefill tok/s | Decode tok/s | IDs |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| auto (default) | 3316 | 9784 | 137.9 (median of 3) | 21.32 (median of 3) | `6065 417` |
+| 8000 | 2227 | 7560 | 121.0 | 17.51 | `6065 417` |
+| 6000 | 1244 | 5560 | 141.7 | 14.24 | `6065 417` |
+
+The VRAM cache is not dead bloat: shrinking it to 6 GiB cuts decode by a third. The
+automatic budget intentionally uses most of the 12 GiB card as a cache. Use `--vram-mib N`
+when another application needs VRAM.
 
 ## Per-family smoke matrix (short prompt, context 512, 4 tokens)
 
