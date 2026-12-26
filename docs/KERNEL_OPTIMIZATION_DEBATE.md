@@ -434,6 +434,30 @@ three-run medians and ID parity for every accepted change.
   with `v_dot4_i32_i8` (exactly our A8 scheme), chunked prefill growth 512/1024 -> 2048,
   and an expert sorter block increase 32 -> 64 rows that cut gate/up 7.26 -> 5.55 ms and
   down 6.01 -> 5.26 ms (~18.5% combined kernel time).
+- **FlashAttention-4 (arXiv:2603.05451v1)**: Blackwell-focused (B200/B100); techniques are
+  TMEM accumulators, fully asynchronous MMA, 2-CTA MMA, TMA pipelines, warpgroup ping-pong
+  and CuTe-DSL JIT. gfx1031 has no matrix cores, TMEM, TMA or clusters, so the core design
+  does not port. Two ideas are arch-agnostic and worth measuring: (a) LPT scheduling for
+  causal attention (process long query blocks first; reported 4-8% MHA and 7-14% MQA gain on
+  H200/Hopper); our `mla_attention_shared_kernel` launches blocks over tokens where work
+  grows with `t`, so reversing the token order (longest first) could reduce the tail; (b)
+  software-emulated exponential on FMA when SFU throughput is the bottleneck, plus skipping
+  unnecessary online-softmax rescales. Our kernels already rescale only when the running max
+  increases, so only the exp emulation is a new candidate. The backward pass, deterministic
+  backward, 2-CTA atomic reduction and CuTe-DSL compile-time results do not affect our
+  inference engine.
+- **RiRoPE / Native Position Reindexing for Sparse Attention (arXiv:2611.37952v1)**,
+  **MiTA (arXiv:2602.01219v6)**, **SLA2 (arXiv:2602.12675v2)**,
+  **Latent Sparse Attention (arXiv:2610.42147v2)**,
+  **PCLI (arXiv:2612.41318v1)**: all require training, change the selection or change the
+  model architecture/position encoding, so none is applicable to inference on existing GGUF
+  weights. PCLI is the closest to us (it targets DeepSeek-V3.2/GLM-5.3 sparse indexers) but
+  it is an approximate selector with 99.99% recall, which would change DeepSeek4/4.1
+  selection and violate exact top-k authority. RiRoPE's shared-KV rotation reuse (rotate a
+  key once and reuse across heads sharing KV and selection) is already what our head-shared
+  MLA kernels do for KV staging; its actual change (query-specific position reindexing) needs
+  continued pretraining. LSA and the two surveys (arXiv:2604.01757v1, arXiv:2507.19595v3)
+  are reference material for future long-context work only.
 - **DeepInferServing commit f98c06d (FA2 prefill)**: the key idea is one program per
   `(sequence, 4-token q-tile, kv head)`, with the m16 tile packing `rep` query heads of 4
   consecutive tokens so all rows share one K/V page stream, online softmax and direct O write

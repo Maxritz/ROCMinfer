@@ -10,8 +10,32 @@ void GenericRuntime::Impl::init_laguna() {
             gguf.value("laguna.block_count").require_u64("laguna.block_count"));
         c.hidden = static_cast<int>(
             gguf.value("laguna.embedding_length").require_u64("laguna.embedding_length"));
-        c.kv_heads = static_cast<int>(
-            gguf.value("laguna.attention.head_count_kv").require_u64("laguna.attention.head_count_kv"));
+        {
+            // Newer Laguna GGUFs store head_count_kv as a per-layer array (all equal);
+            // older ones store a scalar.
+            const auto& kv_val = gguf.value("laguna.attention.head_count_kv");
+            if (kv_val.type == artifact::GgufValueType::Array) {
+                const auto& kv_arr =
+                    kv_val.require_ints("laguna.attention.head_count_kv");
+                if (static_cast<int>(kv_arr.size()) != c.layers)
+                    throw std::runtime_error("laguna: head_count_kv array length mismatch");
+                c.kv_heads = static_cast<int>(kv_arr[0]);
+                for (int l = 1; l < c.layers; ++l)
+                    if (static_cast<int>(kv_arr[static_cast<std::size_t>(l)]) != c.kv_heads)
+                        throw std::runtime_error(
+                            "laguna: per-layer head_count_kv must be uniform");
+            } else {
+                c.kv_heads = static_cast<int>(
+                    kv_val.require_u64("laguna.attention.head_count_kv"));
+            }
+        }
+        if (gguf.contains("laguna.attention.sliding_window_pattern")) {
+            const auto& pat_val = gguf.value("laguna.attention.sliding_window_pattern");
+            if (pat_val.type != artifact::GgufValueType::Array ||
+                static_cast<int>(pat_val.bools.size()) != c.layers)
+                throw std::runtime_error("laguna: sliding_window_pattern array length mismatch");
+            c.swa_pattern = pat_val.bools;
+        }
         c.head_dim = static_cast<int>(
             gguf.value("laguna.attention.key_length").require_u64("laguna.attention.key_length"));
         c.experts = static_cast<int>(
@@ -222,7 +246,10 @@ void GenericRuntime::Impl::init_laguna() {
             w.heads = c.heads[static_cast<std::size_t>(l)];
             w.q_dim = w.heads * c.head_dim;
             w.dense = l < c.leading_dense;
-            w.swa = c.window > 0 && (l % c.swa_period) != 0;
+            w.swa = c.window > 0 &&
+                    (c.swa_pattern.empty()
+                         ? (l % c.swa_period) != 0
+                         : c.swa_pattern[static_cast<std::size_t>(l)] != 0);
             w.attn_norm = &tensor(p + "attn_norm.weight");
             w.attn_q = lag_quant_or_pin(&tensor(p + "attn_q.weight"));
             w.attn_k = lag_quant_or_pin(&tensor(p + "attn_k.weight"));

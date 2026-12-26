@@ -21,6 +21,7 @@ struct LagunaConfig {
     int leading_dense = 0;
     int window = 0;
     int swa_period = 4;
+    std::vector<std::uint8_t> swa_pattern; // optional per-layer sliding-window flags
     int rope_dim = 0;
     int rope_dim_swa = 0;
     float eps = 1e-6f;

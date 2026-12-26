@@ -414,6 +414,35 @@ Full verification after these changes: `cmake --build build -j 9` RC=0;
 Full verification after this change: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 16/16 passed.
 
+25. **Split-KV head-shared MLA decode attention** (`src/ops/ggml_ops.hip`,
+    `src/ops/ggml_kernels.h`, `src/runtime/gguf_runtime_impl.h`,
+    `src/families/deepseek2/forward.cpp`, `tests/ops/test_attention_oracles.cpp`):
+    - Root cause of the remaining decode gap: `mla_attention_decode_shared_kernel<4>`
+      launches only `tokens * groups` blocks = **4 blocks** for DeepSeek-V2-Lite (16 heads /
+      4 heads per block), so 36 of 40 CUs are idle and each block walks all 84 4-position
+      iterations serially (0.282 ms per layer in the trace).
+    - Added split-KV to the same kernel: `blockIdx.x` now enumerates
+      `(token, head group, chunk)`; each block handles a contiguous slice of the 4-position
+      iterations and writes `(max, sum, unnormalized acc)` per head to a workspace.
+      `mla_attention_decode_merge_kernel` combines chunks in fixed order `0..chunks-1`
+      with the online-softmax recurrence and normalizes. Deterministic and no atomics.
+      `ROCMINFER_RDNA2_MLA_DECODE_SPLIT=N` caps splits (default 16, 0 disables). The runtime
+      allocates `ds2_attn_split` for 8 tokens x groups x 16 chunks x 4 heads x (2+kv_rank)
+      floats and only passes it when `T <= 8`.
+    - New oracle cases (`mla-split-h4-t1`, `mla-split-h2-partial`, `mla-split-h4-multi`,
+      `mla-split-full`) compare against the CPU reference: all 14/14 MLA cases PASS with
+      `max_abs <= 1.19e-7`, `cosine=1.000000000`.
+    - DeepSeek-Coder-V2-Lite Q4_K_M p333, 3-run medians, IDs
+      `13628 5700 11 285 2985 8979 13 429 13628 5700 14431 3947 9281 1108 372 7832`
+      (identical in all runs): split=0 **709.9 tok/s prefill / 54.54 tok/s decode** ->
+      split=16 default **712.7 / 82.32** (+50.9% decode).
+    - p29, 3-run medians, IDs
+      `3474 1492 11 254 1712 32840 5079 2302 11 285 254 19585 6143 276 1529 581`
+      (identical): split=0 281.1 / 89.70 -> split=16 275.5 / **90.98**.
+
+Full verification after this change: `cmake --build build -j 9` RC=0;
+`ctest --test-dir build --output-on-failure` = 16/16 passed.
+
 ## Measured comparisons (CPU vs GPU, same artifacts)
 
 All runs were exclusive on the RX 6700 XT with default engine settings unless noted.
@@ -427,7 +456,7 @@ All runs were exclusive on the RX 6700 XT with default engine settings unless no
 | Qwen3.6-35B-A3B Q4_K_L | p28 / tg16 | 170.7 / 35.00 | — | — |
 | Qwen3.6-35B-A3B Q4_K_L | p333 / tg16 | 212.5 / 28.25 | — | — |
 | DeepSeek-Coder-V2-Lite Q4_K_M | p29 / tg16 | **293.8 / 90.3** (281.0 / 89.0 repeat) | not run | 530.60 / 103.12 |
-| DeepSeek-Coder-V2-Lite Q4_K_M | p333 / tg16 | **715.9 / 55.2** (was 565.9 / 52.0) | not run | 1569.01 / 104.97 |
+| DeepSeek-Coder-V2-Lite Q4_K_M | p333 / tg16 | **712.7 / 82.3** (was 565.9 / 52.0) | not run | 1569.01 / 104.97 |
 
 Conclusion: CPU is not beating the GPU on any measured artifact. On dense Qwen3.5-9B,
 the A8 `sdot4` Q4_K route now matches/beats llama.cpp ROCm's p333 prefill (799.5 vs
@@ -494,8 +523,21 @@ as future architecture work only.
 
 | Paper | Verdict | Reason / applicability |
 | --- | --- | --- |
-| 2610.42147v2 Latent Sparse Attention (LSA) | Future only | Clusters keys in a learned latent space; needs trained index projections and CUDA SGLang kernels; targets 1M–10M context. Replacing QSA selection would change routing/output. |
+| 2610.42147v2 Latent Sparse Attention (LSA) | Future only | Clusters keys hierarchically in a learned latent space; needs trained latent projections and changes which keys are selected (22.7x/72.4x prefill and 4.6x/42.5x decode claims are on GLM-5.3-FLASH at 10M tokens). Replacing the model's indexer/QSA selection would change routing/output, so it cannot be used with existing GGUF weights. |
 | 2610.42112v2 ZHA | Future only | Tree indexer with learned reference queries trained by KL distillation on 1B tokens; modelled gains start ~48K vs dense, ~0.48M vs MSA; optimized kernels are not released. |
+| 2612.41318v1 PCLI (Progressively Compensated Linear Indexer) | Future only | Approximates a model's multi-head sparse indexer with a folded linear scan plus progressively compensated heads, reducing attention output error vs direct reranking on GLM-5.3 (0.162% -> 0.035%). It explicitly changes the candidate set and selection recall (99.9917% vs native), i.e. it is an approximate selector; adopting it would change DeepSeek4/4.1 indexer outputs and violates the exact-selection requirement. Relevant only if an indexer-cost optimization that preserves exact top-k is attempted later. |
+| 2604.01757v1 Attention Mechanisms Through the Lens of Numerical Methods | Reference (survey) | 41-page survey of attention approximations through numerical linear algebra: sparsity/clustering, low-rank/subspace projection, randomized sketching, tensor decompositions, kernel-inspired reformulations and Latent Attention. No code or kernel; useful taxonomy/reference list for future ideas, not an implementable inference change. |
+| 2507.19595v3 Efficient Attention Mechanisms for Large Language Models: A Survey | Reference (survey) | Systematic survey of linear attention (kernel approximations, recurrent formulations, fast weights) and sparse attention (fixed patterns, block routing, clustering), hardware considerations and hybrid local/global designs. Reference only; all proposals are architectural/training changes, no drop-in inference kernels for existing GGUF checkpoints. |
+| 2611.37952v1 RiRoPE (Native Position Reindexing for Sparse Attention) | Future only (training-time) | Reassigns each selected key a consecutive position per query; requires continued pretraining, and inference-only switching is measured 21.24 RULER points worse at 256K. It changes RoPE positions and therefore attention outputs for existing GGUF checkpoints. Its engineering idea for shared-KV attention (rotate a shared key once and reuse across all query heads, Case II Algorithm 2) is already the structure of our head-shared MLA kernels. Code: github.com/Tencent-Hunyuan/RiRoPE. |
+| 2602.12675v2 SLA2 (Sparse-Linear Attention with Learnable Routing and QAT) | Not applicable | Video-diffusion attention (SVD/Open-Sora) that learns a router choosing sparse vs linear attention plus quantization-aware fine-tuning. Requires training and is not a text-LLM inference kernel; not applicable to existing GGUF weights. |
+| 2602.01219v6 MiTA (Mixture-of-Top-k Attention) | Future only | Proposes a new attention architecture: landmark queries gather top-k KV as deformable routed "fast-weight experts" plus a compressed shared expert, evaluated on vision tasks (NeurIPS 2026). It is an architectural change requiring training, not an inference-time optimization. |
+| 2609.06702v2 PARSER | Not applicable | Agentic long-context RAG method: a bank of frozen subagent models reads chunks in parallel while an RL-trained lead agent iterates scatter-gather queries. It is an application/agent harness, not an inference kernel or artifact change. |
+| 2609.14864v1 GGUF-Metadata Prediction of Single-Sequence llama.cpp Throughput | Useful guidance (performance model) | Roofline-shaped predictors from GGUF metadata with quantization-specific scale factors and an active-parameter decode term; predicts single-sequence llama.cpp throughput on Apple M4 Max and RTX 5080 (13.1-36.1% MAPE decode). Useful to sanity-check our own bandwidth/roofline expectations and instrumentation (active bytes per token vs measured tok/s); fitted efficiencies are host/runtime-specific and not universal, so not a drop-in feature. |
+| 2411.19542v1 A dynamic parallel method for performance optimization on hybrid CPUs | Not applicable (host-specific) | Balances LLM CPU workloads across hybrid Intel P/E cores before parallel work starts (Neural Speed, >90% memory bandwidth on hybrid CPUs). Our host is a uniform 6-core Ryzen 5 5600X and the GPU is the execution target; relevant only if CPU inference on hybrid-core machines becomes a target. |
+| 2401.18079v6 KVQuant | Useful guidance / partly already covered | KV-cache quantization (3-bit) using per-channel key quantization, pre-RoPE key quantization, sensitivity-weighted non-uniform datatypes and per-vector dense-and-sparse outlier isolation; <0.1 PPL degradation on LLaMA/Llama-2/3/Mistral. Our engine already implements BF16/INT8 KV and rotated low-bit KV (`kv_rot`, `kv_nvfp4`, `kv_flagrot`); KVQuant's remaining ideas (per-channel K axis, pre-RoPE, outlier split) change KV numerics and would need the exact-ID gate. Not the immediate decode fix: our DeepSeek2 decode attention is latency-bound at short context (4 blocks/layer), not KV-bandwidth-bound. |
+| 2611.09722v1 FOSCAR | Useful guidance (low-bit KV future) | Decode attention over 2/4-bit KV caches using affine folding: instead of applying per-value scale/offset to every KV value before the dot, fold them into the query or the matmul output (token-wise vs channel-wise schemes), preserving the dequantized result in exact arithmetic; plus bit-manipulation to feed tensor cores and Hopper/Blackwell warp-specialized pipelines. The affine-folding identity is arch-independent and relevant if we add 2/4-bit KV caches, but our cache is BF16 by default and RDNA2 has no wgmma/tcgen05; the kernel library itself is not portable. |
+| 2406.16858v2 EAGLE-2 | Future only (speculative decoding) | Dynamic context-aware draft trees for EAGLE speculative decoding; lossless distribution but requires the trained EAGLE draft head, which is not part of existing GGUF checkpoints. Our engine already supports its own DSpark/DFlash2 speculation; for dense Qwen we are targeting non-MTP speedups. |
+| 2601.07372v2 Conditional Memory via Scalable Lookup (Engram) | Family reference | Architecture primitive (N-gram conditional memory) already represented in the Qwen3.5/Qwen4 Engram/PLE code; not a generic speedup. |
 | 2612.13265v3 How Predictable Is Expert Routing in MoE Models? | Useful guidance | Measures predictability: ~90% next-token activation predictable, ~17% after 64 steps; trained predictor recovers about half of next-step predictability; 12–14% modeled decode saving on edge. Supports bounded lookahead prefetch and cache design; any trained predictor would need weights not present in current GGUF. |
 | 2509.02408v1 Cache Management for MoE LLMs | Useful guidance | Formalizes layered MoE expert paging; shows LRU-like policies have good competitive ratios and proposes a layer-based LRU extension. Applicable to WeightCache host/VRAM eviction policy without model changes. |
 | 2511.10676v1 Pre-Attention Expert Prediction and Prefetching | Future only | Lightweight trained linear pre-attention routers (93–98% accuracy on cited models). Requires training and extra predictor weights not in GGUF; relevant only if predictor weights are admitted into the artifact format. |
@@ -508,10 +550,16 @@ as future architecture work only.
 | 2609.19969v1 DeepSeek-V4.1-Flash | Family reference | Causal Encoder-Decoder with 552B backbone, 16B active decode / 8B active prefill, CSA2 cross-layer KV reuse, FP4 KV cache, ~890 B/token global KV, SWA bounded replay. Confirms the deepseek41 KV/Engram layout already handled by our runtime; long-context KV compression is future work, short-prompt speed is kernel/streaming. |
 | 2609.15627v2 DeepSeek-V4-Flash on AMD gfx90a | Useful guidance (CDNA2, not directly portable) | CDNA2/SGLang port: found and fixed a routed-expert W2 layout mismatch before optimization, then used packed FP4 weights, INT8 activation quantization, CDNA2 dot instructions, peer-read all-reduce, topology-aware geometry, MFMA prefill, larger chunks and expert sorting. RDNA2 has no MFMA; the transferable lessons are layout/correctness gates first, INT8 activation + dot where parity allows, larger prefill chunks, per-layer sync reduction, and expert sorting. |
 | 2609.07008v2 RedKnot-MLA | Future only (serving/prefix cache) | Offline/online head partition and reuse for DeepSeek-V4 MLA; requires new preprocessing and model-specific serving; potential future prefix-cache work. |
-| 2610.17202v1 MLAfication | Not applicable | Converts MHA/GQA models to MLA via distillation and changed weights; cannot be applied to existing GGUF inference. |
+| 2610.17202v1 MLAfication | Not applicable | Converts MHA/GQA models to MLA via QKNorm-compatible calibrated KNorm, parameter-efficient distillation, contribution-aware partial-RoPE and activation-aware joint KV initialization. Requires model training/conversion; cannot be applied to existing GGUF inference. |
+| 2502.07864v5 TransMLA | Not applicable | Converts GQA-based pretrained models into MLA (SVD-based projection + ~6B tokens fine-tuning for LLaMA-2-7B) to unlock MLA serving stacks. Training/conversion only; existing GGUF weights are unchanged. |
+| 2506.09342v2 Latent Multi-Head Attention for Small Language Models | Future only (architecture study) | Trains 30M GPT models to compare MHA/MLA/MLA+RoPE; finds MLA+RoPE with r=d/2 is Pareto-efficient. Training result, no inference kernel; confirms our existing MLA geometry. |
+| 2601.11464v2 MHA2MLA-VLM | Not applicable | Converts off-the-shelf vision-language models to MLA with modality-adaptive partial-RoPE, modality-decoupled low-rank approximation and parameter-efficient fine-tuning. Training/conversion only. |
+| 2508.01261v1 MoE-MLA-RoPE | Future only (architecture) | Trains 17M-202M models combining 64-expert MoE, MLA and RoPE; reports 68% KV reduction and 3.2x inference speedup on tiny models. Architecture/training result, no reusable inference kernel. |
+| 2603.02188v1 Multi-Head Low-Rank Attention (MLRA) | Future only (multi-GPU TP) | Makes MLA latent states partitionable for 4-way tensor-parallel decoding; 2.8x decode speedup vs MLA in TP serving. We target single-GPU RDNA2; the single-GPU analogue of this idea is our split-KV/head-shared MLA decode, which keeps exact MLA math. |
 | 2607.05147v1 DSpark | Partly relevant (decode) | Confidence-scheduled speculative verification + semi-autoregressive drafter. Our engine already has DSpark/DFlash2 support; the confidence-scheduled verify length is a future decode tuning item after current prefetch/attention costs. |
 | 2608.16157v1 FreeToken | Partly relevant (edge MoE prefill/decode) | Full-layer double-buffered expert prefill, one shared global LRU expert cache, bandwidth-adaptive `q* = m * B_PCIe / B_Host` split between PCIe fill and in-place CPU expert execution, semantic-anchor recurrent-state checkpoints. Applicable to DeepSeek4/4.1 streaming and shared cache; WDDM serializes copy/compute so transfer overlap must be re-probed (copy-stream experiment was slower). Details in `docs/KERNEL_OPTIMIZATION_DEBATE.md`. |
 | 2601.07372v2 Conditional Memory via Scalable Lookup (Engram) | Family reference | Architecture primitive (N-gram conditional memory) already represented in the Qwen3.5/Qwen4 Engram/PLE code; not a generic speedup. |
+| 2603.05451v1 FlashAttention-4 | Mostly not applicable (Blackwell-specific); 2 ideas worth measuring | Targets B200/B100: TMEM accumulators, fully asynchronous MMA, 2-CTA MMA, TMA pipelines, warpgroup ping-pong, CuTe-DSL. None exist on gfx1031 (no matrix cores, no TMEM/TMA, no clusters/cooperative launch). Transferable ideas: (1) LPT / reverse-mblock causal scheduling for load balance (reported 4-8% MHA, 7-14% MQA), relevant to `mla_attention_shared_kernel` where token `t` attends to `t+1` positions; (2) software-emulated exponential on FMA + conditional softmax rescaling to relieve the SFU. Our online-softmax kernels already rescale only when the max increases (`if (scaled > m)`), so only the exp emulation and scheduling are new candidates. The backward-pass, 2-CTA, determinism and CuTe-DSL parts (20-30x compile speed) are not runtime-relevant to this inference engine. |
 | 2410.07499v1 Dense Optimizer | Not applicable | Convolutional-network architecture search on CIFAR; unrelated to LLM inference. |
 | 2408.10613v3 tDRO for LLM dense retrieval | Not applicable | Training-time retrieval data reweighting; unrelated to inference speed. |
 
