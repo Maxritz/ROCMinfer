@@ -8537,6 +8537,84 @@ __launch_bounds__(128) __global__ void mla_attention_kernel(
     for (int r = 0; r < v_per_lane; ++r) orow[lane + 32 * r] = gout[r] * inv;
 }
 
+/**
+ * @brief Head-shared MLA attention: one workgroup covers `HPB` query heads for one token.
+ *
+ * The standard MLA latent KV row is [kv_rank + rope_dim] and is shared by every query head,
+ * but the original kernel launched one block per (token, head), so every head re-read the same
+ * BF16 KV rows from global memory. Here warp `w` owns query head `h0 + w`, while the whole
+ * workgroup cooperatively stages each KV row once into a double-buffered shared-memory row.
+ * One `__syncthreads()` per position is sufficient with double buffering: iteration `s` stages
+ * parity `s & 1` while the previous parity may still be read, and the barrier guarantees all
+ * warps finished the older parity before it is reused two iterations later.
+ *
+ * `HPB` warps = `HPB` heads per block; inactive warps when `heads` is not a multiple of `HPB`
+ * still participate in staging/barriers and only skip the math and output write.
+ */
+template <int HPB>
+__launch_bounds__(32 * HPB) __global__ void mla_attention_shared_kernel(
+    const float* __restrict__ q_cat, const std::uint16_t* __restrict__ k_cache, int tokens,
+    int pos0, int max_context, int heads, int qk_dim, int v_dim, float score_scale,
+    float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxQK = 576;
+    constexpr int kMaxV = 512;
+    extern __shared__ float smem[]; // [2][kMaxQK] double-buffered KV row
+    const int block = int(blockIdx.x);
+    const int groups = (heads + HPB - 1) / HPB;
+    const int t = block / groups;
+    const int h0 = (block % groups) * HPB;
+    if (t >= tokens || qk_dim > kMaxQK || v_dim > kMaxV) return;
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h = h0 + warp;
+    const bool active = h < heads;
+    const int qpos = pos0 + t;
+    const int nthreads = 32 * HPB;
+    const int qk_per_lane = qk_dim / 32;
+    const int v_per_lane = v_dim / 32;
+    float qreg[kMaxQK / 32];
+    if (active) {
+        const float* qrow = q_cat + (std::uint64_t(t) * heads + h) * qk_dim;
+        for (int r = 0; r < qk_per_lane; ++r) qreg[r] = qrow[lane + 32 * r];
+    }
+    float acc[kMaxV / 32];
+    for (int r = 0; r < v_per_lane; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (int s = 0; s <= qpos; ++s) {
+        float* srow = smem + (s & 1) * kMaxQK;
+        const std::uint16_t* krow = k_cache + std::uint64_t(s) * qk_dim;
+        for (int i = tid; i < qk_dim; i += nthreads)
+            srow[i] = bf16_to_f32(krow[i]);
+        __syncthreads();
+        if (!active) continue;
+        float dot = 0.0f;
+        for (int r = 0; r < qk_per_lane; ++r)
+            dot = fmaf(qreg[r], srow[lane + 32 * r], dot);
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+            for (int r = 0; r < v_per_lane; ++r)
+                acc[r] = acc[r] * alpha + srow[lane + 32 * r];
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+            for (int r = 0; r < v_per_lane; ++r)
+                acc[r] = fmaf(w, srow[lane + 32 * r], acc[r]);
+        }
+    }
+    if (!active) return;
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    float* orow = out + (std::uint64_t(h) * tokens + t) * v_dim;
+    for (int r = 0; r < v_per_lane; ++r) orow[lane + 32 * r] = acc[r] * inv;
+}
+
 // One 1024-thread block per row with vectorized float4 scanning; warp reduction then a
 // 32-entry shared reduction. Ties keep the lowest column index, matching the host
 // left-to-right strict-greater scan. The 1024 threads and 4x unrolled loads keep a
@@ -17296,6 +17374,48 @@ void mla_attention_f32(const float* q_cat, const std::uint16_t* k_cache, int tok
                        float* out, hipStream_t stream) {
     (void)max_context;
     if (tokens <= 0) return;
+    // Head-shared MLA removes the per-head re-read of the same latent KV rows. It is enabled
+    // for prefill by default; decode keeps the 4-warp position-split kernel for parallelism
+    // unless ROCMINFER_RDNA2_MLA_SHARE=1 forces the shared variant.
+    const char* share_env = std::getenv("ROCMINFER_RDNA2_MLA_SHARE");
+    const bool use_shared =
+        share_env != nullptr ? (std::strcmp(share_env, "0") != 0) : (tokens >= 8);
+    if (use_shared && heads > 0 && qk_dim > 0 && v_dim > 0 && qk_dim <= 576 &&
+        v_dim <= 512) {
+        const char* heads_env = std::getenv("ROCMINFER_RDNA2_MLA_HEADS");
+        const int want_heads = heads_env ? std::atoi(heads_env) : 8;
+        const int hpb = want_heads <= 4 ? 4 : 8;
+        const int groups = (heads + hpb - 1) / hpb;
+        const int blocks = tokens * groups;
+        const int smem = 2 * 576 * int(sizeof(float));
+        const std::uint64_t wbytes =
+            std::uint64_t(tokens) * std::uint64_t(heads) * std::uint64_t(qk_dim) * 4ull +
+            std::uint64_t(groups) *
+                (std::uint64_t(tokens) * std::uint64_t(pos0 + 1) +
+                 std::uint64_t(tokens) * std::uint64_t(tokens - 1) / 2) *
+                std::uint64_t(qk_dim) * 2ull;
+        if (hpb == 4) {
+            auto ts = ::rocminfer::detail::trace_begin_kernel(
+                "mla_attention_shared_kernel", static_cast<unsigned>(blocks), 1, 1, 128, 1, 1,
+                static_cast<unsigned>(smem), wbytes,
+                std::uint64_t(tokens) * std::uint64_t(heads) * std::uint64_t(v_dim) * 4ull);
+            mla_attention_shared_kernel<4><<<static_cast<unsigned>(blocks), 128, smem, stream>>>(
+                q_cat, k_cache, tokens, pos0, max_context, heads, qk_dim, v_dim, score_scale,
+                out, ts.slot, ts.block_end);
+            ::rocminfer::detail::trace_end_kernel();
+        } else {
+            auto ts = ::rocminfer::detail::trace_begin_kernel(
+                "mla_attention_shared_kernel", static_cast<unsigned>(blocks), 1, 1, 256, 1, 1,
+                static_cast<unsigned>(smem), wbytes,
+                std::uint64_t(tokens) * std::uint64_t(heads) * std::uint64_t(v_dim) * 4ull);
+            mla_attention_shared_kernel<8><<<static_cast<unsigned>(blocks), 256, smem, stream>>>(
+                q_cat, k_cache, tokens, pos0, max_context, heads, qk_dim, v_dim, score_scale,
+                out, ts.slot, ts.block_end);
+            ::rocminfer::detail::trace_end_kernel();
+        }
+        ROCMINFER_HIP_CHECK(hipGetLastError());
+        return;
+    }
     const int blocks = tokens * heads;
     const int smem = (4 * 512 + 8) * int(sizeof(float));
     auto ts = ::rocminfer::detail::trace_begin_kernel(

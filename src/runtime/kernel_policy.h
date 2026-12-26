@@ -61,12 +61,19 @@ struct KernelPolicy {
     //  - qwen35 dense artifacts (e.g. Qwen3.5-9B Q4_K_M) use the sdot4 tiled A8 route.
     //    Measured on Qwen3.5-9B: p28 141.3 -> 307.5 tok/s (tile2 path) and p333
     //    336.5 -> 798.6 tok/s (tile64 path) with identical greedy IDs over 64 tokens.
+    //  - deepseek2 dense projections use A8 while routed experts stay A16. Measured on
+    //    DeepSeek-Coder-V2-Lite Q4_K_M p333: dense-only A8 718.9 tok/s vs 615.1 with MLA
+    //    head-sharing alone (566.2 pre-change), decode 48.73 vs 48.68, identical greedy
+    //    IDs. MoE A8 is rejected for this family: it was slower (430.9 tok/s) and changed
+    //    the 16-token IDs at token 12.
     // Other families and MoE A8 remain opt-in until their own parity evidence exists.
     const bool dense_q8_default =
         in.family == families::FamilyKind::dense && in.dense_q8_only;
     const bool dense_q35_default = in.family == families::FamilyKind::qwen35;
+    const bool dense_ds2_default = in.family == families::FamilyKind::deepseek2;
     p.dense_a8_dot4 = !in.env_no_dense_a8 &&
-                       (dot4_opt_in || dense_q8_default || dense_q35_default);
+                       (dot4_opt_in || dense_q8_default || dense_q35_default ||
+                        dense_ds2_default);
 
     const bool moe_i8_family =
         !in.env_no_moe_i8 &&
@@ -85,10 +92,11 @@ struct KernelPolicy {
                !in.env_no_a8_x2);
     p.q8_tiled = true; // Q8_0 tiled dispatch gate is enforced in matmul_i8_tiled_dense_f32
 
-    const char* default_route = dense_q8_default
-                                      ? "a8-dot4-q8-family"
-                                      : (dense_q35_default ? "a8-dot4-q35-family"
-                                                            : "a8-dot4");
+    const char* default_route =
+        dense_q8_default ? "a8-dot4-q8-family"
+        : dense_q35_default ? "a8-dot4-q35-family"
+        : dense_ds2_default ? "a8-dot4-ds2-family"
+        : "a8-dot4";
     p.dense_route = p.dense_a8_dot4 ? (dot4_opt_in ? "a8-dot4" : default_route)
                                       : "a16-fp32";
     p.moe_route = p.moe_a8_dot4 ? (p.a8_x2 ? "i8-dot4-x2" : "i8-dot4") : "fp32";

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -57,6 +58,100 @@ DiffStats compare_vectors(const std::vector<float>& ref, const std::vector<float
     }
     if (rn > 0.0 && gn > 0.0) s.cosine = dot / std::sqrt(rn * gn);
     return s;
+}
+
+void set_env_var(const char* name, const char* value) {
+#if defined(_WIN32)
+    (void)_putenv_s(name, value ? value : "");
+#else
+    if (value != nullptr) {
+        (void)setenv(name, value, 1);
+    } else {
+        (void)unsetenv(name);
+    }
+#endif
+}
+
+// MLA attention oracle: compares both the original per-(token, head) kernel and the
+// head-shared kernel (prefill or forced decode mode) against a CPU online-softmax reference.
+bool run_mla_case(const char* label, int heads, int tokens, int pos0, int qk_dim, int v_dim,
+                   int hpb, bool share) {
+    const int max_context = pos0 + tokens + 2;
+    const std::size_t qsz = std::size_t(tokens) * heads * qk_dim;
+    const std::size_t ksz = std::size_t(max_context) * qk_dim;
+    const std::size_t osz = std::size_t(tokens) * heads * v_dim;
+    std::mt19937 rng(0x51Au + heads * 131 + tokens * 17 + pos0 * 7 + qk_dim * 3 +
+                      v_dim * 5 + hpb);
+    std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+    std::vector<float> q(qsz);
+    for (auto& v : q) v = dist(rng);
+    std::vector<std::uint16_t> kc(ksz);
+    for (auto& e : kc) e = f32_to_bf16(dist(rng));
+
+    Device device;
+    auto stream = device.create_stream();
+    DeviceBuffer qd = DeviceBuffer::allocate(std::max<std::size_t>(qsz * 4, 16), "mla_q");
+    DeviceBuffer kd = DeviceBuffer::allocate(std::max<std::size_t>(ksz * 2, 16), "mla_k");
+    DeviceBuffer od = DeviceBuffer::allocate(std::max<std::size_t>(osz * 4, 16), "mla_o");
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(qd.data(), q.data(), qsz * 4, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(kd.data(), kc.data(), ksz * 2, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    stream->synchronize();
+
+    set_env_var("ROCMINFER_RDNA2_MLA_SHARE", share ? "1" : "0");
+    set_env_var("ROCMINFER_RDNA2_MLA_HEADS", hpb <= 4 ? "4" : "8");
+    const float scale = 1.0f / std::sqrt(float(qk_dim));
+    ops::ggml::mla_attention_f32(qd.as<float>(), kd.as<std::uint16_t>(), tokens, pos0,
+                                   max_context, heads, qk_dim, v_dim, scale, od.as<float>(),
+                                   stream->handle());
+    stream->synchronize();
+    set_env_var("ROCMINFER_RDNA2_MLA_SHARE", nullptr);
+    set_env_var("ROCMINFER_RDNA2_MLA_HEADS", nullptr);
+
+    std::vector<float> got(osz);
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(got.data(), od.data(), osz * 4, hipMemcpyDeviceToHost,
+                                        stream->handle()));
+    stream->synchronize();
+
+    std::vector<float> ref(osz, 0.0f);
+    std::vector<double> scores;
+    for (int t = 0; t < tokens; ++t) {
+        const int qpos = pos0 + t;
+        for (int h = 0; h < heads; ++h) {
+            const float* qrow = q.data() + (std::size_t(t) * heads + h) * qk_dim;
+            scores.clear();
+            double m = -INFINITY;
+            for (int s = 0; s <= qpos; ++s) {
+                const std::uint16_t* krow = kc.data() + std::size_t(s) * qk_dim;
+                double dot = 0.0;
+                for (int d = 0; d < qk_dim; ++d)
+                    dot += double(qrow[d]) * double(bf16_to_f32(krow[d]));
+                const double sc = dot * double(scale);
+                scores.push_back(sc);
+                m = std::max(m, sc);
+            }
+            double l = 0.0;
+            for (double sc : scores) l += std::exp(sc - m);
+            float* orow = ref.data() + (std::size_t(h) * tokens + t) * v_dim;
+            for (std::size_t i = 0; i < scores.size(); ++i) {
+                const double p = std::exp(scores[i] - m) / l;
+                const std::uint16_t* krow = kc.data() + i * std::size_t(qk_dim);
+                for (int d = 0; d < v_dim; ++d)
+                    orow[d] += float(p * double(bf16_to_f32(krow[d])));
+            }
+        }
+    }
+
+    const DiffStats st = compare_vectors(ref, got);
+    const bool pass = std::isfinite(st.max_abs) && st.max_abs <= 5e-4 &&
+                       st.cosine > 0.999999;
+    std::printf(
+        "MLA %-16s heads=%2d tok=%2d pos0=%2d qk=%3d v=%3d hpb=%d share=%d max_abs=%.3g "
+        "cosine=%.9f %s\n",
+        label, heads, tokens, pos0, qk_dim, v_dim, hpb, int(share), st.max_abs, st.cosine,
+        pass ? "PASS" : "FAIL");
+    return pass;
 }
 
 bool run_gqa_case(const char* label, int q_heads, int kv_heads, int head_dim, int tokens,
@@ -687,6 +782,14 @@ int main() {
         ok = run_qsa_tree_case("d128-qperkv4", 8, 2, 128, 3, 4, 24, 1, c4, sel4, parent4, 0,
                                 true) && ok;
     }
+
+    // MLA attention: original kernel and head-shared prefill / forced-decode variants.
+    ok = run_mla_case("mla-old-t1", 16, 1, 0, 64, 32, 8, false) && ok;
+    ok = run_mla_case("mla-old-t3", 16, 3, 5, 96, 64, 8, false) && ok;
+    ok = run_mla_case("mla-shared-h8-t1", 16, 1, 0, 64, 32, 8, true) && ok;
+    ok = run_mla_case("mla-shared-h8-partial", 5, 3, 2, 96, 64, 8, true) && ok;
+    ok = run_mla_case("mla-shared-h4-t2", 16, 2, 7, 64, 32, 4, true) && ok;
+    ok = run_mla_case("mla-shared-full", 16, 2, 3, 576, 512, 8, true) && ok;
 
     std::printf("%s\n", ok ? "attention oracles PASS" : "attention oracles FAIL");
     return ok ? 0 : 1;

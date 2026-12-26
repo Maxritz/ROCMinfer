@@ -61,6 +61,23 @@ int main() {
     }
     {
         KernelPolicyInputs in;
+        in.family = FamilyKind::deepseek2;
+        const KernelPolicy p = select_kernel_policy(in);
+        expect(p.dense_a8_dot4 && !p.moe_a8_dot4,
+               "deepseek2 dense defaults to A8 while MoE stays A16");
+        expect(std::string(p.dense_route) == "a8-dot4-ds2-family",
+               "deepseek2 route label");
+    }
+    {
+        KernelPolicyInputs in;
+        in.family = FamilyKind::deepseek2;
+        in.env_no_dense_a8 = true;
+        const KernelPolicy p = select_kernel_policy(in);
+        expect(!p.dense_a8_dot4 && !p.moe_a8_dot4,
+               "deepseek2 NO_DENSE_A8 overrides default");
+    }
+    {
+        KernelPolicyInputs in;
         in.family = FamilyKind::qwen35moe;
         const KernelPolicy p = select_kernel_policy(in);
         expect(!p.dense_a8_dot4 && !p.moe_a8_dot4,

@@ -337,9 +337,53 @@ the same IDs.
       streaming from disk; the important result is that both architectures now initialize
       and produce finite tokens end to end.
 
+23. **Head-shared MLA prefill attention and dense-only A8 for DeepSeek2**
+    (`src/ops/ggml_ops.hip`, `src/runtime/kernel_policy.h`,
+    `tests/ops/test_attention_oracles.cpp`, `tests/ops/test_kernel_policy.cpp`):
+    - `mla_attention_kernel` launched one 128-thread block per `(token, head)`, so the 16
+      query heads re-read the same latent KV row 16 times and read the first `v_dim` values
+      twice (K dot + V). Added `mla_attention_shared_kernel<HPB>`: warp `w` owns head
+      `h0+w`; the workgroup stages each KV row once into a double-buffered shared row
+      (`2 * 576 * 4 = 4,608 B`) and all `HPB` heads read it from LDS. Enabled for prefill
+      (`tokens >= 8`) by default; decode keeps the 4-warp position-split kernel.
+      `ROCMINFER_RDNA2_MLA_SHARE=0` forces the old kernel;
+      `ROCMINFER_RDNA2_MLA_HEADS=4` selects 4 heads/block instead of 8.
+    - New MLA oracle cases in `ops_attention_oracles` (old kernel, shared HPB=8 with partial
+      head group, shared HPB=4, full qk=576/v=512): all PASS with `max_abs <= 1.19e-7` and
+      `cosine=1.000000000`.
+    - DeepSeek-Coder-V2-Lite Q4_K_M p333, 332-token prompt:
+      - old MLA kernel: 566.0 tok/s prefill / 48.68 decode;
+      - MLA shared HPB=8: **615.1 tok/s prefill** (+8.7%) / 36.73 decode when the env
+        forcibly also used the shared kernel for decode (so decode stays on the old kernel);
+      - dense-only A8 + MLA shared: **711.4 tok/s prefill / 50.33 decode** (another exclusive
+        run: 718.9 / 48.73), IDs
+        `13628 5700 11 285 2985 8979 13 429 13628 5700 14431 3947 9281 1108 372 7832`
+        (identical to the A16 baseline).
+      - p29: 281.0 tok/s prefill / 89.01 decode (another run 293.8 / 81.63), IDs
+        `3474 1492 11 254 1712 32840 5079 2302 11 285 254 19585 6143 276 1529 581`
+        (identical to the A16 baseline).
+    - `matmul_i8_tiled64_kernel` A8 dense now enabled by default for the `deepseek2` family
+      only (`KernelPolicy` route `a8-dot4-ds2-family`), while MoE stays A16
+      (`moe_route=fp32`). Dense-only A8 was isolated with `--a8` +
+      `ROCMINFER_RDNA2_NO_MOE_I8=1` and matched A16 IDs; MoE A8 (`--a8` without that flag)
+      was slower (430.9 tok/s prefill, 44.30 decode) and changed IDs at token 12, so it
+      remains rejected for this family.
+    - Traced prefill after the change (2 prefill passes in the trace, so values per pass
+      are halved): `mla_attention_shared_kernel` 64.1 ms total = **32.1 ms/pass**
+      (was 79.5 ms/pass), `matmul_i8_tiled64_kernel` 44.7 ms/pass,
+      `grouped_moe_gate_up_silu_r2_kernel` 221.3 ms/pass, `grouped_moe_down_r2_kernel`
+      102.6 ms/pass. Decode remains `mla_attention_kernel` 271.6 ms total in the trace
+      (this is the next target).
+    - Rejected experiment in the same round: raising the A16 grouped-MoE token tile from
+      the hard-coded max NT=8 to NT=16/NT=32 via `ROCMINFER_RDNA2_MOE_NT` gave p333
+      prefill 566.2 (NT=8) / 580.4 (NT=16) / 482.2 (NT=32) with identical IDs and decode
+      48.80 / 47.72 / 38.62. NT=32 is a clear regression (register/occupancy pressure);
+      NT=16 is only +2.5% prefill and -2% decode, so the experiment was reverted and the
+      kernels stay at NT<=8.
+
 Full verification after these changes: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 16/16 passed (including `ops_matmul_oracles`,
-`ops_kernel_policy` and `moe_streaming`).
+`ops_attention_oracles`, `ops_kernel_policy` and `moe_streaming`).
 
 ## Measured comparisons (CPU vs GPU, same artifacts)
 
@@ -353,6 +397,8 @@ All runs were exclusive on the RX 6700 XT with default engine settings unless no
 | Qwen3-Coder-53B-A3B Q4_K_M | p28 / tg16 | 32.2 prefill / 13.51 decode | 8.52 / 5.16 | — |
 | Qwen3.6-35B-A3B Q4_K_L | p28 / tg16 | 170.7 / 35.00 | — | — |
 | Qwen3.6-35B-A3B Q4_K_L | p333 / tg16 | 212.5 / 28.25 | — | — |
+| DeepSeek-Coder-V2-Lite Q4_K_M | p29 / tg16 | **293.8 / 90.3** (281.0 / 89.0 repeat) | not run | 530.60 / 103.12 |
+| DeepSeek-Coder-V2-Lite Q4_K_M | p333 / tg16 | **711.4 / 50.3** (was 565.9 / 52.0; 718.9 / 48.7 repeat) | not run | 1569.01 / 104.97 |
 
 Conclusion: CPU is not beating the GPU on any measured artifact. On dense Qwen3.5-9B,
 the A8 `sdot4` Q4_K route now matches/beats llama.cpp ROCm's p333 prefill (799.5 vs
@@ -426,10 +472,16 @@ as future architecture work only.
 | 2511.10676v1 Pre-Attention Expert Prediction and Prefetching | Future only | Lightweight trained linear pre-attention routers (93–98% accuracy on cited models). Requires training and extra predictor weights not in GGUF; relevant only if predictor weights are admitted into the artifact format. |
 | 2412.14219v2 Survey on MoE Inference Optimization | Reference | Taxonomy of model/system/hardware MoE optimizations; useful checklist, no new kernel to implement directly. |
 | 2606.19348v1 DeepSeek-V4 technical report | Family reference | CSA+HCA hybrid attention, mHC, Muon; 1M context. Relevant to the DeepSeek family correctness/architecture notes, not an immediate RDNA2 speed fix. |
+| 2405.04434 DeepSeek-V2 | Family reference | Definitive MLA + DeepSeekMoE description: KV latent compression, W_UK absorption into Q, W_UV into output, fine-grained routed experts plus shared experts. Our `deepseek2` runtime matches it (MLA absorb, V projection, shared expert); the remaining prefill/decode cost is kernel efficiency (head-shared MLA, batched MLA-V). |
+| 2406.11931 DeepSeek-Coder-V2 | Family reference | DeepSeek-Coder-V2-Lite (our `deepseek2` Q4_K_M artifact) is DeepSeek-V2-derived: 64 routed experts, top-6, 2x1408 shared width. No architecture difference to exploit; its prefill gap vs llama.cpp is the FP32 vs integer dot path. |
+| 2512.02556 DeepSeek-V3.2 | Family reference (long context) | Introduces DeepSeek Sparse Attention (DSA) with a lightning indexer and sparse top-k attention. Relevant to DeepSeek4/4.1 long-context indexer/selection paths, not to short-prompt prefill speed; keep stored top-k selection unchanged. |
 | 2606.09079v3 FlashMemory-DeepSeek-V4 (LSA) | Future only | Trained neural memory indexer with backbone-free decoupled training; changes selection/output, not usable with existing GGUF. |
+| 2609.19969v1 DeepSeek-V4.1-Flash | Family reference | Causal Encoder-Decoder with 552B backbone, 16B active decode / 8B active prefill, CSA2 cross-layer KV reuse, FP4 KV cache, ~890 B/token global KV, SWA bounded replay. Confirms the deepseek41 KV/Engram layout already handled by our runtime; long-context KV compression is future work, short-prompt speed is kernel/streaming. |
+| 2609.15627v2 DeepSeek-V4-Flash on AMD gfx90a | Useful guidance (CDNA2, not directly portable) | CDNA2/SGLang port: found and fixed a routed-expert W2 layout mismatch before optimization, then used packed FP4 weights, INT8 activation quantization, CDNA2 dot instructions, peer-read all-reduce, topology-aware geometry, MFMA prefill, larger chunks and expert sorting. RDNA2 has no MFMA; the transferable lessons are layout/correctness gates first, INT8 activation + dot where parity allows, larger prefill chunks, per-layer sync reduction, and expert sorting. |
 | 2609.07008v2 RedKnot-MLA | Future only (serving/prefix cache) | Offline/online head partition and reuse for DeepSeek-V4 MLA; requires new preprocessing and model-specific serving; potential future prefix-cache work. |
 | 2610.17202v1 MLAfication | Not applicable | Converts MHA/GQA models to MLA via distillation and changed weights; cannot be applied to existing GGUF inference. |
 | 2607.05147v1 DSpark | Partly relevant (decode) | Confidence-scheduled speculative verification + semi-autoregressive drafter. Our engine already has DSpark/DFlash2 support; the confidence-scheduled verify length is a future decode tuning item after current prefetch/attention costs. |
+| 2608.16157v1 FreeToken | Partly relevant (edge MoE prefill/decode) | Full-layer double-buffered expert prefill, one shared global LRU expert cache, bandwidth-adaptive `q* = m * B_PCIe / B_Host` split between PCIe fill and in-place CPU expert execution, semantic-anchor recurrent-state checkpoints. Applicable to DeepSeek4/4.1 streaming and shared cache; WDDM serializes copy/compute so transfer overlap must be re-probed (copy-stream experiment was slower). Details in `docs/KERNEL_OPTIMIZATION_DEBATE.md`. |
 | 2601.07372v2 Conditional Memory via Scalable Lookup (Engram) | Family reference | Architecture primitive (N-gram conditional memory) already represented in the Qwen3.5/Qwen4 Engram/PLE code; not a generic speedup. |
 | 2410.07499v1 Dense Optimizer | Not applicable | Convolutional-network architecture search on CIFAR; unrelated to LLM inference. |
 | 2408.10613v3 tDRO for LLM dense retrieval | Not applicable | Training-time retrieval data reweighting; unrelated to inference speed. |
