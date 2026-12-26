@@ -6522,6 +6522,24 @@ struct GenericRuntime::Impl {
                 }
             }
         }
+        // Never reserve more VRAM than the whole artifact can occupy. Dense-only models
+        // (for example Qwen3.5-9B Q4_K_M: ~5.4 GiB of tensors) otherwise allocated the
+        // full ~10 GiB automatic weight-cache pool and left no room for KV context or
+        // other apps. The extra 128 MiB covers per-tensor 256 B alignment and the 64 MiB
+        // pinned limit reserve inside WeightCache. MoE models larger than the budget are
+        // unaffected.
+        {
+            std::uint64_t total_tensor_bytes = 0;
+            for (const GgufTensor& t : gguf.tensors) total_tensor_bytes += t.nbytes;
+            if (total_tensor_bytes > 0) {
+                const std::uint64_t weight_cap =
+                    (total_tensor_bytes + (128ull << 20) + 4095ull) & ~4095ull;
+                if (budget > weight_cap) {
+                    budget = weight_cap;
+                    cache_budget_mib = budget >> 20;
+                }
+            }
+        }
         cache = std::make_unique<WeightCache>(gguf, files, device, stream, budget, host_budget,
                                               &trace);
         if (options.requant_bits != 0 && options.requant_bits != 2 &&
@@ -6674,6 +6692,7 @@ struct GenericRuntime::Impl {
             throw std::runtime_error("GenericRuntime: architecture '" + arch +
                                      "' is not supported by this runtime");
         }
+        cache_budget_mib = cache->budget_bytes() >> 20;
     }
 
     ~Impl() {

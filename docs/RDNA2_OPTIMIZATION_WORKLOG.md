@@ -236,6 +236,26 @@ the same IDs.
     Note: `--ppl-file` scores one token at a time, so it does not exercise A8; the A8
     parity evidence is greedy-ID equality plus the direct A8 matmul oracle.
 
+18. **Cap the initial weight-cache pool to the artifact size**
+    (`src/runtime/gguf_runtime_impl.h`): the automatic budget previously allocated the full
+    ~10.2 GiB pool even for dense models with no routed experts. The pool is now capped at
+    `sum(tensor.nbytes) + 128 MiB` before `WeightCache` construction (no double allocation).
+    Verified:
+    - Qwen3.5-9B Q4_K_M: `cache_budget_mib` 10187 -> **5714** (pinned_slots 5422);
+      p28 prefill 333.8 tok/s / decode 48.72 tok/s, p333 798.5 / 47.70, IDs unchanged.
+      `max_context=65536` now runs (KV 2200174592 B, workspace 385695744 B).
+    - Llama-3.2-1B Q8_0: `cache_budget_mib` 10187 -> **1380**; prefill 2544.0 tok/s,
+      decode 210.47 tok/s, IDs unchanged.
+    - Qwen4 and Qwen3.5-35B-A3B are larger than the automatic budget, so their budgets stay
+      at 9784 / 10187 MiB as bounded expert caches.
+    - Current desktop GPU dedicated usage after the process exits is ~450 MB (no RocmInfer
+      process running). Qwen4 dense A8 was also A/B tested: prefill 121.1 tok/s, decode
+      11.23 tok/s (vs ~137.9 / 21.32 A16), so Qwen4 stays A16.
+    - Qwen4 MoE A8 (`--a8` + `ROCMINFER_RDNA2_FORCE_MOE_I8=1`) interleaved on the 333-token
+      prompt: prefill 46.2/46.6/47.1/46.9 vs default 45.3/45.7/45.8/45.7 (+2%),
+      decode 15.40/16.14/15.74/15.87 vs default 15.94/16.45/17.33/16.77 (-4%);
+      IDs identical. Kept opt-in.
+
 Full verification after these changes: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 16/16 passed (including `ops_matmul_oracles`,
 `ops_kernel_policy` and `moe_streaming`).
