@@ -379,7 +379,81 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens,
     const bool pass = bad == 0 && std::isfinite(max_abs) && max_abs <= tol;
     std::printf("matmul %-6s %-4s rows=%4d k=%4d tokens=%3d bad=%d max_abs=%.3g peak=%.4g %s\n",
                 name, env_label, rows, k, tokens, bad, max_abs, peak, pass ? "PASS" : "FAIL");
-    return pass;
+
+    // Optional A8 (V_DOT4_I32_I8) route for the types it supports: quantize the same
+    // activation rows in the engine's per-32-block int8 format and compare against a CPU
+    // reference using the decoded weights.
+    const bool i8_type = type == kQ8_0 || type == kQ4_K || type == kQ5_K ||
+                          type == kQ6_K || type == kIQ4_NL;
+    if (!i8_type) return pass;
+
+    const int blocks32 = k / 32;
+    std::vector<std::int8_t> xq(std::size_t(tokens) * k);
+    std::vector<float> sx(std::size_t(tokens) * blocks32);
+    std::vector<std::int32_t> sumq(std::size_t(tokens) * blocks32);
+    std::uniform_int_distribution<int> qdist(-127, 127);
+    for (auto& v : xq) v = static_cast<std::int8_t>(qdist(rng));
+    for (int t = 0; t < tokens; ++t) {
+        for (int b = 0; b < blocks32; ++b) {
+            sx[std::size_t(t) * blocks32 + b] = 0.002f + 0.0001f * float((t + b) % 11);
+            std::int32_t s = 0;
+            for (int j = 0; j < 32; ++j) s += xq[std::size_t(t) * k + b * 32 + j];
+            sumq[std::size_t(t) * blocks32 + b] = s;
+        }
+    }
+    DeviceBuffer xqd = DeviceBuffer::allocate(xq.size(), "mm_xq");
+    DeviceBuffer sxd = DeviceBuffer::allocate(sx.size() * 4, "mm_sx");
+    DeviceBuffer sumd = DeviceBuffer::allocate(sumq.size() * 4, "mm_sum");
+    DeviceBuffer od_i8 = DeviceBuffer::allocate(obytes, "mm_oi8");
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(xqd.data(), xq.data(), xq.size(), hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(sxd.data(), sx.data(), sx.size() * 4,
+                                        hipMemcpyHostToDevice, stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(sumd.data(), sumq.data(), sumq.size() * 4,
+                                        hipMemcpyHostToDevice, stream->handle()));
+    stream->synchronize();
+    const bool ok_i8 = ops::ggml::matmul_i8_dense_f32(
+        type, wd.data(), rows, k, xqd.as<std::int8_t>(), nullptr, sxd.as<float>(), nullptr,
+        sumd.as<std::int32_t>(), nullptr, tokens, rows, od_i8.as<float>(), stream->handle());
+    stream->synchronize();
+    if (!ok_i8) {
+        std::printf("matmul %-6s i8   rows=%4d k=%4d tokens=%3d UNSUPPORTED\n", name, rows,
+                    k, tokens);
+        return pass;
+    }
+    std::vector<float> got_i8(std::size_t(tokens) * rows);
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(got_i8.data(), od_i8.data(), obytes,
+                                        hipMemcpyDeviceToHost, stream->handle()));
+    stream->synchronize();
+    std::vector<float> ref_i8(std::size_t(tokens) * rows, 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < blocks_per_row; ++b) {
+            const std::uint8_t* blk = w.data() + (std::size_t(r) * blocks_per_row + b) * bb;
+            decode_block(type, blk, wblock.data());
+            for (int t = 0; t < tokens; ++t) {
+                double acc = 0.0;
+                for (int j = 0; j < be; ++j) {
+                    const int d = int(b * std::size_t(be)) + j;
+                    const int b32 = d / 32;
+                    acc += double(wblock[j]) * double(xq[std::size_t(t) * k + d]) *
+                           double(sx[std::size_t(t) * blocks32 + b32]);
+                }
+                ref_i8[std::size_t(t) * rows + r] += float(acc);
+            }
+        }
+    }
+    double i8_max_abs = 0.0, i8_peak = 0.0;
+    int i8_bad = 0;
+    for (std::size_t i = 0; i < got_i8.size(); ++i) {
+        if (!std::isfinite(got_i8[i])) ++i8_bad;
+        i8_peak = std::max(i8_peak, std::abs(double(ref_i8[i])));
+        i8_max_abs = std::max(i8_max_abs, std::abs(double(ref_i8[i]) - double(got_i8[i])));
+    }
+    const double i8_tol = 1e-5 + 1e-5 * i8_peak;
+    const bool pass_i8 = i8_bad == 0 && std::isfinite(i8_max_abs) && i8_max_abs <= i8_tol;
+    std::printf("matmul %-6s i8   rows=%4d k=%4d tokens=%3d bad=%d max_abs=%.3g peak=%.4g %s\n",
+                name, rows, k, tokens, i8_bad, i8_max_abs, i8_peak, pass_i8 ? "PASS" : "FAIL");
+    return pass && pass_i8;
 }
 
 } // namespace

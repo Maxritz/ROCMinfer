@@ -12471,16 +12471,16 @@ __launch_bounds__(256) __global__ void matmul_i8_tiled_kernel(
     int out_stride, float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
-    static_assert(Type == kQ5_K || Type == kQ6_K || Type == kQ8_0,
+    static_assert(Type == kQ4_K || Type == kQ5_K || Type == kQ6_K || Type == kQ8_0,
                   "matmul_i8_tiled_kernel type");
     constexpr int kRowStride = 272;
     constexpr int kTokStride = 272;
     __shared__ __align__(16) std::int8_t sw[64 * kRowStride];
     __shared__ __align__(16) std::int8_t sxp[32 * kTokStride];
     __shared__ float sws[64 * (Type == kQ6_K ? 16 : 8)];
-    __shared__ float swm[Type == kQ5_K ? 64 * 8 : 1];
+    __shared__ float swm[Type == kQ5_K || Type == kQ4_K ? 64 * 8 : 1];
     __shared__ float sxs[32 * 8];
-    __shared__ std::int32_t ssum[Type == kQ5_K ? 32 * 8 : 1];
+    __shared__ std::int32_t ssum[Type == kQ5_K || Type == kQ4_K ? 32 * 8 : 1];
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -12498,7 +12498,8 @@ __launch_bounds__(256) __global__ void matmul_i8_tiled_kernel(
     const int blocks256 = k >> 8;
     const std::uint64_t w_row_bytes =
         Type == kQ8_0 ? std::uint64_t(k >> 5) * 34ull
-                      : std::uint64_t(k >> 8) * (Type == kQ6_K ? 210ull : 176ull);
+                       : std::uint64_t(k >> 8) *
+                             (Type == kQ6_K ? 210ull : (Type == kQ4_K ? 144ull : 176ull));
     float accf[4][2];
 #pragma unroll
     for (int ri = 0; ri < 4; ++ri)
@@ -12519,7 +12520,28 @@ __launch_bounds__(256) __global__ void matmul_i8_tiled_kernel(
                 continue;
             }
             const std::uint8_t* wrow = w + std::uint64_t(grow) * w_row_bytes;
-            if constexpr (Type == kQ5_K) {
+            if constexpr (Type == kQ4_K) {
+                const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 144;
+                const int il = lane >> 3;
+                const int ir = lane & 7;
+                const std::uint32_t q4 =
+                    detail::load_bytes<std::uint32_t>(blk + 16 + 32 * il + 4 * ir);
+                const int xpos0 = 64 * il + 4 * ir;
+                *reinterpret_cast<std::uint32_t*>(dst + xpos0) = q4 & 0x0F0F0F0Fu;
+                *reinterpret_cast<std::uint32_t*>(dst + xpos0 + 32) =
+                    (q4 >> 4) & 0x0F0F0F0Fu;
+                if (ir == 0) {
+                    const float dall = detail::half_at(blk);
+                    const float dmin = detail::half_at(blk + 2);
+                    int sc0, mn0, sc1, mn1;
+                    detail::scale_min_k4(blk + 4, 2 * il, sc0, mn0);
+                    detail::scale_min_k4(blk + 4, 2 * il + 1, sc1, mn1);
+                    sws[rr * 8 + 2 * il] = dall * float(sc0);
+                    swm[rr * 8 + 2 * il] = dmin * float(mn0);
+                    sws[rr * 8 + 2 * il + 1] = dall * float(sc1);
+                    swm[rr * 8 + 2 * il + 1] = dmin * float(mn1);
+                }
+            } else if constexpr (Type == kQ5_K) {
                 const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 176;
                 const int il = lane >> 3;
                 const int ir = lane & 7;
@@ -12615,14 +12637,14 @@ __launch_bounds__(256) __global__ void matmul_i8_tiled_kernel(
             std::int32_t qv = 0;
             if (gt < tokens && gb < blocks512) {
                 sv = sx[std::uint64_t(gt) * blocks512 + gb];
-                if constexpr (Type == kQ5_K)
+                if constexpr (Type == kQ5_K || Type == kQ4_K)
                     qv = sumq[std::uint64_t(gt) * blocks512 + gb];
             }
             sxs[tok * 8 + s] = sv;
-            if constexpr (Type == kQ5_K) ssum[tok * 8 + s] = qv;
+            if constexpr (Type == kQ5_K || Type == kQ4_K) ssum[tok * 8 + s] = qv;
         }
         __syncthreads();
-        if constexpr (Type == kQ5_K || Type == kQ8_0) {
+        if constexpr (Type == kQ5_K || Type == kQ4_K || Type == kQ8_0) {
             for (int s = 0; s < 8 && s * 32 < rem; ++s) {
                 const int sbase = s * 32;
                 int dot[4][2];
@@ -12663,12 +12685,13 @@ __launch_bounds__(256) __global__ void matmul_i8_tiled_kernel(
 #pragma unroll
                 for (int ri = 0; ri < 4; ++ri) {
                     const float ws = sws[rloc[ri] * (Type == kQ6_K ? 16 : 8) + s];
-                    const float wm = (Type == kQ5_K) ? swm[rloc[ri] * 8 + s] : 0.0f;
+                    const float wm =
+                        (Type == kQ5_K || Type == kQ4_K) ? swm[rloc[ri] * 8 + s] : 0.0f;
 #pragma unroll
                     for (int ti = 0; ti < 2; ++ti) {
                         const float xs = sxs[tloc[ti] * 8 + s];
                         float c = ws * xs * float(dot[ri][ti]);
-                        if constexpr (Type == kQ5_K)
+                        if constexpr (Type == kQ5_K || Type == kQ4_K)
                             c -= wm * xs * float(ssum[tloc[ti] * 8 + s]);
                         accf[ri][ti] += c;
                     }
@@ -13006,7 +13029,7 @@ __global__ void matmul_i8_tiled64_kernel(
     int out_stride, float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
-    static_assert(Type == kQ5_K || Type == kQ6_K || Type == kQ8_0,
+    static_assert(Type == kQ4_K || Type == kQ5_K || Type == kQ6_K || Type == kQ8_0,
                   "matmul_i8_tiled64_kernel type");
     constexpr int kRowStride = 272;
     constexpr int kRows = 64;
@@ -13018,9 +13041,9 @@ __global__ void matmul_i8_tiled64_kernel(
     __shared__ __align__(16) std::int8_t sw[kRows * kRowStride];
     __shared__ __align__(16) std::int8_t sxp[kToks * kRowStride];
     __shared__ __align__(16) float sws[kQ6Scales * kRows];
-    __shared__ __align__(16) float swm[Type == kQ5_K ? 8 * kRows : 1];
+    __shared__ __align__(16) float swm[Type == kQ5_K || Type == kQ4_K ? 8 * kRows : 1];
     __shared__ __align__(16) float sxs[8 * kToks];
-    __shared__ __align__(16) std::int32_t ssum[Type == kQ5_K ? 8 * kToks : 1];
+    __shared__ __align__(16) std::int32_t ssum[Type == kQ5_K || Type == kQ4_K ? 8 * kToks : 1];
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -13033,7 +13056,8 @@ __global__ void matmul_i8_tiled64_kernel(
     const int blocks512 = k >> 5;
     const std::uint64_t w_row_bytes =
         Type == kQ8_0 ? std::uint64_t(k >> 5) * 34ull
-                      : std::uint64_t(k >> 8) * (Type == kQ6_K ? 210ull : 176ull);
+                      : std::uint64_t(k >> 8) *
+                            (Type == kQ6_K ? 210ull : (Type == kQ4_K ? 144ull : 176ull));
     const int bit0 = 2 * il, bit1 = 2 * il + 1;
     const std::uint32_t mask0 = 0x01010101u << bit0;
     const std::uint32_t mask1 = 0x01010101u << bit1;
@@ -13047,7 +13071,45 @@ __global__ void matmul_i8_tiled64_kernel(
         const int rem = min(256, k - k0);
         if (k0 > 0) __syncthreads();
         // Weight staging: warp owns rows warp*8 + 0..7.
-        if constexpr (Type == kQ5_K) {
+        if constexpr (Type == kQ4_K) {
+            uint4 head[kRowsPerWarp];
+            std::uint32_t q4v[kRowsPerWarp];
+            const bool full = row_base + kRows <= rows;
+#pragma unroll
+            for (int j = 0; j < kRowsPerWarp; ++j) {
+                const int grow = row_base + warp * kRowsPerWarp + j;
+                if (full || grow < rows) {
+                    const std::uint8_t* blk = w + std::uint64_t(grow) * w_row_bytes +
+                                              std::uint64_t(k0 >> 8) * 144;
+                    head[j] = *reinterpret_cast<const uint4*>(blk);
+                    q4v[j] = detail::load_bytes<std::uint32_t>(blk + 16 + 32 * il + 4 * ir);
+                } else {
+                    head[j] = make_uint4(0u, 0u, 0u, 0u);
+                    q4v[j] = 0u;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < kRowsPerWarp; ++j) {
+                const int rr = warp * kRowsPerWarp + j;
+                std::int8_t* dst = sw + rr * kRowStride;
+                const int xpos0 = 64 * il + 4 * ir;
+                *reinterpret_cast<std::uint32_t*>(dst + xpos0) = q4v[j] & 0x0F0F0F0Fu;
+                *reinterpret_cast<std::uint32_t*>(dst + xpos0 + 32) =
+                    (q4v[j] >> 4) & 0x0F0F0F0Fu;
+                if (ir == 0) {
+                    const float dall = dev::fp16_to_f32(static_cast<std::uint16_t>(head[j].x));
+                    const float dmin = dev::fp16_to_f32(static_cast<std::uint16_t>(head[j].x >> 16));
+                    int sc0, mn0, sc1, mn1;
+                    detail::k_scale_min6(head[j].y, head[j].z, head[j].w, il, sc0, mn0, sc1,
+                                         mn1);
+                    const int perm = ((rr & 15) << 2) | (rr >> 4);
+                    sws[(2 * il) * kRows + perm] = dall * float(sc0);
+                    swm[(2 * il) * kRows + perm] = dmin * float(mn0);
+                    sws[(2 * il + 1) * kRows + perm] = dall * float(sc1);
+                    swm[(2 * il + 1) * kRows + perm] = dmin * float(mn1);
+                }
+            }
+        } else if constexpr (Type == kQ5_K) {
             uint4 head[kRowsPerWarp];
             std::uint32_t q4v[kRowsPerWarp], qh4v[kRowsPerWarp];
             if (row_base + kRows <= rows) {
@@ -13235,7 +13297,7 @@ __global__ void matmul_i8_tiled64_kernel(
                 if (gt < tokens && gb < blocks512) {
                     const std::size_t o = std::uint64_t(gt) * blocks512 + gb;
                     sc = sx[o];
-                    if constexpr (Type == kQ5_K) qsc = sumq[o];
+                    if constexpr (Type == kQ5_K || Type == kQ4_K) qsc = sumq[o];
                 }
                 sv[it] = sc;
                 qv[it] = qsc;
@@ -13247,13 +13309,13 @@ __global__ void matmul_i8_tiled64_kernel(
                 const int s = idx & 7;
                 const int tperm = ((tok & (kNT - 1)) << 2) | (tok / kNT);
                 sxs[s * kToks + tperm] = sv[it];
-                if constexpr (Type == kQ5_K) ssum[s * kToks + tperm] = qv[it];
+                if constexpr (Type == kQ5_K || Type == kQ4_K) ssum[s * kToks + tperm] = qv[it];
             }
         }
         __syncthreads();
         const int rbase = 4 * tr;
         const int tbase = 4 * tt;
-        if constexpr (Type == kQ5_K) {
+        if constexpr (Type == kQ5_K || Type == kQ4_K) {
             for (int s = 0; s < 8; ++s) {
                 float wsv[4], wmv[4], xsv[4];
                 std::int32_t sqv[4];
@@ -13428,7 +13490,7 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
     const auto* w = static_cast<const std::uint8_t*>(w_dev);
     const bool prefer_tile32 = (type == kQ8_0 && tokens > 0 && tokens <= 32);
     const bool tile64_type =
-        ((type == kQ5_K || type == kQ6_K) && (k & 255) == 0) ||
+        ((type == kQ4_K || type == kQ5_K || type == kQ6_K) && (k & 255) == 0) ||
         (type == kQ8_0 && !prefer_tile32);
     // Q8_0 tiled32/tiled64 are parity-verified against the NT4 dense-i8 route
     // (tests/ops/test_q8_tiled.cpp, tails and non-256 K included).
@@ -13446,7 +13508,8 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
             const unsigned gy = static_cast<unsigned>((rows + 63) / 64);
             const std::uint64_t wbytes = std::uint64_t(rows) *
                 (Type == kQ8_0 ? std::uint64_t(k >> 5) * 34ull
-                               : std::uint64_t(k >> 8) * (Type == kQ6_K ? 210ull : 176ull)) *
+                               : std::uint64_t(k >> 8) *
+                                     (Type == kQ6_K ? 210ull : (Type == kQ4_K ? 144ull : 176ull))) *
                 gx;
             const std::uint64_t out_bytes =
                 std::uint64_t(tokens) * std::uint64_t(rows) * 4ull;
@@ -13464,6 +13527,7 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
             ROCMINFER_HIP_CHECK(hipGetLastError());
             return true;
         };
+        if (type == kQ4_K) return launch64(std::integral_constant<std::uint32_t, kQ4_K>{});
         if (type == kQ5_K) return launch64(std::integral_constant<std::uint32_t, kQ5_K>{});
         if (type == kQ6_K) return launch64(std::integral_constant<std::uint32_t, kQ6_K>{});
         return launch64(std::integral_constant<std::uint32_t, kQ8_0>{});
@@ -13477,12 +13541,22 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
         if constexpr (Type != kQ8_0) {
             if ((k & 255) != 0) return false;
         }
-        const std::uint64_t wbytes = std::uint64_t(rows) *
+        const std::uint64_t wbytes =
+            std::uint64_t(rows) *
             (Type == kQ8_0 ? std::uint64_t(k >> 5) * 34ull
-                           : std::uint64_t(k >> 8) * (Type == kQ6_K ? 210ull : 176ull)) *
+                           : std::uint64_t(k >> 8) *
+                                 (Type == kQ6_K ? 210ull : (Type == kQ4_K ? 144ull : 176ull))) *
             gx;
         const std::uint64_t out_bytes = std::uint64_t(tokens) * std::uint64_t(rows) * 4ull;
-        if (use_tile32) {
+        if constexpr (Type == kQ4_K) {
+            // Q4_K uses the 64x32 tiled kernel (32x32 is not instantiated for it).
+            const unsigned gy64 = static_cast<unsigned>((rows + 63) / 64);
+            auto ts = ::rocminfer::detail::trace_begin_kernel(
+                "matmul_i8_tiled_kernel", gx, gy64, 1, 256, 1, 1, 0, wbytes, out_bytes);
+            matmul_i8_tiled_kernel<Type><<<dim3(gx, gy64, 1), 256, 0, stream>>>(
+                w, rows, k, xq, sx, sumq, tokens, out_stride, out, ts.slot, ts.block_end);
+            ::rocminfer::detail::trace_end_kernel();
+        } else if (use_tile32) {
             auto ts = ::rocminfer::detail::trace_begin_kernel(
                 "matmul_i8_tiled32_kernel", gx, gy, 1, 256, 1, 1, 0, wbytes, out_bytes);
             matmul_i8_tiled32_kernel<Type><<<dim3(gx, gy, 1), 256, 0, stream>>>(
@@ -13499,6 +13573,7 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
         return true;
     };
     switch (type) {
+    case kQ4_K: return launch(std::integral_constant<std::uint32_t, kQ4_K>{});
     case kQ5_K: return launch(std::integral_constant<std::uint32_t, kQ5_K>{});
     case kQ6_K: return launch(std::integral_constant<std::uint32_t, kQ6_K>{});
     case kQ8_0: return launch(std::integral_constant<std::uint32_t, kQ8_0>{});

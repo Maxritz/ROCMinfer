@@ -213,9 +213,32 @@ the same IDs.
     `ROCMINFER_RDNA2_COPY_STREAM=1` was neutral (1024: 108.2/108.6 vs 108.9 median; 2048:
     139.4/138.8 vs 137.5 median) and was not made default.
 
+15. **Q4_K support in both A8 `sdot4` tiled kernels** (`matmul_i8_tiled_kernel` and
+    `matmul_i8_tiled64_kernel` in `src/ops/ggml_ops.hip`): Q4_K superblocks are staged with
+    the same 6-bit scale/min unpacking as Q5_K, using the per-32 activation sum for the
+    `-dmin*mins` correction, and Q4_K dispatches to the 64x64 `tiled64` kernel when
+    `k % 256 == 0`. Evidence on Qwen3.5-9B Q4_K_M (same greedy IDs as A16):
+    - p28 prefill (warm): A16 141.3 -> A8 tiled32 307.5 -> A8 tiled64 **332.9 tok/s**;
+      decode ~48.5 tok/s.
+    - p333 prefill (warm): A16 336.5 -> A8 tiled32 526.2 -> A8 tiled64 **798.6 tok/s**
+      (llama.cpp ROCm on this GPU measured 788.13 tok/s on pp333).
+    - 64-token greedy generation on the 28-token prompt is identical between A16 and A8.
+16. **Dense qwen35 defaults to A8** (`src/runtime/kernel_policy.h`,
+    `tests/ops/test_kernel_policy.cpp`): `qwen35` artifacts select `a8-dot4-q35-family`
+    (Qwen3.5-9B default p28 333.8 tok/s / 48.75 decode, p333 799.5 / 47.87, IDs unchanged,
+    including with KV INT8: A8 332.3 vs A16 141.2 tok/s, identical IDs). `qwen35moe` stays
+    A16 by default because A8 measured only +5% on Qwen3.5-35B-A3B and -11% on
+    Qwen3.6-35B-A3B in the smoke runs. MoE A8 stays opt-in.
+17. **Matmul A8 oracle coverage** (`tests/ops/test_matmul_oracles.cpp`): every shape now
+    also runs `matmul_i8_dense_f32` for Q8_0, IQ4_NL, Q4_K, Q5_K and Q6_K against a CPU
+    reference using per-32-block activation scales and sums; all pass (e.g. Q4_K
+    `rows=1024 k=512 tokens=28` A16 `max_abs=0.00488`, A8 `max_abs=0.000977`).
+    Note: `--ppl-file` scores one token at a time, so it does not exercise A8; the A8
+    parity evidence is greedy-ID equality plus the direct A8 matmul oracle.
+
 Full verification after these changes: `cmake --build build -j 9` RC=0;
-`ctest --test-dir build --output-on-failure` = 15/15 passed (including `ops_matmul_oracles`
-and `moe_streaming`).
+`ctest --test-dir build --output-on-failure` = 16/16 passed (including `ops_matmul_oracles`,
+`ops_kernel_policy` and `moe_streaming`).
 
 ## Measured comparisons (CPU vs GPU, same artifacts)
 
@@ -223,17 +246,17 @@ All runs were exclusive on the RX 6700 XT with default engine settings unless no
 
 | Model | Workload | RocmInfer GPU (RX 6700 XT) | llama.cpp CPU (6 cores, 5600X) | llama.cpp ROCm (RX 6700 XT) |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.5-9B Q4_K_M | p28 / tg16 | 116.4 -> **141.3** prefill / 48.6 decode (tile2 default) | 42.03 / 6.60 | 451.03 / 58.76 |
-| Qwen3.5-9B Q4_K_M | p333 / tg16 | 329.9 -> **336.5** prefill / 47.7 decode | — | 788.13 / 60.23 |
+| Qwen3.5-9B Q4_K_M | p28 / tg16 | A16 141.3 -> **A8 default 333.8** prefill / 48.75 decode | 42.03 / 6.60 | 451.03 / 58.76 |
+| Qwen3.5-9B Q4_K_M | p333 / tg16 | A16 336.5 -> **A8 default 799.5** prefill / 47.87 decode | — | 788.13 / 60.23 |
 | Qwen3.5-35B-A3B Q4_K_XL | p28 / tg16 | 185.3 prefill / 26.12 decode | 47.81 / 13.06 | — |
 | Qwen3-Coder-53B-A3B Q4_K_M | p28 / tg16 | 32.2 prefill / 13.51 decode | 8.52 / 5.16 | — |
 | Qwen3.6-35B-A3B Q4_K_L | p28 / tg16 | 170.7 / 35.00 | — | — |
 | Qwen3.6-35B-A3B Q4_K_L | p333 / tg16 | 212.5 / 28.25 | — | — |
 
-Conclusion: CPU is not beating the GPU on any measured artifact. The remaining dense
-prefill gap is in the A16 tile matmul (`matmul_tile64x128_kernel`), which is the next
-kernel target (llama.cpp ROCm is ~2.3x faster on Qwen3.5-9B p333 while both produce the
-same work).
+Conclusion: CPU is not beating the GPU on any measured artifact. On dense Qwen3.5-9B,
+the A8 `sdot4` Q4_K route now matches/beats llama.cpp ROCm's p333 prefill (799.5 vs
+788.13 tok/s). llama.cpp ROCm is still faster on p28 (451.03 vs 333.8 tok/s) and on
+decode (60.23 vs 47.87 tok/s), which are the next dense targets.
 
 ## VRAM budget sensitivity (Qwen4 Task A, auto chunk 2048)
 

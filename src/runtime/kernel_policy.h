@@ -54,17 +54,26 @@ struct KernelPolicy {
 [[nodiscard]] inline KernelPolicy select_kernel_policy(const KernelPolicyInputs& in) {
     KernelPolicy p;
     const bool dot4_opt_in = in.explicit_a8 || in.env_dot4;
-    // Llama/dense Q8_0 artifacts have verified ID parity with the i8 DOT4 prefill route
-    // on the RX 6700 XT and beat the FP32 tile path; select it by default for that class.
-    // Other families/quant mixes stay opt-in until they have their own parity evidence.
+    // Dense routes with verified family defaults:
+    //  - dense Q8_0 artifacts (e.g. Llama-3.2-1B Q8_0) have verified ID parity with the
+    //    i8 DOT4 prefill route and beat the FP32 tile path.
+    //  - qwen35 dense artifacts (e.g. Qwen3.5-9B Q4_K_M) use the sdot4 tiled A8 route.
+    //    Measured on Qwen3.5-9B: p28 141.3 -> 307.5 tok/s (tile2 path) and p333
+    //    336.5 -> 798.6 tok/s (tile64 path) with identical greedy IDs over 64 tokens.
+    // Other families and MoE A8 remain opt-in until their own parity evidence exists.
     const bool dense_q8_default =
         in.family == families::FamilyKind::dense && in.dense_q8_only;
-    p.dense_a8_dot4 = !in.env_no_dense_a8 && (dot4_opt_in || dense_q8_default);
+    const bool dense_q35_default = in.family == families::FamilyKind::qwen35;
+    p.dense_a8_dot4 = !in.env_no_dense_a8 &&
+                       (dot4_opt_in || dense_q8_default || dense_q35_default);
 
     const bool moe_i8_family =
         !in.env_no_moe_i8 &&
         (in.family != families::FamilyKind::qwen4exp || in.env_force_moe_i8);
     p.moe_a8_dot4 = p.dense_a8_dot4 && moe_i8_family;
+    // Only qwen35moe/other MoE families are affected by the MoE flag; for qwen35 dense it
+    // is unused. Keep MoE A8 opt-in when the dense default (not the user) enabled A8.
+    if (!dot4_opt_in && in.family != families::FamilyKind::dense) p.moe_a8_dot4 = false;
 
     p.a8_x2 = in.env_a8_x2 ||
               ((in.family == families::FamilyKind::laguna ||
@@ -72,9 +81,12 @@ struct KernelPolicy {
                !in.env_no_a8_x2);
     p.q8_tiled = true; // Q8_0 tiled dispatch gate is enforced in matmul_i8_tiled_dense_f32
 
-    p.dense_route = p.dense_a8_dot4
-                        ? (dense_q8_default && !dot4_opt_in ? "a8-dot4-q8-family" : "a8-dot4")
-                        : "a16-fp32";
+    const char* default_route = dense_q8_default
+                                      ? "a8-dot4-q8-family"
+                                      : (dense_q35_default ? "a8-dot4-q35-family"
+                                                            : "a8-dot4");
+    p.dense_route = p.dense_a8_dot4 ? (dot4_opt_in ? "a8-dot4" : default_route)
+                                      : "a16-fp32";
     p.moe_route = p.moe_a8_dot4 ? (p.a8_x2 ? "i8-dot4-x2" : "i8-dot4") : "fp32";
     return p;
 }

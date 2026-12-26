@@ -363,6 +363,12 @@ if(ROCMINFER_BUILD_TESTS)
   rocminfer_stage_runtime(rocminfer_test_matmul_oracles)
   add_test(NAME ops_matmul_oracles COMMAND rocminfer_test_matmul_oracles)
 
+  add_executable(rocminfer_test_kernel_policy tests/ops/test_kernel_policy.cpp)
+  target_include_directories(rocminfer_test_kernel_policy PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  add_test(NAME ops_kernel_policy COMMAND rocminfer_test_kernel_policy)
+
   add_executable(rocminfer_test_moe_streaming tests/moe/test_moe_streaming.cpp)
   target_link_libraries(rocminfer_test_moe_streaming PRIVATE rocminfer_moe)
   target_include_directories(rocminfer_test_moe_streaming PRIVATE
