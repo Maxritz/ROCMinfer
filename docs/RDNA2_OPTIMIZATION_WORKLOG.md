@@ -385,6 +385,35 @@ Full verification after these changes: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 16/16 passed (including `ops_matmul_oracles`,
 `ops_attention_oracles`, `ops_kernel_policy` and `moe_streaming`).
 
+24. **Head-shared MLA decode attention** (`src/ops/ggml_ops.hip`,
+    `tests/ops/test_attention_oracles.cpp`):
+    - `mla_attention_shared_kernel` is prefill-only in practice (`tokens >= 8`), so decode
+      still ran the original `mla_attention_kernel` (one 128-thread block per token/head,
+      16 heads each re-reading the same latent KV row).
+    - Added `mla_attention_decode_shared_kernel<HPB>`: keeps the original four position-split
+      warps per head (warp `h_local * 4 + pg` owns head `h0 + h_local`, positions
+      `pg, pg + 4, ...`), stages the four positions `4*it + 0..3` once per iteration into a
+      double-buffered shared tile (`2 * 4 * 576` floats = 18,432 B), and shares those KV rows
+      across `HPB` heads. Per-warp online-softmax order and the four-way merge are the same as
+      `mla_attention_kernel`, so outputs are bit-identical. Default `HPB=4`
+      (`ROCMINFER_RDNA2_MLA_DECODE_HEADS=2` selects 2,
+      `ROCMINFER_RDNA2_MLA_DECODE_SHARE=0` disables).
+    - New decode-shared cases in `ops_attention_oracles` (`mla-decode-h4-t1`,
+      `mla-decode-h2-partial`, `mla-decode-h4-t2`, `mla-decode-full`): all PASS with
+      `max_abs <= 1.19e-7`, `cosine=1.000000000`; full suite 10/10 MLA cases PASS.
+    - DeepSeek-Coder-V2-Lite Q4_K_M p333 (IDs
+      `13628 5700 11 285 2985 8979 13 429 13628 5700 14431 3947 9281 1108 372 7832`,
+      identical in every arm): decode 51.00 tok/s with `DECODE_SHARE=0`,
+      48.35 with `DECODE_HEADS=2`, **55.18 with `DECODE_HEADS=4` (default)**; prefill
+      711.5 / 716.4 / 715.9 tok/s.
+    - DeepSeek-Coder-V2-Lite Q4_K_M p29 (IDs
+      `3474 1492 11 254 1712 32840 5079 2302 11 285 254 19585 6143 276 1529 581`,
+      identical in every arm): decode 90.77 (`DECODE_SHARE=0`), 88.68 (`HEADS=2`),
+      **91.78 (`HEADS=4`, default)**; prefill 294.8 / 285.0 / 292.5 tok/s.
+
+Full verification after this change: `cmake --build build -j 9` RC=0;
+`ctest --test-dir build --output-on-failure` = 16/16 passed.
+
 ## Measured comparisons (CPU vs GPU, same artifacts)
 
 All runs were exclusive on the RX 6700 XT with default engine settings unless noted.
@@ -398,7 +427,7 @@ All runs were exclusive on the RX 6700 XT with default engine settings unless no
 | Qwen3.6-35B-A3B Q4_K_L | p28 / tg16 | 170.7 / 35.00 | — | — |
 | Qwen3.6-35B-A3B Q4_K_L | p333 / tg16 | 212.5 / 28.25 | — | — |
 | DeepSeek-Coder-V2-Lite Q4_K_M | p29 / tg16 | **293.8 / 90.3** (281.0 / 89.0 repeat) | not run | 530.60 / 103.12 |
-| DeepSeek-Coder-V2-Lite Q4_K_M | p333 / tg16 | **711.4 / 50.3** (was 565.9 / 52.0; 718.9 / 48.7 repeat) | not run | 1569.01 / 104.97 |
+| DeepSeek-Coder-V2-Lite Q4_K_M | p333 / tg16 | **715.9 / 55.2** (was 565.9 / 52.0) | not run | 1569.01 / 104.97 |
 
 Conclusion: CPU is not beating the GPU on any measured artifact. On dense Qwen3.5-9B,
 the A8 `sdot4` Q4_K route now matches/beats llama.cpp ROCm's p333 prefill (799.5 vs

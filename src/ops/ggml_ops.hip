@@ -8615,6 +8615,125 @@ __launch_bounds__(32 * HPB) __global__ void mla_attention_shared_kernel(
     for (int r = 0; r < v_per_lane; ++r) orow[lane + 32 * r] = acc[r] * inv;
 }
 
+/**
+ * @brief Head-shared MLA decode attention with position-split warps.
+ *
+ * The prefill head-shared kernel gives every warp all positions and relies on prompt
+ * length for parallelism. Decode has one token, so dropping from `heads * 4` warps to
+ * `heads` warps would starve the GPU. This kernel keeps the original four position streams
+ * per head: warp `h_local * 4 + pg` owns head `h0 + h_local` and positions
+ * `pg, pg + 4, ...`. In each iteration the whole workgroup stages the four positions
+ * `4*it + 0..3` once into a double-buffered shared tile, so `HPB` heads share every KV load.
+ * The per-warp online-softmax order and the four-way merge match `mla_attention_kernel`
+ * exactly, so the output is bit-identical for the same input.
+ */
+template <int HPB>
+__launch_bounds__(32 * HPB * 4) __global__ void mla_attention_decode_shared_kernel(
+    const float* __restrict__ q_cat, const std::uint16_t* __restrict__ k_cache, int tokens,
+    int pos0, int max_context, int heads, int qk_dim, int v_dim, float score_scale,
+    float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int kMaxQK = 576;
+    constexpr int kMaxV = 512;
+    constexpr int kPosWarps = 4;
+    constexpr int kWarps = HPB * kPosWarps;
+    extern __shared__ float smem[]; // [2][4][kMaxQK] staging, then partials
+    float* stage = smem;
+    float* part_m = stage + 2 * kPosWarps * kMaxQK;
+    float* part_l = part_m + HPB * kPosWarps;
+    float* part_out = part_l + HPB * kPosWarps;
+    const int block = int(blockIdx.x);
+    const int groups = (heads + HPB - 1) / HPB;
+    const int t = block / groups;
+    const int h0 = (block % groups) * HPB;
+    if (t >= tokens || qk_dim > kMaxQK || v_dim > kMaxV) return;
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h_local = warp >> 2;
+    const int pg = warp & 3;
+    const int h = h0 + h_local;
+    const bool active = h < heads;
+    const int qpos = pos0 + t;
+    const int nthreads = 32 * kWarps;
+    const int qk_per_lane = qk_dim / 32;
+    const int v_per_lane = v_dim / 32;
+    float qreg[kMaxQK / 32];
+    if (active) {
+        const float* qrow = q_cat + (std::uint64_t(t) * heads + h) * qk_dim;
+        for (int r = 0; r < qk_per_lane; ++r) qreg[r] = qrow[lane + 32 * r];
+    }
+    float acc[kMaxV / 32];
+    for (int r = 0; r < v_per_lane; ++r) acc[r] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const int iters = (qpos + kPosWarps) / kPosWarps;
+    for (int it = 0; it < iters; ++it) {
+        const int base = it * kPosWarps;
+        float* sbuf = stage + (it & 1) * kPosWarps * kMaxQK;
+#pragma unroll
+        for (int pp = 0; pp < kPosWarps; ++pp) {
+            const int s = base + pp;
+            if (s > qpos) break;
+            const std::uint16_t* krow = k_cache + std::uint64_t(s) * qk_dim;
+            float* dst = sbuf + pp * kMaxQK;
+            for (int i = tid; i < qk_dim; i += nthreads)
+                dst[i] = bf16_to_f32(krow[i]);
+        }
+        __syncthreads();
+        if (!active) continue;
+        const int s = base + pg;
+        if (s > qpos) continue;
+        const float* srow = sbuf + pg * kMaxQK;
+        float dot = 0.0f;
+        for (int r = 0; r < qk_per_lane; ++r)
+            dot = fmaf(qreg[r], srow[lane + 32 * r], dot);
+        dot = warp_sum_32(dot);
+        const float scaled = dot * score_scale;
+        if (scaled > m) {
+            const float alpha = expf(m - scaled);
+            l = l * alpha + 1.0f;
+            for (int r = 0; r < v_per_lane; ++r)
+                acc[r] = acc[r] * alpha + srow[lane + 32 * r];
+            m = scaled;
+        } else {
+            const float w = expf(scaled - m);
+            l += w;
+            for (int r = 0; r < v_per_lane; ++r)
+                acc[r] = fmaf(w, srow[lane + 32 * r], acc[r]);
+        }
+    }
+    if (active) {
+        const int slot = h_local * kPosWarps + pg;
+        if (lane == 0) {
+            part_m[slot] = m;
+            part_l[slot] = l;
+        }
+        float* dst = part_out + slot * kMaxV;
+        for (int r = 0; r < v_per_lane; ++r) dst[lane + 32 * r] = acc[r];
+    }
+    __syncthreads();
+    if (!active || pg != 0) return;
+    const int slot0 = h_local * kPosWarps;
+    const int valid = min(kPosWarps, qpos + 1);
+    float gm = -INFINITY;
+    for (int w = 0; w < valid; ++w) gm = fmaxf(gm, part_m[slot0 + w]);
+    float gl = 0.0f;
+    float gout[kMaxV / 32];
+    for (int r = 0; r < v_per_lane; ++r) gout[r] = 0.0f;
+    for (int w = 0; w < valid; ++w) {
+        const float scale =
+            (part_m[slot0 + w] == -INFINITY) ? 0.0f : expf(part_m[slot0 + w] - gm);
+        gl += part_l[slot0 + w] * scale;
+        const float* src = part_out + (slot0 + w) * kMaxV;
+        for (int r = 0; r < v_per_lane; ++r) gout[r] += scale * src[lane + 32 * r];
+    }
+    const float inv = gl > 0.0f ? 1.0f / gl : 0.0f;
+    float* orow = out + (std::uint64_t(h) * tokens + t) * v_dim;
+    for (int r = 0; r < v_per_lane; ++r) orow[lane + 32 * r] = gout[r] * inv;
+}
+
 // One 1024-thread block per row with vectorized float4 scanning; warp reduction then a
 // 32-entry shared reduction. Ties keep the lowest column index, matching the host
 // left-to-right strict-greater scan. The 1024 threads and 4x unrolled loads keep a
@@ -17378,8 +17497,11 @@ void mla_attention_f32(const float* q_cat, const std::uint16_t* k_cache, int tok
     // for prefill by default; decode keeps the 4-warp position-split kernel for parallelism
     // unless ROCMINFER_RDNA2_MLA_SHARE=1 forces the shared variant.
     const char* share_env = std::getenv("ROCMINFER_RDNA2_MLA_SHARE");
+    const bool force_off = share_env != nullptr && std::strcmp(share_env, "0") == 0;
+    const bool force_decode_shared =
+        share_env != nullptr && std::strcmp(share_env, "decode") == 0;
     const bool use_shared =
-        share_env != nullptr ? (std::strcmp(share_env, "0") != 0) : (tokens >= 8);
+        !force_off && !force_decode_shared && (share_env != nullptr || tokens >= 8);
     if (use_shared && heads > 0 && qk_dim > 0 && v_dim > 0 && qk_dim <= 576 &&
         v_dim <= 512) {
         const char* heads_env = std::getenv("ROCMINFER_RDNA2_MLA_HEADS");
@@ -17411,6 +17533,49 @@ void mla_attention_f32(const float* q_cat, const std::uint16_t* k_cache, int tok
             mla_attention_shared_kernel<8><<<static_cast<unsigned>(blocks), 256, smem, stream>>>(
                 q_cat, k_cache, tokens, pos0, max_context, heads, qk_dim, v_dim, score_scale,
                 out, ts.slot, ts.block_end);
+            ::rocminfer::detail::trace_end_kernel();
+        }
+        ROCMINFER_HIP_CHECK(hipGetLastError());
+        return;
+    }
+    const char* decode_env = std::getenv("ROCMINFER_RDNA2_MLA_DECODE_SHARE");
+    const bool decode_shared_allowed =
+        !force_off && (decode_env != nullptr ? std::strcmp(decode_env, "0") != 0 : true);
+    if (!use_shared &&
+        (force_decode_shared || (tokens < 8 && decode_shared_allowed)) && heads > 0 &&
+        qk_dim > 0 && v_dim > 0 && qk_dim <= 576 && v_dim <= 512) {
+        const char* dh_env = std::getenv("ROCMINFER_RDNA2_MLA_DECODE_HEADS");
+        const int want_dh = dh_env ? std::atoi(dh_env) : 4;
+        const int hpb = want_dh <= 2 ? 2 : 4;
+        const int groups = (heads + hpb - 1) / hpb;
+        const int blocks = tokens * groups;
+        const int smem =
+            (2 * 4 * 576 + 2 * hpb * 4 + hpb * 4 * 512) * int(sizeof(float));
+        const std::uint64_t wbytes =
+            std::uint64_t(tokens) * std::uint64_t(heads) * std::uint64_t(qk_dim) * 4ull +
+            std::uint64_t(groups) *
+                (std::uint64_t(tokens) * std::uint64_t(pos0 + 1) +
+                 std::uint64_t(tokens) * std::uint64_t(tokens - 1) / 2) *
+                std::uint64_t(qk_dim) * 2ull;
+        if (hpb == 2) {
+            auto ts = ::rocminfer::detail::trace_begin_kernel(
+                "mla_attention_decode_shared_kernel", static_cast<unsigned>(blocks), 1, 1, 256,
+                1, 1, static_cast<unsigned>(smem), wbytes,
+                std::uint64_t(tokens) * std::uint64_t(heads) * std::uint64_t(v_dim) * 4ull);
+            mla_attention_decode_shared_kernel<2>
+                <<<static_cast<unsigned>(blocks), 256, smem, stream>>>(
+                    q_cat, k_cache, tokens, pos0, max_context, heads, qk_dim, v_dim,
+                    score_scale, out, ts.slot, ts.block_end);
+            ::rocminfer::detail::trace_end_kernel();
+        } else {
+            auto ts = ::rocminfer::detail::trace_begin_kernel(
+                "mla_attention_decode_shared_kernel", static_cast<unsigned>(blocks), 1, 1, 512,
+                1, 1, static_cast<unsigned>(smem), wbytes,
+                std::uint64_t(tokens) * std::uint64_t(heads) * std::uint64_t(v_dim) * 4ull);
+            mla_attention_decode_shared_kernel<4>
+                <<<static_cast<unsigned>(blocks), 512, smem, stream>>>(
+                    q_cat, k_cache, tokens, pos0, max_context, heads, qk_dim, v_dim,
+                    score_scale, out, ts.slot, ts.block_end);
             ::rocminfer::detail::trace_end_kernel();
         }
         ROCMINFER_HIP_CHECK(hipGetLastError());

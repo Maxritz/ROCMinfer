@@ -417,6 +417,34 @@ A8 route. Add the concrete support matrix to the worklog:
 keep MTP off by default; do MLA attention and absorb batching first; use
 three-run medians and ID parity for every accepted change.
 
+## External references checked (usefulness verdicts)
+
+- **DeepSeek-V2 (arXiv:2405.04434)**: confirms our DeepSeek2 MLA math (W_UK absorbed into Q,
+  W_UV into output) and V2-Lite geometry (no Q compression, 16 heads, kv_rank 512, rope 64,
+  2 shared + 64 routed experts, top-6, expert width 1408). The remaining gaps are kernel
+  efficiency, not architecture.
+- **DeepSeek-V4.1-Flash (arXiv:2609.19969)**: confirms the CSA2 / FP4 KV / SWA bounded replay
+  layout implemented by `deepseek41`; not a short-prompt speed lever.
+- **FlashMemory-DeepSeek-V4 (arXiv:2606.09079, LSA)**: future only; trained neural memory
+  indexer requiring a new trained indexer.
+- **DeepSeek-V4 technical report (arXiv:2606.19348)**: family reference for CSA+HCA/mHC.
+- **DeepSeek-V4-Flash on gfx90a (arXiv:2609.15627)**: CDNA2/SGLang specifics (MFMA, FP4) do
+  not port to RDNA2, but the transferable findings are correctness gates first (a W2 layout
+  mismatch made an early fast path invalid), online BF16->INT8 per-32 activation quantization
+  with `v_dot4_i32_i8` (exactly our A8 scheme), chunked prefill growth 512/1024 -> 2048,
+  and an expert sorter block increase 32 -> 64 rows that cut gate/up 7.26 -> 5.55 ms and
+  down 6.01 -> 5.26 ms (~18.5% combined kernel time).
+- **DeepInferServing commit f98c06d (FA2 prefill)**: the key idea is one program per
+  `(sequence, 4-token q-tile, kv head)`, with the m16 tile packing `rep` query heads of 4
+  consecutive tokens so all rows share one K/V page stream, online softmax and direct O write
+  (no split-K workspace/merge). Measured 2048-token prefill forward 2.06 s -> 1.44 s, with 95%
+  of device time previously in attention. Our `mla_attention_shared_kernel` already shares KV
+  across 8 heads and uses online softmax + direct output, but still uses one token per block;
+  the next MLA step is packing 2-4 consecutive query tokens per block so the same staged KV
+  rows serve multiple tokens as well. The commit also adds a per-forward shape histogram; our
+  trace already records per-op shapes but a forward-shape summary would help compare mixed
+  batches.
+
 ---
 
 ## Prior llama.cpp / Q8 / Veltra lessons applied to this round

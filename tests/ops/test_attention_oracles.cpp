@@ -72,10 +72,12 @@ void set_env_var(const char* name, const char* value) {
 #endif
 }
 
-// MLA attention oracle: compares both the original per-(token, head) kernel and the
-// head-shared kernel (prefill or forced decode mode) against a CPU online-softmax reference.
+// MLA attention oracle: compares the original per-(token, head) kernel, the head-shared
+// prefill kernel, and the head-shared decode kernel (mode 0/1/2) against a CPU softmax
+// reference. Mode 1 forces the prefill shared kernel even for a single token; mode 2 forces
+// the decode shared kernel.
 bool run_mla_case(const char* label, int heads, int tokens, int pos0, int qk_dim, int v_dim,
-                   int hpb, bool share) {
+                   int hpb, int mode) {
     const int max_context = pos0 + tokens + 2;
     const std::size_t qsz = std::size_t(tokens) * heads * qk_dim;
     const std::size_t ksz = std::size_t(max_context) * qk_dim;
@@ -99,15 +101,27 @@ bool run_mla_case(const char* label, int heads, int tokens, int pos0, int qk_dim
                                         stream->handle()));
     stream->synchronize();
 
-    set_env_var("ROCMINFER_RDNA2_MLA_SHARE", share ? "1" : "0");
+    if (mode == 0) {
+        set_env_var("ROCMINFER_RDNA2_MLA_SHARE", "0");
+        set_env_var("ROCMINFER_RDNA2_MLA_DECODE_SHARE", "0");
+    } else if (mode == 1) {
+        set_env_var("ROCMINFER_RDNA2_MLA_SHARE", "1");
+        set_env_var("ROCMINFER_RDNA2_MLA_DECODE_SHARE", "0");
+    } else {
+        set_env_var("ROCMINFER_RDNA2_MLA_SHARE", "decode");
+        set_env_var("ROCMINFER_RDNA2_MLA_DECODE_SHARE", "1");
+    }
     set_env_var("ROCMINFER_RDNA2_MLA_HEADS", hpb <= 4 ? "4" : "8");
+    set_env_var("ROCMINFER_RDNA2_MLA_DECODE_HEADS", hpb <= 2 ? "2" : "4");
     const float scale = 1.0f / std::sqrt(float(qk_dim));
     ops::ggml::mla_attention_f32(qd.as<float>(), kd.as<std::uint16_t>(), tokens, pos0,
                                    max_context, heads, qk_dim, v_dim, scale, od.as<float>(),
                                    stream->handle());
     stream->synchronize();
     set_env_var("ROCMINFER_RDNA2_MLA_SHARE", nullptr);
+    set_env_var("ROCMINFER_RDNA2_MLA_DECODE_SHARE", nullptr);
     set_env_var("ROCMINFER_RDNA2_MLA_HEADS", nullptr);
+    set_env_var("ROCMINFER_RDNA2_MLA_DECODE_HEADS", nullptr);
 
     std::vector<float> got(osz);
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(got.data(), od.data(), osz * 4, hipMemcpyDeviceToHost,
@@ -147,9 +161,9 @@ bool run_mla_case(const char* label, int heads, int tokens, int pos0, int qk_dim
     const bool pass = std::isfinite(st.max_abs) && st.max_abs <= 5e-4 &&
                        st.cosine > 0.999999;
     std::printf(
-        "MLA %-16s heads=%2d tok=%2d pos0=%2d qk=%3d v=%3d hpb=%d share=%d max_abs=%.3g "
+        "MLA %-20s heads=%2d tok=%2d pos0=%2d qk=%3d v=%3d hpb=%d mode=%d max_abs=%.3g "
         "cosine=%.9f %s\n",
-        label, heads, tokens, pos0, qk_dim, v_dim, hpb, int(share), st.max_abs, st.cosine,
+        label, heads, tokens, pos0, qk_dim, v_dim, hpb, mode, st.max_abs, st.cosine,
         pass ? "PASS" : "FAIL");
     return pass;
 }
@@ -783,13 +797,18 @@ int main() {
                                 true) && ok;
     }
 
-    // MLA attention: original kernel and head-shared prefill / forced-decode variants.
-    ok = run_mla_case("mla-old-t1", 16, 1, 0, 64, 32, 8, false) && ok;
-    ok = run_mla_case("mla-old-t3", 16, 3, 5, 96, 64, 8, false) && ok;
-    ok = run_mla_case("mla-shared-h8-t1", 16, 1, 0, 64, 32, 8, true) && ok;
-    ok = run_mla_case("mla-shared-h8-partial", 5, 3, 2, 96, 64, 8, true) && ok;
-    ok = run_mla_case("mla-shared-h4-t2", 16, 2, 7, 64, 32, 4, true) && ok;
-    ok = run_mla_case("mla-shared-full", 16, 2, 3, 576, 512, 8, true) && ok;
+    // MLA attention: original kernel, head-shared prefill kernel (mode 1) and head-shared
+    // decode kernel (mode 2).
+    ok = run_mla_case("mla-old-t1", 16, 1, 0, 64, 32, 8, 0) && ok;
+    ok = run_mla_case("mla-old-t3", 16, 3, 5, 96, 64, 8, 0) && ok;
+    ok = run_mla_case("mla-shared-h8-t1", 16, 1, 0, 64, 32, 8, 1) && ok;
+    ok = run_mla_case("mla-shared-h8-partial", 5, 3, 2, 96, 64, 8, 1) && ok;
+    ok = run_mla_case("mla-shared-h4-t2", 16, 2, 7, 64, 32, 4, 1) && ok;
+    ok = run_mla_case("mla-shared-full", 16, 2, 3, 576, 512, 8, 1) && ok;
+    ok = run_mla_case("mla-decode-h4-t1", 16, 1, 3, 64, 32, 4, 2) && ok;
+    ok = run_mla_case("mla-decode-h2-partial", 5, 3, 4, 96, 64, 2, 2) && ok;
+    ok = run_mla_case("mla-decode-h4-t2", 16, 2, 15, 64, 32, 4, 2) && ok;
+    ok = run_mla_case("mla-decode-full", 16, 1, 5, 576, 512, 4, 2) && ok;
 
     std::printf("%s\n", ok ? "attention oracles PASS" : "attention oracles FAIL");
     return ok ? 0 : 1;
