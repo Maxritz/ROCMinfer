@@ -312,6 +312,31 @@ the same IDs.
       expansion: `sw` + `sxp` would need ~87 KiB LDS for block-256 formats, above the 64 KiB
       workgroup LDS limit on gfx1031.
 
+22. **Non-GEMM tensors (I32) in the startup scans; DeepSeek-V4 and DeepSeek-V4.1 smoke tests**
+    (`src/runtime/gguf_runtime_impl.h`): the prepack-reserve and dense-`Q8_0`-only scans
+    called the throwing `gemm_type_id()` on every tensor. DeepSeek-V4 stores
+    `blk.{0,1,2}.ffn_gate_tid2eid.weight` as GGUF type 26 (I32), a host-read hash-router
+    table, so startup failed with `GGUF tensor type 26 is not supported by the streaming
+    runtime`. Added `try_gemm_type_id()` (returns `kUnsupportedGemmType`), kept
+    `gemm_type_id()` throwing for actual kernel dispatch, and made both scans skip
+    non-GEMM storage tensors. Evidence with the C:\models artifacts:
+    - `DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf`
+      (deepseek4, 53.5 GiB, 1328 tensors, 160 experts, top-6): RC=0, 9.2 s wall for a
+      1-token prompt + 4 tokens, IDs `42498 123191 438 5062`, prefill 0.5 tok/s,
+      decode 1.58 tok/s. Startup: `vram_weight_cache_mib=7610`, `cache_slots=40`,
+      `pinned_slots=7338`, `bpw_total=2.5478`, `experts_gb=48.6959`,
+      `other_gb=4.07968`, `embd_gb=4.68787`.
+    - `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf`
+      (deepseek41, 6 shards, 1043 tensors, 192 experts, top-6, 2 Engram layers):
+      RC=0, 8 s wall, IDs `223 45948 21390 70544`, prefill 0.5 tok/s, decode 2.23 tok/s.
+      Startup: `shards=6 tensors=1043`, `vram_weight_cache_mib=10275`,
+      `cache_slots=599`, `pinned_slots=5363`, `bpw_total=3.06653`, `experts_gb=66.0367`,
+      `other_gb=3.09469`, `embd_gb=113.582` (shard 6 holds the 103 GiB Engram table,
+      mapped on demand rather than loaded into RAM).
+    - Both artifacts exceed the 12 GiB card, so throughput is dominated by expert
+      streaming from disk; the important result is that both architectures now initialize
+      and produce finite tokens end to end.
+
 Full verification after these changes: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 16/16 passed (including `ops_matmul_oracles`,
 `ops_kernel_policy` and `moe_streaming`).
@@ -365,13 +390,15 @@ All runs used one process at a time with the default auto VRAM budget.
 | Qwen_Qwen3.6-35B-A3B-Q4_K_L | qwen35moe | PASS | ids `11 271 40 1044` |
 | gemma-4-26B-A4B-it-UD-Q2_K_XL | gemma4 | PASS | ids `236761 2088 659 611` |
 | DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M | deepseek2 | PASS | ids `57657 62 11666 62` |
+| DeepSeek-V4-Flash-0731 (C:\models) | deepseek4 | PASS after I32 fix | 0.5 prefill / 1.58 decode tok/s, ids `42498 123191 438 5062` |
+| DeepSeek-V4.1-Flash-1017 (C:\models, 6 shards) | deepseek41 | PASS after I32 fix | 0.5 prefill / 2.23 decode tok/s, ids `223 45948 21390 70544` |
 | Inkling-2-Mini-GSQ-RCO-IQ3_S | inkling2_loop | PASS | ids `11 68014 40 150087` |
 | Qwen3-Coder-53B-A3B-…-Q4_K_M | qwen3moe | PASS | ids `25 358 614 264` |
 | Flint-v1.1-abliterated-Mix-22G-loom | flint | PASS | ids `332 819 332 260` |
 | K2-Horizon-MoVA-36B-A4B-Q4_K_M | k2-horizon | PASS | ids `13 373 3037 7433` |
 | Whittle-Next-27B-A3B-v4.4-Q5_K_M | qwen4exp | PASS | ids `11 353 1044 264` |
 | Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI | qwen4exp | PASS after matmul fix | Task A IDs `6065 417` |
-| deepseek4 / deepseek41 / hy4 / laguna | — | NOT TESTED | no complete artifact for these families on D:/E: |
+| hy4 / laguna | — | NOT TESTED | no complete artifact for these families on D:/E: |
 
 Note: `cache_slots`/VRAM auto budget intentionally uses close to the whole 12 GB card
 (about 10.2 GiB on the short smoke run) because it is a weight cache. Use `--vram-mib N` to

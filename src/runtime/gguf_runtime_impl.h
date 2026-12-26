@@ -209,7 +209,12 @@ inline std::uint16_t host_float_to_half(float x) {
     return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(e) << 10) | m);
 }
 
-inline std::uint32_t gemm_type_id(std::uint32_t type) {
+inline constexpr std::uint32_t kUnsupportedGemmType = 0xffffffffu;
+
+// Returns the kernel GEMM type id, or kUnsupportedGemmType for storage-only tensor types
+// (for example the I32 hash-router tables in DeepSeek-V4) that are read on the host and never
+// passed to a matmul kernel.
+inline std::uint32_t try_gemm_type_id(std::uint32_t type) {
     switch (type) {
     case 0: return 0;   // F32
     case 1: return 1;   // F16
@@ -250,10 +255,16 @@ inline std::uint32_t gemm_type_id(std::uint32_t type) {
     case 116: return 116; // IQ2_XXS_128
     case 117: return 117; // IQ2_XS_128
     case 150: return 150; // native prepacked Q4_K (engine-internal)
-    default:
+    default: return kUnsupportedGemmType;
+    }
+}
+
+inline std::uint32_t gemm_type_id(std::uint32_t type) {
+    const std::uint32_t id = try_gemm_type_id(type);
+    if (id == kUnsupportedGemmType)
         throw std::invalid_argument("GGUF tensor type " + std::to_string(type) +
                                     " is not supported by the streaming runtime");
-    }
+    return id;
 }
 
 struct TensorMeta {
@@ -6456,7 +6467,7 @@ struct GenericRuntime::Impl {
         {
             std::uint64_t prepack_reserve = 0;
             for (const GgufTensor& t : gguf.tensors) {
-                if (gemm_type_id(t.type) != 8u || t.dims.size() != 2) continue;
+                if (try_gemm_type_id(t.type) != 8u || t.dims.size() != 2) continue;
                 if (t.name.find("token_embd") != std::string::npos ||
                     t.name.find("output") != std::string::npos ||
                     t.name.find("expert") != std::string::npos)
@@ -6613,8 +6624,10 @@ struct GenericRuntime::Impl {
                 if (t.name.find("_exps") != std::string::npos ||
                     t.name.find("expert") != std::string::npos)
                     continue;
+                const std::uint32_t ttype = try_gemm_type_id(t.type);
+                if (ttype == kUnsupportedGemmType) continue;
                 matrix_bytes += t.nbytes;
-                if (gemm_type_id(t.type) == 8u) q8_bytes += t.nbytes;
+                if (ttype == 8u) q8_bytes += t.nbytes;
             }
             policy_in.dense_q8_only = matrix_bytes > 0 && q8_bytes == matrix_bytes;
         }
