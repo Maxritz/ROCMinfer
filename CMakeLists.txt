@@ -348,6 +348,16 @@ if(ROCMINFER_BUILD_TESTS)
   target_link_libraries(rocminfer_test_types PRIVATE rocminfer_ops)
   add_test(NAME ops_types COMMAND rocminfer_test_types)
 
+  add_executable(rocminfer_test_q8_tiled tests/ops/test_q8_tiled.cpp)
+  target_link_libraries(rocminfer_test_q8_tiled PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_q8_tiled)
+  add_test(NAME ops_q8_tiled COMMAND rocminfer_test_q8_tiled)
+
+  add_executable(rocminfer_test_attention_oracles tests/ops/test_attention_oracles.cpp)
+  target_link_libraries(rocminfer_test_attention_oracles PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_attention_oracles)
+  add_test(NAME ops_attention_oracles COMMAND rocminfer_test_attention_oracles)
+
   add_executable(rocminfer_test_moe_streaming tests/moe/test_moe_streaming.cpp)
   target_link_libraries(rocminfer_test_moe_streaming PRIVATE rocminfer_moe)
   target_include_directories(rocminfer_test_moe_streaming PRIVATE

@@ -2165,6 +2165,29 @@ __launch_bounds__(1024) __global__ void qsa_sparse_attention_bf16_grouped_tree_k
                 }
             }
         }
+        // Per-position visibility for this query row: prefix positions are visible, while
+        // positions inside the verification batch are visible only when they are ancestors
+        // of this row. The flag gates the shared KV consumption below for all warps.
+        if (tid < nb) {
+            const int ii = i0 + tid;
+            int pos;
+            if (ii < count * 4) {
+                const int b = sel[ii >> 2];
+                pos = b * 4 + (ii & 3);
+            } else {
+                pos = tail_begin + (ii - count * 4);
+            }
+            bool ok = pos >= 0 && pos < max_context;
+            if (ok && pos >= pos0) {
+                const int node = pos - pos0;
+                ok = node < 8 && ((anc_mask >> node) & 1u) != 0;
+            }
+            if (ok) {
+                const int row = (cache_rows > 0) ? (pos % cache_rows) : pos;
+                ok = row >= 0 && row < max_context;
+            }
+            s_ok[tid] = ok ? 1 : 0;
+        }
         __syncthreads();
         for (int p = 0; p < nb; ++p) {
             if (s_ok[p] == 0) continue;

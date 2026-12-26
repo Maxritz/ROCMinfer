@@ -29,6 +29,7 @@
 #include "families/deepseek2/config.h"
 #include "families/deepseek2/layers.h"
 #include "runtime/ds41_select.h"
+#include "runtime/kernel_policy.h"
 #include "kv/paged_kv_pool.h"
 #include "runtime/multi_seq_kv.h"
 
@@ -3296,6 +3297,7 @@ struct GenericRuntime::Impl {
     std::uint64_t prof_routes_total_dec = 0;
     std::uint64_t prof_routes_protected_dec = 0;
     bool moe_i8_enabled_ = true;
+    KernelPolicy kernel_policy_{};
     std::uint64_t prof_spec_batches = 0;
     std::uint64_t prof_spec_verified = 0;
     std::uint64_t prof_spec_accepted = 0;
@@ -6555,30 +6557,37 @@ struct GenericRuntime::Impl {
         argmax_ids_pin = PinnedBuffer::allocate(argmax_cap * 4, 0);
         logits_pin = PinnedBuffer::allocate(1024 * 1024, 0); // resized logically per model
 
-        // Qwen4's small Q4_K/Q5_K/Q6_K expert slices measured slower with the A8
-        // int8-activation grouped kernels than with the grouped FP32-dequant kernels, while
-        // its dense Q8_0 matrices still benefit from DOT4. Keep A8 for the dense Q8 path and
-        // leave routed experts on the lossless grouped path unless explicitly forced.
-        moe_i8_enabled_ =
-            std::getenv("ROCMINFER_RDNA2_NO_MOE_I8") == nullptr &&
-            (families::family_kind(arch) != families::FamilyKind::qwen4exp || std::getenv("ROCMINFER_RDNA2_FORCE_MOE_I8") != nullptr);
-        // Laguna single-term A8 shifts routing-sensitive MoE logits (template-aware closure:
-        // PPL +7%, KL 0.145 nats); two-term activation decomposition cuts that to PPL +0.3%
-        // / KL 0.036 at ~15% throughput cost, so make it the default for Laguna under DOT4.
-        //
-        // Gemma4 measured with tools/run.cpp --ppl-file (identical token sequence, 512-token
-        // non-overlapping windows, gemma4 26B A4B Q2_K_XL):
-        //   short text (26 tok):  baseline 67.16 | single-term 110.41 (+64%) | x2 67.63 (+0.7%)
-        //   long text (3799 tok):  baseline 26.55 | single-term  26.36 (-0.7%) | x2 28.35 (+6.8%)
-        // A8 is therefore lossy but unstable in sign: it can help or hurt by up to half a nat.
-        // DOT4 itself stays opt-in (ROCMINFER_RDNA2_DOT4 / --a8) and is NOT a default. When a
-        // caller opts in, gemma4 and Laguna get the two-term decomposition because its
-        // worst-case degradation is an order of magnitude smaller than single-term A8.
-        const auto family = families::family_kind(arch);
-        a8_x2_enabled_ = std::getenv("ROCMINFER_RDNA2_A8_X2") != nullptr ||
-                         ((family == families::FamilyKind::laguna ||
-                           family == families::FamilyKind::gemma4) &&
-                          std::getenv("ROCMINFER_RDNA2_NO_A8_X2") == nullptr);
+        // Select the kernel route from family + artifact shape once, instead of checking
+        // process-global environment variables per projection. Explicit --a8 / DOT4 still
+        // wins; otherwise dense Q8_0 artifacts (e.g. Llama-3.2-1B Q8_0) default to the
+        // parity-verified DOT4/i8 prefill route.
+        KernelPolicyInputs policy_in;
+        policy_in.family = families::family_kind(arch);
+        policy_in.explicit_a8 = options.linear_policy == LinearPolicy::AllowA8;
+        policy_in.env_dot4 = std::getenv("ROCMINFER_RDNA2_DOT4") != nullptr;
+        policy_in.env_no_dense_a8 = std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") != nullptr;
+        policy_in.env_no_moe_i8 = std::getenv("ROCMINFER_RDNA2_NO_MOE_I8") != nullptr;
+        policy_in.env_force_moe_i8 =
+            std::getenv("ROCMINFER_RDNA2_FORCE_MOE_I8") != nullptr;
+        policy_in.env_a8_x2 = std::getenv("ROCMINFER_RDNA2_A8_X2") != nullptr;
+        policy_in.env_no_a8_x2 = std::getenv("ROCMINFER_RDNA2_NO_A8_X2") != nullptr;
+        {
+            std::uint64_t q8_bytes = 0;
+            std::uint64_t matrix_bytes = 0;
+            for (const GgufTensor& t : gguf.tensors) {
+                if (t.dims.size() < 2 || t.numel < 65536) continue;
+                if (t.name.find("_exps") != std::string::npos ||
+                    t.name.find("expert") != std::string::npos)
+                    continue;
+                matrix_bytes += t.nbytes;
+                if (gemm_type_id(t.type) == 8u) q8_bytes += t.nbytes;
+            }
+            policy_in.dense_q8_only = matrix_bytes > 0 && q8_bytes == matrix_bytes;
+        }
+        kernel_policy_ = select_kernel_policy(policy_in);
+        moe_i8_enabled_ = kernel_policy_.moe_a8_dot4;
+        const auto family = policy_in.family;
+        a8_x2_enabled_ = kernel_policy_.a8_x2;
 
         switch (families::family_kind(arch)) {
         case families::FamilyKind::laguna:
@@ -6849,7 +6858,7 @@ struct GenericRuntime::Impl {
                    // Q8 had a separate pinned-only allocation workaround.
                    const bool dense_i8_candidate =
                        x_row_ids == nullptr && tokens > 8 && (k & 31) == 0 &&
-                       std::getenv("ROCMINFER_RDNA2_DOT4") != nullptr &&
+                       kernel_policy_.dense_a8_dot4 &&
                        std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") == nullptr &&
                        ops::ggml::ggml_i8_type_supported(type);
                    if (dense_i8_candidate) {
@@ -7368,7 +7377,7 @@ struct GenericRuntime::Impl {
     // This is deliberately independent of workspace allocation/capacity.
     bool dense_a8_candidate(const GgufTensor& tensor, int tokens, int k) const {
         if (tokens <= 8 || k <= 0 || (k & 31) != 0 ||
-            std::getenv("ROCMINFER_RDNA2_DOT4") == nullptr ||
+            !kernel_policy_.dense_a8_dot4 ||
             std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") != nullptr)
             return false;
         const GgufTensor* virt = cache->requant_virtual_of(tensor);
@@ -7739,7 +7748,7 @@ struct GenericRuntime::Impl {
                            stream_h);
                    });
         }
-        const bool dot4_enabled = std::getenv("ROCMINFER_RDNA2_DOT4") != nullptr &&
+        const bool dot4_enabled = kernel_policy_.moe_a8_dot4 &&
                                   moe_i8_enabled_;
         const bool use_i8_up =
             (activation == 0 || activation == 2) &&
@@ -8139,7 +8148,7 @@ struct GenericRuntime::Impl {
             return dbase;
         };
         auto stream_h = stream.handle();
-        const bool dot4_enabled = std::getenv("ROCMINFER_RDNA2_DOT4") != nullptr &&
+        const bool dot4_enabled = kernel_policy_.moe_a8_dot4 &&
                                   moe_i8_enabled_;
         const bool use_i8_up =
             (activation == 0 || activation == 2) && swiglu_limit <= 0.0f && dot4_enabled &&
@@ -10628,7 +10637,7 @@ struct GenericRuntime::Impl {
                     moe_layer_device_ready(l, E)) {
                     bool prequant = false;                    if (std::getenv("ROCMINFER_RDNA2_NO_FUSE_C") == nullptr &&
                         !a8_x2_enabled_ &&
-                        std::getenv("ROCMINFER_RDNA2_DOT4") != nullptr && moe_i8_enabled_ &&
+                        kernel_policy_.moe_a8_dot4 && moe_i8_enabled_ &&
                         ops::ggml::ggml_i8_type_supported(gu_type) && i8_x_ok(T, H)) {
                         ROCMINFER_TRACE_CALL(
                             (prequant = ops::ggml::rmsnorm_quantize_i8_f32(
@@ -13278,7 +13287,7 @@ struct GenericRuntime::Impl {
                     if (trace.enabled()) trace.note_transfer("H2D", 640);
                     auto* db = da + 256;
                     const bool t1_i8 =
-                        std::getenv("ROCMINFER_RDNA2_DOT4") != nullptr && moe_i8_enabled_ &&
+                        kernel_policy_.moe_a8_dot4 && moe_i8_enabled_ &&
                         ops::ggml::ggml_i8_type_supported(moe_gate_type) &&
                         ops::ggml::ggml_i8_type_supported(moe_down_type) &&
                         i8_x_ok(1, H) && i8_gate_ok(TOPK, EF);
@@ -20624,6 +20633,10 @@ struct GenericRuntime::Impl {
                    << " kv_pool_bytes=" << q4_kv_pool_bytes;
             }
         }
+        os << " kernel_policy=" << kernel_policy_.dense_route
+           << " moe_route=" << kernel_policy_.moe_route
+           << " a8_x2=" << int(kernel_policy_.a8_x2)
+           << " q8_tiled=" << int(kernel_policy_.q8_tiled);
         os << " cache_slots=" << cache->slot_count()
            << " pinned_slots=" << cache->pinned_count()
            << " cache_budget_mib=" << (cache->budget_bytes() >> 20)

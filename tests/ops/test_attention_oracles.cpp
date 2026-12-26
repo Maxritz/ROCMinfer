@@ -1,0 +1,372 @@
+// Attention/QSA correctness oracles for the RDNA2 extension paths:
+//  1. attention_gqa_f32 prefill kernel for high GQA reuse (Qwen4: q_per_kv = 12)
+//     against an independent CPU softmax oracle, including windows and ring caches.
+//  2. QSA grouped tree-masked sparse attention (qsa_sparse_attention_bf16_grouped_tree_f32)
+//     against a CPU oracle that applies the ancestor mask, and against the reference
+//     per-head tree kernel.
+#include "core/device.h"
+#include "core/hip_check.h"
+#include "core/trace.h"
+#include "ops/ggml_kernels.h"
+#include "ops/qwen4_kernels.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <vector>
+
+using namespace rocminfer;
+
+namespace {
+
+std::uint16_t f32_to_bf16(float x) {
+    std::uint32_t u;
+    std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7f800000u) == 0x7f800000u) return static_cast<std::uint16_t>(u >> 16);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<std::uint16_t>(u >> 16);
+}
+
+float bf16_to_f32(std::uint16_t b) {
+    const std::uint32_t u = static_cast<std::uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+struct DiffStats {
+    double max_abs = 0.0;
+    double cosine = 1.0;
+};
+
+DiffStats compare_vectors(const std::vector<float>& ref, const std::vector<float>& got) {
+    DiffStats s;
+    double dot = 0.0, rn = 0.0, gn = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        const double a = ref[i], b = got[i];
+        s.max_abs = std::max(s.max_abs, std::abs(a - b));
+        dot += a * b;
+        rn += a * a;
+        gn += b * b;
+    }
+    if (rn > 0.0 && gn > 0.0) s.cosine = dot / std::sqrt(rn * gn);
+    return s;
+}
+
+bool run_gqa_case(const char* label, int q_heads, int kv_heads, int head_dim, int tokens,
+                   int pos0, int max_context, int window, int cache_rows) {
+    const int rows = cache_rows > 0 ? cache_rows : max_context;
+    const std::size_t qsz = std::size_t(tokens) * q_heads * head_dim;
+    const std::size_t csz = std::size_t(rows) * kv_heads * head_dim;
+
+    std::mt19937 rng(0x6A71u + q_heads * 131 + kv_heads * 17 + head_dim * 3 +
+                      tokens * 7 + pos0 * 11 + window * 5 + cache_rows);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> q(qsz);
+    for (auto& v : q) v = dist(rng);
+    std::vector<std::uint16_t> k(csz), v(csz);
+    for (auto& e : k) e = f32_to_bf16(dist(rng));
+    for (auto& e : v) e = f32_to_bf16(dist(rng));
+
+    Device device;
+    auto stream = device.create_stream();
+    DeviceBuffer qd = DeviceBuffer::allocate(qsz * 4, "gqa_q");
+    DeviceBuffer kd = DeviceBuffer::allocate(csz * 2, "gqa_k");
+    DeviceBuffer vd = DeviceBuffer::allocate(csz * 2, "gqa_v");
+    DeviceBuffer od = DeviceBuffer::allocate(qsz * 4, "gqa_o");
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(qd.data(), q.data(), qsz * 4, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(kd.data(), k.data(), csz * 2, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(vd.data(), v.data(), csz * 2, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    stream->synchronize();
+
+    const char* expect_kernel = std::strstr(label, "qwen4-24q2kv-d256") ? "attention_gqa_prefill_kernel" : nullptr;
+    std::string trace_path;
+    if (expect_kernel != nullptr) {
+        trace_path = (std::filesystem::temp_directory_path() / "rocminfer_test_gqa_trace.jsonl").string();
+        std::remove(trace_path.c_str());
+        TraceOptions topts;
+        topts.enabled = true;
+        topts.path = trace_path;
+        topts.format = TraceFormat::Jsonl;
+        Trace trace(topts, device, stream->handle());
+        {
+            auto scope = trace.op(stream->handle(), "test.attention_gqa", "rdna2", tokens, q_heads,
+                                   head_dim, 1, 0, 0, 0, 0.0);
+            ops::ggml::attention_gqa_f32(
+                qd.as<float>(), kd.as<std::uint16_t>(), vd.as<std::uint16_t>(), tokens, pos0,
+                max_context, q_heads, kv_heads, head_dim, od.as<float>(), stream->handle(), 0.0f,
+                window, cache_rows);
+        }
+        trace.finish();
+    } else {
+        ops::ggml::attention_gqa_f32(
+            qd.as<float>(), kd.as<std::uint16_t>(), vd.as<std::uint16_t>(), tokens, pos0,
+            max_context, q_heads, kv_heads, head_dim, od.as<float>(), stream->handle(), 0.0f,
+            window, cache_rows);
+    }
+    stream->synchronize();
+
+    bool kernel_ok = true;
+    if (expect_kernel != nullptr) {
+        std::ifstream tf(trace_path);
+        std::stringstream buf;
+        buf << tf.rdbuf();
+        const std::string text = buf.str();
+        kernel_ok = text.find(expect_kernel) != std::string::npos;
+        std::remove(trace_path.c_str());
+    }
+
+    std::vector<float> got(qsz);
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(got.data(), od.data(), qsz * 4, hipMemcpyDeviceToHost,
+                                        stream->handle()));
+    stream->synchronize();
+
+    // CPU oracle: causal GQA attention with the same BF16 cache, window and ring rows.
+    std::vector<float> ref(qsz, 0.0f);
+    const int q_per_kv = q_heads / kv_heads;
+    const double scale = 1.0 / std::sqrt(double(head_dim));
+    for (int t = 0; t < tokens; ++t) {
+        const int qpos = pos0 + t;
+        const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
+        for (int qh = 0; qh < q_heads; ++qh) {
+            const int kvh = qh / q_per_kv;
+            const float* qrow = q.data() + (std::size_t(t) * q_heads + qh) * head_dim;
+            std::vector<int> cand;
+            std::vector<double> scores;
+            for (int s = s_begin; s <= qpos; ++s) {
+                if (s < 0 || s >= max_context) continue;
+                const int row = cache_rows > 0 ? (s % cache_rows) : s;
+                if (row < 0 || row >= max_context) continue;
+                const std::uint16_t* krow =
+                    k.data() + (std::size_t(row) * kv_heads + kvh) * head_dim;
+                double dot = 0.0;
+                for (int d = 0; d < head_dim; ++d) dot += double(qrow[d]) * bf16_to_f32(krow[d]);
+                cand.push_back(s);
+                scores.push_back(dot * scale);
+            }
+            double m = -INFINITY;
+            for (double sc : scores) m = std::max(m, sc);
+            double l = 0.0;
+            for (double sc : scores) l += std::exp(sc - m);
+            float* orow = ref.data() + (std::size_t(t) * q_heads + qh) * head_dim;
+            for (std::size_t i = 0; i < cand.size(); ++i) {
+                const double p = std::exp(scores[i] - m) / l;
+                const int row = cache_rows > 0 ? (cand[i] % cache_rows) : cand[i];
+                const std::uint16_t* vrow =
+                    v.data() + (std::size_t(row) * kv_heads + kvh) * head_dim;
+                for (int d = 0; d < head_dim; ++d)
+                    orow[d] += float(p * double(bf16_to_f32(vrow[d])));
+            }
+        }
+    }
+
+    const DiffStats st = compare_vectors(ref, got);
+    const bool pass = std::isfinite(st.max_abs) && st.max_abs <= 5e-4 && st.cosine > 0.999999 &&
+                       kernel_ok;
+    std::printf("GQA %-22s q=%2d kv=%2d D=%3d tok=%2d pos0=%2d win=%2d rows=%2d max_abs=%.3g cosine=%.9f%s %s\n",
+                label, q_heads, kv_heads, head_dim, tokens, pos0, window, cache_rows,
+                st.max_abs, st.cosine,
+                expect_kernel != nullptr ? (kernel_ok ? " kernel=PASS" : " kernel=FAIL") : "",
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+bool run_qsa_tree_case(const char* label, int q_heads, int kv_heads, int head_dim, int tokens,
+                        int pos0, int max_context, int block_budget,
+                        const std::vector<int>& counts, const std::vector<int>& selected,
+                        const std::vector<int>& parent, int cache_rows, bool cross_check_tree) {
+    const int rows = cache_rows > 0 ? cache_rows : max_context;
+    const std::size_t qsz = std::size_t(tokens) * q_heads * head_dim;
+    const std::size_t csz = std::size_t(rows) * kv_heads * head_dim;
+
+    std::mt19937 rng(0x5A17u + q_heads * 97 + kv_heads * 13 + head_dim * 5 + tokens * 3 +
+                      pos0 * 19 + block_budget * 7 + cache_rows);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> q(qsz);
+    for (auto& v : q) v = dist(rng);
+    std::vector<std::uint16_t> k(csz), v(csz);
+    for (auto& e : k) e = f32_to_bf16(dist(rng));
+    for (auto& e : v) e = f32_to_bf16(dist(rng));
+
+    Device device;
+    auto stream = device.create_stream();
+    DeviceBuffer qd = DeviceBuffer::allocate(qsz * 4, "qsa_q");
+    DeviceBuffer kd = DeviceBuffer::allocate(csz * 2, "qsa_k");
+    DeviceBuffer vd = DeviceBuffer::allocate(csz * 2, "qsa_v");
+    DeviceBuffer sd = DeviceBuffer::allocate(selected.size() * 4, "qsa_sel");
+    DeviceBuffer cd = DeviceBuffer::allocate(counts.size() * 4, "qsa_cnt");
+    DeviceBuffer pd = DeviceBuffer::allocate(parent.size() * 4, "qsa_parent");
+    DeviceBuffer od = DeviceBuffer::allocate(qsz * 4, "qsa_out");
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(qd.data(), q.data(), qsz * 4, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(kd.data(), k.data(), csz * 2, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(vd.data(), v.data(), csz * 2, hipMemcpyHostToDevice,
+                                        stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(sd.data(), selected.data(), selected.size() * 4,
+                                        hipMemcpyHostToDevice, stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(cd.data(), counts.data(), counts.size() * 4,
+                                        hipMemcpyHostToDevice, stream->handle()));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(pd.data(), parent.data(), parent.size() * 4,
+                                        hipMemcpyHostToDevice, stream->handle()));
+    stream->synchronize();
+
+    ops::qwen4::qsa_sparse_attention_bf16_grouped_tree_f32(
+        qd.as<float>(), kd.as<std::uint16_t>(), vd.as<std::uint16_t>(),
+        sd.as<std::int32_t>(), cd.as<std::int32_t>(), pd.as<std::int32_t>(), tokens, pos0,
+        max_context, q_heads, kv_heads, head_dim, block_budget, od.as<float>(),
+        stream->handle(), 0.0f, cache_rows);
+    stream->synchronize();
+
+    std::vector<float> got(qsz);
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(got.data(), od.data(), qsz * 4, hipMemcpyDeviceToHost,
+                                        stream->handle()));
+    stream->synchronize();
+
+    // CPU oracle: exact position list, ancestor mask for verify-batch positions, softmax.
+    std::vector<float> ref(qsz, 0.0f);
+    const int q_per_kv = q_heads / kv_heads;
+    const double scale = 1.0 / std::sqrt(double(head_dim));
+    for (int t = 0; t < tokens; ++t) {
+        unsigned int anc_mask = 0;
+        for (int a = t; a >= 0 && a < 8;) {
+            anc_mask |= (1u << a);
+            const int p = parent[static_cast<std::size_t>(a)];
+            if (p == a) break;
+            a = p;
+        }
+        const int qpos = pos0 + t;
+        const int count = counts[static_cast<std::size_t>(t)];
+        const int* sel = selected.data() + std::size_t(t) * block_budget;
+        const int vt = (qpos + 1) / 4;
+        const int tail_begin = vt * 4;
+        const int tail_count = qpos + 1 - tail_begin;
+        const int total = count * 4 + tail_count;
+        std::vector<int> pos_list;
+        for (int ii = 0; ii < total; ++ii) {
+            int pos;
+            if (ii < count * 4) {
+                const int b = sel[ii >> 2];
+                pos = b * 4 + (ii & 3);
+            } else {
+                pos = tail_begin + (ii - count * 4);
+            }
+            if (pos < 0 || pos >= max_context) continue;
+            if (pos >= pos0) {
+                const int node = pos - pos0;
+                if (node >= 8 || ((anc_mask >> node) & 1u) == 0) continue;
+            }
+            const int row = cache_rows > 0 ? (pos % cache_rows) : pos;
+            if (row < 0 || row >= max_context) continue;
+            pos_list.push_back(pos);
+        }
+        for (int qh = 0; qh < q_heads; ++qh) {
+            const int kvh = qh / q_per_kv;
+            const float* qrow = q.data() + (std::size_t(t) * q_heads + qh) * head_dim;
+            std::vector<double> scores;
+            scores.reserve(pos_list.size());
+            for (int pos : pos_list) {
+                const int row = cache_rows > 0 ? (pos % cache_rows) : pos;
+                const std::uint16_t* krow =
+                    k.data() + (std::size_t(row) * kv_heads + kvh) * head_dim;
+                double dot = 0.0;
+                for (int d = 0; d < head_dim; ++d) dot += double(qrow[d]) * bf16_to_f32(krow[d]);
+                scores.push_back(dot * scale);
+            }
+            double m = -INFINITY;
+            for (double sc : scores) m = std::max(m, sc);
+            double l = 0.0;
+            for (double sc : scores) l += std::exp(sc - m);
+            float* orow = ref.data() + (std::size_t(t) * q_heads + qh) * head_dim;
+            for (std::size_t i = 0; i < pos_list.size(); ++i) {
+                const double p = std::exp(scores[i] - m) / l;
+                const int row = cache_rows > 0 ? (pos_list[i] % cache_rows) : pos_list[i];
+                const std::uint16_t* vrow =
+                    v.data() + (std::size_t(row) * kv_heads + kvh) * head_dim;
+                for (int d = 0; d < head_dim; ++d)
+                    orow[d] += float(p * double(bf16_to_f32(vrow[d])));
+            }
+        }
+    }
+
+    const DiffStats st = compare_vectors(ref, got);
+    bool pass = std::isfinite(st.max_abs) && st.max_abs <= 5e-4 && st.cosine > 0.999999;
+    double tree_max_abs = 0.0;
+    if (cross_check_tree) {
+        DeviceBuffer od2 = DeviceBuffer::allocate(qsz * 4, "qsa_out_tree");
+        ops::qwen4::qsa_sparse_attention_bf16_tree_f32(
+            qd.as<float>(), kd.as<std::uint16_t>(), vd.as<std::uint16_t>(),
+            sd.as<std::int32_t>(), cd.as<std::int32_t>(), pd.as<std::int32_t>(), tokens,
+            pos0, max_context, q_heads, kv_heads, head_dim, block_budget, od2.as<float>(),
+            stream->handle(), 0.0f, cache_rows);
+        stream->synchronize();
+        std::vector<float> got2(qsz);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(got2.data(), od2.data(), qsz * 4,
+                                            hipMemcpyDeviceToHost, stream->handle()));
+        stream->synchronize();
+        tree_max_abs = compare_vectors(got2, got).max_abs;
+        pass = pass && std::isfinite(tree_max_abs) && tree_max_abs <= 5e-4;
+    }
+    std::printf("QSA-tree %-17s q=%2d kv=%2d D=%3d tok=%d pos0=%2d budget=%d max_abs=%.3g cosine=%.9f",
+                label, q_heads, kv_heads, head_dim, tokens, pos0, block_budget, st.max_abs,
+                st.cosine);
+    if (cross_check_tree) std::printf(" tree_max_abs=%.3g", tree_max_abs);
+    std::printf(" %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+} // namespace
+
+int main() {
+    bool ok = true;
+
+    // GQA prefill cases. Qwen4 geometry is 24 Q heads / 2 KV heads = q_per_kv 12,
+    // head_dim 256 (NQ=4, bq=(8*4)/12=2 with the tloc < bq guard).
+    ok = run_gqa_case("qwen4-24q2kv-d256", 24, 2, 256, 10, 0, 64, 0, 0) && ok;
+    ok = run_gqa_case("qwen4-pos7", 24, 2, 256, 9, 7, 64, 0, 0) && ok;
+    ok = run_gqa_case("qwen4-d128", 24, 2, 128, 13, 5, 64, 0, 0) && ok;
+    ok = run_gqa_case("d512-q16", 16, 1, 512, 9, 3, 32, 0, 0) && ok;
+    ok = run_gqa_case("qperkv3", 24, 8, 128, 11, 0, 64, 0, 0) && ok;
+    ok = run_gqa_case("qperkv8", 32, 4, 128, 12, 0, 64, 0, 0) && ok;
+    ok = run_gqa_case("qwen4-window-ring", 24, 2, 256, 10, 8, 64, 12, 16) && ok;
+    ok = run_gqa_case("qperkv4", 8, 2, 128, 9, 4, 32, 0, 0) && ok;
+
+    // QSA grouped tree cases. Verify-batch positions (tail and selected blocks) must be
+    // visible only to their descendants.
+    {
+        std::vector<int> counts = {1, 2, 2, 3};
+        std::vector<int> selected = {0, 0, 0, 1, 0, 1, 0, 1}; // 4 tokens x budget 2
+        // tokens=4, pos0=8, budget=2: t0 count1 block0; t1 count2 blocks0,1;
+        // t2 count2 blocks0,1; t3 count2 blocks0,1 (tail_count=0 at qpos=11).
+        std::vector<int> c2 = {1, 2, 2, 2};
+        std::vector<int> parent_branch = {-1, 0, 0, 2};
+        std::vector<int> parent_chain = {-1, 0, 1, 2};
+        ok = run_qsa_tree_case("qwen4-branch", 24, 2, 256, 4, 8, 32, 2, c2, selected,
+                                parent_branch, 0, true) && ok;
+        ok = run_qsa_tree_case("qwen4-chain", 24, 2, 256, 4, 8, 32, 2, c2, selected,
+                                parent_chain, 0, false) && ok;
+        // Verify-batch positions come from the tail here (pos0=4, block 0 is prefix).
+        std::vector<int> c3 = {1, 1, 1, 1};
+        std::vector<int> sel3 = {0, 0, 0, 0};
+        ok = run_qsa_tree_case("verify-tail-branch", 24, 2, 256, 4, 4, 24, 1, c3, sel3,
+                                parent_branch, 0, true) && ok;
+        // D=128 grouped tree with q_per_kv=4 and a 3-node tree.
+        std::vector<int> c4 = {1, 1, 1};
+        std::vector<int> sel4 = {0, 0, 0};
+        std::vector<int> parent4 = {-1, 0, 0};
+        ok = run_qsa_tree_case("d128-qperkv4", 8, 2, 128, 3, 4, 24, 1, c4, sel4, parent4, 0,
+                                true) && ok;
+    }
+
+    std::printf("%s\n", ok ? "attention oracles PASS" : "attention oracles FAIL");
+    return ok ? 0 : 1;
+}

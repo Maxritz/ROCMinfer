@@ -138,6 +138,11 @@ void GenericRuntime::write_metadata() {
     tr.metadata("weight_storage",
                 "read-only GGUF shards; pinned dense VRAM + heat-aware VRAM tile pool + bounded "
                 "host RAM tile cache + positioned disk reads");
+    tr.metadata("kernel_policy",
+                std::string("dense=") + impl_->kernel_policy_.dense_route +
+                    " moe=" + impl_->kernel_policy_.moe_route +
+                    " a8_x2=" + (impl_->kernel_policy_.a8_x2 ? "1" : "0") +
+                    " q8_tiled=" + (impl_->kernel_policy_.q8_tiled ? "1" : "0"));
     tr.metadata("gpu", f.name + " (" + f.gfx + "), " + std::to_string(f.compute_units) +
                            " hip MP, VRAM " + std::to_string(f.vram_total));
     if (families::family_kind(impl_->arch) == families::FamilyKind::deepseek41 /*deepseek41*/ ||

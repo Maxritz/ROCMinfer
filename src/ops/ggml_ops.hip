@@ -5227,11 +5227,13 @@ __launch_bounds__(256) __global__ void attention_gqa_tile_kernel(
     }
 }
 
-// Flash-style query-tiled GQA prefill: one workgroup serves bq = 16 / q_per_kv query
-// tokens x q_per_kv heads of one KV head, with 8 warps each holding NQ = 2 query vectors
+// Flash-style query-tiled GQA prefill: one workgroup serves bq = (8 * NQ) / q_per_kv query
+// tokens x q_per_kv heads of one KV head, with 8 warps each holding NQ query vectors
 // in registers and streaming K/V blocks staged once in shared memory (BF16) for all warps.
 // Cuts K/V traffic by bq versus per-token attention and keeps all 8 warps active for
-// q_per_kv = 1..8 with head_dim 128/256/512 (Gemma 4 SWA/full, Flint, ...).
+// q_per_kv = 1 .. 8 * NQ (up to 32 for D <= 256, 16 for D = 512), covering Qwen4's
+// 24Q/2KV = 12 (bq = 2) as well as Gemma 4, Flint and Qwen3-MoE. When q_per_kv does not
+// divide 8 * NQ, trailing warps have tloc >= bq and are masked by qv_ok.
 template <int D>
 __device__ __forceinline__ void prefill_load_bf16_vec(const std::uint16_t* __restrict__ ptr,
                                                       float* __restrict__ dst) {
@@ -5323,7 +5325,9 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
         qv_t[i] = t;
         qv_h[i] = kvh * q_per_kv + qhl;
         qv_pos[i] = pos0 + t;
-        qv_ok[i] = t < tokens;
+        // When q_per_kv does not divide 8 * NQ, trailing warps would map past this tile's
+        // bq query rows; mask them so they neither read nor write another tile's rows.
+        qv_ok[i] = tloc < bq && t < tokens;
         qv_sbegin[i] =
             (window > 0 && qv_pos[i] - window + 1 > 0) ? (qv_pos[i] - window + 1) : 0;
         m[i] = -INFINITY;
@@ -13252,11 +13256,11 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
     const bool tile64_type =
         ((type == kQ5_K || type == kQ6_K) && (k & 255) == 0) ||
         (type == kQ8_0 && !prefer_tile32);
-    // Q8_0 tiled32/tiled64 kernels currently produce wrong output (correctness bug).
-    // Default to matmul_q8_0_i8_f32 which uses the correct MMQ kernel.
-    // Set ROCMINFER_RDNA2_Q8_TILED=1 to force tiled kernels for debugging.
+    // Q8_0 tiled32/tiled64 are parity-verified against the NT4 dense-i8 route
+    // (tests/ops/test_q8_tiled.cpp, tails and non-256 K included).
+    // Set ROCMINFER_RDNA2_Q8_TILED=0 to force the dense-i8 fallback.
     const char* q8_tiled = std::getenv("ROCMINFER_RDNA2_Q8_TILED");
-    if (type == kQ8_0 && !(q8_tiled != nullptr && std::strcmp(q8_tiled, "1") == 0)) {
+    if (type == kQ8_0 && q8_tiled != nullptr && std::strcmp(q8_tiled, "0") == 0) {
         return false;
     }
     if (tile64_type && std::getenv("NINFER_RDNA2_NO_TILE64") == nullptr) {
@@ -14682,7 +14686,10 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
         std::getenv("NINFER_RDNA2_NO_TILE_ATTN") == nullptr &&
         std::getenv("NINFER_RDNA2_NO_FLASH_ATTN") == nullptr) {
         const int q_per_kv = q_heads / kv_heads;
-        if (q_per_kv >= 1 && q_per_kv <= 8 && (32 % q_per_kv) == 0) {
+        // The kernel has 8 warps x NQ query vectors (NQ = 4 for D <= 256, 2 for D = 512),
+        // so it can serve any q_per_kv that leaves bq = (8 * NQ) / q_per_kv >= 1.
+        const int max_q_per_kv = (head_dim <= 256) ? 32 : 16;
+        if (q_per_kv >= 1 && q_per_kv <= max_q_per_kv) {
             const int fsmem = 2 * (4096 / head_dim) * head_dim * 2;
             const std::uint64_t qbytes =
                 std::uint64_t(tokens) * q_heads * head_dim * 4ull;

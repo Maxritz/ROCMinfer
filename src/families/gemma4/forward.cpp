@@ -452,7 +452,7 @@ void GenericRuntime::Impl::init_gemma4() {
                 workspace_bytes += g4_expert_scale_dev.bytes();
             }
         }
-        if (std::getenv("ROCMINFER_RDNA2_DOT4") != nullptr &&
+        if ((kernel_policy_.dense_a8_dot4 || kernel_policy_.moe_a8_dot4) &&
             std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") == nullptr) {
             const int dense_k = std::max({c.hidden, c.inter, static_cast<int>(q_dim_max)});
             const int gate_rows = std::max<int>(1, static_cast<int>(routes));

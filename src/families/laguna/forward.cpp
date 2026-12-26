@@ -356,7 +356,7 @@ void GenericRuntime::Impl::init_laguna() {
             T * std::max<std::size_t>(static_cast<std::size_t>(c.experts), max_heads) * 4,
             "laguna_router");
         configure_grouped_moe(routes);
-        if (std::getenv("ROCMINFER_RDNA2_DOT4")) {
+        if (kernel_policy_.dense_a8_dot4 || kernel_policy_.moe_a8_dot4) {
             const int dense_k = std::max({c.hidden, static_cast<int>(max_qdim), c.dense_ff});
             configure_quant_i8(static_cast<int>(T), dense_k, static_cast<int>(routes),
                                c.expert_ff);
