@@ -82,6 +82,7 @@ void write_test_gguf(const std::string& path, const std::string* chat_template) 
         append_u32(bytes, 8);  // GGUF_TYPE_STRING
         append_string(bytes, *chat_template);
     }
+    while (bytes.size() % 32 != 0) bytes.push_back('\0');
     std::ofstream out(path, std::ios::binary);
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
@@ -254,7 +255,7 @@ int main() {
         const std::string& source = templates.at("qwen35")->source();
         write_test_gguf(path, &source);
         try {
-            rocminfer::artifact::GgufFile gguf(path);
+            rocminfer::artifact::GgufFile gguf = rocminfer::artifact::parse_gguf_file(path);
             const ChatTemplate loaded = ChatTemplate::from_gguf(gguf);
             check(loaded.source() == source, "from_gguf reads tokenizer.chat_template");
         } catch (const std::exception& error) {
@@ -262,7 +263,7 @@ int main() {
         }
         write_test_gguf(path, nullptr);
         try {
-            rocminfer::artifact::GgufFile gguf(path);
+            rocminfer::artifact::GgufFile gguf = rocminfer::artifact::parse_gguf_file(path);
             bool threw = false;
             try {
                 (void)ChatTemplate::from_gguf(gguf);

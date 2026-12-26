@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-using namespace rocminfer::engine;
+using namespace rocminfer;
 using Json = nlohmann::json;
 
 namespace {
@@ -272,6 +272,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: cannot bind port %d\n", port);
             return 1;
         }
+        // Server shut down cleanly: persist the learned profile before exit.
+        engine.write_trace();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());

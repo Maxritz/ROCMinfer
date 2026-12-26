@@ -7,7 +7,7 @@ Source of truth for behavior: the running engine in `infer-latest` (54 files,
 ## Current status (2026-12-24)
 
 - The whole verified RDNA2 engine is ported into `src/engine` (namespace
-  `rocminfer::engine`) and builds clean in this tree; `rocminfer_run` loads a
+  `rocminfer`) and builds clean in this tree; `rocminfer_run` loads a
   GGUF and generates (first end-to-end run: Inkling-2-Mini, coherent output).
 - New modules living beside it and verified: core (device/streams/tracing),
   GGUF reader, tokenizer (exact vs llama-tokenize), chat templates (187/187

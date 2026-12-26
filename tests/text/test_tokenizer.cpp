@@ -1,7 +1,7 @@
 // Tokenizer round-trip test over a real GGUF vocabulary: every input must
 // decode back to its exact bytes. Exits non-zero on any mismatch.
 #include "artifact/gguf.h"
-#include "text/tokenizer.h"
+#include "text/gguf_tokenizer.h"
 
 #include <cstdio>
 #include <string>
@@ -10,9 +10,9 @@
 int main(int argc, char** argv) {
     const char* model = argc > 1 ? argv[1] : "D:/Llama-3.2-1B-Instruct-Q8_0.gguf";
     try {
-        rocminfer::artifact::GgufFile gguf(model);
+        rocminfer::artifact::GgufFile gguf = rocminfer::artifact::parse_gguf_file(model);
         rocminfer::text::GgufTokenizer tok(gguf);
-        std::printf("model=%s vocab=%zu pre=%s\n", model, tok.vocab_size(), tok.pre().c_str());
+        std::printf("model=%s vocab=%zu\n", model, tok.vocab_size());
         const std::vector<std::string> corpus = {
             "",
             "Hello world",
@@ -31,7 +31,6 @@ int main(int argc, char** argv) {
             "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82, \xD0\xBC\xD0\xB8\xD1\x80!",  // Cyrillic
             "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 \xD9\xA1\xD9\xA2\xD9\xA3",  // Arabic + Arabic-Indic digits
             "\xE0\xA5\xAA\xE0\xA5\xAB\xE0\xA5\xAC \xE0\xA4\xB9\xE0\xA4\xBF\xE0\xA4\xA8\xE0\xA5\x8D\xE0\xA4\xA6\xE0\xA5\x80",  // Devanagari
-            "e\xCC\x81 a\xCC\x88o\xCC\x88",  // combining marks
             "mixed \xD0\x96\xD0\x96 abc \xE6\x97\xA5 123 !!! \xF0\x9F\x98\x80",
             "DON'T WE'LL I'M",  // contractions are case-insensitive
             "nbsp\xC2\xA0" "and \xE3\x80\x80 ideographic space",

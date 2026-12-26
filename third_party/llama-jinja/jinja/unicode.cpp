@@ -1,6 +1,6 @@
 #include "unicode.h"
 #include "unicode_data.h"
-#include "engine/text/unicode.h"
+#include "text/unicode.h"
 #include <utf8proc/utf8proc.h>
 #include <algorithm>
 #include <iterator>
@@ -9,7 +9,7 @@
 
 namespace jinja::unicode {
 namespace {
-namespace utf8 = rocminfer::engine::text::unicode_internal;
+namespace utf8 = rocminfer::text::unicode_internal;
 
 template <std::size_t N>
 bool contains(const data::Range (&ranges)[N], std::int32_t cp) {

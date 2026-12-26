@@ -1,0 +1,161 @@
+#include "moe/expert_layout.h"
+#include "moe/expert_residency.h"
+#include "moe/moe_group_plan.h"
+#include "moe/moe_logical_cache.h"
+
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+
+using rocminfer::moe::ExpertLayerLayout;
+using rocminfer::moe::ExpertResidency;
+using rocminfer::moe::GroupedRoute;
+using rocminfer::moe::LogicalExpertCache;
+
+static void test_layout_three_plane() {
+    rocminfer::artifact::GgufTensor gate;
+    gate.name = "blk.0.ffn_gate_exps.weight";
+    gate.type = 12; // arbitrary stored type; layout only needs byte geometry
+    gate.nbytes = 4ull * 1000ull;
+    gate.file_offset = 1000;
+    gate.part = 0;
+    rocminfer::artifact::GgufTensor up = gate;
+    up.name = "blk.0.ffn_up_exps.weight";
+    up.nbytes = 4ull * 1200ull;
+    rocminfer::artifact::GgufTensor down = gate;
+    down.name = "blk.0.ffn_down_exps.weight";
+    down.nbytes = 4ull * 1800ull;
+
+    const auto layout = rocminfer::moe::make_expert_layout(0, 4, false, &gate, &up, &down);
+    assert(layout.planes == 3);
+    assert(layout.experts == 4);
+    assert(layout.plane[0].slice_bytes == 1000);
+    assert(layout.plane[1].slice_bytes == 1200);
+    assert(layout.plane[2].slice_bytes == 1800);
+    assert(layout.slot_offset[0] == 0);
+    assert(layout.slot_offset[1] == 1024); // 1000 aligned to 64
+    assert(layout.slot_offset[2] == 2240); // 1024 + 1200 = 2224 -> 2240
+    assert(layout.slot_bytes == 4096);     // 2240 + 1800 = 4040 -> 4096
+}
+
+static void test_layout_two_bank() {
+    rocminfer::artifact::GgufTensor gate_up;
+    gate_up.nbytes = 8ull * 2048ull;
+    rocminfer::artifact::GgufTensor down;
+    down.nbytes = 8ull * 1024ull;
+    const auto layout = rocminfer::moe::make_expert_layout(1, 8, true, &gate_up, nullptr, &down);
+    assert(layout.planes == 2);
+    assert(layout.plane[0].slice_bytes == 2048);
+    assert(layout.plane[1].slice_bytes == 1024);
+    assert(layout.slot_offset[1] == 2048);
+    assert(layout.slot_bytes == 4096);
+}
+
+static void test_residency_active_set_and_policy() {
+    ExpertResidency cache(2, {4, 4}, {2, 2});
+
+    // Fill layer 0's two slots.
+    assert(cache.acquire(0, 0) == 0);
+    assert(cache.acquire(0, 1) == 1);
+    cache.note_use(0, 0, 10.0);
+    cache.note_use(0, 1, 1.0);
+
+    // Both residents are in the current active set. A miss for another expert must not
+    // evict an unconsumed active expert, even though expert 1 is colder.
+    const int active[] = {0, 1};
+    cache.begin_layer_pass(0, active, 2);
+    assert(cache.acquire(0, 2) == -1);
+    assert(cache.slot_of(0, 0) == 0);
+    assert(cache.slot_of(0, 1) == 1);
+    assert(cache.stats().active_set_protected_skips > 0);
+
+    // Consuming expert 1 releases its slot to the current pass.
+    cache.consume(0, 1);
+    assert(cache.acquire(0, 2) == 1);
+    assert(cache.slot_of(0, 1) == -1);
+    assert(cache.slot_of(0, 2) == 1);
+
+    // A pin protects expert 0; the next miss evicts the unpinned/consumed expert 2.
+    cache.pin(0, 0);
+    assert(cache.acquire(0, 3) == 1);
+    assert(cache.slot_of(0, 0) == 0);
+    assert(cache.slot_of(0, 2) == -1);
+    assert(cache.slot_of(0, 3) == 1);
+    cache.unpin(0, 0);
+
+    // A protected profile expert is not evicted while an unpinned slot exists.
+    cache.set_protected(0, 0, true);
+    assert(cache.acquire(0, 2) == 1);
+    assert(cache.slot_of(0, 0) == 0);
+    assert(cache.slot_of(0, 3) == -1);
+    assert(cache.stats().evictions > 0);
+
+    // Heat decay changes which unpinned resident is preferred.
+    cache.set_protected(0, 0, false);
+    cache.begin_layer_pass(1, nullptr, 0);
+    assert(cache.acquire(1, 0) == 0);
+    assert(cache.acquire(1, 1) == 1);
+    cache.note_use(1, 0, 5.0);
+    cache.note_use(1, 1, 2.0);
+    cache.decay(0.5);
+    assert(cache.acquire(1, 2) == 1); // lower heat expert 1 evicted
+    assert(cache.slot_of(1, 0) == 0);
+}
+
+static void test_residency_per_layer_quota() {
+    ExpertResidency cache(2, {2, 2}, {1, 1});
+    assert(cache.acquire(0, 0) == 0);
+    assert(cache.acquire(1, 0) == 0);
+    assert(cache.slot_of(0, 0) == 0);
+    assert(cache.slot_of(1, 0) == 0);
+    assert(cache.acquire(0, 1) == 0);
+    assert(cache.slot_of(0, 0) == -1);
+    assert(cache.slot_of(0, 1) == 0);
+    assert(cache.slot_of(1, 0) == 0);
+}
+
+static void test_grouped_route_and_windows() {
+    // 3 tokens, top-2, 5 experts:
+    // t0: [2,0], t1: [0,4], t2: [2,4]
+    const int ids[] = {2, 0, 0, 4, 2, 4};
+    const GroupedRoute route = rocminfer::moe::build_grouped_route(ids, 3, 2, 5);
+    assert(route.active_experts.size() == 3);
+    assert((route.active_experts == std::vector<int>{0, 2, 4}));
+    assert(route.counts[0] == 2 && route.counts[2] == 2 && route.counts[4] == 2);
+    assert(route.offsets[0] == 0 && route.offsets[1] == 2 && route.offsets[2] == 2);
+    assert(route.offsets[3] == 4 && route.offsets[4] == 4 && route.offsets[5] == 6);
+    // Expert-major rows: expert 0 gets t0,t1; expert 2 gets t0,t2; expert 4 gets t1,t2.
+    assert((std::vector<int>(route.token_rows.begin(), route.token_rows.end()) ==
+            std::vector<int>{0, 1, 0, 2, 1, 2}));
+    assert(route.route_slot[0] == 2); // t0,j0 -> expert 2 group slot
+    assert(route.route_slot[2] == 0); // t1,j0 -> expert 0 group slot
+
+    // Window planner: quota 2, dynamic 1, resident mask only expert 2.
+    std::vector<std::uint8_t> resident(5, 0);
+    resident[2] = 1;
+    const auto windows = rocminfer::moe::plan_active_windows(route, 2, 1, &resident);
+    assert(windows.size() == 2);
+    assert((windows[0].experts == std::vector<int>{0, 2})); // resident 2 + missing 0
+    assert((windows[1].experts == std::vector<int>{4}));
+    int total = 0;
+    for (const auto& w : windows) total += static_cast<int>(w.experts.size());
+    assert(total == 3);
+
+    const auto plan = rocminfer::moe::make_macro_chunk_plan(3864, 4096, 1024);
+    assert(plan.chunks == 1);
+    assert(plan.macro_tokens == 3864);
+    assert(plan.sub_chunks_per_macro == 4);
+    const auto plan2 = rocminfer::moe::make_macro_chunk_plan(5000, 4096, 1024);
+    assert(plan2.chunks == 2);
+    assert(plan2.macro_tokens == 4096);
+}
+
+int main() {
+    test_layout_three_plane();
+    test_layout_two_bank();
+    test_residency_active_set_and_policy();
+    test_residency_per_layer_quota();
+    test_grouped_route_and_windows();
+    std::cout << "moe_streaming: all checks passed\n";
+    return 0;
+}

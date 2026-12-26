@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.24)
 
 # RocmInfer: AMD-native LLM inference engine for ROCm/HIP on RDNA2-class GPUs.
 # Every target is explicit; nothing is discovered at runtime except the device.
@@ -60,13 +60,22 @@ target_include_directories(rocminfer_jinja PRIVATE
 # MSVC has no localtime_r; the shim maps it (same one the ported engine uses).
 if(WIN32)
   target_compile_options(rocminfer_jinja PRIVATE
-    -include "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/text/win_time_shim.h")
+    -include "${CMAKE_CURRENT_SOURCE_DIR}/src/text/win_time_shim.h")
 endif()
 
 # utf8proc: pure C unicode tables used by the ported text frontend.
 add_library(rocminfer_utf8proc third_party/utf8proc/utf8proc.c)
 target_include_directories(rocminfer_utf8proc PUBLIC third_party/utf8proc)
 target_compile_definitions(rocminfer_utf8proc PUBLIC UTF8PROC_STATIC)
+
+# libmdbx: embedded key-value store (LMDB successor) for the Model Intelligence
+# Profile and adaptive state. Vendored single-file amalgamation.
+add_library(rocminfer_mdbx third_party/libmdbx/mdbx.c)
+target_include_directories(rocminfer_mdbx PUBLIC third_party/libmdbx)
+target_compile_definitions(rocminfer_mdbx PUBLIC MDBX_BUILDING_LIBRARY=1)
+if(WIN32)
+  target_link_libraries(rocminfer_mdbx PUBLIC ws2_32 advapi32 ntdll)
+endif()
 
 set(ROCMINFER_HIP_FLAGS
     "-x;hip;--offload-arch=${ROCMINFER_GPU_ARCHS}"
@@ -92,6 +101,7 @@ add_library(rocminfer_core
   src/core/device.cpp
   src/core/trace.cpp
   src/core/fill.hip
+  src/core/trace_probe.hip
 )
 target_include_directories(rocminfer_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -104,7 +114,7 @@ target_compile_definitions(rocminfer_core PUBLIC
   __HIP_PLATFORM_AMD__=1
 )
 # HIP translation units are ordinary C++ sources compiled with -x hip.
-set_source_files_properties(src/core/fill.hip PROPERTIES
+set_source_files_properties(src/core/fill.hip src/core/trace_probe.hip PROPERTIES
   LANGUAGE CXX
   COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
 if(ROCMINFER_WERROR)
@@ -140,6 +150,7 @@ endif()
 # Artifact: GGUF framing and metadata. No HIP dependency.
 add_library(rocminfer_artifact
   src/artifact/gguf.cpp
+  src/artifact/mapped_file.cpp
 )
 target_include_directories(rocminfer_artifact PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -147,18 +158,27 @@ target_include_directories(rocminfer_artifact PUBLIC
 )
 
 # Text frontend: tokenizer and chat templates. Pure host code.
-add_library(rocminfer_text
-  src/text/tokenizer.cpp
-  src/text/unicode.cpp
-  src/text/jinja.cpp
-  src/text/json.cpp
-  src/text/chat.cpp
-)
+file(GLOB ROCMINFER_TEXT_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/text/*.cpp")
+add_library(rocminfer_text ${ROCMINFER_TEXT_SOURCES})
+target_include_directories(rocminfer_text PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar/cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar/3rdparty/dlpack/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama-jinja")
 target_include_directories(rocminfer_text PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   src
 )
-target_link_libraries(rocminfer_text PUBLIC rocminfer_artifact)
+target_link_libraries(rocminfer_text PUBLIC rocminfer_artifact rocminfer_jinja rocminfer_utf8proc)
+file(GLOB ROCMINFER_CLANG_RT2 "${ROCM_PATH}/lib/llvm/lib/clang/*/lib/windows/clang_rt.builtins-x86_64.lib")
+if(ROCMINFER_CLANG_RT2)
+  target_link_libraries(rocminfer_text PUBLIC ${ROCMINFER_CLANG_RT2})
+endif()
 
 add_executable(rocminfer_tokenize tools/tokenize.cpp)
 target_link_libraries(rocminfer_tokenize PRIVATE rocminfer_text)
@@ -176,49 +196,39 @@ target_link_libraries(rocminfer_serve PRIVATE rocminfer_engine rocminfer_httplib
 target_link_libraries(rocminfer_serve PRIVATE ws2_32)
 rocminfer_stage_runtime(rocminfer_serve)
 
-# Ported RDNA2 engine: the verified working implementation, namespace
-# rocminfer::engine. It keeps its internal structure under src/engine and is
-# folded into the proper layers stage by stage (docs/MIGRATION-PLAN.md).
-file(GLOB_RECURSE ROCMINFER_ENGINE_SOURCES CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/*.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/*.hip")
-add_library(rocminfer_engine ${ROCMINFER_ENGINE_SOURCES})
-target_link_libraries(rocminfer_engine PUBLIC rocminfer_utf8proc)
-target_link_libraries(rocminfer_engine PUBLIC rocminfer_jinja)
-target_include_directories(rocminfer_engine PUBLIC
+# RocmInfer engine is now the composition of the migrated layers.
+add_library(rocminfer_engine INTERFACE)
+target_link_libraries(rocminfer_engine INTERFACE
+  rocminfer_core
+  rocminfer_artifact
+  rocminfer_ops
+  rocminfer_runtime
+  rocminfer_families
+  rocminfer_adaptive
+  rocminfer_text
+  rocminfer_utf8proc
+  rocminfer_jinja
+  rocminfer_xgrammar
+  Threads::Threads
+  "${ROCMINFER_AMD_HIP64}")
+target_include_directories(rocminfer_engine INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   src
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
   "${ROCM_PATH}/include"
-)
-target_link_libraries(rocminfer_engine PUBLIC "${ROCMINFER_AMD_HIP64}")
-# Constrained decoding: xgrammar's compiler plus its internal headers.
-target_include_directories(rocminfer_engine PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar/cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson")
-target_link_libraries(rocminfer_engine PUBLIC rocminfer_xgrammar Threads::Threads)
-# clang's compiler-rt builtins (__cpu_model, 128-bit division helpers).
+target_compile_definitions(rocminfer_engine INTERFACE
+  ROCMINFER_ROCM_ROOT_STRING="${ROCM_PATH}"
+  __HIP_PLATFORM_AMD__=1)
+if(WIN32)
+  target_compile_definitions(rocminfer_engine INTERFACE _DLL _MT)
+  target_compile_options(rocminfer_engine INTERFACE -Xclang --dependent-lib=msvcrt)
+endif()
 file(GLOB ROCMINFER_CLANG_RT "${ROCM_PATH}/lib/llvm/lib/clang/*/lib/windows/clang_rt.builtins-x86_64.lib")
 if(ROCMINFER_CLANG_RT)
-  target_link_libraries(rocminfer_engine PUBLIC ${ROCMINFER_CLANG_RT})
+  target_link_libraries(rocminfer_engine INTERFACE ${ROCMINFER_CLANG_RT})
 endif()
-target_compile_definitions(rocminfer_engine PUBLIC
-  ROCMINFER_ROCM_ROOT_STRING="${ROCM_PATH}"
-  NINFER_ROCM_ROOT_STRING="${ROCM_PATH}"
-  __HIP_PLATFORM_AMD__=1
-)
-# The MSVC C library headers expect the CRT linkage macros when compiled by clang.
-if(WIN32)
-  target_compile_definitions(rocminfer_engine PUBLIC _DLL _MT)
-  target_compile_options(rocminfer_engine PUBLIC -Xclang --dependent-lib=msvcrt)
-endif()
-foreach(_eng_src IN LISTS ROCMINFER_ENGINE_SOURCES)
-  if(_eng_src MATCHES "\\.hip$")
-    set_source_files_properties(${_eng_src} PROPERTIES
-      LANGUAGE CXX
-      COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
-  endif()
-endforeach()
 
 if(ROCMINFER_BUILD_TESTS)
   enable_testing()
@@ -252,25 +262,100 @@ if(ROCMINFER_BUILD_TESTS)
   add_executable(rocminfer_test_chat_template tests/text/test_chat_template.cpp)
   target_link_libraries(rocminfer_test_chat_template PRIVATE rocminfer_text)
   add_test(NAME text_chat_template COMMAND rocminfer_test_chat_template)
+
+  add_executable(rocminfer_test_adaptive tests/adaptive/test_adaptive.cpp)
+  target_link_libraries(rocminfer_test_adaptive PRIVATE rocminfer_adaptive
+    "C:/Rocm10/lib/llvm/lib/clang/24/lib/windows/clang_rt.builtins-x86_64.lib")
+  target_include_directories(rocminfer_test_adaptive PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libmdbx"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+  rocminfer_stage_runtime(rocminfer_test_adaptive)
+  add_test(NAME adaptive COMMAND rocminfer_test_adaptive)
+
+  add_executable(rocminfer_test_riscv tests/adaptive/test_riscv.cpp)
+  target_link_libraries(rocminfer_test_riscv PRIVATE rocminfer_adaptive)
+  target_include_directories(rocminfer_test_riscv PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  rocminfer_stage_runtime(rocminfer_test_riscv)
+  add_test(NAME riscv COMMAND rocminfer_test_riscv)
 endif()
 
-# Ops: closed mathematical kernels over the type registry.
-add_library(rocminfer_ops
-  src/ops/types.cpp
+# Adaptive self-improving inference plane (observation, MIP, ARLS, AIRS, URIM, MERM, KIAE, IVAC).
+file(GLOB ROCMINFER_ADAPTIVE_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/adaptive/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/adaptive/*/*.cpp")
+add_library(rocminfer_adaptive ${ROCMINFER_ADAPTIVE_SOURCES})
+target_include_directories(rocminfer_adaptive PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+  third_party
 )
+target_link_libraries(rocminfer_adaptive PUBLIC rocminfer_core rocminfer_mdbx rocminfer_artifact)
+target_include_directories(rocminfer_adaptive PUBLIC third_party/libmdbx)
+
+# MoE streaming components: exact expert layout/store, bounded residency policy and
+# event-gated prefill staging. Pure C++/HIP; no sidecar format.
+file(GLOB ROCMINFER_MOE_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/moe/*.cpp")
+add_library(rocminfer_moe ${ROCMINFER_MOE_SOURCES})
+target_include_directories(rocminfer_moe PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+)
+target_link_libraries(rocminfer_moe PUBLIC rocminfer_core rocminfer_artifact)
+
+# Families: one directory per model family.
+file(GLOB ROCMINFER_FAMILIES_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/families/*/*.cpp")
+add_library(rocminfer_families ${ROCMINFER_FAMILIES_SOURCES}
+  src/families/registry.cpp)
+target_include_directories(rocminfer_families PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+)
+target_link_libraries(rocminfer_families PUBLIC rocminfer_core rocminfer_artifact rocminfer_runtime)
+
+# Runtime: weight cache, envelope planner, batching, family dispatch.
+file(GLOB ROCMINFER_RUNTIME_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/*.cpp")
+add_library(rocminfer_runtime ${ROCMINFER_RUNTIME_SOURCES})
+target_include_directories(rocminfer_runtime PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+)
+target_link_libraries(rocminfer_runtime PUBLIC rocminfer_core rocminfer_artifact rocminfer_ops rocminfer_adaptive)
+
+# Ops: closed mathematical kernels over the type registry.
+file(GLOB ROCMINFER_OPS_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/*.hip")
+add_library(rocminfer_ops ${ROCMINFER_OPS_SOURCES})
 target_include_directories(rocminfer_ops PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   src
 )
 target_link_libraries(rocminfer_ops PUBLIC rocminfer_core)
+foreach(_ops_src IN LISTS ROCMINFER_OPS_SOURCES)
+  if(_ops_src MATCHES "\\.hip$")
+    set_source_files_properties(${_ops_src} PROPERTIES
+      LANGUAGE CXX
+      COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
+  endif()
+endforeach()
 
 if(ROCMINFER_BUILD_TESTS)
   add_executable(rocminfer_test_types tests/ops/test_types.cpp)
   target_link_libraries(rocminfer_test_types PRIVATE rocminfer_ops)
   add_test(NAME ops_types COMMAND rocminfer_test_types)
+
+  add_executable(rocminfer_test_moe_streaming tests/moe/test_moe_streaming.cpp)
+  target_link_libraries(rocminfer_test_moe_streaming PRIVATE rocminfer_moe)
+  target_include_directories(rocminfer_test_moe_streaming PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  rocminfer_stage_runtime(rocminfer_test_moe_streaming)
+  add_test(NAME moe_streaming COMMAND rocminfer_test_moe_streaming)
   add_test(NAME pure_rocm COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_pure_rocm.cmake)
 endif()
-
 
 
 

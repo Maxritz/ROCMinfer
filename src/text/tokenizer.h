@@ -1,63 +1,191 @@
 #pragma once
-#include "artifact/gguf.h"
 
+#include "text/byte_span.h"
+
+#include <array>
+#include <cstddef>
 #include <cstdint>
-#include <stdexcept>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
-// GGUF tokenizer frontend: vocabulary, special tokens, byte fallback and
-// byte-level BPE. Pure host code - it never touches the GPU.
 namespace rocminfer::text {
 
-struct TokenizerError : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct EncodeOptions {
+    bool parse_added_tokens = true;
+    std::size_t max_tokens  = std::numeric_limits<std::size_t>::max();
 };
 
-class GgufTokenizer {
+struct DecodeOptions {
+    bool skip_special_tokens = false;
+    std::vector<int> stop_token_ids;
+};
+
+struct AddedToken {
+    int id = -1;
+    std::string content;
+    bool single_word = false;
+    bool lstrip      = false;
+    bool rstrip      = false;
+    bool normalized  = false;
+    bool special     = false;
+};
+
+struct DecodedTokenView {
+    std::string_view bytes;
+    bool special = false;
+};
+
+struct TokenizerResources {
+    std::string_view tokenizer_json;
+    std::string_view tokenizer_config_json;
+    // Preserve added-token encoding while exposing model framing to byte decoders.
+    std::span<const std::string_view> visible_added_tokens = {};
+};
+
+struct BpeMergeRule {
+    int rank   = 0;
+    int result = -1;
+};
+
+struct BpeMergeEntry {
+    std::uint64_t key = 0;
+    int rank          = 0;
+    int result        = -1;
+};
+
+enum class BpeSplit : std::uint8_t {
+    LetterMarkDigit1,
+    LetterDigit3,
+    O200k,
+    DeepseekLlm,
+    Deepseek3,
+    Laguna,
+    Flint
+};
+
+struct BpePipeline {
+    bool normalize_nfc = false;
+    BpeSplit split     = BpeSplit::LetterMarkDigit1;
+    bool ignore_merges = false;
+};
+
+struct TokenBytesHash {
+    using is_transparent = void;
+
+    std::size_t operator()(std::string_view bytes) const noexcept {
+        return std::hash<std::string_view>{}(bytes);
+    }
+};
+
+using TokenBytesMap = std::unordered_map<std::string, int, TokenBytesHash, std::equal_to<>>;
+
+// Merge table of the BPE encoder, open addressed with linear probing.
+//
+// Every adjacent symbol pair of every word is looked up here, and the lookup dominates
+// Tokenizer::encode, so the table is stored flat: one power-of-two array of 16-byte entries
+// instead of a bucket array plus one heap node per rule. A hit reads a single cache line
+// rather than following a pointer chase, and the whole structure is smaller than the
+// equivalent std::unordered_map even at a load factor below one half.
+//
+// The invariant that makes an empty slot recognisable is result < 0. Token ids come from
+// parse_token_id, which rejects anything negative, so a stored rule always has result >= 0.
+class BpeMergeTable {
 public:
-    explicit GgufTokenizer(const artifact::GgufFile& gguf);
+    // Sizes the table for rule_count rules. Capacity is the smallest power of two above
+    // twice that count, so at least half of the slots stay empty and every probe chain ends.
+    void reset(std::size_t rule_count) {
+        std::size_t capacity = 1;
+        while (capacity < rule_count * 2U) { capacity <<= 1U; }
+        slots_.assign(capacity, BpeMergeEntry{});
+        mask_ = capacity - 1U;
+    }
 
-    // Splits special tokens out of the input, pre-tokenizes and merges.
-    [[nodiscard]] std::vector<int> encode(std::string_view text) const;
-    [[nodiscard]] std::string decode(const std::vector<int>& ids,
-                                     bool skip_special = false) const;
+    // Returns false when the key is already present, which is how the loader detects a
+    // duplicate pair in model.merges.
+    bool insert(std::uint64_t key, BpeMergeRule rule) {
+        std::uint64_t index = mix(key) & mask_;
+        while (slots_[index].result >= 0) {
+            if (slots_[index].key == key) { return false; }
+            index = (index + 1U) & mask_;
+        }
+        slots_[index] = BpeMergeEntry{.key = key, .rank = rule.rank, .result = rule.result};
+        return true;
+    }
 
-    [[nodiscard]] std::size_t vocab_size() const noexcept { return tokens_.size(); }
-    [[nodiscard]] int bos_token_id() const noexcept { return bos_id_; }
-    [[nodiscard]] int eos_token_id() const noexcept { return eos_id_; }
-    [[nodiscard]] int pad_token_id() const noexcept { return pad_id_; }
-    [[nodiscard]] bool add_bos_token() const noexcept { return add_bos_; }
-    [[nodiscard]] const std::string& pre() const noexcept { return pre_; }
+    [[nodiscard]] const BpeMergeEntry* find(std::uint64_t key) const noexcept {
+        std::uint64_t index = mix(key) & mask_;
+        while (true) {
+            const BpeMergeEntry& entry = slots_[index];
+            if (entry.result < 0) { return nullptr; }
+            if (entry.key == key) { return &entry; }
+            index = (index + 1U) & mask_;
+        }
+    }
 
 private:
-    // One pre-tokenized chunk of the input, as byte offsets [begin, end).
-    struct Chunk {
-        std::size_t begin;
-        std::size_t end;
-    };
-    void split_chunks(std::string_view text, std::vector<Chunk>& out) const;
-    // Exact llama-bpe (LLaMA 3) pre-tokenization over Unicode code points.
-    void split_chunks_llama3(std::string_view text, std::vector<Chunk>& out) const;
-    std::vector<int> encode_chunk(std::string_view bytes) const;
-    bool is_special_id(int id) const;
+    // splitmix64 finalizer. A key is two token ids packed into one word, so its low bits
+    // alone would cluster badly across a power-of-two slot count.
+    static std::uint64_t mix(std::uint64_t key) noexcept {
+        key += 0x9e3779b97f4a7c15ULL;
+        key = (key ^ (key >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+        key = (key ^ (key >> 27U)) * 0x94d049bb133111ebULL;
+        return key ^ (key >> 31U);
+    }
 
-    std::vector<std::string> tokens_;
-    std::vector<float> scores_;
-    std::vector<std::uint8_t> types_;
-    std::unordered_map<std::string, int> token_to_id_;
-    std::unordered_map<std::string, int> merge_rank_;
-    // GPT-2 byte <-> printable-symbol maps, indexed by byte value.
-    std::vector<std::string> byte_to_symbol_;
-    std::unordered_map<std::string, std::uint8_t> symbol_to_byte_;
-    // Special-token literal strings, longest first.
-    std::vector<std::pair<std::string, int>> specials_;
-    std::string pre_;
-    int bos_id_ = -1, eos_id_ = -1, pad_id_ = -1, unk_id_ = -1;
-    bool add_bos_ = false;
-    bool byte_fallback_ = false;
+    // One empty slot by default, so find() on a default-constructed table terminates.
+    std::vector<BpeMergeEntry> slots_ = std::vector<BpeMergeEntry>(1);
+    std::uint64_t mask_               = 0;
 };
 
-}  // namespace rocminfer::text
+struct TokenBoundaryResult {
+    // exact_frontier is present when the byte marker is also a boundary in the complete token
+    // stream. stable_frontier retains only a normalization- and pre-tokenization-complete prefix.
+    std::optional<std::size_t> exact_frontier;
+    std::size_t stable_frontier = 0;
+};
+
+struct BoundaryEncodedText {
+    std::vector<int> input_ids;
+    std::vector<TokenBoundaryResult> boundaries;
+};
+
+class Tokenizer {
+public:
+    explicit Tokenizer(TokenizerResources resources);
+
+    std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
+    // Literal spans suppress added-token recognition without splitting normalization/BPE runs.
+    BoundaryEncodedText
+    encode_with_boundaries(std::string_view text, std::span<const std::size_t> byte_boundaries,
+                           EncodeOptions options                         = {},
+                           std::span<const text::ByteSpan> literal_spans = {}) const;
+    std::string decode(std::span<const int> ids, DecodeOptions options = {}) const;
+    [[nodiscard]] DecodedTokenView decoded_token(int id) const;
+    [[nodiscard]] std::string_view decode_token_bytes(int id,
+                                                      bool skip_special_tokens = false) const;
+
+    [[nodiscard]] std::size_t vocab_size() const noexcept { return decoded_token_bytes_.size(); }
+
+    [[nodiscard]] bool is_special_token(int id) const noexcept;
+    [[nodiscard]] bool is_valid_token(int id) const noexcept;
+    [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
+
+private:
+    std::vector<std::string> decoded_token_bytes_;
+    std::vector<bool> valid_token_ids_;
+    std::vector<bool> special_token_ids_;
+    BpePipeline pipeline_;
+    TokenBytesMap whole_token_ids_;
+    BpeMergeTable bpe_merge_rules_;
+    std::array<int, 256> byte_token_ids_{};
+    std::vector<AddedToken> added_tokens_;
+    std::array<std::vector<std::size_t>, 256> added_token_candidates_;
+};
+
+} // namespace rocminfer::text

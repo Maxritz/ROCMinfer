@@ -3,12 +3,12 @@
 // documented error kind. Exits non-zero on failure.
 #include <xgrammar/xgrammar.h>
 
-#include "engine/text/grammar.h"
-#include "engine/text/json_schema.h"
+#include "text/grammar.h"
+#include "text/json_schema.h"
 
 #include <cstdio>
 
-using namespace rocminfer::engine::text;
+using namespace rocminfer::text;
 
 namespace {
 

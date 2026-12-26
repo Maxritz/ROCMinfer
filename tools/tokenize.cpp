@@ -3,7 +3,7 @@
 // an independent implementation (llama-tokenize). Stdin is read as raw bytes:
 // it is the only lossless way to hand UTF-8 text to a Windows process.
 #include "artifact/gguf.h"
-#include "text/tokenizer.h"
+#include "text/gguf_tokenizer.h"
 
 #include <cstdio>
 #include <iostream>

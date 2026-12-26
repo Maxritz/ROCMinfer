@@ -14,15 +14,15 @@ int main() {
         rocminfer::Device device;
         const rocminfer::DeviceFacts& f = device.facts();
         std::printf("device=%s gfx=%s cu=%d vram_MB=%.0f\n", f.name.c_str(), f.gfx.c_str(),
-                    f.compute_units, double(f.vram_bytes) / 1e6);
+                    f.compute_units, double(f.vram_total) / 1e6);
         auto stream = device.create_stream();
         constexpr int kN = 256;
         auto buf = rocminfer::DeviceBuffer::allocate(kN * sizeof(float), "test_fill");
-        rocminfer::fill(stream, buf.as<float>(), kN, 2.5f);
+        rocminfer::fill(*stream, buf.as<float>(), kN, 2.5f);
         std::vector<float> host(kN, 0.0f);
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(host.data(), buf.data(), host.size() * sizeof(float),
-                                          hipMemcpyDeviceToHost, stream.handle()));
-        stream.synchronize();
+                                          hipMemcpyDeviceToHost, stream->handle()));
+        stream->synchronize();
         for (int i = 0; i < kN; ++i) {
             if (host[static_cast<std::size_t>(i)] != 2.5f) {
                 std::fprintf(stderr, "FAIL: element %d is %f\n", i,
@@ -36,13 +36,15 @@ int main() {
         const char* trace_path = "rocminfer_test_device_trace.jsonl";
         std::remove(trace_path);
         {
-            rocminfer::Trace trace;
-            trace.open(trace_path);
+            rocminfer::TraceOptions trace_options;
+            trace_options.enabled = true;
+            trace_options.path = trace_path;
+            rocminfer::Trace trace(trace_options, device, stream->handle());
             trace.set_step("test", 0);
-            rocminfer::fill(stream, buf.as<float>(), kN, 1.0f, &trace);
+            rocminfer::fill(*stream, buf.as<float>(), kN, 1.0f, &trace);
             trace.note_transfer("H2D", 4096);
             trace.note_sync();
-            trace.write();
+            trace.finish();
         }
         std::ifstream in(trace_path);
         std::stringstream ss;

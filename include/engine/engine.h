@@ -1,6 +1,6 @@
 #pragma once
-#include "engine/types.h"
-#include "engine/core/device.h"
+#include "types.h"
+#include "core/device.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace rocminfer::engine {
+namespace rocminfer {
 
 struct EngineOptions {
     std::filesystem::path model_path; // direct GGUF path (no .ninfer conversion prerequisite)
@@ -28,10 +28,10 @@ struct EngineOptions {
     // Qwen4 embedded MTP block drafting: number of draft tokens verified per target pass
     // (0 disables; 1..7 enabled; default 0 = plain decode, measured faster on RDNA2:
     // warm Qwen4-35B 32-token story 49.8 tok/s tool off vs 45.5/38.2/38.6/33.2 at MTP 1/2/3/4).
-    // Drafting runs the full MTP layer + shared head; opt in with NINFER_RDNA2_MTP_TOKENS.
+    // Drafting runs the full MTP layer + shared head; opt in with ROCMINFER_RDNA2_MTP_TOKENS.
     int mtp_draft_tokens = 0;
     // Optional standalone MTP head GGUF for qwen35moe (qwen35moe-mtp.gguf); loaded
-    // resident when present (or via NINFER_RDNA2_MTP_FILE) and used when mtp_draft_tokens > 0.
+    // resident when present (or via ROCMINFER_RDNA2_MTP_FILE) and used when mtp_draft_tokens > 0.
     std::filesystem::path mtp_model_path;
     // Optional DFlash drafter GGUF (Laguna target; dflash.decoder_arch=laguna). When set,
     // target hidden states at the drafter's target_layers feed the drafter encoder and
@@ -127,6 +127,11 @@ struct GenerationResult {
     double total_seconds = 0.0;
     int prefill_tokens = 0;
     int decode_tokens = 0;
+    // Output tokens produced by the decode phase: decode_tokens minus the first
+    // token, which prefill's head already produced. Zero when the generation ends
+    // after prefill's token (max_new_tokens == 1, stop token, or full context), in
+    // which case decode_seconds is also zero.
+    int decode_generated_tokens = 0;
     bool hit_stop = false;
 };
 
@@ -176,10 +181,14 @@ public:
                                                   int first_target);
     void reset_state();
     void write_trace();
+    // Finalize the adaptive profile (routing counts, reward, sidecar files) to `path`.
+    // Uses the live engine's observer and routing counters; no throwaway engine.
+    void write_adaptive(const std::string& path);
+    void set_adaptive_perf(double prefill_tok_s, double decode_tok_s);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace rocminfer::engine
+} // namespace rocminfer

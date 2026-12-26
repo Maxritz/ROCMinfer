@@ -125,10 +125,10 @@ ChatTemplate ChatTemplate::from_gguf(const artifact::GgufFile& gguf) {
     const std::string key = "tokenizer.chat_template";
     if (!gguf.contains(key)) throw ChatError("artifact has no " + key);
     const artifact::GgufValue& value = gguf.value(key);
-    if (value.type != artifact::GgufType::String)
+    if (value.type != artifact::GgufValueType::String)
         throw ChatError(key + " is not a string");
-    if (value.str.empty()) throw ChatError(key + " is empty");
-    return ChatTemplate(value.str);
+    if (value.s.empty()) throw ChatError(key + " is empty");
+    return ChatTemplate(value.s);
 }
 
 std::string ChatTemplate::render(const std::vector<ChatMessage>& messages,

@@ -3,14 +3,17 @@
 // speculation, batching, tracing) so every measured configuration can be
 // reproduced from this tree.
 #include "engine/engine.h"
+#include "adaptive/adaptive.h"
 
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <string>
 #include <vector>
 
-using namespace rocminfer::engine;
+using namespace rocminfer;
 
 namespace {
 
@@ -34,17 +37,27 @@ int main(int argc, char** argv) {
                      "usage: rocminfer_run <model.gguf> <prompt> [--tokens N] [--context M] "
                      "[--chunk C] [--a8] [--vram-mib N] [--host-mib N] [--requests N] "
                      "[--spec N] [--mtp FILE] [--lookup N] [--trace FILE] [--seed IDS] "
-                     "[--requant N]\n");
+                     "[--requant N] [--prompt-file FILE]\n");
         return 2;
     }
     EngineOptions opt;
     opt.model_path = argv[1];
-    const std::string prompt = argv[2];
+    std::string prompt = argv[2];
     int tokens = 32;
     int warmup = 0;
+    int bench_runs = 1;
     int requests = 1;
     int spec = 0;
     int lookup = 0;
+    bool print_ids = false;
+    bool ppl_mode = false;
+    bool ppl_bos = false;
+    int ppl_bos_id = -1;
+    std::string ppl_file;
+    int gen_bos_id = -1;
+    std::string adaptive_path;
+    std::string capability_manifest_path;
+    std::string prompt_file;
     std::vector<int> seed_ids;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -53,6 +66,8 @@ int main(int argc, char** argv) {
             tokens = std::atoi(next());
         } else if (a == "--warmup" && i + 1 < argc) {
             warmup = std::atoi(next());
+        } else if (a == "--bench-runs" && i + 1 < argc) {
+            bench_runs = std::atoi(next());
         } else if (a == "--context" && i + 1 < argc) {
             opt.max_context = std::atoi(next());
         } else if (a == "--chunk" && i + 1 < argc) {
@@ -82,14 +97,85 @@ int main(int argc, char** argv) {
             opt.trace.enabled = true;
             opt.trace.path = next();
             opt.trace.format = TraceFormat::Jsonl;
+        } else if (a == "--adaptive" && i + 1 < argc) {
+            adaptive_path = next();
+        } else if (a == "--capability-manifest" && i + 1 < argc) {
+            capability_manifest_path = next();
+        } else if (a == "--ppl") {
+            ppl_mode = true;
+        } else if (a == "--ppl-bos" && i + 1 < argc) {
+            ppl_mode = true;
+            ppl_bos = true;
+            ppl_bos_id = std::atoi(next());
+        } else if (a == "--ppl-file" && i + 1 < argc) {
+            ppl_mode = true;
+            ppl_file = next();
+        } else if (a == "--prompt-file" && i + 1 < argc) {
+            prompt_file = next();
+        } else if (a == "--bos" && i + 1 < argc) {
+            gen_bos_id = std::atoi(next());
+        } else if (a == "--ids") {
+            print_ids = true;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
             return 2;
         }
     }
     try {
-        Rdna2Engine engine(opt);
-        std::printf("%s", engine.startup_report().c_str());
+        std::string prompt_text;
+        if (!prompt_file.empty()) {
+            std::ifstream f(prompt_file, std::ios::binary);
+            if (!f) {
+                std::fprintf(stderr, "cannot open %s\n", prompt_file.c_str());
+                return 2;
+            }
+            prompt_text.assign((std::istreambuf_iterator<char>(f)),
+                               std::istreambuf_iterator<char>());
+            prompt = prompt_text;
+        }
+        Rdna2Engine engine(opt);        std::printf("%s", engine.startup_report().c_str());
+        if (ppl_mode) {
+            // Accuracy check for lossy-path comparisons: mean negative log-likelihood
+            // of the token sequence under the model (lower is better; PPL = exp(nll)).
+            std::vector<int> ids;
+            if (!ppl_file.empty()) {
+                std::ifstream f(ppl_file, std::ios::binary);
+                if (!f) {
+                    std::fprintf(stderr, "cannot open %s\n", ppl_file.c_str());
+                    return 2;
+                }
+                std::string text((std::istreambuf_iterator<char>(f)),
+                                 std::istreambuf_iterator<char>());
+                ids = engine.tokenize(text);
+            } else {
+                ids = seed_ids.empty() ? engine.tokenize(prompt) : seed_ids;
+            }
+            if (ids.size() < 2) {
+                std::fprintf(stderr, "--ppl needs at least 2 tokens\n");
+                return 2;
+            }
+            std::vector<int> seq = ids;
+            if (ppl_bos && ppl_bos_id >= 0 && seq[0] != ppl_bos_id) {
+                // Some templates begin with a BOS token; scoring prepends it explicitly.
+                seq.insert(seq.begin(), ppl_bos_id);
+            }
+            // Non-overlapping windows of max_context tokens (same chunking as
+            // llama-perplexity with -c N): token NLL is weighted by token count.
+            const int ctx = std::max(2, opt.max_context);
+            double sum = 0.0;
+            std::size_t total = 0;
+            for (std::size_t start = 0; start + 1 < seq.size(); start += static_cast<std::size_t>(ctx)) {
+                const std::size_t len = std::min(static_cast<std::size_t>(ctx), seq.size() - start);
+                std::vector<int> win(seq.begin() + static_cast<std::ptrdiff_t>(start),
+                                     seq.begin() + static_cast<std::ptrdiff_t>(start + len));
+                const std::vector<float> logp = engine.score_tokens(win, 1);
+                for (float v : logp) sum += -double(v);
+                total += logp.size();
+            }
+            const double nll = total ? sum / double(total) : 0.0;
+            std::printf("ppl: tokens=%zu nll=%.6f ppl=%.4f\n", total, nll, std::exp(nll));
+            return 0;
+        }
         GenerationOptions go;
         go.max_new_tokens = tokens;
         for (int w = 0; w < warmup; ++w) {
@@ -98,7 +184,11 @@ int main(int argc, char** argv) {
         }
         const std::vector<int> prompt_ids =
             seed_ids.empty() ? engine.tokenize(prompt) : seed_ids;
-        int total_prefill = 0, total_decode = 0;
+        std::vector<int> gen_ids = prompt_ids;
+        if (gen_bos_id >= 0 && (gen_ids.empty() || gen_ids[0] != gen_bos_id)) {
+            gen_ids.insert(gen_ids.begin(), gen_bos_id);
+        }
+        int total_prefill = 0, total_decode = 0, total_decode_generated = 0;
         double prefill_s = 0.0, decode_s = 0.0;
         if (requests > 1) {
             std::vector<std::vector<int>> prompts(
@@ -108,24 +198,67 @@ int main(int argc, char** argv) {
             for (std::size_t r = 0; r < results.size(); ++r) {
                 std::printf("--- request %zu ---\n%s\n", r,
                             engine.decode(results[r].output_token_ids, false).c_str());
+                if (print_ids) {
+                    std::printf("ids:");
+                    for (int id : results[r].output_token_ids) std::printf(" %d", id);
+                    std::printf("\n");
+                }
                 total_prefill += results[r].prefill_tokens;
                 total_decode += results[r].decode_tokens;
+                total_decode_generated += results[r].decode_generated_tokens;
                 prefill_s += results[r].prefill_seconds;
                 decode_s += results[r].decode_seconds;
             }
         } else {
-            const GenerationResult result = engine.generate_tokens(prompt_ids, go);
+            const GenerationResult result = engine.generate_tokens(gen_ids, go);
             std::printf("--- prompt ---\n%s\n--- output ---\n%s\n", prompt.c_str(),
                         engine.decode(result.output_token_ids, false).c_str());
+            if (print_ids) {
+                std::printf("ids:");
+                for (int id : result.output_token_ids) std::printf(" %d", id);
+                std::printf("\n");
+            }
             total_prefill = result.prefill_tokens;
             total_decode = result.decode_tokens;
+            total_decode_generated = result.decode_generated_tokens;
             prefill_s = result.prefill_seconds;
             decode_s = result.decode_seconds;
         }
-        std::printf("prefill %.1f tok/s  decode %.2f tok/s  (%d + %d tokens)\n",
-                    prefill_s > 0 ? total_prefill / prefill_s : 0.0,
-                    decode_s > 0 ? total_decode / decode_s : 0.0, total_prefill,
-                    total_decode);
+        char decode_report[64];
+        if (total_decode_generated > 0 && decode_s > 0.0)
+            std::snprintf(decode_report, sizeof(decode_report), "%.2f tok/s",
+                          total_decode_generated / decode_s);
+        else
+            std::snprintf(decode_report, sizeof(decode_report), "n/a");
+        std::printf("prefill %.1f tok/s  decode %s  (%d + %d tokens)\n",
+                    prefill_s > 0 ? total_prefill / prefill_s : 0.0, decode_report,
+                    total_prefill, total_decode);
+        if (!capability_manifest_path.empty()) {
+            rocminfer::adaptive::CapabilityManifest cm;
+            cm.model_fingerprint = opt.model_path.string();
+            cm.arch = "llama";
+            auto add = [&](const char* n, rocminfer::adaptive::CapabilityState s, const char* note) {
+                rocminfer::adaptive::Capability c; c.name = n; c.state = s; c.note = note; cm.caps.push_back(c);
+            };
+            using S = rocminfer::adaptive::CapabilityState;
+            add("dense_matmul", S::Supported, "quantized i8/A8 path");
+            add("moe_streaming", S::Supported, "active experts only");
+            add("dense_in_ram", S::Supported, "host tier fallback");
+            add("kv_rot4", S::Supported, "ROT4 KV quant");
+            add("graph_capture", S::Experimental, "opt-in, correctness issue");
+            std::ofstream mf(capability_manifest_path);
+            if (mf) { mf << cm.to_json(); mf.close();
+                std::printf("capability manifest: wrote %s\\n", capability_manifest_path.c_str()); }
+        }
+        engine.set_adaptive_perf(prefill_s > 0 ? total_prefill / prefill_s : 0.0,
+                                 (total_decode_generated > 0 && decode_s > 0.0)
+                                     ? total_decode_generated / decode_s : 0.0);
+        if (!adaptive_path.empty()) {
+            // Finalize the live engine's profile (routing counts, reward, sidecar)
+            // instead of a throwaway engine that never saw a single token.
+            engine.write_adaptive(adaptive_path);
+            std::printf("adaptive: wrote %s\n", adaptive_path.c_str());
+        }
         engine.write_trace();
         return 0;
     } catch (const std::exception& e) {

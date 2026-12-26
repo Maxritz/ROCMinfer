@@ -1,6 +1,6 @@
 #include "string.h"
 #include "unicode.h"
-#include "engine/text/unicode.h"
+#include "text/unicode.h"
 #include <algorithm>
 #include <stdexcept>
 
@@ -52,7 +52,7 @@ std::optional<string> string::at(std::int64_t index) const {
     if (index >= 0) {
         for (std::int64_t i = 0; begin < text.size(); ++i) {
             const auto cp =
-                rocminfer::engine::text::unicode_internal::utf8_codepoint_at(text, begin, "Jinja string");
+                rocminfer::text::unicode_internal::utf8_codepoint_at(text, begin, "Jinja string");
             end = begin + cp.length;
             if (i == index) return cut_bytes(begin, end);
             begin = end;
@@ -63,7 +63,7 @@ std::optional<string> string::at(std::int64_t index) const {
             begin = end - 1;
             while (begin && (static_cast<unsigned char>(text[begin]) & 0xc0) == 0x80) --begin;
             const auto cp =
-                rocminfer::engine::text::unicode_internal::utf8_codepoint_at(text, begin, "Jinja string");
+                rocminfer::text::unicode_internal::utf8_codepoint_at(text, begin, "Jinja string");
             if (begin + cp.length != end) throw std::invalid_argument("Invalid UTF-8 boundary");
             if (!remaining) return cut_bytes(begin, end);
             end = begin;
@@ -305,7 +305,7 @@ string string::strip(bool left, bool right, std::optional<const std::string_view
                         : unicode::whitespace(cp);
     };
     const auto bytes =
-        rocminfer::engine::text::unicode_internal::trim_utf8(text, left, right, match, "Jinja string");
+        rocminfer::text::unicode_internal::trim_utf8(text, left, right, match, "Jinja string");
     return cut_bytes(bytes.begin, bytes.end, true);
 }
 

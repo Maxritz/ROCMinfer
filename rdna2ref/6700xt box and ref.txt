@@ -1,0 +1,887 @@
+---chat gpt said ----------
+# **RX 6700 XT: ROCm / HIP on Windows, architecture audit**
+
+This is a more interesting setup than the earlier Vulkan-only discussion. Your output gives us actual device properties, not just theoretical specifications.
+
+I have identified an especially useful feature for this GPU: **RDNA2 buffer-to-LDS loading through AMD's HIP compiler builtins**. This deserves attention alongside native INT4/INT8 dot products.
+
+There are also a few important things in your diagnostic output that need interpreting correctly.
+
+## **1. What your actual hardware reports**
+
+**AMD Radeon RX 6700 XT**
+
+HIP device detected
+
+# **gfx1031**
+
+RDNA2 · Navy Flounder · HIP on Windows
+
+# **20**
+
+HIP multiprocessors / WGPs
+
+# **40**
+
+Physical compute units
+
+# **32**
+
+HIP warp size
+
+# **12 GB**
+
+GDDR6 memory
+
+# **64 KB**
+
+LDS per block
+
+# **128 KB**
+
+LDS per WGP
+
+Memory bandwidth
+
+**384 GB/s**
+
+Reported L2 cache
+
+**3 MB**
+
+Infinity Cache
+
+**96 MB**
+
+Maximum resident threads / WGP
+
+**2,048**
+
+Two important interpretations:
+
+**20 multiprocessors does not mean you have only 20 CUs.** HIP explicitly documents that in WGP mode `multiProcessorCount` is half the number of physical CUs. Your 20 therefore corresponds to the RX 6700 XT's 40 CUs.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm.docs.amd.com\&sz=32)
+
+HIP 7.14.60850 Documentation+1
+
+
+
+**Your warp size of 32 is important.** HIP documentation says AMD gfx10 and newer devices use a 32-thread HIP warp. HIP does not support a 64-thread warp on gfx10 and above. Do not bring a GCN wave64 kernel configuration across unchanged.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm.docs.amd.com\&sz=32)
+
+HIP 7.16.0 Documentation
+
+
+
+Also, the 3 MB reported as `l2CacheSize` is not the whole cache hierarchy. AMD separately specifies 96 MB of Infinity Cache.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.amd.com\&sz=32)
+
+amd.com
+
+
+
+## **2. Your tests establish real execution**
+
+Your attached `scan.hip.exe` log reports:
+
+79/79 passed
+
+34 test suites · 2.338 seconds
+
+It includes device-vector tests for `short`, `int` and 64-bit integers, device scans, mixed types, large indexes and user-defined operations.&#x20;
+
+Pasted text(20261207-092325).txt
+
+Pasted text(20261207-092325).txt
+
+Pasted text(20261207-092325).txt
+
+
+
+This is useful evidence that your HIP/rocPRIM execution path works for those operations.
+
+It does not yet prove that the quantised dot instructions, direct-to-LDS instructions or other specialised paths are being emitted.
+
+That is the next distinction to investigate.
+
+## **2. An important Windows support caveat**
+
+Your GPU is successfully executing HIP work in the environment shown. However, that does not establish that AMD officially supports this GPU in the current Windows HIP SDK.
+
+AMD's HIP SDK 7.2.0 Windows compatibility table currently marks the RX 6700 XT (`gfx1031`) as unsupported for both the HIP runtime and HIP SDK.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm.docs.amd.com\&sz=32)
+
+HIP SDK for Windows 7.2.0 documentation
+
+
+
+The Windows HIP SDK is also a subset of Linux ROCm:
+
+| Component                      | Windows HIP SDK          |
+| ------------------------------ | ------------------------ |
+| `hipcc` / Clang compiler       | Supported                |
+| HIP runtime                    | Supported, closed source |
+| HIP math libraries             | Supported                |
+| HIP primitive libraries        | Supported                |
+| Radeon GPU Profiler            | Supported                |
+| MIOpen / MIGraphX              | Not available            |
+| ROCm AI frameworks             | Not available            |
+| CMake HIP language integration | Listed as unsupported    |
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm.docs.amd.com\&sz=32)
+
+HIP SDK for Windows 7.2.0 documentation
+
+This distinction matters for your development work. Your `scan.hip.exe` passing proves that this installed environment can execute those HIP kernels. It does not establish that every HIP API or architecture-specific compiler builtin is supported by that particular installation.
+
+Also, `C:\Rocm10` is a directory name, not a version report. Your OpenCL `3652.0 (PAL,LC)` string does not establish the HIP compiler version.
+
+I would record these three outputs before treating the environment as a reproducible toolchain:
+
+```
+.\hipcc.exe --version
+.\hipconfig.exe --full
+.\hipInfo.exe
+```
+
+In particular, retain the compiler version, HIP runtime version, driver version and compilation target.
+
+## **3. The most important compute instructions for your gfx1031**
+
+This is where the HIP route becomes particularly interesting.
+
+AMD's current ROCm Optimization Guide has architecture-specific builtin availability tables. They are more useful here than guessing which C++ expression the compiler might optimise.
+
+### **Integer dot products**
+
+Confirmed for RDNA2
+
+| HIP compiler builtin      | Data packed in each 32-bit operand | RDNA2                           |
+| ------------------------- | ---------------------------------- | ------------------------------- |
+| `__builtin_amdgcn_udot4`  | 4 × UINT8                          | Yes                             |
+| `__builtin_amdgcn_udot8`  | 8 × UINT4                          | Yes                             |
+| `__builtin_amdgcn_sudot4` | 4 × INT8/UINT8, configurable signs | Yes                             |
+| `__builtin_amdgcn_sudot8` | 8 × INT4/UINT4, configurable signs | Yes                             |
+| `__builtin_amdgcn_sdot4`  | 4 × INT8                           | Not listed as supported builtin |
+| `__builtin_amdgcn_sdot8`  | 8 × INT4                           | Not listed as supported builtin |
+| `__builtin_amdgcn_sdot2`  | 2 × INT16                          | Not listed as supported builtin |
+
+AMD's documentation explicitly makes that distinction.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+There is an important implementation detail: for signed INT8 or INT4 inputs, use the `sudot` builtin with both sign selectors set to `true`. For mixed signed/unsigned operands, set each sign selector independently.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation+1
+
+
+
+For your Q4/Q8 kernels, these are the first two experiments I would run:
+
+```
+// Eight packed 4-bit pairs, signed × signed.
+int acc = __builtin_amdgcn_sudot8(
+    true,  packed_weights,
+    true,  packed_activations,
+    accumulator,
+    false
+);
+
+// Four packed 8-bit pairs, signed × signed.
+acc = __builtin_amdgcn_sudot4(
+    true,  packed_weights,
+    true,  packed_activations,
+    acc,
+    false
+);
+```
+
+These signatures follow AMD's documented compiler builtins.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+They are particularly relevant to quantised matrix-vector multiplication.
+
+However, there is a critical caveat: your GGUF Q4_K/Q5_K/Q8_0 blocks are not automatically in the same layout as these packed operands. You must account for the quantisation layout, scales, zero-points and group structure. The objective is to unpack as little as possible, not to convert the entire block into scalar floats first.
+
+### **FP16 dot products**
+
+Confirmed for RDNA2
+
+AMD documents:
+
+`__builtin_amdgcn_fdot2`
+
+It multiplies two pairs of FP16 inputs and accumulates into FP32. The documented RDNA2 availability is affirmative.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+Conceptually:
+
+```
+float acc = __builtin_amdgcn_fdot2(
+    half2_a,
+    half2_b,
+    accumulator,
+    false
+);
+```
+
+This is useful when you want FP16 inputs but FP32 accumulation.
+
+It is a vector dot-product instruction, not an MFMA matrix unit.
+
+AMD's RX 6700 XT specification lists 26.43 TFLOPS FP16 vector performance against 13.21 TFLOPS FP32 vector performance.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.amd.com\&sz=32)
+
+amd.com
+
+
+
+For your engine, test this against:
+
+- Two packed FP16 multiply-adds.
+- Ordinary FP32 FMA.
+- Your existing FP32 parity path.
+
+Do not change the parity implementation to use lower precision.
+
+## **4. Direct-to-LDS: a very worthwhile RDNA2 feature**
+
+AMD-documented gfx1031 support
+
+This is one of the most interesting opportunities for your particular card.
+
+AMD documents two buffer-based compiler builtins for RDNA2:
+
+- `__builtin_amdgcn_raw_ptr_buffer_load_lds`
+- `__builtin_amdgcn_struct_ptr_buffer_load_lds`
+
+They load data directly into LDS, bypassing VGPR staging.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+The distinction is important:
+
+| Builtin                      | RX 6700 XT    |
+| ---------------------------- | ------------- |
+| `global_load_lds`            | Not supported |
+| `load_to_lds`                | Not supported |
+| `raw_ptr_buffer_load_lds`    | Supported     |
+| `struct_ptr_buffer_load_lds` | Supported     |
+
+AMD documents the buffer-based variants as available on RDNA2, but not on RDNA3 or RDNA4.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation+1
+
+
+
+### **Why this matters for inference**
+
+A conventional tile load does this:
+
+**Conventional load**
+
+GDDR6 / cache
+
+VGPRs
+
+LDS tile
+
+Loads occupy registers before being stored into LDS.
+
+**Buffer load-to-LDS**
+
+GDDR6 / cache
+
+**LDS directly**
+
+Data does not need to occupy ordinary VGPRs on the way into LDS.
+
+AMD explicitly identifies reduced VGPR pressure and potentially higher occupancy as benefits.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+The buffer builtin supports per-lane source offsets, a wave-uniform offset and a compile-time immediate offset. RDNA2 supports transfer sizes of 1, 2 and 4 bytes per lane.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+**Where I would test it:**
+
+- Prefill GEMM tile staging.
+- Q4/Q8 weight staging.
+- Attention K/V tiles.
+- Double-buffered matrix tiles.
+- Any kernel where VGPR pressure is limiting occupancy.
+
+I would not use it automatically for batch-one decode. Direct global-to-LDS staging has its own LDS usage and synchronisation costs. If a weight is loaded once and consumed once, direct register loading may be faster.
+
+### **Another useful feature: cache policy control**
+
+The same RDNA2 buffer-load-to-LDS builtins expose cache policy controls through their `aux` argument.
+
+AMD documents these RDNA2 controls:
+
+| GLC | SLC | DLC | L2 behaviour | L1 behaviour |
+| --- | --- | --- | ------------ | ------------ |
+| 0   | 0   | 0   | Normal LRU   | Normal LRU   |
+| 0   | 0   | 1   | Normal LRU   | Miss/evict   |
+| 0   | 1   | 0   | Stream       | Normal LRU   |
+| 0   | 1   | 1   | No allocate  | Miss/evict   |
+
+GLC also controls L0 access. These are instruction-specific cache controls, not global settings for all HIP loads. AMD recommends temporal caching as the usual default and discusses streaming versus scattered-access choices.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+For your engine I would benchmark:
+
+- Normal cache policy for repeatedly used KV and metadata.
+- Streaming behaviour for sequential weight-page reads.
+- No-allocation behaviour for scattered accesses with little reuse.
+
+Do not force non-temporal loads on all weights. Measure the result.
+
+## **5. Wave32 operations you should use**
+
+Your `hipInfo` reports `warpSize = 32`. AMD's HIP documentation confirms gfx10 and newer use 32-thread waves, and HIP does not support wave64 on gfx10 and newer.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm.docs.amd.com\&sz=32)
+
+HIP 7.16.0 Documentation
+
+
+
+The following are explicitly documented for RDNA2:
+
+| HIP/compiler operation                 | Application                     |
+| -------------------------------------- | ------------------------------- |
+| `__shfl`                               | Lane-to-lane data exchange      |
+| `__shfl_up` / `__shfl_down`            | Reductions and scans            |
+| `__shfl_xor`                           | Butterfly operations            |
+| `__builtin_amdgcn_mov_dpp`             | Fixed-pattern lane permutations |
+| `__builtin_amdgcn_ds_swizzle`          | Lane rearrangement              |
+| `__builtin_amdgcn_ds_permute`          | Lane-addressed movement         |
+| `__builtin_amdgcn_ds_bpermute`         | Lane-addressed retrieval        |
+| `__builtin_amdgcn_permlane16`          | Cross-row lane permutation      |
+| `__builtin_amdgcn_permlanex16`         | Cross-row exchange              |
+| `__builtin_amdgcn_wave_reduce_add_u32` | Wave-wide reduction             |
+
+Sources: AMD's [wavefront builtin reference](https://rocm-handbook.amd.com/projects/amd-rocm-optimization-guide/en/latest/compiler-builtins/cross-arch/wavefront-builtins.html?utm_source=chatgpt.com) and [DPP builtin reference](https://rocm-handbook.amd.com/projects/amd-rocm-optimization-guide/en/latest/compiler-builtins/cross-arch/wavefront-ref/dpp-builtins.html?utm_source=chatgpt.com).&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation+3
+
+
+
+One useful detail: AMD's wave-reduction builtins allow a compiler strategy hint:
+
+- `0`: compiler chooses.
+- `1`: iterative reduction.
+- `2`: DPP-based reduction.
+
+AMD recommends leaving this at zero initially and changing it only when profiling shows a benefit.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+### **Ballot and compaction**
+
+Your device reports:
+
+- `hasWarpVote = 1`
+- `hasWarpBallot = 1`
+- `hasWarpShuffle = 1`
+
+RDNA2 supports `ballot_w32` and `mbcnt_lo`. These can compact active lanes into contiguous output positions without using LDS or a workgroup barrier.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+This is useful beyond normal reductions:
+
+- Sparse expert routing.
+- Token selection.
+- Filtering inactive entries.
+- Compacting nonzero quantisation blocks.
+- Building work queues.
+
+It is worth investigating for MoE routing in particular.
+
+## **6. LDS, occupancy and WGP configuration**
+
+Your numbers:
+
+| Property                                    | Reported   |
+| ------------------------------------------- | ---------- |
+| HIP multiprocessors                         | 20         |
+| Maximum resident threads per multiprocessor | 2,048      |
+| Maximum workgroup threads                   | 1,024      |
+| LDS per workgroup                           | 64 KB      |
+| LDS per multiprocessor                      | 128 KB     |
+| Maximum VGPRs per thread                    | 256 DWORDs |
+| L2 cache                                    | 3 MB       |
+
+The 20 HIP multiprocessors represent 20 WGPs in the reported WGP mode, each containing two CUs. The 128 KB LDS figure is therefore a WGP-level resource, not 128 KB independently available to each of the 40 CUs.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm.docs.amd.com\&sz=32)
+
+HIP 7.17.0 Documentation+1
+
+
+
+I would test these workgroup sizes rather than choosing one universally:
+
+| Threads per block | Waves per block |
+| ----------------- | --------------- |
+| 64                | 2               |
+| 128               | 4               |
+| 256               | 8               |
+| 512               | 16              |
+| 1024              | 32              |
+
+These are wave-count relationships for your 32-lane device. They are not occupancy recommendations.
+
+For example, a 256-thread block using 64 KB LDS has a very different residency profile from a 256-thread block using 8 KB LDS. VGPR pressure can reduce residency further.
+
+The `maxAvailableVgprsPerThread = 256` field is a reported architectural limit, not a measurement of how many VGPRs your kernel actually uses.
+
+**What I would inspect in every compiled kernel:**
+
+- VGPR count.
+- SGPR count.
+- LDS allocation.
+- Scratch/spill usage.
+- Waves per SIMD/WGP.
+- Workgroup residency.
+- Global-load instruction width.
+
+Do not increase tile size just because more LDS exists. A larger tile can increase accumulator registers sufficiently to reduce occupancy.
+
+## **7. Memory hierarchy and streaming**
+
+Your RX 6700 XT has a useful cache hierarchy for inference.
+
+**LDS**
+
+# **128 KB / WGP**
+
+Fast workgroup-local storage
+
+**L2 cache**
+
+# **3 MB**
+
+Your hipInfo report
+
+**Infinity Cache**
+
+# **96 MB**
+
+AMD product specification
+
+**GDDR6**
+
+# **384 GB/s**
+
+Physical memory bandwidth
+
+AMD also advertises up to 1,278 GB/s effective bandwidth through its Infinity Cache specification. That is not the same as sustained GDDR6 bandwidth.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.amd.com\&sz=32)
+
+amd.com
+
+
+
+For your inference engine, I would separate the access patterns:
+
+| Data                         | Access pattern                             | Experiment                           |
+| ---------------------------- | ------------------------------------------ | ------------------------------------ |
+| Model weights                | Predominantly streaming                    | Sequential coalesced reads           |
+| Quantisation scales          | Repeated/local reuse                       | Cache-friendly access                |
+| KV cache                     | Repeated reads, varying sequence positions | Locality-aware layout                |
+| Attention tiles              | Reuse within a block                       | LDS staging                          |
+| Token metadata               | Small and frequently accessed              | Keep hot                             |
+| Temporary activation buffers | Short-lived                                | Avoid unnecessary memory round trips |
+
+### **Streaming from host memory**
+
+Your `hipInfo` reports:
+
+- `canMapHostMemory = 1`
+- `hostNativeAtomicSupported = 1`
+- `isLargeBar = 0`
+- `concurrentKernels = 1`
+
+Interpretation:
+
+**Mapped host memory:** HIP reports that host memory can be mapped. This does not mean host RAM has VRAM-equivalent bandwidth or latency.
+
+**Large BAR:** `isLargeBar = 0` means the device is not reporting a large PCIe BAR configuration. It does not prevent normal GPU VRAM allocations.
+
+**Concurrent kernels:** the runtime reports that concurrent kernel execution is possible. Actual overlap depends on the resource consumption of each kernel.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm.docs.amd.com\&sz=32)
+
+HIP 7.17.0 Documentation+2
+
+
+
+For your weight-streaming design, I would test:
+
+1. Pinned host-memory buffers.
+2. `hipMemcpyAsync` into preallocated device buffers.
+3. Double-buffered weight pages.
+4. Compute on page N while transferring page N+1.
+5. A separate measurement of transfer and compute time.
+
+Your output does not report `asyncEngineCount`, so query that before assuming independent transfer-engine overlap.
+
+Also, OpenCL's SVM capabilities in your `clinfo` output are OpenCL properties. Do not interpret them as proof that HIP supports the same fine-grained shared-memory behaviour.
+
+## **8. Important HIP properties that should influence your engine**
+
+These are easy to overlook.
+
+| Reported property                  | What it means for your implementation                                        |
+| ---------------------------------- | ---------------------------------------------------------------------------- |
+| `cooperativeLaunch = 0`            | Do not depend on grid-wide cooperative kernel launch                         |
+| `cooperativeMultiDeviceLaunch = 0` | No cooperative multi-device kernel launch                                    |
+| `concurrentKernels = 1`            | Independent kernels may overlap                                              |
+| `hasDynamicParallelism = 0`        | Do not design around device-side child kernel launches                       |
+| `hasSyncThreadsExt = 0`            | Do not rely on extended thread-sync capabilities                             |
+| `hasDoubles = 1`                   | FP64 operations are available, but this says nothing about their performance |
+| `hasGlobalInt64Atomics = 1`        | Global 64-bit atomic operations are available                                |
+| `hasSharedInt64Atomics = 1`        | Shared/LDS 64-bit atomics are available                                      |
+| `hasFloatAtomicAdd = 1`            | Floating-point atomic addition is available                                  |
+
+The meanings of `cooperativeLaunch` and `concurrentKernels` are explicitly distinguished in HIP's device-property documentation.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm.docs.amd.com\&sz=32)
+
+HIP 7.17.0 Documentation+1
+
+
+
+One particularly important warning:
+
+`cooperativeLaunch = 0`**&#x20;does not mean cooperative matrices are unsupported.**
+
+It reports a HIP grid-cooperative kernel-launch capability. It is not a matrix instruction or a WMMA capability query.
+
+Separately, RDNA2 does not have the dedicated MFMA/WMMA matrix hardware available on the relevant CDNA and later RDNA generations. Your native dot-product instructions are vector execution facilities, not matrix accelerators.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation+1
+
+
+
+## **9. What I would use RGP and RGA for on Windows**
+
+You have a suitable Windows profiling route.
+
+[AMD Radeon™ GPU Profiler - AMD GPUOpen](https://images.openai.com/static-rsc-4/6cQ8s1Cpo-hc_AfNMJFk15gJOYkoKv-li4Uj_wn-Oy03wfiuSND6D1lIN2vp5mB6zuxJkzh4mYQTAwR74ZQSHFcgR7gBUhBekuxH63TZIphkkfaJUoNNgYFB6At1apFB7o1vO-BZsS2bKEicJUxgM-q8NHOaWOvaTLToYKMnObM?purpose=inline)
+
+**Radeon GPU Profiler**
+
+Use for HIP execution profiling, wave occupancy, GPU timelines and memory behaviour.
+
+[AMD RGP](https://gpuopen.com/rgp/?utm_source=chatgpt.com)
+
+[Disassembly View | GPUOpen Manuals](https://images.openai.com/static-rsc-4/_A1EyxSn7uh549yJF0QXbDZo5a59Js76FcZuZD_ZUR_7JlpwMSIOF1sUScvhTDImAnmWSw-fkn1G5egoyXv4o-KeofRMpNicIi6OH5M9XS_LyH9UxqoscWCyQjN8CRfqTVo-6eo6J8fj7DxDT-Vdvl4oxvQC6g17JZ24jvihghA?purpose=inline)
+
+**Radeon GPU Analyzer**
+
+Use its GUI and Binary Analysis mode to inspect compiled HIP code objects and machine instructions.
+
+[AMD RGA](https://gpuopen.com/rga/?utm_source=chatgpt.com)
+
+RGP 2.7.1 supports the RX 6000 series and HIP compute workloads on Windows 11. RGA 2.15 includes HIP-related binary analysis functionality.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://gpuopen.com\&sz=32)
+
+AMD GPUOpen+1
+
+
+
+For your kernels, I would specifically inspect:
+
+| Kernel                 | ISA evidence to look for                         |
+| ---------------------- | ------------------------------------------------ |
+| Q8 dot product         | `v_dot4_u32_u8`, `v_dot4_i32_i8`                 |
+| Q4 dot product         | `v_dot8_u32_u4`, `v_dot8_i32_i4`                 |
+| FP16 dot               | `v_dot2_f32_f16`                                 |
+| FP16 packed arithmetic | `v_pk_fma_f16`                                   |
+| Direct-to-LDS          | Buffer-load-to-LDS instruction                   |
+| Reduction              | DPP, shuffle or wave reduction instructions      |
+| Quantised unpack       | Avoidable shifts, masks and conversion sequences |
+
+If the builtin compiles but the generated ISA contains a long sequence of scalar operations instead of the expected native instruction, the intended optimisation has not been achieved.
+
+## **10. A concrete experiment plan for your Windows HIP installation**
+
+I would not start by rewriting the entire inference backend.
+
+First, isolate the capabilities using small HIP kernels.
+
+### **Experiment A: native dot instructions**
+
+Build four independent kernels:
+
+| Kernel | Operation                           |
+| ------ | ----------------------------------- |
+| A1     | INT8 unsigned × unsigned            |
+| A2     | INT8 signed × signed using `sudot4` |
+| A3     | INT4 signed × signed using `sudot8` |
+| A4     | FP16 dot2 with FP32 accumulation    |
+
+Measure throughput and numerical error.
+
+### **Experiment B: direct-to-LDS**
+
+Use the same matrix tile and same memory layout for both implementations.
+
+- B1: global load to VGPR followed by LDS store.
+- B2: buffer load directly into LDS.
+
+Measure:
+
+- GPU execution time.
+- VGPR count.
+- LDS occupancy.
+- Global-memory throughput.
+- Scratch spills.
+
+### **Experiment C: subgroup communication**
+
+Compare:
+
+- HIP shuffle operations.
+- DPP.
+- DS permutation.
+- LDS-based reduction.
+
+Do this with 32-lane waves and the same reduction problem.
+
+### **Experiment D: cache behaviour**
+
+Compare normal caching, streaming and no-allocation cache policies using the direct-to-LDS buffer-load path.
+
+Test sequential and scattered access patterns separately. AMD's documentation specifically distinguishes these access patterns.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://rocm-handbook.amd.com\&sz=32)
+
+AMD ROCm™ Optimization Guide 1.0.0 documentation
+
+
+
+### **Experiment E: application kernels**
+
+Only after the small tests, benchmark:
+
+| Workload                | What matters             |
+| ----------------------- | ------------------------ |
+| Q4 GEMV, batch 1        | Decode                   |
+| Q8 GEMV, batch 1        | Decode                   |
+| FP16 GEMV, batch 1      | Decode                   |
+| Q4 GEMM, batch 32/128   | Prefill                  |
+| Q8 GEMM, batch 32/128   | Prefill                  |
+| FP16 GEMM, batch 32/128 | Prefill                  |
+| Attention               | KV access and reductions |
+
+Use HIP events for GPU timing. Separate CPU dispatch time from actual GPU execution.
+
+## **11. My priority order for your RX 6700 XT**
+
+Highest priority
+
+1. `sudot8`**&#x20;and&#x20;**`sudot4`: native signed INT4/INT8 inference arithmetic.
+2. `fdot2`: FP16 inputs with FP32 accumulation.
+3. **Buffer load-to-LDS**: reduce VGPR pressure during tile staging.
+4. **Wave32 reductions and shuffles**: reduce LDS traffic for subgroup operations.
+5. **DPP and DS permutations**: improve quantised unpacking and data rearrangement.
+6. **Cache policy experiments**: distinguish streaming weights from reusable metadata and KV data.
+7. **Double-buffered transfers**: reduce weight-streaming stalls.
+8. **Occupancy tuning**: select block dimensions and tile sizes based on actual register and LDS use.
+
+**The implementation profiles I would create**
+
+| **Profile**     | **Kernel characteristics**                |
+| --------------- | ----------------------------------------- |
+| GFX1031-Q4      | INT4 packed dot + buffer-to-LDS + wave32  |
+| GFX1031-Q8      | INT8 packed dot + FP32 accumulation       |
+| GFX1031-F16     | FP16 dot2 + FP32 accumulation             |
+| GFX1031-PREFILL | LDS-tiled, double-buffered GEMM           |
+| GFX1031-DECODE  | Coalesced streaming GEMV, minimal staging |
+
+**My strongest recommendation:** start with the Q4/Q8 dot-product instructions and buffer-to-LDS. Those are two very concrete RDNA2 capabilities that your HIP implementation can investigate without cooperative matrices or a change in hardware.
+
+The decisive next step is to compile these tests specifically for `gfx1031`, inspect the generated ISA, and then benchmark them. Your existing 79 passing tests establish a functioning baseline, but they do not yet establish that any of these specialised instructions are being used.
+
+----------------------------------------
+
+outputs:
+PS C:\Rocm10\bin> .\hipcc.exe --version
+HIP version: 7.16.26332-d134b7823f
+AMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 0bace1908348b840e6aa1b4b6e12151dae208158)
+Target: x86_64-pc-windows-msvc
+Thread model: posix
+InstalledDir: C:\Rocm10\lib\llvm\bin
+PS C:\Rocm10\bin> .\hipconfig.exe --full
+HIP version: 7.16.26332-d134b7823f
+
+==hipconfig
+HIP_PATH           :C:\Rocm10
+ROCM_PATH          :C:\Rocm10
+HIP_COMPILER       :clang
+HIP_PLATFORM       :amd
+HIP_RUNTIME        :rocclr
+CPP_CONFIG         :/
+
+==hip-clang
+HIP_CLANG_PATH     :c:\Rocm10\lib\llvm\bin
+AMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 0bace1908348b840e6aa1b4b6e12151dae208158)
+Target: x86_64-pc-windows-msvc
+Thread model: posix
+InstalledDir: C:\Rocm10\lib\llvm\bin
+'c:\Rocm10\lib\llvm\bin/llc' is not recognized as an internal or external command,
+operable program or batch file.
+hip-clang-cxxflags :
+ -O3
+hip-clang-ldflags :
+--driver-mode=g++ -O3 -fuse-ld=lld --ld-path="c:\Rocm10\lib\llvm\bin\lld-link.exe" -Llib --hip-link
+
+== Environment Variables
+PATH=C:\VulkanSDK\1.4.363.1\Bin;C:\WINDOWS\system32;C:\WINDOWS;C:\WINDOWS\System32\Wbem;C:\WINDOWS\System32\WindowsPowerShell\v1.0\;C:\WINDOWS\System32\OpenSSH\;C:\Program Files\CMake\bin;C:\Strawberry\c\bin;C:\Strawberry\perl\site\bin;C:\Strawberry\perl\bin;C:\Program Files\Git\cmd;C:\Program Files\dotnet\;C:\Users\rr\.unsloth\studio\bin;c:\Rocm10\bin;C:\Users\rr\.local\bin;C:\Users\rr\.cargo\bin;C:\Users\rr\AppData\Local\hermes\hermes-agent\venv\Scripts;C:\Users\rr\AppData\Local\hermes\bin;C:\WINDOWS\system32;C:\WINDOWS;C:\WINDOWS\System32\Wbem;C:\WINDOWS\System32\WindowsPowerShell\v1.0\;C:\WINDOWS\System32\OpenSSH\;C:\Program Files\CMake\bin;C:\Strawberry\c\bin;C:\Strawberry\perl\site\bin;C:\Strawberry\perl\bin;C:\Program Files\Git\cmd;C:\Program Files\dotnet\;C:\WINDOWS\system32;C:\WINDOWS;C:\WINDOWS\System32\Wbem;C:\WINDOWS\System32\WindowsPowerShell\v1.0\;C:\WINDOWS\System32\OpenSSH\;C:\Program Files\CMake\bin;C:\Strawberry\c\bin;C:\Strawberry\perl\site\bin;C:\Strawberry\perl\bin;C:\Program Files\Git\cmd;C:\Program Files\dotnet\;C:\Users\rr\AppData\Local\Programs\Python\Python312\Scripts\;C:\Users\rr\AppData\Local\Programs\Python\Python312\;C:\Users\rr\AppData\Local\Programs\Python\Launcher\;C:\Users\rr\AppData\Local\Programs\Python\Python314\Scripts\;C:\Users\rr\AppData\Local\Programs\Python\Python314\;C:\Users\rr\AppData\Local\Microsoft\WindowsApps;C:\Users\rr\AppData\Local\Python\bin;C:\Users\rr\AppData\Local\Python\pythoncore-3.14-64;C:\Users\rr\AppData\Local\Python\pyth;C:\Users\rr\AppData\Local\Programs\Microsoft VS Code\bin;C:\Users\rr\AppData\Local\Programs\Ollama;C:\Users\rr\.lmstudio\bin;C:\Users\rr\AppData\Local\Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe;C:\Users\rr\AppData\Local\hermes\node;C:\Users\rr\AppData\Local\Microsoft\WinGet\Packages\BurntSushi.ripgrep.MSVC_Microsoft.Winget.Source_8wekyb3d8bbwe\ripgrep-15.2.0-x86_64-pc-windows-msvc;C:\Users\rr\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.1.2-full_build\bin;C:\Users\rr\AppData\Local\Programs\Cua\cua-driver\bin;C:\Users\rr\.dotnet\tools;C:\Users\rr\AppData\Local\Strata\terminal\current\bin
+
+HIP_CLANG_PATH=c:\Rocm10\lib\llvm\bin
+HIP_PATH=c:\Rocm10
+HIP_PATH_101=c:\Rocm10
+HSA_OVERRIDE_GFX_VERSION=10.3.1
+
+== Windows Display Drivers
+Hostname      :MACX
+Advanced Micro Devices, Inc. C:\WINDOWS\System32\DriverStore\FileRepository\u0205305.inf_amd64_0a0a37c758a0b24b\B026653\atidx9loader64.dll,C:\WINDOWS\System32\DriverStore\FileRepository\u0205305.inf_amd64_0a0a37c758a0b24b\B026653\amdxx64.dll,C:\WINDOWS\System32\DriverStore\FileRepository\u0205305.inf_amd64_0a0a37c758a0b24b\B026653\amdxx64.dll,C:\WINDOWS\System32\DriverStore\FileRepository\u0205305.inf_amd64_0a0a37c758a0b24b\B026653\amdxc64.dll AMD Radeon RX 6700 XT
+
+PS C:\Rocm10\bin> .\hipInfo.exe
+
+--------------------------------------------------------------------------------
+device#                           0
+Name:                             AMD Radeon RX 6700 XT
+pciBusID:                         13
+pciDeviceID:                      0
+pciDomainID:                      0
+multiProcessorCount:              20
+maxThreadsPerMultiProcessor:      2048
+isMultiGpuBoard:                  0
+clockRate:                        2424 Mhz
+memoryClockRate:                  1000 Mhz
+memoryBusWidth:                   192
+totalGlobalMem:                   11.98 GB
+totalConstMem:                    2147483647
+sharedMemPerBlock:                64.00 KB
+canMapHostMemory:                 1
+regsPerBlock:                     131072
+warpSize:                         32
+l2CacheSize:                      3145728
+computeMode:                      0
+maxThreadsPerBlock:               1024
+maxThreadsDim.x:                  1024
+maxThreadsDim.y:                  1024
+maxThreadsDim.z:                  1024
+maxGridSize.x:                    2147483647
+maxGridSize.y:                    65535
+maxGridSize.z:                    65535
+major:                            10
+minor:                            3
+concurrentKernels:                1
+cooperativeLaunch:                0
+cooperativeMultiDeviceLaunch:     0
+isIntegrated:                     0
+maxTexture1D:                     16384
+maxTexture2D.width:               16384
+maxTexture2D.height:              16384
+maxTexture3D.width:               2048
+maxTexture3D.height:              2048
+maxTexture3D.depth:               2048
+hostNativeAtomicSupported:        1
+isLargeBar:                       0
+asicRevision:                     0
+maxSharedMemoryPerMultiProcessor: 128.00 KB
+clockInstructionRate:             1000.00 Mhz
+arch.hasGlobalInt32Atomics:       1
+arch.hasGlobalFloatAtomicExch:    1
+arch.hasSharedInt32Atomics:       1
+arch.hasSharedFloatAtomicExch:    1
+arch.hasFloatAtomicAdd:           1
+arch.hasGlobalInt64Atomics:       1
+arch.hasSharedInt64Atomics:       1
+arch.hasDoubles:                  1
+arch.hasWarpVote:                 1
+arch.hasWarpBallot:               1
+arch.hasWarpShuffle:              1
+arch.hasFunnelShift:              0
+arch.hasThreadFenceSystem:        1
+arch.hasSyncThreadsExt:           0
+arch.hasSurfaceFuncs:             0
+arch.has3dGrid:                   1
+arch.hasDynamicParallelism:       0
+gcnArchName:                      gfx1031
+maxAvailableVgprsPerThread:       256 DWORDs
+peers:
+non-peers:                        device#0
+
+memInfo.total:                    11.98 GB
+memInfo.free:                     11.85 GB (99%)
+
+PS C:\Rocm10\bin>
+
+----------------------
+
+processor on my box is 5600x with 48 GB RAM DDR4 3000 Mhz
+
