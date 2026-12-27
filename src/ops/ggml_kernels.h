@@ -361,6 +361,9 @@ void route_histogram_i32(const std::int32_t* ids, int count, int n_experts,
 //            x[t] = x_row_ids ? x[x_row_ids[t]] : x[t].
 //   down:    out[token_ids ? token_ids[t] : t][r] += weights[t] * (w[r].x[t]).
 bool fused_moe_supported(std::uint32_t type);
+// Broader predicate for the grouped A16 MoE path, which supports Q2_0/NVFP4
+// even though the per-expert fused kernel does not.
+bool grouped_moe_supported(std::uint32_t type);
 bool fused_moe_gate_up_silu_f32(std::uint32_t type, const void* gate_w, const void* up_w,
                                 int rows, int k, const float* x, int tokens, int out_stride,
                                 float* out, const int* x_row_ids, hipStream_t stream);

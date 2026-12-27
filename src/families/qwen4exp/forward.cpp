@@ -552,7 +552,11 @@ void GenericRuntime::Impl::init_qwen4() {
         q4_route_weights_dev = DeviceBuffer::allocate(routes * 4, "qwen4_route_weights");
         q4_grouped_ids_dev = DeviceBuffer::allocate(routes * 4, "qwen4_grouped_ids");
         q4_grouped_weights_dev = DeviceBuffer::allocate(routes * 4, "qwen4_grouped_weights");
-        q4_route_ids_pin = PinnedBuffer::allocate(routes * 4, 0);
+        // The device prefill histogram copies E counters into route_ids_pin, which
+        // can be larger than T*top_k for a small explicit --chunk.
+        const std::size_t route_pin_elems =
+            std::max(routes, static_cast<std::size_t>(c.experts));
+        q4_route_ids_pin = PinnedBuffer::allocate(route_pin_elems * 4, 0);
         q4_route_weights_pin = PinnedBuffer::allocate(routes * 4, 0);
         q4_shexp_gate_dev = DeviceBuffer::allocate(T * 4, "qwen4_shexp_gate");
         q4_shexp_out = DeviceBuffer::allocate(T * H * 4, "qwen4_shexp_out");

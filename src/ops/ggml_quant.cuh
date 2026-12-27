@@ -166,6 +166,12 @@ template <> struct BlockBytes<kIQ1_M> { static constexpr int value = 56; };
 template <> struct BlockBytes<kMXFP4> { static constexpr int value = 17; };
 template <> struct BlockBytes<kNVFP4> { static constexpr int value = 36; };
 
+__device__ __forceinline__ float mxfp4_e8m0(unsigned e) {
+    // E8M0 scale byte: 0 is the subnormal 2^-127 (bits 0x00400000); 1..254
+    // are normal powers of two; 255 is +inf, matching ldexpf(1.0f, e - 127).
+    return e == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(e << 23);
+}
+
 // NVFP4 / MXFP4 codecs. Exact E2M1 values (code 8 is -0), E4M3 / UE4M3 scales including
 // subnormals. Layout matches GGUF block_nvfp4 {d[4], qs[32]} (64 values) and block_mxfp4
 // {e, qs[16]} (32 values); each 16-value NVFP4 sub-block stores value j in the low nibble of
@@ -353,7 +359,7 @@ __device__ __forceinline__ void decode32(const std::uint8_t* blk, float (&v)[32]
             v[j + 16] = d * float(kValuesIq4nl[q >> 4]);
         }
     } else if constexpr (Type == kMXFP4) {
-        const float d = ldexpf(1.0f, int(blk[0]) - 127);
+        const float d = mxfp4_e8m0(blk[0]);
         const std::uint8_t* qs = blk + 1;
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
@@ -412,7 +418,7 @@ __device__ __forceinline__ float decode32_lane(const std::uint8_t* blk, int lane
         const int code = (lane < 16) ? (q & 15) : (q >> 4);
         return d * float(kValuesIq4nl[code]);
     } else if constexpr (Type == kMXFP4) {
-        const float d = ldexpf(1.0f, int(blk[0]) - 127);
+        const float d = mxfp4_e8m0(blk[0]);
         const std::uint8_t q = blk[1 + (lane & 15)];
         const int code = (lane < 16) ? (q & 15) : (q >> 4);
         return nvfp4_e2m1(code) * d;
@@ -430,7 +436,7 @@ __device__ __forceinline__ float decode32_lane(const std::uint8_t* blk, int lane
 // The K index of decoded value `j` (0..7) that `owner` lane holds from decode256.
 template <std::uint32_t Type>
 __device__ __forceinline__ int decode256_index(int owner, int j) {
-    if constexpr (Type == kQ4_K) {
+    if constexpr (Type == kQ4_K || Type == kQ4_K_NATIVE) {
         const int il = owner >> 3;
         const int ir = owner & 7;
         return 64 * il + 4 * ir + ((j < 4) ? j : (32 + j - 4));
@@ -723,22 +729,27 @@ template <std::uint32_t Type>
 __device__ __forceinline__ void decode128(const std::uint8_t* blk, int half, int lane,
                                           float (&v)[4], int (&idx)[4],
                                           const IqTables& tab) {
-    if constexpr (Type == kQ4_K) {
+    if constexpr (Type == kQ4_K || Type == kQ4_K_NATIVE) {
         const std::uint32_t d2w = detail::load_bytes<std::uint32_t>(blk);
         const float dall = dev::fp16_to_f32(std::uint16_t(d2w & 0xFFFFu));
         const float dmin = dev::fp16_to_f32(std::uint16_t(d2w >> 16));
-        const std::uint32_t w0 = detail::load_bytes<std::uint32_t>(blk + 4);
-        const std::uint32_t w1 = detail::load_bytes<std::uint32_t>(blk + 8);
-        const std::uint32_t w2 = detail::load_bytes<std::uint32_t>(blk + 12);
         const int il = half * 2 + (lane >> 4);
         const int ir = lane & 15;
         const int base = 64 * il + 2 * ir;
         int sc0, m0, sc1, m1;
-        detail::k_scale_min6(w0, w1, w2, il, sc0, m0, sc1, m1);
+        if constexpr (Type == kQ4_K) {
+            const std::uint32_t w0 = detail::load_bytes<std::uint32_t>(blk + 4);
+            const std::uint32_t w1 = detail::load_bytes<std::uint32_t>(blk + 8);
+            const std::uint32_t w2 = detail::load_bytes<std::uint32_t>(blk + 12);
+            detail::k_scale_min6(w0, w1, w2, il, sc0, m0, sc1, m1);
+        } else {
+            sc0 = blk[4 + 2 * il]; m0 = blk[12 + 2 * il];
+            sc1 = blk[5 + 2 * il]; m1 = blk[13 + 2 * il];
+        }
         const float d1 = dall * float(sc0), mm1 = dmin * float(m0);
         const float d2 = dall * float(sc1), mm2 = dmin * float(m1);
         const std::uint16_t q16 =
-            detail::load_bytes<std::uint16_t>(blk + 16 + 32 * il + 2 * ir);
+            detail::load_bytes<std::uint16_t>(blk + (Type == kQ4_K ? 16 : 20) + 32 * il + 2 * ir);
         idx[0] = base - half * 128;
         idx[1] = idx[0] + 1;
         idx[2] = idx[0] + 32;
@@ -1012,22 +1023,27 @@ __device__ __forceinline__ void decode128(const std::uint8_t* blk, int half, int
 template <std::uint32_t Type>
 __device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, float (&v)[8],
                                           int (&idx)[8], const IqTables& tab) {
-    if constexpr (Type == kQ4_K) {
+    if constexpr (Type == kQ4_K || Type == kQ4_K_NATIVE) {
         const std::uint32_t d2w = detail::load_bytes<std::uint32_t>(blk);
         const float dall = dev::fp16_to_f32(std::uint16_t(d2w & 0xFFFFu));
         const float dmin = dev::fp16_to_f32(std::uint16_t(d2w >> 16));
-        const std::uint32_t w0 = detail::load_bytes<std::uint32_t>(blk + 4);
-        const std::uint32_t w1 = detail::load_bytes<std::uint32_t>(blk + 8);
-        const std::uint32_t w2 = detail::load_bytes<std::uint32_t>(blk + 12);
         const int il = lane >> 3;
         const int ir = lane & 7;
         const int base = 64 * il + 4 * ir;
         int sc0, m0, sc1, m1;
-        detail::k_scale_min6(w0, w1, w2, il, sc0, m0, sc1, m1);
+        if constexpr (Type == kQ4_K) {
+            const std::uint32_t w0 = detail::load_bytes<std::uint32_t>(blk + 4);
+            const std::uint32_t w1 = detail::load_bytes<std::uint32_t>(blk + 8);
+            const std::uint32_t w2 = detail::load_bytes<std::uint32_t>(blk + 12);
+            detail::k_scale_min6(w0, w1, w2, il, sc0, m0, sc1, m1);
+        } else {
+            sc0 = blk[4 + 2 * il]; m0 = blk[12 + 2 * il];
+            sc1 = blk[5 + 2 * il]; m1 = blk[13 + 2 * il];
+        }
         const float d1 = dall * float(sc0), mm1 = dmin * float(m0);
         const float d2 = dall * float(sc1), mm2 = dmin * float(m1);
         const std::uint32_t q4 =
-            detail::load_bytes<std::uint32_t>(blk + 16 + 32 * il + 4 * ir);
+            detail::load_bytes<std::uint32_t>(blk + (Type == kQ4_K ? 16 : 20) + 32 * il + 4 * ir);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int qb = int((q4 >> (8 * j)) & 0xFFu);
@@ -1292,7 +1308,7 @@ __device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, flo
 // Uses aligned float4/float2 vector loads wherever the superblock layout keeps values contiguous.
 template <std::uint32_t Type>
 __device__ __forceinline__ void load_x8(const float* xr, int lane, float (&x)[8]) {
-    if constexpr (Type == kQ4_K) {
+    if constexpr (Type == kQ4_K || Type == kQ4_K_NATIVE) {
         const int il = lane >> 3;
         const int ir = lane & 7;
         const int base = 64 * il + 4 * ir;
@@ -1332,7 +1348,7 @@ __device__ __forceinline__ void load_x8(const float* xr, int lane, float (&x)[8]
 // while keeping every vector load float4/float2 aligned.
 template <std::uint32_t Type>
 __device__ __forceinline__ void load_x8_padded(const float* sx, int lane, float (&x)[8]) {
-    if constexpr (Type == kQ4_K) {
+    if constexpr (Type == kQ4_K || Type == kQ4_K_NATIVE) {
         const int il = lane >> 3;
         const int ir = lane & 7;
         const int b0 = 2 * il;
@@ -1375,7 +1391,7 @@ __device__ __forceinline__ void load_x8_padded(const float* sx, int lane, float 
 template <std::uint32_t Type>
 __device__ __forceinline__ void load_x8_h_padded(const __half* sx, int lane,
                                                  __half2 (&x)[4]) {
-    if constexpr (Type == kQ4_K) {
+    if constexpr (Type == kQ4_K || Type == kQ4_K_NATIVE) {
         const int il = lane >> 3;
         const int ir = lane & 7;
         const int b0 = 2 * il;

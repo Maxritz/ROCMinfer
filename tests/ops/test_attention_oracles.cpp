@@ -179,7 +179,8 @@ bool run_mla_case(const char* label, int heads, int tokens, int pos0, int qk_dim
 }
 
 bool run_gqa_case(const char* label, int q_heads, int kv_heads, int head_dim, int tokens,
-                   int pos0, int max_context, int window, int cache_rows) {
+                   int pos0, int max_context, int window, int cache_rows,
+                   bool non_causal = false, int split_chunks = 0) {
     const int rows = cache_rows > 0 ? cache_rows : max_context;
     const std::size_t qsz = std::size_t(tokens) * q_heads * head_dim;
     const std::size_t csz = std::size_t(rows) * kv_heads * head_dim;
@@ -199,6 +200,12 @@ bool run_gqa_case(const char* label, int q_heads, int kv_heads, int head_dim, in
     DeviceBuffer kd = DeviceBuffer::allocate(csz * 2, "gqa_k");
     DeviceBuffer vd = DeviceBuffer::allocate(csz * 2, "gqa_v");
     DeviceBuffer od = DeviceBuffer::allocate(qsz * 4, "gqa_o");
+    DeviceBuffer split_state;
+    if (split_chunks > 0) {
+        const std::size_t state_n = std::size_t(tokens) * q_heads * split_chunks * 4u;
+        split_state = DeviceBuffer::allocate(
+            state_n * (std::size_t(head_dim) + 2u) * sizeof(float), "gqa_split");
+    }
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(qd.data(), q.data(), qsz * 4, hipMemcpyHostToDevice,
                                         stream->handle()));
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(kd.data(), k.data(), csz * 2, hipMemcpyHostToDevice,
@@ -223,14 +230,16 @@ bool run_gqa_case(const char* label, int q_heads, int kv_heads, int head_dim, in
             ops::ggml::attention_gqa_f32(
                 qd.as<float>(), kd.as<std::uint16_t>(), vd.as<std::uint16_t>(), tokens, pos0,
                 max_context, q_heads, kv_heads, head_dim, od.as<float>(), stream->handle(), 0.0f,
-                window, cache_rows);
+                window, cache_rows, split_chunks > 0 ? split_state.as<float>() : nullptr,
+                split_chunks, nullptr, non_causal);
         }
         trace.finish();
     } else {
         ops::ggml::attention_gqa_f32(
             qd.as<float>(), kd.as<std::uint16_t>(), vd.as<std::uint16_t>(), tokens, pos0,
             max_context, q_heads, kv_heads, head_dim, od.as<float>(), stream->handle(), 0.0f,
-            window, cache_rows);
+            window, cache_rows, split_chunks > 0 ? split_state.as<float>() : nullptr,
+            split_chunks, nullptr, non_causal);
     }
     stream->synchronize();
 
@@ -249,19 +258,21 @@ bool run_gqa_case(const char* label, int q_heads, int kv_heads, int head_dim, in
                                         stream->handle()));
     stream->synchronize();
 
-    // CPU oracle: causal GQA attention with the same BF16 cache, window and ring rows.
+    // CPU oracle: GQA attention with the same BF16 cache, causal/non-causal mask, window and
+    // ring rows.
     std::vector<float> ref(qsz, 0.0f);
     const int q_per_kv = q_heads / kv_heads;
     const double scale = 1.0 / std::sqrt(double(head_dim));
     for (int t = 0; t < tokens; ++t) {
         const int qpos = pos0 + t;
         const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
+        const int attend_end = non_causal ? (pos0 + tokens - 1) : qpos;
         for (int qh = 0; qh < q_heads; ++qh) {
             const int kvh = qh / q_per_kv;
             const float* qrow = q.data() + (std::size_t(t) * q_heads + qh) * head_dim;
             std::vector<int> cand;
             std::vector<double> scores;
-            for (int s = s_begin; s <= qpos; ++s) {
+            for (int s = s_begin; s <= attend_end; ++s) {
                 if (s < 0 || s >= max_context) continue;
                 const int row = cache_rows > 0 ? (s % cache_rows) : s;
                 if (row < 0 || row >= max_context) continue;
@@ -291,9 +302,9 @@ bool run_gqa_case(const char* label, int q_heads, int kv_heads, int head_dim, in
     const DiffStats st = compare_vectors(ref, got);
     const bool pass = std::isfinite(st.max_abs) && st.max_abs <= 5e-4 && st.cosine > 0.999999 &&
                        kernel_ok;
-    std::printf("GQA %-22s q=%2d kv=%2d D=%3d tok=%2d pos0=%2d win=%2d rows=%2d max_abs=%.3g cosine=%.9f%s %s\n",
+    std::printf("GQA %-22s q=%2d kv=%2d D=%3d tok=%2d pos0=%2d win=%2d rows=%2d split=%2d nc=%d max_abs=%.3g cosine=%.9f%s %s\n",
                 label, q_heads, kv_heads, head_dim, tokens, pos0, window, cache_rows,
-                st.max_abs, st.cosine,
+                split_chunks, int(non_causal), st.max_abs, st.cosine,
                 expect_kernel != nullptr ? (kernel_ok ? " kernel=PASS" : " kernel=FAIL") : "",
                 pass ? "PASS" : "FAIL");
     return pass;
@@ -748,6 +759,17 @@ int main() {
     ok = run_gqa_case("qperkv8", 32, 4, 128, 12, 0, 64, 0, 0) && ok;
     ok = run_gqa_case("qwen4-window-ring", 24, 2, 256, 10, 8, 64, 12, 16) && ok;
     ok = run_gqa_case("qperkv4", 8, 2, 128, 9, 4, 32, 0, 0) && ok;
+    // Non-causal attention (DFlash) must be honoured by every dispatch branch:
+    // query-tiled prefill, tile kernel, grouped decode kernel, fixed/generic fallbacks and
+    // the BF16 split-KV path (split needs span_rows >= 2048).
+    ok = run_gqa_case("nc-prefill-d128", 8, 2, 128, 9, 4, 32, 0, 0, true) && ok;
+    ok = run_gqa_case("nc-tile-d64", 4, 2, 64, 9, 0, 32, 0, 0, true) && ok;
+    ok = run_gqa_case("nc-grouped", 8, 1, 128, 4, 2, 32, 0, 0, true) && ok;
+    ok = run_gqa_case("nc-fixed-d128", 2, 1, 128, 4, 2, 32, 0, 0, true) && ok;
+    ok = run_gqa_case("nc-generic-d64", 2, 1, 64, 4, 2, 32, 0, 0, true) && ok;
+    ok = run_gqa_case("causal-prefill-d128", 8, 2, 128, 9, 4, 32, 0, 0, false) && ok;
+    ok = run_gqa_case("nc-split-d128", 8, 2, 128, 4, 2048, 2056, 0, 0, true, 4) && ok;
+    ok = run_gqa_case("causal-split-d128", 8, 2, 128, 4, 2048, 2056, 0, 0, false, 4) && ok;
 
     // INT8 dense KV attention: grouped GQA kernel for prefill (tokens >= 8), original
     // per-head kernel for small decode batches.

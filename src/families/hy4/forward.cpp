@@ -146,7 +146,8 @@ void GenericRuntime::Impl::init_hy4() {
                 static_cast<int>(req_u("hy_v4_flash.ple.heads_per_ngram"));
             c.engram_head_dim = static_cast<int>(
                 req_u("hy_v4_flash.embedding_length_per_layer_input"));
-            if (c.engram_ngram < 2 || c.engram_heads_per_ngram <= 0 || c.engram_head_dim <= 0)
+            if (c.engram_ngram < 2 || c.engram_ngram > 16 ||
+                c.engram_heads_per_ngram <= 0 || c.engram_head_dim <= 0)
                 throw std::runtime_error("hy4: invalid Engram geometry");
             c.engram_cols = (c.engram_ngram - 1) * c.engram_heads_per_ngram;
             auto read_u64_array = [&](const char* key, std::size_t expect)

@@ -191,7 +191,7 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
                         acc[t] += (t0 + t1) + (t2 + t3);
                     }
                 } else {
-                    const float d = (Type == kMXFP4) ? ldexpf(1.0f, int(blk[0]) - 127)
+                    const float d = (Type == kMXFP4) ? mxfp4_e8m0(blk[0])
                                                      : detail::half_at(blk);
                     constexpr int kQOff = (Type == kQ5_0)   ? 6
                                           : (Type == kQ5_1) ? 8
@@ -300,7 +300,7 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
                         acc[t] += (t0 + t1) + (t2 + t3);
                     }
                 } else {
-                    const float d = (Type == kMXFP4) ? ldexpf(1.0f, int(blk[0]) - 127)
+                    const float d = (Type == kMXFP4) ? mxfp4_e8m0(blk[0])
                                                      : detail::half_at(blk);
                     constexpr int kQOff = (Type == kQ5_0)   ? 6
                                           : (Type == kQ5_1) ? 8
@@ -426,23 +426,80 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
                     }
                 }
             } else {
-                for (int b = 0; b < blocks; ++b) {
-                    if (!row_active) continue;
-                    float v[8];
-                    int idx[8];
-                    decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v, idx,
-                                     iq_tab);
-                    const int kbase = b * 256;
+                // Two-block unroll for multi-token batches (speculative verification and
+                // dense-chain steps): decode two weight superblocks before the activation
+                // dots so the second block's loads overlap the first block's FMAs, while
+                // keeping each token's per-block accumulation order bit-identical.
+                // Large-K projections are intentionally kept on the one-block path: carrying
+                // two decoded superblocks and two activation strips through every lane causes
+                // a severe VGPR/occupancy cliff on gfx1031. The two-block form is only useful
+                // for the small shapes where the original guard permitted it.
+                if (row_active && rows <= 8192 && k <= 4096) {
+                    int b = 0;
+                    for (; b + 1 < blocks; b += 2) {
+                        const std::uint8_t* p0 = wrow + std::uint64_t(b) * kBlockBytes;
+                        const std::uint8_t* p1 = p0 + kBlockBytes;
+                        float v0[8], v1[8];
+                        int i0[8], i1[8];
+                        decode256<Type>(p0, lane, v0, i0, iq_tab);
+                        decode256<Type>(p1, lane, v1, i1, iq_tab);
+                        const int kbase = b * 256;
 #pragma unroll
-                    for (int t = 0; t < NT; ++t) {
-                        if (xp[t] != nullptr) {
-                            float xv[8];
-                            load_x8<Type>(xp[t] + kbase, lane, xv);
-                            const float s0 = fmaf(v[0], xv[0], v[1] * xv[1]);
-                            const float s1 = fmaf(v[2], xv[2], v[3] * xv[3]);
-                            const float s2 = fmaf(v[4], xv[4], v[5] * xv[5]);
-                            const float s3 = fmaf(v[6], xv[6], v[7] * xv[7]);
+                        for (int t = 0; t < NT; ++t) {
+                            if (xp[t] == nullptr) continue;
+                            float xv0[8], xv1[8];
+                            load_x8<Type>(xp[t] + kbase, lane, xv0);
+                            load_x8<Type>(xp[t] + kbase + 256, lane, xv1);
+                            const float s0 = fmaf(v0[0], xv0[0], v0[1] * xv0[1]);
+                            const float s1 = fmaf(v0[2], xv0[2], v0[3] * xv0[3]);
+                            const float s2 = fmaf(v0[4], xv0[4], v0[5] * xv0[5]);
+                            const float s3 = fmaf(v0[6], xv0[6], v0[7] * xv0[7]);
                             acc[t] += (s0 + s1) + (s2 + s3);
+                            const float u0 = fmaf(v1[0], xv1[0], v1[1] * xv1[1]);
+                            const float u1 = fmaf(v1[2], xv1[2], v1[3] * xv1[3]);
+                            const float u2 = fmaf(v1[4], xv1[4], v1[5] * xv1[5]);
+                            const float u3 = fmaf(v1[6], xv1[6], v1[7] * xv1[7]);
+                            acc[t] += (u0 + u1) + (u2 + u3);
+                        }
+                    }
+                    if (b < blocks) {
+                        float v[8];
+                        int idx[8];
+                        decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v, idx,
+                                         iq_tab);
+                        const int kbase = b * 256;
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            if (xp[t] != nullptr) {
+                                float xv[8];
+                                load_x8<Type>(xp[t] + kbase, lane, xv);
+                                const float s0 = fmaf(v[0], xv[0], v[1] * xv[1]);
+                                const float s1 = fmaf(v[2], xv[2], v[3] * xv[3]);
+                                const float s2 = fmaf(v[4], xv[4], v[5] * xv[5]);
+                                const float s3 = fmaf(v[6], xv[6], v[7] * xv[7]);
+                                acc[t] += (s0 + s1) + (s2 + s3);
+                            }
+                        }
+                    }
+                } else {
+                    for (int b = 0; b < blocks; ++b) {
+                        if (!row_active) continue;
+                        float v[8];
+                        int idx[8];
+                        decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v, idx,
+                                         iq_tab);
+                        const int kbase = b * 256;
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            if (xp[t] != nullptr) {
+                                float xv[8];
+                                load_x8<Type>(xp[t] + kbase, lane, xv);
+                                const float s0 = fmaf(v[0], xv[0], v[1] * xv[1]);
+                                const float s1 = fmaf(v[2], xv[2], v[3] * xv[3]);
+                                const float s2 = fmaf(v[4], xv[4], v[5] * xv[5]);
+                                const float s3 = fmaf(v[6], xv[6], v[7] * xv[7]);
+                                acc[t] += (s0 + s1) + (s2 + s3);
+                            }
                         }
                     }
                 }
@@ -626,6 +683,149 @@ __launch_bounds__(256) __global__ void matmul_decode_multirow_kernel(
     }
 }
 
+/**
+ * @brief Multi-row, multi-token block-256 decode kernel.
+ *
+ * Each warp computes `RW` consecutive output rows for up to `NT` tokens. Every weight
+ * superblock is decoded once and reused across the whole token batch (unlike running one
+ * token at a time) and each staged activation strip is loaded once and shared across the
+ * `RW` rows. Per-row/per-block accumulation order is identical to `matmul_decode_kernel`,
+ * so the output is bit-identical to the per-row decode with the same token width.
+ *
+ * The IQ lookup tables used by `Type` are mirrored into shared memory once per block
+ * (same layout as `matmul_decode_kernel`).
+ *
+ * @param w        Weight rows, contiguous block-256 layout.
+ * @param rows     Number of output rows (rows may not be a multiple of 8*RW).
+ * @param k        Inner dimension, a multiple of 256.
+ * @param x        Activation rows [tokens][k] F32.
+ * @param tokens   Total activation rows.
+ * @param token0   First token index covered by this launch.
+ * @param out_stride Output row stride.
+ * @param out      Output [tokens][out_stride] F32.
+ * @param x_row_ids Optional token remap table (nullptr = identity).
+ */
+template <std::uint32_t Type, int RW, int NT>
+__launch_bounds__(256) __global__ void matmul_decode_multirow_nt_kernel(
+    const std::uint8_t* __restrict__ w, int rows, int k, const float* __restrict__ x,
+    int tokens, int token0, int out_stride, float* __restrict__ out,
+    const int* __restrict__ x_row_ids, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    static_assert(IsBlock256<Type>::value, "matmul_decode_multirow_nt_kernel block256");
+    constexpr int kBlockBytes = BlockBytes<Type>::value;
+    constexpr int kTabWords = iq_table_words<Type>();
+    __shared__ int s_src[NT];
+    __shared__ std::uint32_t s_iq_grid[kTabWords > 0 ? kTabWords : 1];
+    __shared__ std::uint8_t s_iq_signs[128];
+    __shared__ std::int8_t s_iq4nl[16];
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid < NT) {
+        const int dst = token0 + tid;
+        s_src[tid] = (dst < tokens) ? (x_row_ids ? x_row_ids[dst] : dst) : -1;
+    }
+    IqTables iq_tab = iq_tables_global();
+    if constexpr (kTabWords > 0 || Type == kIQ4_NL || Type == kIQ4_XS) {
+        iq_tab = load_iq_tables<Type>(s_iq_grid, s_iq_signs, s_iq4nl, tid, 256);
+    }
+    __syncthreads();
+    const int blocks = k >> 8;
+    const int row_base = (int(blockIdx.x) * 8 + warp) * RW;
+    if (row_base >= rows) return;
+    const float* xp[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const int sr = s_src[t];
+        xp[t] = sr >= 0 ? x + std::uint64_t(sr) * k : nullptr;
+    }
+    const std::uint8_t* wrows[RW];
+    bool row_ok[RW];
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        row_ok[r] = row_base + r < rows;
+        const int rr = row_ok[r] ? row_base + r : row_base;
+        wrows[r] = w + std::uint64_t(rr) * blocks * kBlockBytes;
+    }
+    float acc[RW][NT];
+#pragma unroll
+    for (int r = 0; r < RW; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    int b = 0;
+    for (; b + 1 < blocks; b += 2) {
+        float v0[RW][8], v1[RW][8];
+        int idx[RW][8];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            if (!row_ok[r]) continue;
+            decode256<Type>(wrows[r] + std::uint64_t(b) * kBlockBytes, lane, v0[r], idx[r],
+                             iq_tab);
+            decode256<Type>(wrows[r] + std::uint64_t(b + 1) * kBlockBytes, lane, v1[r], idx[r],
+                             iq_tab);
+        }
+        const int kbase = b * 256;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (xp[t] == nullptr) continue;
+            float xv0[8], xv1[8];
+            load_x8<Type>(xp[t] + kbase, lane, xv0);
+            load_x8<Type>(xp[t] + kbase + 256, lane, xv1);
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                if (!row_ok[r]) continue;
+                const float s0 = fmaf(v0[r][0], xv0[0], v0[r][1] * xv0[1]);
+                const float s1 = fmaf(v0[r][2], xv0[2], v0[r][3] * xv0[3]);
+                const float s2 = fmaf(v0[r][4], xv0[4], v0[r][5] * xv0[5]);
+                const float s3 = fmaf(v0[r][6], xv0[6], v0[r][7] * xv0[7]);
+                acc[r][t] += (s0 + s1) + (s2 + s3);
+                const float u0 = fmaf(v1[r][0], xv1[0], v1[r][1] * xv1[1]);
+                const float u1 = fmaf(v1[r][2], xv1[2], v1[r][3] * xv1[3]);
+                const float u2 = fmaf(v1[r][4], xv1[4], v1[r][5] * xv1[5]);
+                const float u3 = fmaf(v1[r][6], xv1[6], v1[r][7] * xv1[7]);
+                acc[r][t] += (u0 + u1) + (u2 + u3);
+            }
+        }
+    }
+    if (b < blocks) {
+        float v[RW][8];
+        int idx[RW][8];
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            if (!row_ok[r]) continue;
+            decode256<Type>(wrows[r] + std::uint64_t(b) * kBlockBytes, lane, v[r], idx[r],
+                             iq_tab);
+        }
+        const int kbase = b * 256;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (xp[t] == nullptr) continue;
+            float xv[8];
+            load_x8<Type>(xp[t] + kbase, lane, xv);
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                if (!row_ok[r]) continue;
+                const float s0 = fmaf(v[r][0], xv[0], v[r][1] * xv[1]);
+                const float s1 = fmaf(v[r][2], xv[2], v[r][3] * xv[3]);
+                const float s2 = fmaf(v[r][4], xv[4], v[r][5] * xv[5]);
+                const float s3 = fmaf(v[r][6], xv[6], v[r][7] * xv[7]);
+                acc[r][t] += (s0 + s1) + (s2 + s3);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RW; ++r) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (s_src[t] < 0) continue;
+            const float sum = warp_sum_32(acc[r][t]);
+            if (row_ok[r] && lane == 0)
+                out[std::uint64_t(token0 + t) * out_stride + row_base + r] = sum;
+        }
+    }
+}
+
 // Decode eight values for one sub-block (four lanes per 32-value block) matching the manual
 // block-32 path of matmul_decode_kernel. Q8_0 values are contiguous eight; other formats split
 // into four low-nibble values at x offset 0 and four high-nibble values at x offset 16.
@@ -642,7 +842,7 @@ __device__ __forceinline__ void decode32_sub8(const std::uint8_t* blk, int sub, 
             w[j + 4] = d * float(int(std::int8_t((qhi >> (8 * j)) & 0xFFu)));
         }
     } else {
-        const float d = (Type == kMXFP4) ? ldexpf(1.0f, int(blk[0]) - 127)
+        const float d = (Type == kMXFP4) ? mxfp4_e8m0(blk[0])
                                          : detail::half_at(blk);
         constexpr int kQOff = (Type == kQ5_0) ? 6 : ((Type == kQ5_1) ? 8 : ((Type == kQ4_1) ? 4 : ((Type == kMXFP4) ? 1 : 2)));
         const std::uint8_t* qp = blk + kQOff + sub * 4;
@@ -2309,29 +2509,35 @@ void launch_matmul_tile64x128(const std::uint8_t* wb, int rows, int k, const flo
  * 52 KiB to 26 KiB per block. Each thread owns a 4-row x 8-token register tile and issues one
  * dot2 per (row, token) pair.
  *
- * `TOKS` is the token tile width (16, 32, 64 or 128) and `TPT` is the number of tokens per
- * thread (1, 2, 4 or 8). The block has `16 * (TOKS / TPT)` threads (16 row groups x
- * TOKS/TPT token groups), so short prompts can trade per-thread register reuse for more
- * warps per block (parallel weight decode and latency hiding) while avoiding a wide token
- * tile that would pad most columns with zeros.
+ * `TOKS` is the token tile width (16, 32, 64 or 128), `TPT` is the number of tokens per
+ * thread (1, 2, 4 or 8) and `RG` is the number of row groups per block (16 or 32). The block
+ * has `RG * (TOKS / TPT)` threads covering `RG` row groups x `TOKS/TPT` token groups; each
+ * thread owns `64 / RG` rows x `TPT` tokens. Larger `RG` trades per-thread accumulator reuse
+ * for more warps per block (more parallel weight decode and latency hiding), which matters for
+ * short prompts and small verification batches where there are few row blocks.
  * Only the operand precision changes (weights were already low-bit quantized; activations are
  * rounded to FP16), the accumulation stays FP32.
  */
-template <std::uint32_t Type, int TOKS, int TPT>
-__launch_bounds__(16 * (TOKS / TPT)) __global__ void matmul_tile64x128_f16_kernel(
+template <std::uint32_t Type, int TOKS, int TPT, int RG = 16, int BM = 64>
+__launch_bounds__(RG * (TOKS / TPT)) __global__ void matmul_tile64x128_f16_kernel(
     const std::uint8_t* __restrict__ w, int rows, int k, const float* __restrict__ x,
     int tokens, int out_stride, float* __restrict__ out, const int* __restrict__ x_row_ids,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     static_assert(TOKS == 16 || TOKS == 32 || TOKS == 64 || TOKS == 128, "TOKS");
     static_assert(TPT == 1 || TPT == 2 || TPT == 4 || TPT == 8, "TPT");
-    constexpr int kBM = 64;
+    static_assert(RG == 16 || RG == 32, "RG");
+    static_assert(BM == 64 || BM == 128, "BM");
+    static_assert(BM % RG == 0, "BM/RG");
+    constexpr int kBM = BM;
     constexpr int kBN = TOKS;
     constexpr int kBK = 128;
-    constexpr int kSwStride = 132, kSxStride = 36;
-    constexpr int kThreads = 16 * (TOKS / TPT);
+    constexpr int kSwStride = RG == 32 ? 134 : 132, kSxStride = 36;
+    constexpr int kThreads = RG * (TOKS / TPT);
     constexpr int kWarps = kThreads / 32;
     constexpr int kTG = TOKS / TPT; // token groups
+    constexpr int kRI = kBM / RG;   // rows per thread
+    constexpr int kRShift = RG == 32 ? 5 : 4;
     constexpr int kTabWords = iq_table_words<Type>();
     __shared__ std::uint32_t s_iq_grid[kTabWords > 0 ? kTabWords : 1];
     __shared__ std::uint8_t s_iq_signs[128];
@@ -2344,15 +2550,15 @@ __launch_bounds__(16 * (TOKS / TPT)) __global__ void matmul_tile64x128_f16_kerne
     const int lane = tid & 31;
     const int row_base = int(blockIdx.x) * kBM;
     const int token_base = int(blockIdx.y) * kBN;
-    const int rg = tid & 15; // 0..15 -> rows rg + 16*ri
-    const int tg = tid >> 4; // 0..kTG-1 -> tokens tg + kTG*ti
+    const int rg = tid & (RG - 1); // 0..RG-1 -> rows rg + RG*ri
+    const int tg = tid >> kRShift;  // 0..kTG-1 -> tokens tg + kTG*ti
     IqTables iq_tab = iq_tables_global();
     if constexpr (kTabWords > 0 || Type == kIQ4_NL || Type == kIQ4_XS) {
         iq_tab = load_iq_tables<Type>(s_iq_grid, s_iq_signs, s_iq4nl, tid, kThreads);
     }
-    float acc[4][TPT];
+    float acc[kRI][TPT];
 #pragma unroll
-    for (int ri = 0; ri < 4; ++ri)
+    for (int ri = 0; ri < kRI; ++ri)
 #pragma unroll
         for (int ti = 0; ti < TPT; ++ti) acc[ri][ti] = 0.0f;
 #pragma unroll 1
@@ -2364,6 +2570,46 @@ __launch_bounds__(16 * (TOKS / TPT)) __global__ void matmul_tile64x128_f16_kerne
             if (grow >= rows) {
 #pragma unroll
                 for (int j = lane; j < kBK; j += 32) dst[j] = __float2half_rn(0.0f);
+            } else if constexpr (IsDense<Type>::value) {
+                // Dense F32/F16/BF16 weights: k must be a multiple of 128; k0 is the element
+                // offset of this 128-wide strip and each lane converts 4 consecutive values.
+                const std::uint8_t* wrow =
+                    w + std::uint64_t(grow) * std::uint64_t(k) * BlockBytes<Type>::value;
+                const int base = k0 + 4 * lane;
+                if constexpr (Type == kF32) {
+                    const float4 q =
+                        *reinterpret_cast<const float4*>(wrow + std::uint64_t(base) * 4);
+                    dst[4 * lane + 0] = __float2half_rn(q.x);
+                    dst[4 * lane + 1] = __float2half_rn(q.y);
+                    dst[4 * lane + 2] = __float2half_rn(q.z);
+                    dst[4 * lane + 3] = __float2half_rn(q.w);
+                } else if constexpr (Type == kF16) {
+                    const __half* q = reinterpret_cast<const __half*>(wrow) + base;
+                    dst[4 * lane + 0] = q[0];
+                    dst[4 * lane + 1] = q[1];
+                    dst[4 * lane + 2] = q[2];
+                    dst[4 * lane + 3] = q[3];
+                } else {
+                    const std::uint16_t* q =
+                        reinterpret_cast<const std::uint16_t*>(wrow) + base;
+                    dst[4 * lane + 0] = __float2half_rn(bf16_to_f32(q[0]));
+                    dst[4 * lane + 1] = __float2half_rn(bf16_to_f32(q[1]));
+                    dst[4 * lane + 2] = __float2half_rn(bf16_to_f32(q[2]));
+                    dst[4 * lane + 3] = __float2half_rn(bf16_to_f32(q[3]));
+                }
+            } else if constexpr (IsBlock32<Type>::value) {
+                // Block-32 formats use 17 B/32-value blocks (MXFP4) and are staged 128
+                // K-elements at a time here: four 32-value blocks per lane.
+                constexpr int kBlockBytes = BlockBytes<Type>::value;
+                const int blocks = k >> 5;
+                const std::uint8_t* wrow =
+                    w + std::uint64_t(grow) * std::uint64_t(blocks) * kBlockBytes;
+                const int b0 = k0 >> 5;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    dst[j * 32 + lane] = __float2half_rn(
+                        decode32_lane<Type>(wrow + std::uint64_t(b0 + j) * kBlockBytes,
+                                              lane));
             } else {
                 constexpr int kBlockBytes = BlockBytes<Type>::value;
                 const int blocks = k >> 8;
@@ -2410,17 +2656,17 @@ __launch_bounds__(16 * (TOKS / TPT)) __global__ void matmul_tile64x128_f16_kerne
             const int sw_base = sub * 32;
 #pragma unroll 1
             for (int kk = 0; kk < 32; kk += 2) {
-                __half2 wv[4], xv[TPT];
+                __half2 wv[kRI], xv[TPT];
 #pragma unroll
                 for (int ti = 0; ti < TPT; ++ti)
                     xv[ti] = *reinterpret_cast<const __half2*>(
                         sx + (tg + ti * kTG) * kSxStride + kk);
 #pragma unroll
-                for (int ri = 0; ri < 4; ++ri)
+                for (int ri = 0; ri < kRI; ++ri)
                     wv[ri] = *reinterpret_cast<const __half2*>(
-                        sw + (rg + ri * 16) * kSwStride + sw_base + kk);
+                        sw + (rg + ri * RG) * kSwStride + sw_base + kk);
 #pragma unroll
-                for (int ri = 0; ri < 4; ++ri)
+                for (int ri = 0; ri < kRI; ++ri)
 #pragma unroll
                     for (int ti = 0; ti < TPT; ++ti)
                         acc[ri][ti] =
@@ -2433,8 +2679,8 @@ __launch_bounds__(16 * (TOKS / TPT)) __global__ void matmul_tile64x128_f16_kerne
         const int gt = token_base + tg + ti * kTG;
         if (gt >= tokens) continue;
 #pragma unroll
-        for (int ri = 0; ri < 4; ++ri) {
-            const int gr = row_base + rg + ri * 16;
+        for (int ri = 0; ri < kRI; ++ri) {
+            const int gr = row_base + rg + ri * RG;
             if (gr < rows) out[std::uint64_t(gt) * out_stride + gr] = acc[ri][ti];
         }
     }
@@ -2446,17 +2692,22 @@ void launch_matmul_tile64x128_f16(const std::uint8_t* wb, int rows, int k, const
                                    const int* x_row_ids, std::uint64_t wbytes,
                                    std::uint64_t out_bytes) {
     const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
-    auto go = [&](auto toks_tag, auto tpt_tag) {
+    auto go = [&](auto toks_tag, auto tpt_tag, auto rg_tag) {
         constexpr int TOKS = decltype(toks_tag)::value;
         constexpr int TPT = decltype(tpt_tag)::value;
-        constexpr int kThreads = 16 * (TOKS / TPT);
+        constexpr int RG = decltype(rg_tag)::value;
+        constexpr int kThreads = RG * (TOKS / TPT);
         const unsigned gy = static_cast<unsigned>((tokens + TOKS - 1) / TOKS);
-        constexpr std::size_t smem = std::size_t(64 * 132 + TOKS * 36) * sizeof(__half);
+        constexpr int kSwStride = RG == 32 ? 134 : 132;
+        constexpr std::size_t smem = std::size_t(64 * kSwStride + TOKS * 36) * sizeof(__half);
         auto ts = ::rocminfer::detail::trace_begin_kernel(
-            "matmul_tile64x128_f16_kernel", gx, gy, 1, kThreads, 1, 1,
+            Type == kMXFP4 ? "matmul_mxfp4_prefill_kernel"
+                            : (RG == 32 ? "matmul_tile64x128_f16_kernel_rg32"
+                                         : "matmul_tile64x128_f16_kernel"),
+            gx, gy, 1, kThreads, 1, 1,
             static_cast<unsigned>(smem), wbytes * gy + std::uint64_t(k) * 4ull, out_bytes);
-        matmul_tile64x128_f16_kernel<Type, TOKS, TPT><<<dim3(gx, gy, 1), kThreads, smem,
-                                                          stream>>>(
+        matmul_tile64x128_f16_kernel<Type, TOKS, TPT, RG><<<dim3(gx, gy, 1), kThreads, smem,
+                                                                 stream>>>(
             wb, rows, k, x, tokens, out_stride, out, x_row_ids, ts.slot, ts.block_end);
         ::rocminfer::detail::trace_end_kernel();
     };
@@ -2464,26 +2715,69 @@ void launch_matmul_tile64x128_f16(const std::uint8_t* wb, int rows, int k, const
     const char* tpt_env = std::getenv("ROCMINFER_RDNA2_F16_TPT");
     const int want_toks = toks_env ? std::atoi(toks_env) : 0;
     const int want_tpt = tpt_env ? std::atoi(tpt_env) : 0;
-    int ntoks = want_toks;
-    if (ntoks != 16 && ntoks != 32 && ntoks != 64 && ntoks != 128)
-        ntoks = tokens <= 16 ? 16 : tokens <= 32 ? 32 : tokens <= 64 ? 64 : 128;
-    int ntpt = want_tpt;
-    if (ntpt <= 0) ntpt = ntoks <= 16 ? 1 : (ntoks <= 32 ? 2 : (ntoks <= 64 ? 4 : 8));
-    if (ntoks == 16) {
-        if (ntpt == 8) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
-        else if (ntpt == 4) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
-        else if (ntpt == 2) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{});
-        else go(std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{});
-    } else if (ntoks == 32) {
-        if (ntpt == 8) go(std::integral_constant<int, 32>{}, std::integral_constant<int, 8>{});
-        else if (ntpt == 4) go(std::integral_constant<int, 32>{}, std::integral_constant<int, 4>{});
-        else go(std::integral_constant<int, 32>{}, std::integral_constant<int, 2>{});
-    } else if (ntoks == 64) {
-        if (ntpt == 4) go(std::integral_constant<int, 64>{}, std::integral_constant<int, 4>{});
-        else go(std::integral_constant<int, 64>{}, std::integral_constant<int, 8>{});
-    } else {
-        go(std::integral_constant<int, 128>{}, std::integral_constant<int, 8>{});
-    }
+    const char* rg_env = std::getenv("ROCMINFER_RDNA2_F16_RG");
+    const int want_rg = rg_env ? std::atoi(rg_env) : 0;
+    // RG32 was tested as a Muse/IQ latency-hiding hypothesis, but the controlled gfx1031
+    // A/B regressed Muse short prefill (34.7 -> 41.4 tok/s when forced back to RG16) without
+    // improving decode. Keep the lower-register RG16 mapping as the production default and
+    // retain RG32 only as an explicit diagnostic override. Both preserve GGUF bytes and the
+    // FP32 accumulation contract.
+    const bool wide_rows = want_rg == 32;
+    auto rg16 = std::integral_constant<int, 16>{};
+    auto rg32 = std::integral_constant<int, 32>{};
+    auto dispatch = [&](auto rg_tag) {
+        int ntoks = want_toks;
+        if (ntoks != 16 && ntoks != 32 && ntoks != 64 && ntoks != 128)
+            ntoks = tokens <= 16 ? 16 : tokens <= 32 ? 32 : tokens <= 64 ? 64 : 128;
+        int ntpt = want_tpt;
+        if (ntpt <= 0) ntpt = ntoks <= 16 ? 1 : (ntoks <= 32 ? 2 : (ntoks <= 64 ? 4 : 8));
+        if (ntoks == 16) {
+            if (ntpt == 8) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{}, rg_tag);
+            else if (ntpt == 4) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, rg_tag);
+            else if (ntpt == 2) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{}, rg_tag);
+            else go(std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, rg_tag);
+        } else if (ntoks == 32) {
+            if (ntpt == 8) go(std::integral_constant<int, 32>{}, std::integral_constant<int, 8>{}, rg_tag);
+            else if (ntpt == 4) go(std::integral_constant<int, 32>{}, std::integral_constant<int, 4>{}, rg_tag);
+            else go(std::integral_constant<int, 32>{}, std::integral_constant<int, 2>{}, rg_tag);
+        } else if (ntoks == 64) {
+            if (ntpt == 4) go(std::integral_constant<int, 64>{}, std::integral_constant<int, 4>{}, rg_tag);
+            else go(std::integral_constant<int, 64>{}, std::integral_constant<int, 8>{}, rg_tag);
+        } else {
+            go(std::integral_constant<int, 128>{}, std::integral_constant<int, 8>{}, rg_tag);
+        }
+    };
+    if (wide_rows) dispatch(rg32);
+    else dispatch(rg16);
+}
+
+/**
+ * @brief Betelgeuse-style 128-row x 64-token IQ GEMM.
+ *
+ * Muse's 256-value IQ superblocks make row reconstruction a material part of
+ * prefill cost. This route gives one workgroup 128 output rows and 64 tokens,
+ * so each decoded half-superblock is consumed by a larger output tile. It
+ * retains the same FP16 operand / FP32 accumulation contract as the existing
+ * tile and is restricted to the explicit Muse dispatch below.
+ */
+template <std::uint32_t Type>
+void launch_matmul_muse_128x64(const std::uint8_t* wb, int rows, int k, const float* x,
+                               int tokens, int out_stride, float* out, hipStream_t stream,
+                               const int* x_row_ids, std::uint64_t wbytes,
+                               std::uint64_t out_bytes) {
+    constexpr int TOKS = 64, TPT = 8, RG = 32, BM = 128;
+    constexpr int kThreads = RG * (TOKS / TPT);
+    const unsigned gx = static_cast<unsigned>((rows + BM - 1) / BM);
+    const unsigned gy = static_cast<unsigned>((tokens + TOKS - 1) / TOKS);
+    constexpr int kSwStride = 134;
+    constexpr std::size_t smem = std::size_t(BM * kSwStride + TOKS * 36) * sizeof(__half);
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "matmul_muse_128x64_f16_kernel", gx, gy, 1, kThreads, 1, 1,
+        static_cast<unsigned>(smem), wbytes * gy + std::uint64_t(k) * 4ull, out_bytes);
+    matmul_tile64x128_f16_kernel<Type, TOKS, TPT, RG, BM><<<dim3(gx, gy, 1), kThreads, smem,
+                                                               stream>>>(
+        wb, rows, k, x, tokens, out_stride, out, x_row_ids, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
 }
 
 // Small-row projection (rows <= 8, dense F32/F16/BF16): two warps per block, each warp
@@ -3062,6 +3356,54 @@ void launch_matmul_decode(const std::uint8_t* wb, int rows, int k, const float* 
     ::rocminfer::detail::trace_end_kernel();
 }
 
+/**
+ * @brief Quant types eligible for the multi-row/multi-token block-256 decode kernel.
+ *
+ * Restricted to the low-bit IQ/K types whose per-weight decode cost dominates their
+ * effective bandwidth; Q4_K/Q5_K/Q6_K keep their tuned decode paths.
+ */
+template <std::uint32_t Type> struct MultirowNTType { static constexpr bool value = false; };
+template <> struct MultirowNTType<kIQ2_XXS> { static constexpr bool value = true; };
+template <> struct MultirowNTType<kIQ2_XS> { static constexpr bool value = true; };
+template <> struct MultirowNTType<kIQ1_S> { static constexpr bool value = true; };
+template <> struct MultirowNTType<kIQ2_S> { static constexpr bool value = true; };
+template <> struct MultirowNTType<kIQ3_S> { static constexpr bool value = true; };
+template <> struct MultirowNTType<kIQ3_XXS> { static constexpr bool value = true; };
+template <> struct MultirowNTType<kIQ4_XS> { static constexpr bool value = true; };
+template <> struct MultirowNTType<kQ2_K> { static constexpr bool value = true; };
+template <> struct MultirowNTType<kQ3_K> { static constexpr bool value = true; };
+
+/**
+ * @brief Launch the multi-row/multi-token block-256 decode kernel.
+ *
+ * @param wb        Weight base pointer.
+ * @param rows      Number of output rows.
+ * @param k         Inner dimension.
+ * @param x         Activation rows.
+ * @param tokens    Total activation rows.
+ * @param token0    First token index for this launch.
+ * @param out_stride Output row stride.
+ * @param out       Output buffer.
+ * @param stream    HIP stream.
+ * @param x_row_ids Optional token remap table.
+ * @param wbytes    Weight bytes for tracing.
+ * @param out_bytes Output bytes for tracing.
+ */
+template <std::uint32_t Type, int RW, int NT>
+void launch_matmul_decode_multirow_nt(const std::uint8_t* wb, int rows, int k, const float* x,
+                                        int tokens, int token0, int out_stride, float* out,
+                                        hipStream_t stream, const int* x_row_ids,
+                                        std::uint64_t wbytes, std::uint64_t out_bytes) {
+    const unsigned grid = static_cast<unsigned>((rows + 8 * RW - 1) / (8 * RW));
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "matmul_decode_multirow_nt_kernel", grid, 1, 1, 256, 1, 1, 0,
+        wbytes + std::uint64_t(k) * 4ull, out_bytes);
+    matmul_decode_multirow_nt_kernel<Type, RW, NT><<<grid, 256, 0, stream>>>(
+        wb, rows, k, x, tokens, token0, out_stride, out, x_row_ids, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
 template <std::uint32_t Type>
 void launch_matmul_tile(const std::uint8_t* wb, int rows, int k, const float* x, int tokens,
                         int out_stride, float* out, hipStream_t stream, const int* x_row_ids,
@@ -3097,6 +3439,25 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
         row_bytes = std::uint64_t(k) * BlockBytes<Type>::value;
     const std::uint64_t wbytes = std::uint64_t(rows) * row_bytes;
     const std::uint64_t out_bytes = std::uint64_t(tokens) * std::uint64_t(rows) * 4ull;
+    if constexpr (IsBlock256<Type>::value && MultirowNTType<Type>::value) {
+        if (tokens >= 1 && tokens <= 8 && x_row_ids == nullptr && (k & 255) == 0 &&
+            rows >= 16 && std::getenv("ROCMINFER_RDNA2_NO_MULTIROW_NT") == nullptr) {
+            int t0 = 0;
+            while (t0 < tokens) {
+                const int rem = tokens - t0;
+                const int nt = rem <= 1 ? 1 : rem <= 2 ? 2 : rem <= 4 ? 4 : rem <= 6 ? 6 : 8;
+                switch (nt) {
+                case 8: launch_matmul_decode_multirow_nt<Type, 2, 8>(wb, rows, k, x, tokens, t0, out_stride, out, stream, x_row_ids, wbytes, out_bytes); break;
+                case 6: launch_matmul_decode_multirow_nt<Type, 2, 6>(wb, rows, k, x, tokens, t0, out_stride, out, stream, x_row_ids, wbytes, out_bytes); break;
+                case 4: launch_matmul_decode_multirow_nt<Type, 2, 4>(wb, rows, k, x, tokens, t0, out_stride, out, stream, x_row_ids, wbytes, out_bytes); break;
+                case 2: launch_matmul_decode_multirow_nt<Type, 2, 2>(wb, rows, k, x, tokens, t0, out_stride, out, stream, x_row_ids, wbytes, out_bytes); break;
+                default: launch_matmul_decode_multirow_nt<Type, 2, 1>(wb, rows, k, x, tokens, t0, out_stride, out, stream, x_row_ids, wbytes, out_bytes); break;
+                }
+                t0 += nt;
+            }
+            return;
+        }
+    }
     if constexpr (Type == kQ5_K || Type == kQ6_K) {
         if (tokens == 1 && x_row_ids == nullptr && (k & 255) == 0) {
             if constexpr (Type == kQ5_K) {
@@ -3179,8 +3540,61 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
                                          x_row_ids, wbytes, out_bytes);
             return;
         }
+        // Dense F32/F16/BF16 prefill: use the 128-wide FP16-operand V_DOT2_F32_F16 tile
+        // (same kernel as block-256 prefill). k must be a multiple of 128.
+        if (tokens > 8 && (k & 127) == 0 &&
+            std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr) {
+            launch_matmul_tile64x128_f16<Type>(wb, rows, k, x, tokens, out_stride, out,
+                                                stream, x_row_ids, wbytes, out_bytes);
+            return;
+        }
     }
     if constexpr (Tile2Supported<Type>::value) {
+        if constexpr (IsBlock32<Type>::value) {
+            // Block-32 dispatch is explicit here because Tile2Supported includes IsBlock32;
+            // this is the only block-32 route. matmul_tile4s uses kBK=64 for block-32 types
+            // and has no K tail, so K % 64 != 0 (e.g. k=96) must use the decode range.
+            if (tokens <= 8 || x_row_ids != nullptr || (k & 63) != 0) {
+                launch_decode_range(0, tokens);
+            } else {
+                const char* tile_mode = std::getenv("ROCMINFER_RDNA2_PREFILL_TILE");
+                const bool force_decode =
+                    tile_mode != nullptr && std::strcmp(tile_mode, "decode") == 0;
+                const bool force_tile4s =
+                    tile_mode != nullptr && std::strcmp(tile_mode, "tile4s") == 0;
+                const bool force_f16_tile =
+                    tile_mode != nullptr &&
+                    (std::strcmp(tile_mode, "64x128") == 0 ||
+                     std::strcmp(tile_mode, "mxfp4") == 0);
+                if (force_decode) {
+                    launch_decode_range(0, tokens);
+                } else {
+                    bool use_f16_tile = false;
+                    if ((k & 127) == 0 &&
+                        std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr) {
+                        if (force_f16_tile) {
+                            use_f16_tile = true;
+                        } else if constexpr (Type == kMXFP4) {
+                            use_f16_tile =
+                                !force_tile4s &&
+                                std::getenv("ROCMINFER_RDNA2_MXFP4_PREFILL") != nullptr;
+                        }
+                    }
+                    if (use_f16_tile) {
+                        // MXFP4 multi-token prefill candidate: 64-row x TOKS-token
+                        // FP16-operand / FP32-accumulate tile with native block-32 E8M0
+                        // decoding into LDS, reusing decoded weights across all tokens.
+                        launch_matmul_tile64x128_f16<Type>(wb, rows, k, x, tokens, out_stride,
+                                                            out, stream, nullptr, wbytes,
+                                                            out_bytes);
+                    } else {
+                        launch_matmul_tile4s<Type>(wb, rows, k, x, tokens, out_stride, out,
+                                                   stream, nullptr, wbytes, out_bytes,
+                                                   splitk_scratch, splitk_floats);
+                    }
+                }
+            }
+        } else {
         // Prefill dispatch: block-256 formats with wide prompts use the 32x128 tile (halves
         // repeated weight decode), medium/wide prompts use the 128-thread 64x64 tile, and
         // narrow prompts / short tails use the 32-token tile or the lane=K decode kernel.
@@ -3188,10 +3602,26 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
         const unsigned blocks8 =
             static_cast<unsigned>((rows + 63) / 64) * static_cast<unsigned>((tokens + 63) / 64);
         if constexpr (IsBlock256<Type>::value) {
+            // The Muse-specific 128x64 GEMM is opt-in while its resource profile is being
+            // established. It is only useful once the token tile is substantially populated;
+            // short prompts retain the tuned 16/32-token routes below.
+            if constexpr (Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ3_XXS ||
+                          Type == kIQ1_S || Type == kIQ3_S || Type == kIQ2_S ||
+                          Type == kIQ4_XS || Type == kIQ1_M) {
+                if (tokens >= 64 && std::getenv("ROCMINFER_RDNA2_MUSE_GEMM_128X64") != nullptr) {
+                    launch_matmul_muse_128x64<Type>(wb, rows, k, x, tokens, out_stride, out,
+                                                    stream, x_row_ids, wbytes, out_bytes);
+                    return;
+                }
+            }
             // Diagnostic/per-family tuning override for block-256 prefill kernel selection.
             // Only affects prefill batches (tokens >= 9); output must remain identical.
             const char* tile_mode = std::getenv("ROCMINFER_RDNA2_PREFILL_TILE");
             if (tile_mode != nullptr && tokens >= 9) {
+                if (std::strcmp(tile_mode, "decode") == 0) {
+                    launch_decode_range(0, tokens);
+                    return;
+                }
                 if (std::strcmp(tile_mode, "32x128") == 0) {
                     launch_matmul_tile32x128<Type>(wb, rows, k, x, tokens, out_stride, out,
                                                     stream, x_row_ids, wbytes, out_bytes);
@@ -3268,30 +3698,28 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
             launch_matmul_tile2<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
                                       x_row_ids, wbytes, out_bytes);
         } else {
-            const int full = tokens / 32;
-            const int rem = tokens - full * 32;
-            if (rem >= 25) {
-                launch_matmul_tile4s<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
-                                           x_row_ids, wbytes, out_bytes, splitk_scratch,
-                                           splitk_floats);
+            // matmul_tile4s uses kBK=64 for dense/block-32 types and has no K tail.
+            if ((k & 63) != 0) {
+                launch_decode_range(0, tokens);
             } else {
-                if (full > 0) {
-                    const int tn = full * 32;
-                    launch_matmul_tile4s<Type>(wb, rows, k, x, tn, out_stride, out, stream,
+                const int full = tokens / 32;
+                const int rem = tokens - full * 32;
+                if (rem >= 25) {
+                    launch_matmul_tile4s<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
                                                x_row_ids, wbytes, out_bytes, splitk_scratch,
                                                splitk_floats);
+                } else {
+                    if (full > 0) {
+                        const int tn = full * 32;
+                        launch_matmul_tile4s<Type>(wb, rows, k, x, tn, out_stride, out, stream,
+                                                   x_row_ids, wbytes, out_bytes, splitk_scratch,
+                                                   splitk_floats);
+                    }
+                    if (rem > 0) launch_decode_range(full * 32, tokens);
                 }
-                if (rem > 0) launch_decode_range(full * 32, tokens);
             }
         }
-    } else if constexpr (IsBlock32<Type>::value) {
-        if (tokens <= 8 || x_row_ids != nullptr || (k & 31) != 0) {
-            launch_decode_range(0, tokens);
-        } else {
-            // Prefill: weight reuse across M tokens.
-            launch_matmul_tile4s<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
-                                       nullptr, wbytes, out_bytes, splitk_scratch, splitk_floats);
-        }
+        }  // !IsBlock32 (block-256 / dense chain)
     } else if constexpr (IsBlock64<Type>::value || IsBlock128<Type>::value) {
         launch_decode_range(0, tokens);
     } else if (tokens <= 8) {
@@ -3435,7 +3863,8 @@ void launch_fused_down_scatter_type(const void* w_dev, int rows, int k, const fl
     else
         row_bytes = std::uint64_t(k) * BlockBytes<Type>::value;
     const std::uint64_t wbytes = std::uint64_t(rows) * row_bytes;
-    const std::uint64_t out_bytes = std::uint64_t(tokens) * std::uint64_t(rows) * 8ull;
+    // fused_down_scatter writes FP32 output.
+    const std::uint64_t out_bytes = std::uint64_t(tokens) * std::uint64_t(rows) * 4ull;
     int t0 = 0;
     while (t0 < tokens) {
         const int rem = tokens - t0;
@@ -3709,13 +4138,30 @@ __launch_bounds__(256) __global__ void gather_dequant_rows_kernel(
 }
 
 template <std::uint32_t Type>
+inline std::uint64_t traced_stored_row_bytes(int elems) {
+    if constexpr (IsBlock256<Type>::value)
+        return std::uint64_t(elems >> 8) * BlockBytes<Type>::value;
+    else if constexpr (IsBlock32<Type>::value)
+        return std::uint64_t(elems >> 5) * BlockBytes<Type>::value;
+    else if constexpr (IsBlock64<Type>::value)
+        return std::uint64_t(elems >> 6) * BlockBytes<Type>::value;
+    else if constexpr (IsBlock128<Type>::value)
+        return std::uint64_t(elems >> 7) * BlockBytes<Type>::value;
+    else if constexpr (IsNvfp4<Type>::value)
+        return std::uint64_t(elems >> 6) * 36ull;
+    else
+        return std::uint64_t(elems) * BlockBytes<Type>::value;
+}
+
+template <std::uint32_t Type>
 void launch_gather_dequant_rows(const void* src, const int* row_ids_dev, int rows_total, int count, int row_elems, float* out,
                          hipStream_t stream) {
     if (count <= 0) return;
     const unsigned grid = static_cast<unsigned>(count);
+    const std::uint64_t wrow = traced_stored_row_bytes<Type>(row_elems);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "gather_dequant_rows_kernel", grid, 1, 1, 256, 1, 1, 0,
-        std::uint64_t(count) * std::uint64_t(row_elems) * 2ull,
+        std::uint64_t(count) * wrow,
         std::uint64_t(count) * std::uint64_t(row_elems) * 4ull);
     gather_dequant_rows_kernel<Type><<<grid, 256, 0, stream>>>(
         static_cast<const std::uint8_t*>(src), row_ids_dev, rows_total, count, row_elems, out, ts.slot, ts.block_end);
@@ -3728,9 +4174,10 @@ void launch_dequant_rows(const void* src, int rows, int row_elems, float* out,
                          hipStream_t stream) {
     if (rows <= 0) return;
     const unsigned grid = static_cast<unsigned>(rows);
+    const std::uint64_t wrow = traced_stored_row_bytes<Type>(row_elems);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "dequant_rows_kernel", grid, 1, 1, 256, 1, 1, 0,
-        std::uint64_t(rows) * std::uint64_t(row_elems) * 2ull,
+        std::uint64_t(rows) * wrow,
         std::uint64_t(rows) * std::uint64_t(row_elems) * 4ull);
     dequant_rows_kernel<Type><<<grid, 256, 0, stream>>>(
         static_cast<const std::uint8_t*>(src), rows, row_elems, out, ts.slot, ts.block_end);
@@ -4207,7 +4654,7 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel_fixed(
     int q_heads, int kv_heads, float* __restrict__ out, float score_scale, int window,
     int cache_rows, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end,
-    const int* __restrict__ pos_dev = nullptr) {
+    const int* __restrict__ pos_dev = nullptr, bool non_causal = false) {
     (void)max_context;
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     if (pos_dev) pos0 = *(const volatile int*)pos_dev;
@@ -4239,7 +4686,8 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel_fixed(
     float l = 0.0f;
 
     const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
-    for (int s = s_begin + warp; s <= qpos; s += kMaxWarps) {
+    const int attend_end = non_causal ? (pos0 + tokens - 1) : qpos;
+    for (int s = s_begin + warp; s <= attend_end; s += kMaxWarps) {
         const int row = (cache_rows > 0) ? (s % cache_rows) : s;
         const std::uint16_t* krow =
             k_cache + (std::uint64_t(row) * kv_heads + kvh) * D;
@@ -4282,7 +4730,7 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel_fixed(
     for (int r = 0; r < R; ++r) part_out[warp * kMaxD + lane + 32 * r] = acc[r];
     __syncthreads();
     if (warp != 0) return;
-    const int valid_warps = min(kMaxWarps, qpos - s_begin + 1);
+    const int valid_warps = min(kMaxWarps, attend_end - s_begin + 1);
     float gm = -INFINITY;
     for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
     float gl = 0.0f;
@@ -4310,7 +4758,8 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_split_kernel(
     const std::uint16_t* __restrict__ v_cache, int tokens, int pos0, int max_context,
     int q_heads, int kv_heads, int chunks, int cache_rows, float* __restrict__ state_m,
     float* __restrict__ state_l, float* __restrict__ state_acc, float score_scale, int window,
-    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end,
+    bool non_causal = false) {
     (void)max_context;
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr int R = D / 32;
@@ -4336,10 +4785,11 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_split_kernel(
     float l = 0.0f;
 
     const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
-    const int span = qpos - s_begin + 1;
+    const int attend_end = non_causal ? (pos0 + tokens - 1) : qpos;
+    const int span = attend_end - s_begin + 1;
     const int per = ((span + chunks - 1) / chunks + 3) & ~3;
     const int lo = s_begin + chunk * per;
-    const int hi = min(qpos + 1, lo + per);
+    const int hi = min(attend_end + 1, lo + per);
     for (int s = lo + warp; s < hi; s += 4) {
         const int row = (cache_rows > 0) ? (s % cache_rows) : s;
         const std::uint16_t* krow = k_cache + (std::uint64_t(row) * kv_heads + kvh) * D;
@@ -4390,7 +4840,8 @@ void launch_attention_gqa_bf16_split(const float* q, const std::uint16_t* k_cach
                                     const std::uint16_t* v_cache, int tokens, int pos0,
                                     int max_context, int q_heads, int kv_heads, float* out,
                                     float score_scale, int window, int cache_rows,
-                                    int chunks, float* state, hipStream_t stream) {
+                                    int chunks, float* state, hipStream_t stream,
+                                    bool non_causal = false) {
     const int blocks = tokens * q_heads * chunks;
     const std::size_t state_n = std::size_t(tokens) * q_heads * chunks * 4;
     float* state_m = state;
@@ -4403,7 +4854,8 @@ void launch_attention_gqa_bf16_split(const float* q, const std::uint16_t* k_cach
         state_n * std::size_t(D + 2) * 4ull);
     attention_gqa_bf16_split_kernel<D><<<static_cast<unsigned>(blocks), 128, 0, stream>>>(
         q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, chunks,
-        cache_rows, state_m, state_l, state_acc, score_scale, window, ts.slot, ts.block_end);
+        cache_rows, state_m, state_l, state_acc, score_scale, window, ts.slot, ts.block_end,
+        non_causal);
     ::rocminfer::detail::trace_end_kernel();
     const unsigned fgrid = static_cast<unsigned>(tokens * q_heads);
     auto ft = ::rocminfer::detail::trace_begin_kernel(
@@ -5126,7 +5578,7 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel(
     int q_heads, int kv_heads, int head_dim, float* __restrict__ out, float score_scale,
     int window, int cache_rows, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end,
-    const int* __restrict__ pos_dev = nullptr) {
+    const int* __restrict__ pos_dev = nullptr, bool non_causal = false) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     if (pos_dev) pos0 = *(const volatile int*)pos_dev;
     constexpr int kMaxD = 512;
@@ -5159,7 +5611,8 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel(
     float l = 0.0f;
 
     const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
-    for (int s = s_begin + warp; s <= qpos; s += kMaxWarps) {
+    const int attend_end = non_causal ? (pos0 + tokens - 1) : qpos;
+    for (int s = s_begin + warp; s <= attend_end; s += kMaxWarps) {
         const int row = (cache_rows > 0) ? (s % cache_rows) : s;
         const std::uint16_t* krow =
             k_cache + (std::uint64_t(row) * kv_heads + kvh) * head_dim;
@@ -5202,7 +5655,7 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel(
     }
     __syncthreads();
     if (warp != 0) return;
-    const int valid_warps = min(kMaxWarps, qpos - s_begin + 1);
+    const int valid_warps = min(kMaxWarps, attend_end - s_begin + 1);
     float gm = -INFINITY;
     for (int w = 0; w < valid_warps; ++w) gm = fmaxf(gm, part_m[w]);
     float gl = 0.0f;
@@ -5361,7 +5814,7 @@ __launch_bounds__(256) __global__ void attention_gqa_tile_kernel(
     const std::uint16_t* __restrict__ v_cache, int tokens, int pos0, int max_context,
     int q_heads, int kv_heads, int head_dim, float* __restrict__ out, float score_scale,
     int window, int cache_rows, TraceSlot* __restrict__ trace_slot,
-    unsigned int* __restrict__ trace_block_end) {
+    unsigned int* __restrict__ trace_block_end, bool non_causal = false) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr int kMaxC = 4;
     const int q_per_kv = q_heads / kv_heads;
@@ -5407,10 +5860,11 @@ __launch_bounds__(256) __global__ void attention_gqa_tile_kernel(
     const int min_begin =
         (window > 0 && qpos_min - window + 1 > 0) ? (qpos_min - window + 1) : 0;
     const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
+    const int attend_end = non_causal ? (pos0 + tokens - 1) : qpos_max;
     const int elems = 2 * head_dim;
-    for (int s0 = min_begin; s0 <= qpos_max; s0 += kBatch) {
+    for (int s0 = min_begin; s0 <= attend_end; s0 += kBatch) {
         __syncthreads();
-        const int nb = min(kBatch, qpos_max - s0 + 1);
+        const int nb = min(kBatch, attend_end - s0 + 1);
         for (int pp = 0; pp < nb; ++pp) {
             const int s = s0 + pp;
             const int row = (cache_rows > 0) ? (s % cache_rows) : s;
@@ -5432,7 +5886,7 @@ __launch_bounds__(256) __global__ void attention_gqa_tile_kernel(
         if (t_active) {
             for (int pp = 0; pp < nb; ++pp) {
                 const int s = s0 + pp;
-                if (s < s_begin || s > qpos) continue;
+                if (s < s_begin || s > attend_end) continue;
                 const float* kp = smem + (pp * 2) * head_dim;
                 const float* vp = smem + (pp * 2 + 1) * head_dim;
                 float dot = 0.0f;
@@ -5576,6 +6030,10 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
     const int t_end = min(tokens, t0 + bq);
     const int qpos_tile_max = pos0 + t_end - 1;
     const int qpos_tile_min = pos0 + t0;
+    // Non-causal attention must see the whole prompt, not just the last query
+    // in this query tile: a query tile before the final one has qpos_tile_max
+    // smaller than pos0 + tokens - 1.
+    const int attend_max = non_causal ? (pos0 + tokens - 1) : qpos_tile_max;
     const int min_begin =
         (window > 0 && qpos_tile_min - window + 1 > 0) ? (qpos_tile_min - window + 1) : 0;
 
@@ -5623,9 +6081,9 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
         }
     }
 
-    for (int s0 = min_begin; s0 <= qpos_tile_max; s0 += BK) {
+    for (int s0 = min_begin; s0 <= attend_max; s0 += BK) {
         __syncthreads();
-        const int nb = min(BK, qpos_tile_max - s0 + 1);
+        const int nb = min(BK, attend_max - s0 + 1);
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
             const int idx = tid + it * 256;
@@ -5655,7 +6113,7 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
             bool any = false;
 #pragma unroll
             for (int i = 0; i < NQ; ++i) {
-                const int attend_hi = non_causal ? qpos_tile_max : qv_pos[i];
+                const int attend_hi = non_causal ? attend_max : qv_pos[i];
                 act[i] = qv_ok[i] && s <= attend_hi && s >= qv_sbegin[i];
                 any = any || act[i];
             }
@@ -8740,7 +9198,7 @@ __launch_bounds__(256) __global__ void mla_absorb_block32_kernel(
     const int qk_width = kv_rank + rope_dim;
     const float* qbase =
         q_proj + std::uint64_t(t) * q_row_stride + std::uint64_t(h) * head_dim_q;
-    if (tid < nope_dim) qn[tid] = qbase[tid];
+    for (int i = tid; i < nope_dim; i += 256) qn[i] = qbase[i];
     float* qrow = q_cat + (std::uint64_t(t) * heads + h) * qk_width;
     if (tid < rope_dim) qrow[kv_rank + tid] = qbase[nope_dim + tid];
     __syncthreads();
@@ -9225,6 +9683,7 @@ void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const fl
     case kQ2_K: launch_matmul_type<kQ2_K>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kQ3_K: launch_matmul_type<kQ3_K>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kQ4_K: launch_matmul_type<kQ4_K>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
+    case kQ4_K_NATIVE: launch_matmul_type<kQ4_K_NATIVE>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kQ5_K: launch_matmul_type<kQ5_K>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kQ6_K: launch_matmul_type<kQ6_K>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kIQ2_XXS: launch_matmul_type<kIQ2_XXS>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
@@ -9261,8 +9720,7 @@ bool fused_moe_supported(std::uint32_t type) {
     switch (type) {
     case kF32: case kF16: case kBF16:
     case kQ4_0: case kQ4_1: case kQ5_0: case kQ5_1: case kQ8_0: case kIQ4_NL: case kMXFP4:
-    case kQ2_0: case kNVFP4:
-    case kQ2_K: case kQ3_K: case kQ4_K: case kQ5_K: case kQ6_K:
+    case kQ2_K: case kQ3_K: case kQ4_K: case kQ4_K_NATIVE: case kQ5_K: case kQ6_K:
     case kIQ2_XXS: case kIQ2_XS: case kIQ3_XXS: case kIQ1_S:
     case kIQ3_S: case kIQ2_S: case kIQ4_XS: case kIQ1_M:
     case kTQ1_0: case kTQ2_0:
@@ -9270,6 +9728,10 @@ bool fused_moe_supported(std::uint32_t type) {
     default:
         return false;
     }
+}
+
+bool grouped_moe_supported(std::uint32_t type) {
+    return fused_moe_supported(type) || type == kQ2_0 || type == kNVFP4;
 }
 
 bool fused_moe_gate_up_silu_f32(std::uint32_t type, const void* gate_w, const void* up_w,
@@ -9290,6 +9752,7 @@ bool fused_moe_gate_up_silu_f32(std::uint32_t type, const void* gate_w, const vo
     case kQ2_K: launch_fused_gate_up_silu_type<kQ2_K>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kQ3_K: launch_fused_gate_up_silu_type<kQ3_K>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kQ4_K: launch_fused_gate_up_silu_type<kQ4_K>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
+    case kQ4_K_NATIVE: launch_fused_gate_up_silu_type<kQ4_K_NATIVE>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kQ5_K: launch_fused_gate_up_silu_type<kQ5_K>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kQ6_K: launch_fused_gate_up_silu_type<kQ6_K>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kIQ2_XXS: launch_fused_gate_up_silu_type<kIQ2_XXS>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
@@ -9324,6 +9787,7 @@ bool fused_moe_gate_up_geglu_f32(std::uint32_t type, const void* gate_w, const v
     case kQ2_K: launch_fused_gate_up_silu_type<kQ2_K, true>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kQ3_K: launch_fused_gate_up_silu_type<kQ3_K, true>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kQ4_K: launch_fused_gate_up_silu_type<kQ4_K, true>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
+    case kQ4_K_NATIVE: launch_fused_gate_up_silu_type<kQ4_K_NATIVE, true>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kQ5_K: launch_fused_gate_up_silu_type<kQ5_K, true>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kQ6_K: launch_fused_gate_up_silu_type<kQ6_K, true>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
     case kIQ2_XXS: launch_fused_gate_up_silu_type<kIQ2_XXS, true>(gate_w, up_w, rows, k, x, tokens, out_stride, out, x_row_ids, stream); return true;
@@ -9359,6 +9823,7 @@ bool fused_moe_down_scatter_f32(std::uint32_t type, const void* w, int rows, int
     case kQ2_K: launch_fused_down_scatter_type<kQ2_K>(w, rows, k, x, tokens, out_stride, out, token_ids, weights, stream); return true;
     case kQ3_K: launch_fused_down_scatter_type<kQ3_K>(w, rows, k, x, tokens, out_stride, out, token_ids, weights, stream); return true;
     case kQ4_K: launch_fused_down_scatter_type<kQ4_K>(w, rows, k, x, tokens, out_stride, out, token_ids, weights, stream); return true;
+    case kQ4_K_NATIVE: launch_fused_down_scatter_type<kQ4_K_NATIVE>(w, rows, k, x, tokens, out_stride, out, token_ids, weights, stream); return true;
     case kQ5_K: launch_fused_down_scatter_type<kQ5_K>(w, rows, k, x, tokens, out_stride, out, token_ids, weights, stream); return true;
     case kQ6_K: launch_fused_down_scatter_type<kQ6_K>(w, rows, k, x, tokens, out_stride, out, token_ids, weights, stream); return true;
     case kIQ2_XXS: launch_fused_down_scatter_type<kIQ2_XXS>(w, rows, k, x, tokens, out_stride, out, token_ids, weights, stream); return true;
@@ -9442,6 +9907,18 @@ __device__ __forceinline__ std::uint32_t iq4nl_lookup4(std::uint32_t nibs) {
     return lo ^ ((lo ^ hi) & mask);
 }
 
+
+// Expand a 4-bit sign mask to four 0xFF/0x00 bytes (bit j -> byte j).
+__device__ __forceinline__ std::uint32_t iq_sign_mask4(unsigned nib) {
+    return (((nib & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
+}
+
+// Apply a packed byte sign mask to small positive grid bytes, producing signed int8 lanes.
+// Every IQ grid byte is >= 1, so (byte ^ 0xFF) + 1 never carries between lanes.
+__device__ __forceinline__ std::uint32_t iq_signed_grid4(std::uint32_t bytes,
+                                                           std::uint32_t mask) {
+    return (bytes ^ mask) + (mask & 0x01010101u);
+}
 
 template <std::uint32_t Type, int NT, int NROW, bool X2 = false>
 __device__ __forceinline__ void dot4_rows_partial(
@@ -9888,7 +10365,7 @@ __device__ __forceinline__ void dot4_rows_partial(
             }
         }
     } else if constexpr (Type == kIQ2_XXS) {
-        // IQ2_XXS grid codes are ±{8,25,43} (exact int8 values) scaled by one FP32 group
+        // IQ2_XXS grid codes are Â±{8,25,43} (exact int8 values) scaled by one FP32 group
         // scale d = d0*(0.5+scale4)*0.25 per 32-value block. Unpack each lane's 8 codes to
         // two int8x4 words, then dot with the quantized activation block through sdot4.
         const int blocks = k >> 8;
@@ -10009,6 +10486,135 @@ __device__ __forceinline__ void dot4_rows_partial(
                         c += dw[r] * xscale1 * float(dp2);
                     }
                     out[r][t] += c;
+                }
+            }
+        }
+    } else if constexpr (Type == kIQ3_S) {
+        const int blocks = k >> 8;
+        const int s = lane >> 2;
+        const int sub = lane & 3;
+        const int xpos_in_block = 8 * lane;
+        for (int b = 0; b < blocks; ++b) {
+            std::uint32_t code_lo[NROW], code_hi[NROW];
+            float dw[NROW];
+#pragma unroll
+            for (int r = 0; r < NROW; ++r) {
+                const std::uint8_t* blk = wrow[r] + std::uint64_t(b) * 110;
+                const int qh = blk[66 + s];
+                const int g0 = 2 * sub;
+                const int n0 = blk[2 + 8 * s + g0] | (((qh >> g0) & 1) << 8);
+                const int n1 = blk[2 + 8 * s + g0 + 1] | (((qh >> (g0 + 1)) & 1) << 8);
+                const std::uint32_t grid0 = reinterpret_cast<const std::uint32_t*>(iq2_grid)[n0];
+                const std::uint32_t grid1 = reinterpret_cast<const std::uint32_t*>(iq2_grid)[n1];
+                const unsigned sign_byte = blk[74 + 4 * s + sub];
+                dw[r] = detail::half_at(blk) *
+                         float(1 + 2 * ((blk[106 + (s >> 1)] >> (4 * (s & 1))) & 15));
+                code_lo[r] = iq_signed_grid4(grid0, iq_sign_mask4(sign_byte & 0xFu));
+                code_hi[r] = iq_signed_grid4(grid1, iq_sign_mask4(sign_byte >> 4));
+            }
+            const int xpos = b * 256 + xpos_in_block;
+            const int xb = b * 8 + s;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (xq[t] == nullptr) continue;
+                const auto* xp =
+                    reinterpret_cast<const std::uint8_t*>(xq[t]) + xpos;
+                const std::uint32_t x0 = detail::load_bytes<std::uint32_t>(xp);
+                const std::uint32_t x1 = detail::load_bytes<std::uint32_t>(xp + 4);
+                const float xscale = sx[t][xb];
+#pragma unroll
+                for (int r = 0; r < NROW; ++r) {
+                    int dp = i8_sdot4(code_lo[r], x0, 0);
+                    dp = i8_sdot4(code_hi[r], x1, dp);
+                    out[r][t] += dw[r] * xscale * float(dp);
+                }
+            }
+        }
+    } else if constexpr (Type == kIQ2_S) {
+        const int blocks = k >> 8;
+        const int s = lane >> 2;
+        const int lb = lane & 3;
+        const int xpos_in_block = 8 * lane;
+        for (int b = 0; b < blocks; ++b) {
+            std::uint32_t code_lo[NROW], code_hi[NROW];
+            float dw[NROW];
+#pragma unroll
+            for (int r = 0; r < NROW; ++r) {
+                const std::uint8_t* blk = wrow[r] + std::uint64_t(b) * 82;
+                const int qh = blk[66 + s];
+                const int gi = blk[2 + 4 * s + lb] | ((qh << (8 - 2 * lb)) & 0x300);
+                const std::uint64_t grid = iq2_grid[gi];
+                const unsigned sign_byte = blk[34 + 4 * s + lb];
+                const unsigned sc = blk[74 + s];
+                dw[r] = detail::half_at(blk) *
+                         (0.5f + float(lb < 2 ? (sc & 15u) : (sc >> 4))) * 0.25f;
+                code_lo[r] = iq_signed_grid4(static_cast<std::uint32_t>(grid),
+                                              iq_sign_mask4(sign_byte & 0xFu));
+                code_hi[r] = iq_signed_grid4(static_cast<std::uint32_t>(grid >> 32),
+                                              iq_sign_mask4(sign_byte >> 4));
+            }
+            const int xpos = b * 256 + xpos_in_block;
+            const int xb = b * 8 + s;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (xq[t] == nullptr) continue;
+                const auto* xp =
+                    reinterpret_cast<const std::uint8_t*>(xq[t]) + xpos;
+                const std::uint32_t x0 = detail::load_bytes<std::uint32_t>(xp);
+                const std::uint32_t x1 = detail::load_bytes<std::uint32_t>(xp + 4);
+                const float xscale = sx[t][xb];
+#pragma unroll
+                for (int r = 0; r < NROW; ++r) {
+                    int dp = i8_sdot4(code_lo[r], x0, 0);
+                    dp = i8_sdot4(code_hi[r], x1, dp);
+                    out[r][t] += dw[r] * xscale * float(dp);
+                }
+            }
+        }
+    } else if constexpr (Type == kIQ4_XS) {
+        const int blocks = k >> 8;
+        const int s = lane >> 2;
+        const int lb = lane & 3;
+        const int xpos_in_block = 8 * lane;
+        for (int b = 0; b < blocks; ++b) {
+            std::uint32_t code_lo[NROW], code_hi[NROW];
+            float dw[NROW];
+#pragma unroll
+            for (int r = 0; r < NROW; ++r) {
+                const std::uint8_t* blk = wrow[r] + std::uint64_t(b) * 136;
+                const unsigned sh = detail::load_bytes<std::uint16_t>(blk + 2);
+                const unsigned ls =
+                    ((unsigned(blk[4 + (s >> 1)]) >> (4 * (s & 1))) & 15u) |
+                    (((sh >> (2 * s)) & 3u) << 4);
+                dw[r] = detail::half_at(blk) * float(int(ls) - 32);
+                const std::uint8_t* qp = blk + 8 + 16 * s + 8 * (lb & 1);
+                std::uint32_t w0 = detail::load_bytes<std::uint32_t>(qp);
+                std::uint32_t w1 = detail::load_bytes<std::uint32_t>(qp + 4);
+                if (lb >= 2) {
+                    w0 = (w0 >> 4) & 0x0F0F0F0Fu;
+                    w1 = (w1 >> 4) & 0x0F0F0F0Fu;
+                } else {
+                    w0 &= 0x0F0F0F0Fu;
+                    w1 &= 0x0F0F0F0Fu;
+                }
+                code_lo[r] = iq4nl_lookup4(w0);
+                code_hi[r] = iq4nl_lookup4(w1);
+            }
+            const int xpos = b * 256 + xpos_in_block;
+            const int xb = b * 8 + s;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (xq[t] == nullptr) continue;
+                const auto* xp =
+                    reinterpret_cast<const std::uint8_t*>(xq[t]) + xpos;
+                const std::uint32_t x0 = detail::load_bytes<std::uint32_t>(xp);
+                const std::uint32_t x1 = detail::load_bytes<std::uint32_t>(xp + 4);
+                const float xscale = sx[t][xb];
+#pragma unroll
+                for (int r = 0; r < NROW; ++r) {
+                    int dp = i8_sdot4(code_lo[r], x0, 0);
+                    dp = i8_sdot4(code_hi[r], x1, dp);
+                    out[r][t] += dw[r] * xscale * float(dp);
                 }
             }
         }
@@ -11581,7 +12187,12 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
                         } else if constexpr (Act == 3) {
                             // Inkling2 capped SwiGLU ("situ") with the expert's pair scale,
                             // matching the host loop's situ_mul(gate_cap, up_cap, pair scale).
-                            const float ps = pair_scale ? pair_scale[route_base] : 1.0f;
+                            // blockIdx.y is the expert ordinal for grouped launches and the job
+                            // index for ungrouped launches; callers pass a buffer indexed by
+                            // that same ordinal (expert-indexed scales for grouped, route-indexed
+                            // for ungrouped). Never index by route_base: that is a grouped-route
+                            // position, not an expert id (see FULL_CODE_REVIEW C1 / O-02).
+                            const float ps = pair_scale ? pair_scale[expert] : 1.0f;
                             const float g = sg * ps;
                             const float u = su * ps;
                             const float gate =
@@ -11877,6 +12488,8 @@ std::uint64_t grouped_row_bytes(int k) {
         return std::uint64_t(k >> 5) * BlockBytes<Type>::value;
     else if constexpr (IsBlock64<Type>::value)
         return std::uint64_t(k >> 6) * BlockBytes<Type>::value;
+    else if constexpr (IsBlock128<Type>::value)
+        return std::uint64_t(k >> 7) * BlockBytes<Type>::value;
     else if constexpr (IsNvfp4<Type>::value)
         return std::uint64_t(k >> 6) * 36;
     else
@@ -11901,9 +12514,11 @@ void launch_grouped_gate_up_impl(const std::uint8_t* const* wg, const std::uint8
     auto launch = [&](auto nt_tag) {
         constexpr int NT = decltype(nt_tag)::value;
         auto ts = ::rocminfer::detail::trace_begin_kernel(
-            kernel_name, gx, gy, 1, 256, 1, 1, 0,
+            kernel_name, gx, gy, 1, 256, 1, 1,
+            static_cast<unsigned>(IsBlock256<Type>::value ? NT * 288 * sizeof(__half)
+                                                           : sizeof(__half)),
             wbytes + std::uint64_t(x_tokens) * k * 4ull,
-            std::uint64_t(x_tokens) * rows * 8ull);
+            std::uint64_t(x_tokens) * rows * 4ull);
         grouped_gate_up_r2_kernel<Type, NT, Act, Planes><<<dim3(gx, gy, 1), 256, 0, stream>>>(
             wg, wu, counts, offsets, n_experts, rows, k, x, x_tokens, x_row_ids, out_stride,
             out, swiglu_limit, pair_scale, gate_cap, up_cap, ts.slot, ts.block_end);
@@ -11970,8 +12585,10 @@ void launch_grouped_down(const std::uint8_t* const* w, const int* counts, const 
     auto launch = [&](auto nt_tag) {
         constexpr int NT = decltype(nt_tag)::value;
         auto ts = ::rocminfer::detail::trace_begin_kernel(
-            "grouped_moe_down_r2_kernel", gx, gy, 1, 256, 1, 1, 0, wbytes,
-            std::uint64_t(max_count) * rows * 8ull);
+            "grouped_moe_down_r2_kernel", gx, gy, 1, 256, 1, 1,
+            static_cast<unsigned>(IsBlock256<Type>::value ? NT * 288 * sizeof(__half)
+                                                           : sizeof(__half)),
+            wbytes, std::uint64_t(max_count) * rows * 4ull);
         grouped_down_r2_kernel<Type, NT><<<dim3(gx, gy, 1), 256, 0, stream>>>(
             w, counts, offsets, n_experts, rows, k, x, x_stride, out, out_stride, ts.slot,
             ts.block_end);
@@ -12032,6 +12649,7 @@ bool grouped_moe_gate_up_impl_f32(std::uint32_t type, const void* const* gate_pt
     case kQ2_K: run(std::integral_constant<std::uint32_t, kQ2_K>{}); return true;
     case kQ3_K: run(std::integral_constant<std::uint32_t, kQ3_K>{}); return true;
     case kQ4_K: run(std::integral_constant<std::uint32_t, kQ4_K>{}); return true;
+    case kQ4_K_NATIVE: run(std::integral_constant<std::uint32_t, kQ4_K_NATIVE>{}); return true;
     case kQ5_K: run(std::integral_constant<std::uint32_t, kQ5_K>{}); return true;
     case kQ6_K: run(std::integral_constant<std::uint32_t, kQ6_K>{}); return true;
     case kIQ2_XXS: run(std::integral_constant<std::uint32_t, kIQ2_XXS>{}); return true;
@@ -12127,7 +12745,8 @@ bool grouped_moe_gate_up_clamped_f32(std::uint32_t type, const void* const* gate
 }
 
 // Inkling2 capped SwiGLU ("situ"): out = cap(gate)*sigmoid(gate) * cap(up), gate/up scaled
-// by the expert's pair scale (pair_scale[slot_offsets[expert]], as the host loop does).
+// by the expert's pair scale. `pair_scale` is indexed by blockIdx.y (expert id for grouped
+// launches, job index for ungrouped launches), matching grouped_gate_up_r2_kernel.
 bool grouped_moe_gate_up_situ_f32(std::uint32_t type, const void* const* gate_ptrs,
                                   const void* const* up_ptrs, const int* counts,
                                   const int* slot_offsets, int n_experts, int rows, int k,
@@ -12163,6 +12782,7 @@ bool grouped_moe_down_f32(std::uint32_t type, const void* const* w_ptrs, const i
     case kQ2_K: launch_grouped_down<kQ2_K>(w, counts, slot_offsets, n_experts, rows, k, x, x_stride, out, out_stride, max_count, stream); return true;
     case kQ3_K: launch_grouped_down<kQ3_K>(w, counts, slot_offsets, n_experts, rows, k, x, x_stride, out, out_stride, max_count, stream); return true;
     case kQ4_K: launch_grouped_down<kQ4_K>(w, counts, slot_offsets, n_experts, rows, k, x, x_stride, out, out_stride, max_count, stream); return true;
+    case kQ4_K_NATIVE: launch_grouped_down<kQ4_K_NATIVE>(w, counts, slot_offsets, n_experts, rows, k, x, x_stride, out, out_stride, max_count, stream); return true;
     case kQ5_K: launch_grouped_down<kQ5_K>(w, counts, slot_offsets, n_experts, rows, k, x, x_stride, out, out_stride, max_count, stream); return true;
     case kQ6_K: launch_grouped_down<kQ6_K>(w, counts, slot_offsets, n_experts, rows, k, x, x_stride, out, out_stride, max_count, stream); return true;
     case kIQ2_XXS: launch_grouped_down<kIQ2_XXS>(w, counts, slot_offsets, n_experts, rows, k, x, x_stride, out, out_stride, max_count, stream); return true;
@@ -13038,7 +13658,10 @@ __launch_bounds__(256) __global__ void matmul_dense_i8_kernel(
         }
     }
     constexpr int kGridN =
-        Type == kIQ2_XS ? 512 : ((Type == kIQ2_XXS || Type == kIQ3_XXS) ? 256 : 1);
+        Type == kIQ2_S ? 1024
+                        : (Type == kIQ2_XS || Type == kIQ3_S
+                               ? 512
+                               : ((Type == kIQ2_XXS || Type == kIQ3_XXS) ? 256 : 1));
     constexpr int kSignN =
         (Type == kIQ2_XS || Type == kIQ2_XXS || Type == kIQ3_XXS) ? 128 : 1;
     __shared__ std::uint64_t s_iq2_grid[kGridN];
@@ -13047,6 +13670,11 @@ __launch_bounds__(256) __global__ void matmul_dense_i8_kernel(
     if constexpr (Type == kIQ2_XXS) {
         s_iq2_grid[tid] = kIq2xxsGrid[tid];
         if (tid < 128) s_iq2_signs[tid] = kSignsIq2xs[tid];
+    } else if constexpr (Type == kIQ2_S) {
+        for (int i = tid; i < 1024; i += 256) s_iq2_grid[i] = kIq2sGrid[i];
+    } else if constexpr (Type == kIQ3_S) {
+        for (int i = tid; i < 512; i += 256)
+            reinterpret_cast<std::uint32_t*>(s_iq2_grid)[i] = kIq3sGrid[i];
     } else if constexpr (Type == kIQ2_XS) {
         for (int i = tid; i < 512; i += 256) s_iq2_grid[i] = kIq2xsGrid[i];
         if (tid < 128) {
@@ -13063,7 +13691,7 @@ __launch_bounds__(256) __global__ void matmul_dense_i8_kernel(
         if (tid < 128) s_iq2_signs[tid] = kSignsIq2xs[tid];
     }
     if constexpr (Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ3_XXS ||
-                  Type == kIQ4_NL)
+                  Type == kIQ3_S || Type == kIQ2_S || Type == kIQ4_NL)
         __syncthreads();
     float acc[NROW][NT];
     dot4_rows_partial<Type, NT, NROW, X2>(wrows, k, lane, xqt, sxt, sqt, xqt2, sxt2, sqt2, acc,
@@ -13633,6 +14261,670 @@ __launch_bounds__(256) __global__ void matmul_i8_tiled32_kernel(
     }
 }
 
+/**
+ * @brief Type traits for the A8 64x128 tiled prefill kernel (`matmul_i8_tiled64_kernel`).
+ *
+ * `A8Tiled64Type`: GGUF types staged into int8 by the kernel.
+ * `A8Group16`: 16 groups of 16 values per 256-value tile (per-16 scales); false = 8 groups
+ *   of 32 values (per-32 scales).
+ * `A8HasMin`: affine form `w = scale * code - min`; needs activation sums for the min term.
+ * `A8HostSum`: the min term uses the host-computed per-32 activation sums `sumq`.
+ */
+template <std::uint32_t Type> struct A8Tiled64Type {
+    static constexpr bool value =
+        Type == kQ4_0 || Type == kQ4_1 || Type == kQ5_0 || Type == kQ5_1 ||
+        Type == kQ8_0 || Type == kIQ4_NL || Type == kMXFP4 ||
+        Type == kQ2_K || Type == kQ3_K || Type == kQ4_K || Type == kQ5_K ||
+        Type == kQ6_K ||
+        Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ3_XXS || Type == kIQ3_S ||
+        Type == kIQ2_S || Type == kIQ4_XS || Type == kIQ1_S || Type == kIQ1_M ||
+        Type == kTQ1_0 || Type == kTQ2_0 || Type == kQ2_0 || Type == kPQ2_0 ||
+        Type == kPTQ1_0 || Type == kNVFP4 || Type == kIQ2_XXS_128 || Type == kIQ2_XS_128 ||
+        Type == kQ4_0_ROCMFP4 || Type == kQ4_0_ROCMFP4_FAST || Type == kQ4_0_ROCMI4 ||
+        Type == kQ6_0_ROCMFPX || Type == kQ8_0_ROCMFPX || Type == kQ3_0_ROCMFPX ||
+        Type == kQ2_0_ROCMFPX;
+};
+template <std::uint32_t Type> struct A8Group16 {
+    static constexpr bool value =
+        Type == kQ2_K || Type == kQ3_K || Type == kQ6_K ||
+        Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ3_XXS || Type == kIQ3_S ||
+        Type == kIQ2_S || Type == kIQ4_XS || Type == kIQ1_M ||
+        Type == kTQ1_0 || Type == kTQ2_0 || Type == kQ2_0 || Type == kPQ2_0 ||
+        Type == kPTQ1_0 || Type == kNVFP4 || Type == kIQ2_XXS_128 || Type == kIQ2_XS_128 ||
+        Type == kQ4_0_ROCMFP4 || Type == kQ6_0_ROCMFPX || Type == kQ3_0_ROCMFPX ||
+        Type == kQ2_0_ROCMFPX;
+};
+template <std::uint32_t Type> struct A8HasMin {
+    static constexpr bool value =
+        Type == kQ4_K || Type == kQ5_K || Type == kQ2_K ||
+        Type == kQ4_1 || Type == kQ5_1 || Type == kIQ1_S;
+};
+template <std::uint32_t Type> struct A8HostSum {
+    static constexpr bool value =
+        Type == kQ4_K || Type == kQ5_K ||
+        Type == kQ4_1 || Type == kQ5_1 || Type == kIQ1_S;
+};
+
+/// @brief Pack one signed int8 code into byte `t` of a little-endian 64-bit code word.
+__device__ __forceinline__ std::uint64_t a8_pack_code(std::uint64_t acc, int t, int code) {
+    return acc | (std::uint64_t(static_cast<std::uint8_t>(static_cast<std::int8_t>(code)))
+                   << (8 * t));
+}
+
+/// @brief Map a 4-bit FP4 (E2M1) code to twice its value as a signed integer in [-12, 12].
+__device__ __forceinline__ int a8_e2m1_code2(unsigned nib) {
+    const unsigned e = (nib >> 1) & 3u;
+    const unsigned m = nib & 1u;
+    const int mag = (e == 0u ? 0 : (1 << e)) +
+                     int(m) * (e == 0u ? 1 : int(1u << (e - 1u)));
+    return (nib & 8u) ? -mag : mag;
+}
+
+/**
+ * @brief Stage the int8 weight tile and scale/min tiles for one 256-wide K block.
+ *
+ * Covers every A8 tiled64 type except the original Q4_K/Q5_K/Q6_K/Q8_0 staging (which stays
+ * inline in the kernel). Lane l owns the eight consecutive values [8*l, 8*l+8) (or the IQ2/IQ1
+ * 32*ib + 8*il ordering) and writes them as signed int8 codes to the logical-K position in
+ * `sw[rr*272]`. Scales are written to the kernel's permuted `[group][row]` layout
+ * (`perm = ((rr & 15) << 2) | (rr >> 4)`). IQ grid/sign tables come from `tab`, which the
+ * kernel mirrors into shared memory where the LDS budget allows.
+ *
+ * @param w           Base pointer of the weight matrix.
+ * @param w_row_bytes Bytes per logical row for this type and k.
+ * @param rows        Logical row count of the matrix.
+ * @param row_base    First row of this 64-row block.
+ * @param warp        Warp index within the block.
+ * @param lane        Lane index within the warp.
+ * @param kRowsPerWarp Rows staged per warp (4 for TOKS=128, 8 for TOKS=64).
+ * @param k0          First K index of the current 256-wide block.
+ * @param sw          Shared int8 tile (64 x 272).
+ * @param sws         Shared scale tile ([8 or 16] x 64).
+ * @param swm         Shared min tile ([8 or 16] x 64) or nullptr-equivalent when unused.
+ * @param tab         IQ lookup tables (shared copies where mirrored).
+ */
+template <std::uint32_t Type>
+__device__ __forceinline__ void stage_i8_tiled64_extra(
+    const std::uint8_t* __restrict__ w, std::uint64_t w_row_bytes, int rows, int row_base,
+    int warp, int lane, int kRowsPerWarp, int k0, std::int8_t* sw, float* sws, float* swm,
+    const IqTables& tab) {
+    constexpr int kRows = 64;
+    constexpr int kRowStride = 272;
+    static_assert(A8Tiled64Type<Type>::value && Type != kQ4_K && Type != kQ5_K &&
+                  Type != kQ6_K && Type != kQ8_0, "stage_i8_tiled64_extra type");
+    for (int j = 0; j < kRowsPerWarp; ++j) {
+        const int rr = warp * kRowsPerWarp + j;
+        const int grow = row_base + rr;
+        const int perm = ((rr & 15) << 2) | (rr >> 4);
+        std::int8_t* dst = sw + rr * kRowStride;
+        if (grow >= rows) {
+#pragma unroll
+            for (int t = 0; t < 16; ++t)
+                *reinterpret_cast<uint4*>(dst + 16 * t) = make_uint4(0u, 0u, 0u, 0u);
+            continue;
+        }
+        const std::uint8_t* wrow = w + std::uint64_t(grow) * w_row_bytes;
+        const int s = lane >> 2;
+        const int q = lane & 3;
+        const int v0 = 8 * q;
+        const int il = lane >> 3;
+        const int ib = lane & 7;
+        if constexpr (Type == kQ4_0 || Type == kQ4_1 || Type == kQ5_0 || Type == kQ5_1) {
+            const std::uint8_t* blk =
+                wrow + std::uint64_t((k0 >> 5) + s) * BlockBytes<Type>::value;
+            const bool hi = v0 >= 16;
+            std::uint64_t codes = 0;
+            if constexpr (Type == kQ4_0 || Type == kQ4_1) {
+                const std::uint8_t* qs = blk + (Type == kQ4_0 ? 2 : 4);
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const int nib = hi ? (int(qs[(v0 & 15) + t]) >> 4)
+                                        : (int(qs[v0 + t]) & 15);
+                    const int code = (Type == kQ4_0) ? (nib - 8) : nib;
+                    codes = a8_pack_code(codes, t, code);
+                }
+            } else {
+                const std::uint32_t qh =
+                    detail::load_bytes<std::uint32_t>(blk + (Type == kQ5_0 ? 2 : 4));
+                const std::uint8_t* qs = blk + (Type == kQ5_0 ? 6 : 8);
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const int pos = v0 + t;
+                    const int nib = hi ? (int(qs[(v0 & 15) + t]) >> 4)
+                                        : (int(qs[v0 + t]) & 15);
+                    const int qv = nib | (int((qh >> pos) & 1u) << 4);
+                    const int code = (Type == kQ5_0) ? (qv - 16) : qv;
+                    codes = a8_pack_code(codes, t, code);
+                }
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (q == 0) {
+                const float d = detail::half_at(blk);
+                sws[s * kRows + perm] = d;
+                if constexpr (Type == kQ4_1 || Type == kQ5_1) {
+                    swm[s * kRows + perm] = -detail::half_at(blk + 2);
+                }
+            }
+        } else if constexpr (Type == kQ4_0_ROCMFP4 || Type == kQ4_0_ROCMFP4_FAST ||
+                             Type == kQ4_0_ROCMI4) {
+            const std::uint8_t* blk =
+                wrow + std::uint64_t((k0 >> 5) + s) * BlockBytes<Type>::value;
+            const bool hi = v0 >= 16;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const unsigned byte = hi ? blk[(v0 & 15) + t] : blk[v0 + t];
+                const unsigned nib = hi ? (byte >> 4) : (byte & 15u);
+                const int code = (Type == kQ4_0_ROCMI4) ? rocmi4_nibble_signed(nib)
+                                                         : rocmfp4_decode_code(nib);
+                codes = a8_pack_code(codes, t, code);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if constexpr (Type == kQ4_0_ROCMFP4) {
+                if ((lane & 1) == 0)
+                    sws[(lane >> 1) * kRows + perm] =
+                        rocmfpx_scale_half_f32(blk[16 + ((lane >> 1) & 1)]);
+            } else if (q == 0) {
+                sws[s * kRows + perm] = rocmfpx_scale_half_f32(blk[16]);
+            }
+        } else if constexpr (Type == kQ8_0_ROCMFPX) {
+            const std::uint8_t* blk = wrow + std::uint64_t((k0 >> 5) + s) * 33;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t)
+                codes = a8_pack_code(codes, t, int(static_cast<std::int8_t>(blk[v0 + t])));
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (q == 0)
+                sws[s * kRows + perm] = rocmfpx_scale_half_f32(blk[32]);
+        } else if constexpr (Type == kQ2_0_ROCMFPX) {
+            const std::uint8_t* blk = wrow + std::uint64_t((k0 >> 5) + s) * 10;
+            const int half = q >> 1;
+            const int j0 = 8 * (q & 1);
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int jj = j0 + t;
+                const unsigned byte = blk[half * 4 + (jj >> 2)];
+                const int code = rocmfpx_fp2_code((byte >> (2 * (jj & 3))) & 3u);
+                codes = a8_pack_code(codes, t, code);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((lane & 1) == 0)
+                sws[(lane >> 1) * kRows + perm] =
+                    rocmfpx_scale_half_f32(blk[8 + half]);
+        } else if constexpr (Type == kQ3_0_ROCMFPX) {
+            const std::uint8_t* blk = wrow + std::uint64_t((k0 >> 5) + s) * 14;
+            const std::uint8_t* g = blk + q * 3;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                unsigned c = 0;
+                if (t == 0) c = g[0] & 7u;
+                else if (t == 1) c = (g[0] >> 3) & 7u;
+                else if (t == 2) c = ((g[0] >> 6) & 3u) | ((g[1] & 1u) << 2);
+                else if (t == 3) c = (g[1] >> 1) & 7u;
+                else if (t == 4) c = (g[1] >> 4) & 7u;
+                else if (t == 5) c = ((g[1] >> 7) & 1u) | ((g[2] & 3u) << 1);
+                else if (t == 6) c = (g[2] >> 2) & 7u;
+                else c = (g[2] >> 5) & 7u;
+                codes = a8_pack_code(codes, t, rocmfpx_fp3_code(c));
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((lane & 1) == 0)
+                sws[(lane >> 1) * kRows + perm] =
+                    rocmfpx_scale_half_f32(blk[12 + (q >> 1)]);
+        } else if constexpr (Type == kQ6_0_ROCMFPX) {
+            const std::uint8_t* blk = wrow + std::uint64_t((k0 >> 5) + s) * 26;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int jv = 8 * q + t;
+                const int grp = jv >> 2;
+                const int ln = jv & 3;
+                const std::uint8_t* g = blk + grp * 3;
+                unsigned c = 0;
+                if (ln == 0) c = g[0] & 63u;
+                else if (ln == 1) c = ((g[0] >> 6) & 3u) | ((g[1] & 15u) << 2);
+                else if (ln == 2) c = ((g[1] >> 4) & 15u) | ((g[2] & 3u) << 4);
+                else c = (g[2] >> 2) & 63u;
+                codes = a8_pack_code(codes, t, rocmfpx_fp6_code(c));
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((lane & 1) == 0)
+                sws[(lane >> 1) * kRows + perm] =
+                    rocmfpx_scale_half_f32(blk[24 + (q >> 1)]);
+        } else if constexpr (Type == kIQ4_NL) {
+            const std::uint8_t* blk = wrow + std::uint64_t((k0 >> 5) + s) * 18;
+            const std::uint8_t* qs = blk + 2;
+            const bool hi = v0 >= 16;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int nib = hi ? (int(qs[(v0 & 15) + t]) >> 4)
+                                    : (int(qs[v0 + t]) & 15);
+                codes = a8_pack_code(codes, t, int(tab.iq4nl[nib]));
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (q == 0) sws[s * kRows + perm] = detail::half_at(blk);
+        } else if constexpr (Type == kMXFP4) {
+            const std::uint8_t* blk = wrow + std::uint64_t((k0 >> 5) + s) * 17;
+            const std::uint8_t* qs = blk + 1;
+            const bool hi = v0 >= 16;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int nib = hi ? (int(qs[(v0 & 15) + t]) >> 4)
+                                    : (int(qs[v0 + t]) & 15);
+                codes = a8_pack_code(codes, t, a8_e2m1_code2(unsigned(nib)));
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (q == 0)
+                sws[s * kRows + perm] = mxfp4_e8m0(blk[0]) * 0.5f;
+        } else if constexpr (Type == kIQ1_S) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 50;
+            const std::uint16_t qh = detail::load_bytes<std::uint16_t>(blk + 34 + 2 * s);
+            const std::uint32_t idx =
+                std::uint32_t(blk[2 + 4 * s + q]) |
+                (std::uint32_t((qh >> (3 * q)) & 7u) << 8);
+            const std::uint32_t grid = tab.iq1s_grid[idx];
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int code = (t < 4) ? int((grid >> (8 * t)) & 0x0Fu)
+                                          : int((grid >> (8 * (t - 4) + 4)) & 0x0Fu);
+                codes = a8_pack_code(codes, t, code);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (q == 0) {
+                const float factor =
+                    detail::half_at(blk) * float(2 * ((qh >> 12) & 7u) + 1u);
+                const float delta = (qh & 0x8000u) ? -1.125f : -0.875f;
+                sws[s * kRows + perm] = factor;
+                swm[s * kRows + perm] = -factor * delta;
+            }
+        } else if constexpr (Type == kIQ4_XS) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 136;
+            const unsigned sh = detail::load_bytes<std::uint16_t>(blk + 2);
+            const unsigned ls =
+                ((unsigned(blk[4 + (s >> 1)]) >> (4 * (s & 1))) & 15u) |
+                (((sh >> (2 * s)) & 3u) << 4);
+            const float d = detail::half_at(blk) * float(int(ls) - 32);
+            const std::uint8_t* qp = blk + 8 + 16 * s + 8 * (q & 1);
+            const bool hi = q >= 2;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int nib = hi ? int(qp[t] >> 4) : int(qp[t] & 15u);
+                codes = a8_pack_code(codes, t, int(tab.iq4nl[nib]));
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (q == 0) {
+                sws[(2 * s) * kRows + perm] = d;
+                sws[(2 * s + 1) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kIQ3_XXS) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 98;
+            const std::uint32_t aux = detail::load_bytes<std::uint32_t>(blk + 66 + 4 * s);
+            const std::uint32_t signs = tab.signs[(aux >> (7 * q)) & 127u];
+            const float d = detail::half_at(blk) * (0.5f + float(aux >> 28)) * 0.5f;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const std::uint32_t grid =
+                    tab.iq3xxs_grid[blk[2 + 8 * s + 2 * q + g]];
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int gv = int((grid >> (8 * jj)) & 0xFFu);
+                    const bool neg = ((signs >> (4 * g + jj)) & 1u) != 0u;
+                    codes = a8_pack_code(codes, 4 * g + jj, neg ? -gv : gv);
+                }
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (q == 0) {
+                sws[(2 * s) * kRows + perm] = d;
+                sws[(2 * s + 1) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kIQ3_S) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 110;
+            const int qh = blk[66 + s];
+            const int g0 = 2 * q;
+            const int n0 = blk[2 + 8 * s + g0] | (((qh >> g0) & 1) << 8);
+            const int n1 = blk[2 + 8 * s + g0 + 1] | (((qh >> (g0 + 1)) & 1) << 8);
+            const std::uint32_t grid0 = tab.iq3s_grid[n0];
+            const std::uint32_t grid1 = tab.iq3s_grid[n1];
+            const unsigned sign_byte = blk[74 + 4 * s + q];
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int gv0 = int((grid0 >> (8 * t)) & 0xFFu);
+                const int gv1 = int((grid1 >> (8 * t)) & 0xFFu);
+                codes = a8_pack_code(codes, t,
+                                      ((sign_byte >> t) & 1u) ? -gv0 : gv0);
+                codes = a8_pack_code(codes, t + 4,
+                                      ((sign_byte >> (t + 4)) & 1u) ? -gv1 : gv1);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (q == 0) {
+                const int sc = (int(blk[106 + (s >> 1)]) >> (4 * (s & 1))) & 15;
+                const float d = detail::half_at(blk) * float(1 + 2 * sc);
+                sws[(2 * s) * kRows + perm] = d;
+                sws[(2 * s + 1) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kIQ2_S) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 82;
+            const unsigned qh = blk[66 + s];
+            const int gi = blk[2 + 4 * s + q] | ((qh << (8 - 2 * q)) & 0x300);
+            const std::uint64_t grid = tab.iq2s_grid[gi];
+            const unsigned sign_byte = blk[34 + 4 * s + q];
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int gv = int((grid >> (8 * t)) & 0xFFu);
+                codes = a8_pack_code(codes, t,
+                                      ((sign_byte >> t) & 1u) ? -gv : gv);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((q & 1) == 0) {
+                const unsigned sc = blk[74 + s];
+                const float d =
+                    detail::half_at(blk) *
+                    (0.5f + float(q < 2 ? (sc & 15u) : (sc >> 4))) * 0.25f;
+                sws[(2 * s + (q >> 1)) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kIQ2_XXS) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 66;
+            const std::uint8_t* q2 = blk + 2 + 8 * ib;
+            const std::uint32_t aux32 = detail::load_bytes<std::uint32_t>(q2 + 4);
+            const std::uint32_t signs = tab.signs[(aux32 >> (7 * il)) & 127u];
+            const std::uint64_t grid = tab.iq2xxs_grid[q2[il]];
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int gv = int((grid >> (8 * t)) & 0xFFu);
+                codes = a8_pack_code(codes, t, ((signs >> t) & 1u) ? -gv : gv);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 32 * ib + 8 * il) = codes;
+            if (il == 0) {
+                const float d =
+                    detail::half_at(blk) * (0.5f + float(aux32 >> 28)) * 0.25f;
+                sws[(2 * ib) * kRows + perm] = d;
+                sws[(2 * ib + 1) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kIQ2_XS) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 74;
+            const std::uint16_t q2 =
+                detail::load_bytes<std::uint16_t>(blk + 2 + 8 * ib + 2 * il);
+            const std::uint32_t signs = tab.signs[q2 >> 9];
+            const std::uint64_t grid = tab.iq2xs_grid[q2 & 511u];
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int gv = int((grid >> (8 * t)) & 0xFFu);
+                codes = a8_pack_code(codes, t, ((signs >> t) & 1u) ? -gv : gv);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 32 * ib + 8 * il) = codes;
+            if ((il & 1) == 0) {
+                const std::uint8_t sc = blk[66 + ib];
+                const float d =
+                    detail::half_at(blk) *
+                    (0.5f + float((sc >> (4 * (il >> 1))) & 0xF)) * 0.25f;
+                sws[(2 * ib + (il >> 1)) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kQ3_K) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 110;
+            const int h = s >> 2;
+            const int jj = s & 3;
+            const std::uint8_t* lop = blk + 32 + 32 * h + 8 * q;
+            const std::uint8_t* hip = blk + 8 * q;
+            const int sh = 4 * h + jj;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int low = (int(lop[t]) >> (2 * jj)) & 3;
+                const int high = (int(hip[t]) >> sh) & 1;
+                codes = a8_pack_code(codes, t, low + 4 * high - 4);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((lane & 1) == 0) {
+                const int kk = ((lane >> 1) & 7) | ((lane >> 4) << 3);
+                const int sc =
+                    int(((blk[96 + (kk & 7)] >> (4 * (kk >> 3))) & 15u) |
+                        (((blk[104 + (kk & 3)] >> (2 * (kk >> 2))) & 3u) << 4)) - 32;
+                sws[kk * kRows + perm] = detail::half_at(blk + 108) * float(sc);
+            }
+        } else if constexpr (Type == kQ2_K) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 84;
+            const int h = s >> 2;
+            const int jj = s & 3;
+            const std::uint8_t* cp = blk + 16 + 32 * h + 8 * q;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int code = (int(cp[t]) >> (2 * jj)) & 3;
+                codes = a8_pack_code(codes, t, code);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((lane & 1) == 0) {
+                const int g = lane >> 1;
+                const unsigned sc = blk[g];
+                sws[g * kRows + perm] = detail::half_at(blk + 80) * float(sc & 15u);
+                swm[g * kRows + perm] = detail::half_at(blk + 82) * float(sc >> 4);
+            }
+        } else if constexpr (Type == kIQ1_M) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 56;
+            const std::uint8_t* qs = blk;
+            const std::uint8_t* qh = blk + 32;
+            const std::uint8_t* sbytes = blk + 48;
+            const std::uint16_t sc0 = detail::load_bytes<std::uint16_t>(sbytes + 0);
+            const std::uint16_t sc1 = detail::load_bytes<std::uint16_t>(sbytes + 2);
+            const std::uint16_t sc2 = detail::load_bytes<std::uint16_t>(sbytes + 4);
+            const std::uint16_t sc3 = detail::load_bytes<std::uint16_t>(sbytes + 6);
+            const std::uint16_t sc[4] = {sc0, sc1, sc2, sc3};
+            const std::uint16_t scale_bits =
+                std::uint16_t((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) |
+                               ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+            const float scale_f16 = detail::half_at(
+                reinterpret_cast<const std::uint8_t*>(&scale_bits));
+            const int ib16 = 2 * ib + (il >> 1);
+            const float d =
+                scale_f16 * float(2 * ((sc[ib16 >> 2] >> (3 * (ib16 & 3))) & 7) + 1);
+            const std::uint8_t qhb = qh[2 * ib + (il >> 1)];
+            const int shift = 4 * (il & 1);
+            const int off = (qhb & (0x08u << shift)) ? -9 : -7;
+            const std::uint32_t grid_index =
+                std::uint32_t(qs[4 * ib + il]) | (std::uint32_t((qhb >> shift) & 7) << 8);
+            const std::uint32_t grid = tab.iq1s_grid[grid_index];
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int q0 = int((grid >> (8 * t)) & 0x0Fu);
+                const int q1 = int((grid >> (8 * t + 4)) & 0x0Fu);
+                codes = a8_pack_code(codes, t, 8 * q0 + off);
+                codes = a8_pack_code(codes, t + 4, 8 * q1 + off);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 32 * ib + 8 * il) = codes;
+            if ((il & 1) == 0)
+                sws[(2 * ib + (il >> 1)) * kRows + perm] = d * 0.125f;
+        } else if constexpr (Type == kTQ1_0) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 54;
+            static constexpr int kPow3[5] = {1, 3, 9, 27, 81};
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int jv = 8 * lane + t;
+                int n = 0, byte = 0;
+                if (jv < 160) {
+                    n = jv / 32;
+                    byte = blk[jv - n * 32];
+                } else if (jv < 240) {
+                    const int jj = jv - 160;
+                    n = jj / 16;
+                    byte = blk[32 + jj - n * 16];
+                } else {
+                    const int jj = jv - 240;
+                    n = jj / 4;
+                    byte = blk[48 + (jj & 3)];
+                }
+                const std::uint8_t qv = static_cast<std::uint8_t>(byte * kPow3[n]);
+                const int xi = (int(qv) * 3) >> 8;
+                codes = a8_pack_code(codes, t, xi - 1);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (lane < 16) sws[lane * kRows + perm] = detail::half_at(blk + 52);
+        } else if constexpr (Type == kTQ2_0) {
+            const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 8) * 66;
+            const int chunk = (8 * lane) >> 7;
+            const int sh = 2 * (((8 * lane) & 127) >> 5);
+            const int m0 = (8 * lane) & 31;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int code = int((blk[chunk * 32 + m0 + t] >> sh) & 3u) - 1;
+                codes = a8_pack_code(codes, t, code);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if (lane < 16) sws[lane * kRows + perm] = detail::half_at(blk + 64);
+        } else if constexpr (Type == kQ2_0) {
+            const int b = lane >> 3;
+            const std::uint8_t* blk =
+                wrow + std::uint64_t((k0 >> 6) + b) * 18;
+            const std::uint8_t* qs = blk + 2;
+            const int j0 = 8 * (lane & 7);
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int jj = j0 + t;
+                const int code = (int(qs[jj >> 2]) >> (2 * (jj & 3))) & 3;
+                codes = a8_pack_code(codes, t, code - 1);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((lane & 7) == 0) {
+                const float d = detail::half_at(blk);
+                for (int g = 0; g < 4; ++g) sws[(4 * b + g) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kPQ2_0) {
+            const int b = lane >> 4;
+            const std::uint8_t* blk =
+                wrow + std::uint64_t((k0 >> 7) + b) * 34;
+            const std::uint8_t* qs = blk + 2;
+            const int j0 = 8 * (lane & 15);
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int jj = j0 + t;
+                const int code = (int(qs[jj >> 2]) >> (2 * (jj & 3))) & 3;
+                codes = a8_pack_code(codes, t, code - 1);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((lane & 15) == 0) {
+                const float d = detail::half_at(blk);
+                for (int g = 0; g < 8; ++g) sws[(8 * b + g) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kPTQ1_0) {
+            const int b = lane >> 4;
+            const std::uint8_t* blk =
+                wrow + std::uint64_t((k0 >> 7) + b) * 28;
+            static constexpr int kPow3[5] = {1, 3, 9, 27, 81};
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int jv = 8 * (lane & 15) + t;
+                unsigned qv = 0;
+                int n = 0;
+                if (jv < 80) {
+                    n = jv / 16;
+                    qv = blk[jv - n * 16];
+                } else if (jv < 120) {
+                    const int jj = jv - 80;
+                    n = jj / 8;
+                    qv = blk[16 + jj - n * 8];
+                } else {
+                    const int jj = jv - 120;
+                    n = jj / 2;
+                    qv = blk[24 + (jj & 1)];
+                }
+                const unsigned rem = (qv * unsigned(kPow3[n])) & 0xFFu;
+                const int digit = int((rem * 3u) >> 8);
+                codes = a8_pack_code(codes, t, digit - 1);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((lane & 15) == 0) {
+                const float d = detail::half_at(blk + 26);
+                for (int g = 0; g < 8; ++g) sws[(8 * b + g) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kNVFP4) {
+            const int b = lane >> 3;
+            const int sub = (lane >> 1) & 3;
+            const std::uint8_t* blk =
+                wrow + std::uint64_t((k0 >> 6) + b) * 36;
+            const int j16 = (lane & 1) * 8;
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int jj = j16 + t;
+                const unsigned byte = blk[4 + sub * 8 + (jj & 7)];
+                const unsigned nib = (jj < 8) ? (byte & 15u) : (byte >> 4);
+                codes = a8_pack_code(codes, t, a8_e2m1_code2(nib));
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            if ((lane & 1) == 0)
+                sws[(lane >> 1) * kRows + perm] = nvfp4_ue4m3(blk[sub]) * 0.5f;
+        } else if constexpr (Type == kIQ2_XXS_128) {
+            const int b = lane >> 4;
+            const int lb = lane & 15;
+            const int sub = lb >> 2;
+            const int l = lb & 3;
+            const std::uint8_t* blk =
+                wrow + std::uint64_t((k0 >> 7) + b) * 34;
+            const std::uint8_t* q2 = blk + 2 + 8 * sub;
+            const std::uint32_t q2_lo = detail::load_bytes<std::uint32_t>(q2);
+            const std::uint32_t q2_hi = detail::load_bytes<std::uint32_t>(q2 + 4);
+            const std::uint32_t signs = tab.signs[(q2_hi >> (7 * l)) & 127u];
+            const std::uint64_t grid = tab.iq2xxs_grid[(q2_lo >> (8 * l)) & 0xFFu];
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int gv = int((grid >> (8 * t)) & 0xFFu);
+                codes = a8_pack_code(codes, t, ((signs >> t) & 1u) ? -gv : gv);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 128 * b + 32 * sub + 8 * l) = codes;
+            if (l == 0) {
+                const float d =
+                    detail::half_at(blk) * 0.25f * (0.5f + float(q2_hi >> 28));
+                sws[(8 * b + 2 * sub) * kRows + perm] = d;
+                sws[(8 * b + 2 * sub + 1) * kRows + perm] = d;
+            }
+        } else if constexpr (Type == kIQ2_XS_128) {
+            const int b = lane >> 4;
+            const int lb = lane & 15;
+            const int sub = lb >> 1;
+            const int kbit = lb & 1;
+            const std::uint8_t* blk =
+                wrow + std::uint64_t((k0 >> 7) + b) * 38;
+            const std::uint16_t q2 =
+                detail::load_bytes<std::uint16_t>(blk + 2 + 2 * (2 * sub + kbit));
+            const std::uint32_t signs = tab.signs[q2 >> 9];
+            const std::uint64_t grid = tab.iq2xs_grid[q2 & 511u];
+            std::uint64_t codes = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const int gv = int((grid >> (8 * t)) & 0xFFu);
+                codes = a8_pack_code(codes, t, ((signs >> t) & 1u) ? -gv : gv);
+            }
+            *reinterpret_cast<std::uint64_t*>(dst + 128 * b + 16 * sub + 8 * kbit) = codes;
+            if (kbit == 0) {
+                const int lsc =
+                    (int(blk[34 + (sub >> 1)]) >> (4 * (sub & 1))) & 15;
+                const float d = detail::half_at(blk) * 0.25f * (0.5f + float(lsc));
+                sws[(8 * b + sub) * kRows + perm] = d;
+            }
+        } else {
+            static_assert(Type == 0xFFFFFFFFu,
+                          "stage_i8_tiled64_extra: unsupported type");
+        }
+    }
+}
+
 // Dense prefill i8 GEMM: 64 rows x 64 tokens per block (256 threads, 4 rows x 4 tokens
 // per thread). Rows and tokens owned by a thread are strided by 16 so each LDS b128 access
 // sees the minimum bank spread, while the per-32 (Q5_K) or per-16 (Q6_K) scales are stored
@@ -13646,21 +14938,29 @@ __global__ void matmul_i8_tiled64_kernel(
     int out_stride, float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
-    static_assert(Type == kQ4_K || Type == kQ5_K || Type == kQ6_K || Type == kQ8_0,
-                  "matmul_i8_tiled64_kernel type");
+    static_assert(A8Tiled64Type<Type>::value, "matmul_i8_tiled64_kernel type");
     constexpr int kRowStride = 272;
     constexpr int kRows = 64;
     constexpr int kToks = TOKS;
     constexpr int kThreads = 16 * (TOKS / 4);
     constexpr int kNT = TOKS / 4;
     constexpr int kRowsPerWarp = kRows / (kThreads / 32);
-    constexpr int kQ6Scales = Type == kQ6_K ? 16 : 8;
+    constexpr int kGroups = A8Group16<Type>::value ? 16 : 8;
+    constexpr int kTabWords = iq_table_words<Type>();
+    // IQ2_S (8 KiB), IQ1_S and IQ1_M (8 KiB) tables plus the 128-token tile exceed the 64 KiB
+    // workgroup LDS limit on gfx1031; those three types read the global constant tables.
+    constexpr bool kMirrorIq =
+        Type != kIQ2_S && Type != kIQ1_S && Type != kIQ1_M;
+    constexpr int kTabGridWords = (kMirrorIq && kTabWords > 0) ? kTabWords : 1;
+    __shared__ std::uint32_t s_iq_grid[kTabGridWords];
+    __shared__ std::uint8_t s_iq_signs[kMirrorIq && kTabWords > 0 ? 128 : 1];
+    __shared__ std::int8_t s_iq4nl[kMirrorIq && (Type == kIQ4_NL || Type == kIQ4_XS) ? 16 : 1];
     __shared__ __align__(16) std::int8_t sw[kRows * kRowStride];
     __shared__ __align__(16) std::int8_t sxp[kToks * kRowStride];
-    __shared__ __align__(16) float sws[kQ6Scales * kRows];
-    __shared__ __align__(16) float swm[Type == kQ5_K || Type == kQ4_K ? 8 * kRows : 1];
+    __shared__ __align__(16) float sws[kGroups * kRows];
+    __shared__ __align__(16) float swm[A8HasMin<Type>::value ? kGroups * kRows : 1];
     __shared__ __align__(16) float sxs[8 * kToks];
-    __shared__ __align__(16) std::int32_t ssum[Type == kQ5_K || Type == kQ4_K ? 8 * kToks : 1];
+    __shared__ __align__(16) std::int32_t ssum[A8HostSum<Type>::value ? 8 * kToks : 1];
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -13671,10 +14971,27 @@ __global__ void matmul_i8_tiled64_kernel(
     const int row_base = int(blockIdx.y) * kRows;
     const int token_base = int(blockIdx.x) * kToks;
     const int blocks512 = k >> 5;
-    const std::uint64_t w_row_bytes =
-        Type == kQ8_0 ? std::uint64_t(k >> 5) * 34ull
-                      : std::uint64_t(k >> 8) *
-                            (Type == kQ6_K ? 210ull : (Type == kQ4_K ? 144ull : 176ull));
+    std::uint64_t w_row_bytes = 0;
+    if constexpr (IsBlock256<Type>::value)
+        w_row_bytes = std::uint64_t(k >> 8) * BlockBytes<Type>::value;
+    else if constexpr (IsBlock32<Type>::value)
+        w_row_bytes = std::uint64_t(k >> 5) * BlockBytes<Type>::value;
+    else if constexpr (IsBlock64<Type>::value)
+        w_row_bytes = std::uint64_t(k >> 6) * BlockBytes<Type>::value;
+    else if constexpr (IsBlock128<Type>::value)
+        w_row_bytes = std::uint64_t(k >> 7) * BlockBytes<Type>::value;
+    else if constexpr (IsNvfp4<Type>::value)
+        w_row_bytes = std::uint64_t(k >> 6) * 36;
+    else
+        w_row_bytes = std::uint64_t(k) * BlockBytes<Type>::value;
+    IqTables iq_tab = iq_tables_global();
+    if constexpr (kMirrorIq &&
+                  (kTabWords > 0 || Type == kIQ4_NL || Type == kIQ4_XS)) {
+        iq_tab = load_iq_tables<Type>(s_iq_grid, s_iq_signs, s_iq4nl, tid, kThreads);
+        // The shared table copies must be visible before the first K-block staging reads
+        // them; the k0 loop only synchronizes before compute, not before staging.
+        __syncthreads();
+    }
     const int bit0 = 2 * il, bit1 = 2 * il + 1;
     const std::uint32_t mask0 = 0x01010101u << bit0;
     const std::uint32_t mask1 = 0x01010101u << bit1;
@@ -13845,7 +15162,7 @@ __global__ void matmul_i8_tiled64_kernel(
                     sws[g1 * kRows + perm] = d0v[j] * float(sc1v[j]);
                 }
             }
-        } else { // kQ8_0
+        } else if constexpr (Type == kQ8_0) {
             const int bslot = lane >> 2;
             const int sub = lane & 3;
             const bool b_ok = bslot * 32 < rem;
@@ -13875,6 +15192,9 @@ __global__ void matmul_i8_tiled64_kernel(
                     }
                 }
             }
+        } else {
+            stage_i8_tiled64_extra<Type>(w, w_row_bytes, rows, row_base, warp, lane,
+                                          kRowsPerWarp, k0, sw, sws, swm, iq_tab);
         }
         // Activation staging: 64 tokens x 16 chunks of 16 bytes, 4 chunks per thread.
         {
@@ -13914,7 +15234,7 @@ __global__ void matmul_i8_tiled64_kernel(
                 if (gt < tokens && gb < blocks512) {
                     const std::size_t o = std::uint64_t(gt) * blocks512 + gb;
                     sc = sx[o];
-                    if constexpr (Type == kQ5_K || Type == kQ4_K) qsc = sumq[o];
+                    if constexpr (A8HostSum<Type>::value) qsc = sumq[o];
                 }
                 sv[it] = sc;
                 qv[it] = qsc;
@@ -13926,72 +15246,13 @@ __global__ void matmul_i8_tiled64_kernel(
                 const int s = idx & 7;
                 const int tperm = ((tok & (kNT - 1)) << 2) | (tok / kNT);
                 sxs[s * kToks + tperm] = sv[it];
-                if constexpr (Type == kQ5_K || Type == kQ4_K) ssum[s * kToks + tperm] = qv[it];
+                if constexpr (A8HostSum<Type>::value) ssum[s * kToks + tperm] = qv[it];
             }
         }
         __syncthreads();
         const int rbase = 4 * tr;
         const int tbase = 4 * tt;
-        if constexpr (Type == kQ5_K || Type == kQ4_K) {
-            for (int s = 0; s < 8; ++s) {
-                float wsv[4], wmv[4], xsv[4];
-                std::int32_t sqv[4];
-                *reinterpret_cast<float4*>(wsv) =
-                    *reinterpret_cast<const float4*>(sws + s * kRows + rbase);
-                *reinterpret_cast<float4*>(wmv) =
-                    *reinterpret_cast<const float4*>(swm + s * kRows + rbase);
-                *reinterpret_cast<float4*>(xsv) =
-                    *reinterpret_cast<const float4*>(sxs + s * kToks + tbase);
-                *reinterpret_cast<int4*>(sqv) =
-                    *reinterpret_cast<const int4*>(ssum + s * kToks + tbase);
-                uint4 wv[4][2];
-                uint4 xv[4][2];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const std::int8_t* p = sw + (tr + 16 * i) * kRowStride + s * 32;
-                    wv[i][0] = *reinterpret_cast<const uint4*>(p);
-                    wv[i][1] = *reinterpret_cast<const uint4*>(p + 16);
-                }
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const std::int8_t* p = sxp + (tt + kNT * j) * kRowStride + s * 32;
-                    xv[j][0] = *reinterpret_cast<const uint4*>(p);
-                    xv[j][1] = *reinterpret_cast<const uint4*>(p + 16);
-                }
-                int dot[4][4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) dot[i][j] = 0;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        int dp = 0;
-                        dp = i8_sdot4(wv[i][0].x, xv[j][0].x, dp);
-                        dp = i8_sdot4(wv[i][0].y, xv[j][0].y, dp);
-                        dp = i8_sdot4(wv[i][0].z, xv[j][0].z, dp);
-                        dp = i8_sdot4(wv[i][0].w, xv[j][0].w, dp);
-                        dp = i8_sdot4(wv[i][1].x, xv[j][1].x, dp);
-                        dp = i8_sdot4(wv[i][1].y, xv[j][1].y, dp);
-                        dp = i8_sdot4(wv[i][1].z, xv[j][1].z, dp);
-                        dp = i8_sdot4(wv[i][1].w, xv[j][1].w, dp);
-                        dot[i][j] = dp;
-                    }
-                }
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float sqf = float(sqv[j]);
-                    const float xj = xsv[j];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const float t =
-                            fmaf(wsv[i], float(dot[i][j]), -(wmv[i] * sqf));
-                        acc[i][j] = fmaf(xj, t, acc[i][j]);
-                    }
-                }
-            }
-        } else if constexpr (Type == kQ6_K) {
+        if constexpr (A8Group16<Type>::value) {
             for (int g16 = 0; g16 < 16; ++g16) {
                 float wsv[4], xsv[4];
                 *reinterpret_cast<float4*>(wsv) =
@@ -14025,16 +15286,54 @@ __global__ void matmul_i8_tiled64_kernel(
                         dot[i][j] = dp;
                     }
                 }
+                if constexpr (A8HasMin<Type>::value) {
+                    float wmv[4];
+                    *reinterpret_cast<float4*>(wmv) =
+                        *reinterpret_cast<const float4*>(swm + g16 * kRows + rbase);
+                    int sqv[4];
+                    if constexpr (Type == kQ2_K) {
+                        // Q2_K has one min per 16 values; sum the staged int8 activation
+                        // group directly (the 16-byte group is already in xv[j]).
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                        for (int j = 0; j < 4; ++j) {
+                            int hs = 0;
+                            hs = i8_sdot4(xv[j].x, 0x01010101u, hs);
+                            hs = i8_sdot4(xv[j].y, 0x01010101u, hs);
+                            hs = i8_sdot4(xv[j].z, 0x01010101u, hs);
+                            hs = i8_sdot4(xv[j].w, 0x01010101u, hs);
+                            sqv[j] = hs;
+                        }
+                    } else {
+                        *reinterpret_cast<int4*>(sqv) =
+                            *reinterpret_cast<const int4*>(ssum + g16 * kToks + tbase);
+                    }
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        acc[i][j] = fmaf(wsv[i] * xsv[j], float(dot[i][j]), acc[i][j]);
+                    for (int j = 0; j < 4; ++j) {
+                        const float sqf = float(sqv[j]);
+                        const float xj = xsv[j];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float t =
+                                fmaf(wsv[i], float(dot[i][j]), -(wmv[i] * sqf));
+                            acc[i][j] = fmaf(xj, t, acc[i][j]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            acc[i][j] =
+                                fmaf(wsv[i] * xsv[j], float(dot[i][j]), acc[i][j]);
+                        }
                     }
                 }
             }
-        } else { // kQ8_0
-            for (int s = 0; s < 8 && s * 32 < rem; ++s) {
+        } else {
+            for (int s = 0; s < 8; ++s) {
+                if constexpr (Type == kQ8_0) {
+                    if (s * 32 >= rem) break;
+                }
                 float wsv[4], xsv[4];
                 *reinterpret_cast<float4*>(wsv) =
                     *reinterpret_cast<const float4*>(sws + s * kRows + rbase);
@@ -14075,11 +15374,32 @@ __global__ void matmul_i8_tiled64_kernel(
                         dot[i][j] = dp;
                     }
                 }
+                if constexpr (A8HasMin<Type>::value) {
+                    float wmv[4];
+                    int sqv[4];
+                    *reinterpret_cast<float4*>(wmv) =
+                        *reinterpret_cast<const float4*>(swm + s * kRows + rbase);
+                    *reinterpret_cast<int4*>(sqv) =
+                        *reinterpret_cast<const int4*>(ssum + s * kToks + tbase);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                    for (int j = 0; j < 4; ++j) {
+                        const float sqf = float(sqv[j]);
+                        const float xj = xsv[j];
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        acc[i][j] = fmaf(wsv[i] * xsv[j], float(dot[i][j]), acc[i][j]);
+                        for (int i = 0; i < 4; ++i) {
+                            const float t =
+                                fmaf(wsv[i], float(dot[i][j]), -(wmv[i] * sqf));
+                            acc[i][j] = fmaf(xj, t, acc[i][j]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            acc[i][j] =
+                                fmaf(wsv[i] * xsv[j], float(dot[i][j]), acc[i][j]);
+                        }
                     }
                 }
             }
@@ -14104,11 +15424,30 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
                                float* out, hipStream_t stream) {
     if (rows <= 0 || k <= 0 || tokens <= 0 || xq == nullptr) return false;
     if ((k & 31) != 0) return false;
+    // Small token batches (decode / speculative verify) use the compact multi-row dot4
+    // kernel instead of the 64/128-token tiled A8 kernel.
+    if (tokens <= 8) return false;
     const auto* w = static_cast<const std::uint8_t*>(w_dev);
     const bool prefer_tile32 = (type == kQ8_0 && tokens > 0 && tokens <= 32);
+    // Every stored quant type supported by matmul_i8_tiled64_kernel uses the 128- or 64-token
+    // A8 tile when K is a multiple of 256 (K-block staging is 256 wide). Q8_0 keeps its
+    // original 32-aligned K handling and 32-token tiled32 preference.
     const bool tile64_type =
-        ((type == kQ4_K || type == kQ5_K || type == kQ6_K) && (k & 255) == 0) ||
-        (type == kQ8_0 && !prefer_tile32);
+        (type == kQ8_0 && !prefer_tile32) ||
+        ((k & 255) == 0 &&
+         (type == kQ4_0 || type == kQ4_1 || type == kQ5_0 || type == kQ5_1 ||
+          type == kIQ4_NL || type == kMXFP4 ||
+          type == kQ2_K || type == kQ3_K || type == kQ4_K || type == kQ5_K ||
+          type == kQ6_K ||
+          type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ3_S ||
+          type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S || type == kIQ1_M ||
+          type == kTQ1_0 || type == kTQ2_0 || type == kQ2_0 || type == kPQ2_0 ||
+          type == kPTQ1_0 || type == kNVFP4 || type == kIQ2_XXS_128 ||
+          type == kIQ2_XS_128 ||
+          type == kQ4_0_ROCMFP4 || type == kQ4_0_ROCMFP4_FAST ||
+          type == kQ4_0_ROCMI4 || type == kQ6_0_ROCMFPX ||
+          type == kQ8_0_ROCMFPX || type == kQ3_0_ROCMFPX ||
+          type == kQ2_0_ROCMFPX));
     // Q8_0 tiled32/tiled64 are parity-verified against the NT4 dense-i8 route
     // (tests/ops/test_q8_tiled.cpp, tails and non-256 K included).
     // Set ROCMINFER_RDNA2_Q8_TILED=0 to force the dense-i8 fallback.
@@ -14125,11 +15464,8 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
             const bool use128 = (g64 & 1) == 0;
             const unsigned gx = static_cast<unsigned>(use128 ? g64 / 2 : g64);
             const unsigned gy = static_cast<unsigned>((rows + 63) / 64);
-            const std::uint64_t wbytes = std::uint64_t(rows) *
-                (Type == kQ8_0 ? std::uint64_t(k >> 5) * 34ull
-                               : std::uint64_t(k >> 8) *
-                                     (Type == kQ6_K ? 210ull : (Type == kQ4_K ? 144ull : 176ull))) *
-                gx;
+            const std::uint64_t wbytes =
+                std::uint64_t(rows) * grouped_row_bytes<Type>(k) * gx;
             const std::uint64_t out_bytes =
                 std::uint64_t(tokens) * std::uint64_t(rows) * 4ull;
             const unsigned threads = use128 ? 512u : 256u;
@@ -14146,10 +15482,53 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
             ROCMINFER_HIP_CHECK(hipGetLastError());
             return true;
         };
+        if (type == kQ4_0) return launch64(std::integral_constant<std::uint32_t, kQ4_0>{});
+        if (type == kQ4_1) return launch64(std::integral_constant<std::uint32_t, kQ4_1>{});
+        if (type == kQ5_0) return launch64(std::integral_constant<std::uint32_t, kQ5_0>{});
+        if (type == kQ5_1) return launch64(std::integral_constant<std::uint32_t, kQ5_1>{});
+        if (type == kQ8_0) return launch64(std::integral_constant<std::uint32_t, kQ8_0>{});
+        if (type == kIQ4_NL) return launch64(std::integral_constant<std::uint32_t, kIQ4_NL>{});
+        if (type == kMXFP4) return launch64(std::integral_constant<std::uint32_t, kMXFP4>{});
+        if (type == kQ2_K) return launch64(std::integral_constant<std::uint32_t, kQ2_K>{});
+        if (type == kQ3_K) return launch64(std::integral_constant<std::uint32_t, kQ3_K>{});
         if (type == kQ4_K) return launch64(std::integral_constant<std::uint32_t, kQ4_K>{});
         if (type == kQ5_K) return launch64(std::integral_constant<std::uint32_t, kQ5_K>{});
         if (type == kQ6_K) return launch64(std::integral_constant<std::uint32_t, kQ6_K>{});
-        return launch64(std::integral_constant<std::uint32_t, kQ8_0>{});
+        if (type == kIQ2_XXS)
+            return launch64(std::integral_constant<std::uint32_t, kIQ2_XXS>{});
+        if (type == kIQ2_XS) return launch64(std::integral_constant<std::uint32_t, kIQ2_XS>{});
+        if (type == kIQ3_XXS)
+            return launch64(std::integral_constant<std::uint32_t, kIQ3_XXS>{});
+        if (type == kIQ3_S) return launch64(std::integral_constant<std::uint32_t, kIQ3_S>{});
+        if (type == kIQ2_S) return launch64(std::integral_constant<std::uint32_t, kIQ2_S>{});
+        if (type == kIQ4_XS) return launch64(std::integral_constant<std::uint32_t, kIQ4_XS>{});
+        if (type == kIQ1_S) return launch64(std::integral_constant<std::uint32_t, kIQ1_S>{});
+        if (type == kIQ1_M) return launch64(std::integral_constant<std::uint32_t, kIQ1_M>{});
+        if (type == kTQ1_0) return launch64(std::integral_constant<std::uint32_t, kTQ1_0>{});
+        if (type == kTQ2_0) return launch64(std::integral_constant<std::uint32_t, kTQ2_0>{});
+        if (type == kQ2_0) return launch64(std::integral_constant<std::uint32_t, kQ2_0>{});
+        if (type == kPQ2_0) return launch64(std::integral_constant<std::uint32_t, kPQ2_0>{});
+        if (type == kPTQ1_0) return launch64(std::integral_constant<std::uint32_t, kPTQ1_0>{});
+        if (type == kNVFP4) return launch64(std::integral_constant<std::uint32_t, kNVFP4>{});
+        if (type == kIQ2_XXS_128)
+            return launch64(std::integral_constant<std::uint32_t, kIQ2_XXS_128>{});
+        if (type == kIQ2_XS_128)
+            return launch64(std::integral_constant<std::uint32_t, kIQ2_XS_128>{});
+        if (type == kQ4_0_ROCMFP4)
+            return launch64(std::integral_constant<std::uint32_t, kQ4_0_ROCMFP4>{});
+        if (type == kQ4_0_ROCMFP4_FAST)
+            return launch64(std::integral_constant<std::uint32_t, kQ4_0_ROCMFP4_FAST>{});
+        if (type == kQ4_0_ROCMI4)
+            return launch64(std::integral_constant<std::uint32_t, kQ4_0_ROCMI4>{});
+        if (type == kQ6_0_ROCMFPX)
+            return launch64(std::integral_constant<std::uint32_t, kQ6_0_ROCMFPX>{});
+        if (type == kQ8_0_ROCMFPX)
+            return launch64(std::integral_constant<std::uint32_t, kQ8_0_ROCMFPX>{});
+        if (type == kQ3_0_ROCMFPX)
+            return launch64(std::integral_constant<std::uint32_t, kQ3_0_ROCMFPX>{});
+        if (type == kQ2_0_ROCMFPX)
+            return launch64(std::integral_constant<std::uint32_t, kQ2_0_ROCMFPX>{});
+        return false;
     }
     const bool use_tile32 = prefer_tile32 || std::getenv("NINFER_RDNA2_TILE32") != nullptr;
     const unsigned gx = static_cast<unsigned>((tokens + 31) / 32);
@@ -14264,6 +15643,10 @@ bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
     case kQ6_K: return run(std::integral_constant<std::uint32_t, kQ6_K>{});
     case kIQ2_XXS: return run(std::integral_constant<std::uint32_t, kIQ2_XXS>{});
     case kIQ2_XS: return run(std::integral_constant<std::uint32_t, kIQ2_XS>{});
+    case kIQ3_XXS: return run(std::integral_constant<std::uint32_t, kIQ3_XXS>{});
+    case kIQ3_S: return run(std::integral_constant<std::uint32_t, kIQ3_S>{});
+    case kIQ2_S: return run(std::integral_constant<std::uint32_t, kIQ2_S>{});
+    case kIQ4_XS: return run(std::integral_constant<std::uint32_t, kIQ4_XS>{});
     case kIQ4_NL: return run(std::integral_constant<std::uint32_t, kIQ4_NL>{});
     default: return false;
     }
@@ -14271,8 +15654,16 @@ bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
 
 bool ggml_i8_type_supported(std::uint32_t type) {
     return type == kQ8_0 || type == kQ4_K || type == kQ5_K || type == kQ6_K ||
-           type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ4_NL ||
-           type == kQ4_K_NATIVE;
+           type == kQ4_0 || type == kQ4_1 || type == kQ5_0 || type == kQ5_1 ||
+           type == kQ2_K || type == kQ3_K ||
+           type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ3_S ||
+           type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S || type == kIQ1_M ||
+           type == kIQ4_NL || type == kTQ1_0 || type == kTQ2_0 || type == kQ2_0 ||
+           type == kPQ2_0 || type == kPTQ1_0 || type == kMXFP4 || type == kNVFP4 ||
+           type == kIQ2_XXS_128 || type == kIQ2_XS_128 || type == kQ4_K_NATIVE ||
+           type == kQ4_0_ROCMFP4 || type == kQ4_0_ROCMFP4_FAST || type == kQ4_0_ROCMI4 ||
+           type == kQ6_0_ROCMFPX || type == kQ8_0_ROCMFPX || type == kQ3_0_ROCMFPX ||
+           type == kQ2_0_ROCMFPX;
 }
 
 template <std::uint32_t Type, bool GeGLU = false, int RPW = 2>
@@ -14373,8 +15764,15 @@ void launch_grouped_gate_up_tiled_i8(
     const std::uint64_t out_bytes = std::uint64_t(max_count) * std::uint64_t(rows) * 4ull;
     const char* kname = GeGLU ? "grouped_moe_gate_up_geglu_i8_tiled_kernel"
                               : "grouped_moe_gate_up_silu_i8_tiled_kernel";
+    constexpr std::size_t kStaticSmem =
+        std::size_t(2 * 16 * 272) + std::size_t(2 * 16 * 17) * sizeof(float) +
+        std::size_t(NT * 272) + std::size_t(NT * 9) * sizeof(float) +
+        std::size_t(Type == kIQ2_XS ? 512 : 1) * sizeof(std::uint64_t) +
+        std::size_t(Type == kIQ3_XXS ? 256 : 1) * sizeof(std::uint32_t) +
+        std::size_t(Type == kIQ3_XXS ? 128 : 1) * sizeof(std::uint8_t) +
+        std::size_t(NT) * sizeof(int);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
-        kname, gx, gy, gz, 256, 1, 1, 0, wbytes, out_bytes);
+        kname, gx, gy, gz, 256, 1, 1, static_cast<unsigned>(kStaticSmem), wbytes, out_bytes);
     grouped_gate_up_geglu_i8_tiled_kernel<Type, NT, LoopTiles, GeGLU>
         <<<dim3(gx, gy, gz), 256, 0, stream>>>(
             wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, x_tokens, x_row_ids,
@@ -14406,8 +15804,12 @@ void launch_grouped_down_tiled_i8(const std::uint8_t* const* w, const int* count
         std::uint64_t(n_experts) * std::uint64_t(rows) * std::uint64_t(k / 32) * 18ull *
         std::uint64_t(gz);
     const std::uint64_t out_bytes = std::uint64_t(max_count) * std::uint64_t(rows) * 4ull;
+    constexpr std::size_t kStaticSmem =
+        std::size_t(64 * 272) + std::size_t(NT * 272) +
+        std::size_t(64 * 9) * sizeof(float) + std::size_t(NT * 9) * sizeof(float);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
-        "grouped_moe_down_i8_tiled_kernel", gx, gy, gz, 256, 1, 1, 0, wbytes, out_bytes);
+        "grouped_moe_down_i8_tiled_kernel", gx, gy, gz, 256, 1, 1,
+        static_cast<unsigned>(kStaticSmem), wbytes, out_bytes);
     grouped_down_i8_tiled_kernel<Type, NT, LoopTiles><<<dim3(gx, gy, gz), 256, 0, stream>>>(
         w, counts, slot_offsets, n_experts, rows, k, xq, sx, max_count, out, out_stride,
         ts.slot, ts.block_end);
@@ -14436,7 +15838,12 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
             constexpr std::uint32_t Type = decltype(type_tag)::value;
             auto dispatch_nt = [&](auto nt_tag) {
                 constexpr int N = decltype(nt_tag)::value;
-                launch_grouped_gate_up_tiled_i8<Type, N, false, false>(
+                // LoopTiles=true: a fixed grid (gz from max_count=48) must still cover every
+                // route tile when an expert receives more than NT routes. With LoopTiles=false
+                // the kernel stopped after its first tile and silently dropped routes > 48
+                // (FULL_CODE_REVIEW C3 / O-05). Template order is
+                // <Type, NT, GeGLU, LoopTiles>.
+                launch_grouped_gate_up_tiled_i8<Type, N, false, true>(
                     wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, x_tokens,
                     max_count, x_row_ids, out_stride, out, stream);
             };
@@ -14711,6 +16118,7 @@ void dequant_rows_f32(std::uint32_t type, const void* src_dev, int rows, int row
     case kQ2_K: launch_dequant_rows<kQ2_K>(src_dev, rows, row_elems, out, stream); break;
     case kQ3_K: launch_dequant_rows<kQ3_K>(src_dev, rows, row_elems, out, stream); break;
     case kQ4_K: launch_dequant_rows<kQ4_K>(src_dev, rows, row_elems, out, stream); break;
+    case kQ4_K_NATIVE: launch_dequant_rows<kQ4_K_NATIVE>(src_dev, rows, row_elems, out, stream); break;
     case kQ5_K: launch_dequant_rows<kQ5_K>(src_dev, rows, row_elems, out, stream); break;
     case kQ6_K: launch_dequant_rows<kQ6_K>(src_dev, rows, row_elems, out, stream); break;
     case kIQ2_XXS: launch_dequant_rows<kIQ2_XXS>(src_dev, rows, row_elems, out, stream); break;
@@ -15506,17 +16914,17 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
             case 128:
                 launch_attention_gqa_bf16_split<128>(
                     q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-                    score_scale, window, cache_rows, chunks, split_state, stream);
+                    score_scale, window, cache_rows, chunks, split_state, stream, non_causal);
                 return;
             case 256:
                 launch_attention_gqa_bf16_split<256>(
                     q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-                    score_scale, window, cache_rows, chunks, split_state, stream);
+                    score_scale, window, cache_rows, chunks, split_state, stream, non_causal);
                 return;
             case 512:
                 launch_attention_gqa_bf16_split<512>(
                     q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-                    score_scale, window, cache_rows, chunks, split_state, stream);
+                    score_scale, window, cache_rows, chunks, split_state, stream, non_causal);
                 return;
             default:
                 break;
@@ -15610,7 +17018,7 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
             attention_gqa_tile_kernel<<<grid, static_cast<unsigned>(threads),
                                         static_cast<std::size_t>(tile_smem), stream>>>(
                 q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, head_dim,
-                out, score_scale, window, cache_rows, ts.slot, ts.block_end);
+                out, score_scale, window, cache_rows, ts.slot, ts.block_end, non_causal);
             ::rocminfer::detail::trace_end_kernel();
             ROCMINFER_HIP_CHECK(hipGetLastError());
             return;
@@ -15627,19 +17035,19 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
     if (head_dim == 256) {
         attention_gqa_kernel_fixed<256><<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, cache_rows, ts.slot, ts.block_end);
+            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal);
     } else if (head_dim == 512) {
         attention_gqa_kernel_fixed<512><<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, cache_rows, ts.slot, ts.block_end);
+            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal);
     } else if (head_dim == 128) {
         attention_gqa_kernel_fixed<128><<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, cache_rows, ts.slot, ts.block_end);
+            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal);
     } else {
         attention_gqa_kernel<<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, head_dim, out,
-            score_scale, window, cache_rows, ts.slot, ts.block_end);
+            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal);
     }
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
@@ -18102,6 +19510,7 @@ void gather_dequant_rows_f32(std::uint32_t type, const void* src_dev, const int*
     case kQ2_K: launch_gather_dequant_rows<kQ2_K>(src_dev, row_ids_dev, rows_total, count, row_elems, out, stream); break;
     case kQ3_K: launch_gather_dequant_rows<kQ3_K>(src_dev, row_ids_dev, rows_total, count, row_elems, out, stream); break;
     case kQ4_K: launch_gather_dequant_rows<kQ4_K>(src_dev, row_ids_dev, rows_total, count, row_elems, out, stream); break;
+    case kQ4_K_NATIVE: launch_gather_dequant_rows<kQ4_K_NATIVE>(src_dev, row_ids_dev, rows_total, count, row_elems, out, stream); break;
     case kQ5_K: launch_gather_dequant_rows<kQ5_K>(src_dev, row_ids_dev, rows_total, count, row_elems, out, stream); break;
     case kQ6_K: launch_gather_dequant_rows<kQ6_K>(src_dev, row_ids_dev, rows_total, count, row_elems, out, stream); break;
     case kIQ2_XXS: launch_gather_dequant_rows<kIQ2_XXS>(src_dev, row_ids_dev, rows_total, count, row_elems, out, stream); break;

@@ -10,6 +10,385 @@ This file is the running record of measured work. Each entry lists the change, t
 
 ## Current verified status (2026-12-27)
 
+### 35. Bloodplugs RDNA2 evidence triage (2026-12-27)
+
+The supplied `bloodplugs.zip` was audited as a research reference, not copied into
+the production engine. It is a pure HIP/ROCm `gfx1031` plugin and provides useful
+hardware evidence:
+
+- `__builtin_amdgcn_sdot8` is available and reaches **83.40 TOPS** on a 3072^3
+  INT4 matrix and **80.27 TOPS** on 4096^3 in the archive's canonical benchmark.
+- The winning INT4 cluster uses 64 accumulators/lane, 33,792 B LDS and 141-144
+  VGPRs; lower-register/higher-occupancy variants were slower. This confirms that
+  accumulator ILP, not occupancy alone, is the RDNA2 tuning lever.
+- The archive's dedicated GEMV reaches **340-461 GB/s** only while weights fit in
+  the 96 MiB Infinity Cache. Its own report measures a **20-25 GB/s collapse for
+  working sets above 96 MiB**, including Torch on this Windows host. Our current
+  Muse trace's ~20 GB/s effective decode therefore cannot be attributed to IQ
+  instruction cost alone; WDDM/large-working-set state must remain an explicit
+  hypothesis until a cold/rebooted control is recorded.
+- Wave64, indiscriminate cache bypass, single-accumulator cooperative tiles and
+  generic split-K were rejected by the archive's measurements. Split-K only helped
+  selected low-M/high-K shapes.
+
+Portable conclusions for RocmInfer: retain the exact GGUF representation, add
+  isolated RDNA2 microbenchmarks for SDOT8/W4A16/GEMV, use 64-accumulator LDS
+  layouts only where compiler resource data supports them, and keep a measured
+  fallback. Do **not** import the Blood plugin, embedded HSACO, alternate packed
+  weight representation or GDS scheduler into production without a separate
+  artifact/correctness contract. GDS remains a research microbenchmark because
+  this ROCm10 Windows toolchain has not yet exposed a validated HIP interface for
+  the required operations.
+
+Evidence source: `bloodplugs.zip` README, `docs/i4-canonical-bench-output.txt`,
+`docs/i4-experiments-output.txt`, `docs/scmu-experiment-output.txt` and
+`docs/i4-v5-splitk-sweep-output.txt`; no production performance claim is based on
+those plugin numbers.
+
+### 36. WDDM/GPU-state recovery and IQ-MMVQ safety gate (2026-12-27)
+
+The first opt-in `ROCMINFER_RDNA2_IQ_MMVQ` dispatch reused the generic A8
+`matmul_dense_i8_kernel` for IQ tensors. On the large Muse output projection it
+produced a HIP 719 launch failure; this was not accepted as a kernel result. The
+runtime predicate was immediately disabled so the environment variable cannot
+select the experimental route. The exact FP32 GGUF path remained the only active
+decode route.
+
+After a host restart, the same exact Muse Ora 2.5 bpw command recovered from the
+previous 2 tok/s state to:
+
+```text
+prefill 34.7 tok/s  decode 17.38 tok/s  (12 + 4 tokens)
+```
+
+Greedy IDs were finite and stable (`200007 200022 140680 328` for the measured
+prefix). This is direct evidence that the earlier ~19 GB/s / 2 tok/s result was
+not a normal algorithmic ceiling and included a Windows GPU/WDDM execution-state
+failure. The isolated pure-HIP SDOT4 probe also recovered after restart:
+
+```text
+device=AMD Radeon RX 6700 XT arch=gfx1031
+shape=16384x4096 working_set=64.000 MiB kernel_ms=0.1077 effective_GBps=622.94
+```
+
+The IQ MMVQ experiment remains rejected pending a dedicated per-layout kernel,
+launch-safety test, and exact greedy-ID comparison. Do not enable it globally.
+
+### 37. RG32 prefill policy rejected on gfx1031 (2026-12-27)
+
+Post-restart controlled A/B on `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf`, identical
+12-token prompt, context 512, warmup 1, greedy IDs unchanged:
+
+| Route | Prefill tok/s | Decode tok/s |
+|---|---:|---:|
+| default RG32 + multirow NT | 34.7 | 17.30 |
+| `ROCMINFER_RDNA2_NO_MULTIROW_NT=1` | 34.6 | 13.91 |
+| `ROCMINFER_RDNA2_F16_RG=16` | **41.4** | 17.30 |
+
+The default IQ RG32 selection was therefore rejected. `RG16` is now the default
+for all formats; `ROCMINFER_RDNA2_F16_RG=32` remains an explicit diagnostic
+override. Multirow NT remains enabled because disabling it reduced decode by
+19.6% in the same healthy post-restart A/B.
+
+### 38. GDS/GWS platform boundary and clean RG16 baseline (2026-12-27)
+
+The platform distinction is now explicit:
+
+* **GDS** is a KFD/Linux-facing hardware facility for which this Windows WDDM
+  HIP production path has no validated user-kernel contract. It remains out of
+  the production engine here. This is not a claim that GDS cannot be used on a
+  KFD stack; it means that a KFD-specific implementation must be developed and
+  validated separately rather than copied into the current Windows target.
+* **GWS** is a possible RDNA2 work-distribution/synchronisation primitive, but
+  it is not a license to add a persistent or cooperative megakernel. The current
+  device reports no cooperative launch support, and the first priority is to
+  fix and measure the ordinary exact execution path. Any future GWS scheduler
+  must have a bounded work queue, an explicit fallback, no hidden global
+  barrier, and an oracle proving that dispatch order cannot change outputs.
+
+The first clean default run after the RG16 policy build used the same Muse Ora
+2.5 bpw artifact and prompt as the preceding A/B:
+
+```text
+ids: 200007 200022 140680 328 76976 200023 592 262
+prefill 41.4 tok/s  decode 18.81 tok/s  (12 + 8 tokens)
+```
+
+The trace decomposition was:
+
+```text
+matmul_decode_multirow_nt_kernel  5434 launches  658.96 ms  118.60 GB read
+matmul_tile64x128_f16_kernel       832 launches  584.20 ms   15.83 GB read
+attention_gqa_grouped_kernel       728 launches    7.27 ms
+```
+
+All 18 CTest tests passed in 55.51 s, including quant coverage, matmul and
+attention oracles, kernel policy, MoE streaming, pure ROCm, and the gfx1031
+SDOT4 probe. This is the preserved post-policy baseline. The next optimization
+must target the measured GEMM/decode rows and retain this exact-ID baseline;
+GWS/GDS work is deferred until that correctness/performance issue is resolved.
+
+### 39. WGP-local SCMU diagnostic (2026-12-27)
+
+The SCMU design was revised from a GPU-wide shared-storage assumption to a
+hierarchy of independent WGP-local engines. The first implementation step is a
+diagnostic only: `tests/ops/test_rdna2_wgp_local_scmu.hip` launches a bounded
+128-thread workgroup (four wave32s), stages A/B K-tiles in workgroup LDS, and
+uses only workgroup barriers. It has no GDS, GWS, cooperative launch, persistent
+worker, global barrier, or production dispatch hook. A cache-mediated global
+load kernel with the same FP32 FMA order is the comparison baseline. CTest
+applies a 60-second timeout so a future scheduler experiment cannot spin
+indefinitely.
+
+The first tiled implementation was deliberately rejected by its oracle:
+
+```text
+wgp_local_scmu correctness failure: max_abs=1.40393066
+```
+
+The bug was a barrier/tile reload ordering error. The kernel was corrected so
+all four waves load each K tile under the same pair of workgroup barriers, and
+then passed the CPU oracle on the RX 6700 XT:
+
+```text
+device=AMD Radeon RX 6700 XT arch=gfx1031 geometry=M32 N64 K512 waves_per_block=4 blocks=256
+wgp_local_scmu max_abs=0 checksum=0.777587891
+cache_mediated_baseline max_abs=0 checksum=0.777587891
+local_ms=0.83011 baseline_ms=1.41992 local_GFLOPs=646.75 baseline_GFLOPs=378.10
+```
+
+The 1.71x synthetic result is evidence that local LDS cooperation executes
+correctly and is worth further measurement; it is not a production or model
+throughput claim. The next independent SCMU probes are (1) bounded global
+atomic task allocation with a finite work count, (2) two-stage split-K with a
+global partial buffer and reduction kernel, and (3) cache/tile-order sweeps.
+Only a probe that passes its own oracle and beats the preserved production
+baseline will be considered for a model kernel.
+
+### 40. Latest registered-family smoke matrix (2026-12-27)
+
+After the RG16 policy build, the locally available representative artifacts were
+run sequentially in isolated processes to avoid WDDM state contamination:
+
+```text
+--tokens 2 --context 256 --host-mib 8192 --vram-mib 9000 --ids
+prompt: "What is 2+2? Answer with one number."
+```
+
+All 13 available representative artifacts completed successfully with finite
+greedy IDs and both prefill and decode metrics:
+
+| Family | Artifact class | IDs | Prefill / decode tok/s |
+|---|---|---|---:|
+| dense/llama | Llama-3.2-1B Q8_0 | `220 19` | 1342.3 / 189.11 |
+| dense/muse | Muse Ora IQ | `200007 200022` | 17.1 / 18.75 |
+| qwen35 | Qwen3.5-9B Q4_K_M | `271 19` | 17.3 / 48.46 |
+| qwen35moe | Qwen3.5-35B-A3B Q4_K_XL | `271 248068` | 3.8 / 5.70 |
+| qwen3moe | Qwen3-Coder-53B Q4_K_M | `220 19` | 1.8 / 3.17 |
+| qwen4exp | Whittle-Next-27B Q5_K_M | `271 19` | 0.6 / 1.98 |
+| gemma4 | Gemma-4-26B-A4B Q2_K_XL | `107 45518` | 6.3 / 8.82 |
+| flint | Flint-v1.1 | `958 42037` | 4.0 / 4.41 |
+| inkling2 | Inkling-2-Mini IQ3_S | `68014 3256` | 4.7 / 6.77 |
+| deepseek2 | DeepSeek-Coder-V2-Lite | `185 185` | 3.3 / 9.81 |
+| deepseek4 | DeepSeek-V4 special IQ artifact | `10177 19995` | 3.3 / 1.28 |
+| laguna | Laguna-XS.2 IQ4_XS | `268 33586` | 4.8 / 5.48 |
+| k2 | K2-Horizon MoVA | `2515 28284` | 0.7 / 1.37 |
+
+This is smoke evidence, not a claim of full model parity: each case used two
+generated tokens and the IDs are only a local baseline until compared against
+the matching reference engine. The six-shard DeepSeek-V4.1 artifact exceeds
+110 GB and was not loaded on the 12 GB WDDM target during this pass. No complete
+Hy4 artifact is present locally, so `deepseek41` and `hy4` remain explicit
+artifact/resource gaps rather than false passes. The smoke traces and raw output
+are preserved under `%TEMP%\\opencode\\family-smoke-20261227`.
+
+### 41. Full prefill/decode audit and P0 fixes (2026-12-27)
+
+A full static audit of all registered families, quant formats, shared runtime,
+and attention/matmul/MoE kernels was recorded in `FULL_CODE_REVIEW.MD`. The
+following defects were fixed and rebuilt:
+
+- `kQ4_K_NATIVE` activation loading in `load_x8`, `load_x8_padded`,
+  `load_x8_h_padded`, and `decode256_index` (`src/ops/ggml_quant.cuh`).
+- Dense T==1 embedding no longer reads uninitialized `decode_token_dev`;
+  host ids are copied through guarded `row_ids_pin`/`row_ids_dev`
+  (`gguf_runtime_impl.h`, `dense_forward_chunk`).
+- Route-id bounds checks added to laguna, deepseek2, deepseek41 and qwen3moe.
+- `fused_moe_supported` / `grouped_moe_supported` separated so Q2_0/NVFP4 no
+  longer enter missing fused kernels; grouped A16 keeps them.
+- Dense ring cache key includes the GGUF shard index.
+- Row gather uses guarded `row_ids_pin`/`row_src` staging and an event; the
+  per-call device allocations were removed.
+- Grouped-MoE batch synchronization is deferred by default on the same-stream
+  path (`ROCMINFER_RDNA2_FORCE_GROUPED_SYNC=1` restores the old wait).
+- qwen35 A8 workspace is pre-provisioned; dense chain no longer defaults to a
+  90% GPU duty cap (`ROCMINFER_RDNA2_GPU_UTIL` remains opt-in).
+- Eager dense/qwen35 RoPE uses host `pos0` instead of per-layer 4-byte H2D.
+- MXFP4 scale uses exact bit construction instead of `ldexpf` in hot loops.
+- qwen35moe DF2 tap guard, qwen35 rotated sign-width validation, laguna FFN
+  scratch sizing, Hy4 Engram ngram bound, Inkling2 mix buffers, MLA absorb
+  full-width copy, Inkling2 effective expert types, Qwen4 route-pin sizing,
+  Qwen4 batched indexer RoPE, Gemma4 host-grouped expert scale, and dense
+  per-layer bias guards.
+
+Measured results after the changes (each model run after an idle check, one GPU
+process at a time, 15 seconds between requests):
+
+```text
+Llama-3.2-1B Q8_0 p28/tg16: prefill 2424.3 tok/s  decode 227.96 tok/s
+Qwen3.5-9B Q4_K_M p28/tg16: prefill 312.1 tok/s  decode 48.51 tok/s
+Qwen3.5-35B-A3B p12/tg100:  prefill 76.7 tok/s   decode 31.50 tok/s
+Ornith-1.5-35B-A3B:         prefill 60.9 tok/s   decode 29.86 tok/s (36 tokens, EOS)
+Gemma-4-26B-A4B Q2_K_XL:    prefill 178.1 tok/s  decode 26.82 tok/s (5 tokens, EOS)
+```
+
+The controlled grouped-MoE sync A/B on Qwen3.5-35B, same 100 greedy IDs:
+
+```text
+before: prefill 82.4 tok/s   decode 27.96 tok/s
+after:  prefill 91.3 tok/s   decode 34.14 tok/s
+```
+
+Rejected experiments recorded in `FULL_CODE_REVIEW.MD`: block-32 tile4s prefill
+(MXFP4 linear 47.93 -> 69.93 ms), whole token-embedding VRAM cache (cold p12
+21.7 -> 15.3 tok/s), 32-token A8 tile for Q4_K p28 (287.9 vs ~307-310 tok/s),
+Qwen3.5-35B `--a8` (68.4/30.35 vs 80.9/29.74), and IQ MMVQ (HIP 719).
+Gemma4 `score_scale = 1.0f` was checked against llama.cpp `gemma4.cpp:12` and
+is correct, not a defect.
+
+Verification: `cmake --build build -j 8` succeeded; `ctest --test-dir build
+--output-on-failure` = **19/19 passed** including the new `Q4_K_NATIVE` oracle.
+
+### 42. Independent deep-review correctness fixes, trace instrumentation, and MXFP4 prefill candidate (2026-12-28)
+
+The independent source review `RocmInfer_Max_Deep_Review.md` was checked against
+the live tree. All four concrete correctness defects were fixed, together with
+test-integrity defects found by re-enabling the MoE test assertions:
+
+- **C1/O-02 Inkling2 pair-scale order:** `grouped_gate_up_r2_kernel` now indexes
+  `pair_scale[expert]` (`blockIdx.y`). Grouped device and grouped host callers
+  pass expert-indexed `gu_scale_dev`; ungrouped launches keep the per-route
+  token-major buffer. The host fallback no longer uploads a grouped route array
+  for the grouped kernel.
+- **C2/O-04 DeepSeek4/4.1 clamps and shared width:** DS4.1 and DS4 forward paths
+  use `w.swiglu_limit` and `w.swiglu_limit_shexp`; both use `SF = shared_ff > 0
+  ? shared_ff : EF` for the shared expert. DeepSeek4 MTP parses and uses its own
+  `swiglu_limit_shexp`.
+- **C3/O-05 IQ2_XS/IQ3_XXS grouped INT8 route truncation:** the tiled SiLU launch
+  now uses `LoopTiles=true` (`<Type, NT, false, true>`), so the single Z block
+  processes every route tile instead of stopping at 48 routes per expert.
+- **C4/O-15 `non_causal` propagation:** threaded through the BF16 split-KV,
+  tile, fixed and generic attention kernels; the query-tiled prefill kernel also
+  now uses `pos0 + tokens - 1` rather than `qpos_tile_max`, so earlier query
+  tiles see later prompt tokens.
+- **Test integrity:** `tests/moe/test_moe_streaming.cpp` replaced every Release-
+  disabled `assert()` with an always-active `CHECK`. The newly executed test
+  exposed a wrong expectation (`route_slot[2]` is 1, not 0). The static
+  `test_quant_coverage` table was replaced with real production dispatch calls
+  for matmul (T=1/T=12), dequant, gather-dequant, fused MoE and grouped MoE for
+  all 39 registered types, with sentinel output checks and unknown-type
+  rejection.
+- **Dispatch/oracle fixes:** `test_matmul_oracles.cpp` now compares default
+  tile2 with `ROCMINFER_RDNA2_NO_TILE2_PREFILL=1` and covers k=96/192/320/384;
+  block-32/dense `matmul_tile4s` now requires K % 64 == 0 (FP16 tile K % 128 ==
+  0) and falls back to the decode range otherwise. `artifact::gguf_type_info`
+  gained `Q4_K_NATIVE` (256/148) and `ops/types.cpp` corrected NVFP4 to 64/36;
+  `test_types` cross-checks the two registries. Qwen4 T=1 now waits for a
+  completion event before unpinning when the opt-in copy stream is active.
+- **MXFP4 multi-token prefill candidate:** wired as an opt-in branch of the
+  64x128 FP16-operand/FP32-accumulate tile (native block-32 E8M0 decode in LDS,
+  token-tile width chosen from M). Enable with `ROCMINFER_RDNA2_MXFP4_PREFILL=1`;
+  `ROCMINFER_RDNA2_PREFILL_TILE=decode|tile4s|64x128` forces routes for the
+  benchmark tool `build/rocminfer_bench_matmul_dispatch.exe`.
+- **Trace measurement:** fixed FP32 output byte units (fused down, grouped
+  gate/up/down), type-accurate gather/dequant read bytes, static LDS for grouped
+  r2 and tiled i8 kernels, and preserved declared op byte counts (with separate
+  `kernel_read_bytes`/`kernel_write_bytes`). Added `Trace::SpanScope` host spans,
+  HIP-event timed transfers (`duration_us`), measured route wait (`wait_us`), and
+  the `core_trace` schema test. WeightCache spans record `cache.load_expert`,
+  `cache.prefetch_wait`, `cache.read_expert`, `cache.read_staging`; qwen35moe
+  route D2H now carries measured transfer and wait times.
+
+Build and tests:
+
+```text
+cmake --build build -j 8
+ctest --test-dir build --output-on-failure
+100% tests passed, 0 tests failed out of 21
+Total Test time (real) = 64.36 sec
+```
+
+Explicit test output:
+
+```text
+trace schema PASS
+quant dispatch coverage: 39 registered types (fused_moe=26 grouped_moe=28 i8=36), failures=0
+quant coverage PASS
+grouped situ pair-scale order: routes=[957.945435 957.945435 3191.115234] expected=[957.945312 957.945312 3191.114990] PASS
+grouped IQ2_XS  silu   count= 49 rows=4 unwritten_or_bad=0 PASS
+grouped IQ2_XS  silu   count= 96 rows=4 unwritten_or_bad=0 PASS
+grouped IQ3_XXS silu   count= 97 rows=4 unwritten_or_bad=0 PASS
+grouped moe oracles PASS
+attention oracles PASS
+```
+
+Model smoke checks (one GPU process at a time):
+
+```text
+Inkling-2-Mini-GSQ-RCO-IQ3_S  ids: 68014 3256   prefill 3.5 tok/s  decode 5.32 tok/s   (identical to prior smoke)
+DeepSeek-V4-Flash-0731 IQ2XXS ids: 10177 19995  prefill 3.0 tok/s  decode 1.38 tok/s   (identical to prior smoke)
+Qwen3.5-9B Q4_K_M p12/tg4      ids: 271 19 248044 248045  prefill 137.9  decode 46.85   (trace: 2400 kernels, 23 syncs)
+```
+
+Qwen3.5-35B-A3B prefill diagnosis (`E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf`, p12, 16 generated tokens,
+`--warmup 1 --host-mib 30000 --ids`):
+
+- With `--vram-mib 8000` and `ROCMINFER_RDNA2_MXFP4_PREFILL=1`: **prefill 122.0 tok/s, decode
+  32.62 tok/s**, IDs `271 248068 198 90700 8340 25 271 16 13 220 2972 2014 53983 279 5952 64700`.
+- `--vram-mib 8000`, MXFP4 prefill off: prefill 110.0 and 105.2 tok/s (median 107.6); on: 122.0,
+  121.3, 99.8 (median 121.3). All IDs identical.
+- `--vram-mib 10000`, MXFP4 prefill off: 76.5, 68.7, 91.3 (median 76.5); on: 83.0, 96.0, 92.9
+  (median 92.9). All IDs identical.
+
+Measured trace (second/measured pass, `--vram-mib 10000`, MXFP4 prefill on):
+
+```text
+prefill traced kernels total 101.89 ms
+  grouped_moe_gate_up_silu_r2_kernel  MXFP4  n= 42   40.83 ms
+  matmul_mxfp4_prefill_kernel         MXFP4  n=167   25.01 ms
+  grouped_moe_down_r2_kernel          MXFP4  n= 42   21.43 ms
+  matmul_tile64x128_f16_kernel        Q5_K   n= 31    5.96 ms
+  matmul_tile64x128_f16_kernel        F32    n= 40    3.56 ms
+  matmul_tile4s_kernel                Q8_0   n= 74    2.40 ms
+  matmul_tile64x128_f16_kernel        Q6_K   n= 38    2.35 ms
+  rmsnorm_kernel                       ggml   n= 40    0.04 ms
+decode traced kernels total 48.06 ms for 4 tokens
+  grouped_moe_gate_up_silu_r2_kernel  MXFP4  n=120   19.14 ms
+  matmul_decode_kernel                MXFP4  n=501   11.03 ms
+  grouped_moe_down_r2_kernel          MXFP4  n=120    9.64 ms
+  matmul_decode_kernel                Q6_K   n=117    4.51 ms
+  matmul_decode_kernel                Q5_K   n= 93    1.90 ms
+  rmsnorm_kernel                       ggml   n=123    0.12 ms
+```
+
+Cache debug at `--vram-mib 8000`: `cache_slots=3781`, `host_slots=10240`, `host_cache_misses=3018`,
+`host_hits=0`, `uploads=3018`, `host_read_bytes=5328502784` (5.33 GB read once across warmup +
+measured). 3781 VRAM slots exceed the 3018 touched experts, so the measured pass is not
+disk-streaming-bound. The main remaining prefill costs are the MXFP4 grouped MoE kernels and
+MXFP4 dense matmul: dense n=512 creates only 8 workgroups on 40 CUs, and grouped MoE achieves
+only ~58 GB/s of weight throughput.
+
+Comparison context: LocalMaxxer (Rust + Vulkan) documents a per-layer GPU expert cache with
+per-chat ranking, concurrent CPU expert computation for non-resident experts, PCIe expert
+streaming, and "Turbo" speculative decoding (a DFlash-style 8-token drafter; DeepSeek V4.1 is
+1-3 tok/s with Turbo off vs 15-30 on). Its 100 tok/s Qwen4 figure is with Turbo enabled; its
+prefill table is 120 tok/s at 16 GB RAM vs 240 tok/s at 24 GB+ RAM. Our 122 tok/s prefill at
+30 GB host cache is comparable to its 16 GB prefill row but roughly half its 240 tok/s row;
+closing that requires the MXFP4 MoE/matmul kernel work listed above.
+
+Also corrected: `src/ops/types.cpp` NVFP4 geometry was 256/36 (kernels/artifact use 64/36), and
+`artifact::gguf_type_info` lacked `Q4_K_NATIVE=150`. `test_types` now cross-checks both tables.
+
 ### Per-model BPW (from GGUF tensor table, same formula as `artifact_quant_summary()`)
 
 The scanner lives at `$env:TEMP\opencode\bpw_scan.py`; it reproduces the runtime values

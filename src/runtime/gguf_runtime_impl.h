@@ -422,6 +422,7 @@ public:
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return pinned_bytes_; }
     [[nodiscard]] std::uint64_t budget_bytes() const noexcept { return budget_bytes_; }
     [[nodiscard]] std::uint64_t upload_bytes() const noexcept { return upload_bytes_; }
+    [[nodiscard]] bool copy_stream_enabled() const noexcept { return copy_stream_enabled_; }
     [[nodiscard]] std::uint64_t hits() const noexcept { return hits_; }
     [[nodiscard]] std::uint64_t misses() const noexcept { return misses_; }
     [[nodiscard]] std::size_t host_slot_count() const noexcept { return host_slots_; }
@@ -2237,10 +2238,16 @@ private:
         std::unique_lock<std::mutex> lk(prefetch_mu_);
         auto it = prefetch_map_.find(key);
         if (it == prefetch_map_.end()) return -1;
+        const bool trace_on = trace_ && trace_->enabled();
+        const double wait_t0 = trace_on ? now_seconds() : 0.0;
         prefetch_done_cv_.wait(lk, [this, key]() {
             const auto jt = prefetch_map_.find(key);
             return jt == prefetch_map_.end() || jt->second.state != 0;
         });
+        if (trace_on) {
+            const double wait_us = (now_seconds() - wait_t0) * 1e6;
+            if (wait_us > 0.0) trace_->note_span("cache.prefetch_wait", wait_us, 0);
+        }
         it = prefetch_map_.find(key);
         if (it == prefetch_map_.end() || it->second.gen != prefetch_generation_) return -1;
         const int st = it->second.state;
@@ -2266,11 +2273,15 @@ private:
 
     void launch_ring_to_vram(int layer, std::size_t vram_slot, int ring_slot) {
         const std::uint64_t copy_bytes = layer_slot_bytes_[static_cast<std::size_t>(layer)];
+        const std::size_t tt =
+            (trace_ && trace_->enabled())
+                ? trace_->begin_transfer("H2D", copy_bytes, stream_.handle())
+                : Trace::kInvalidTransfer;
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(slot_ptr(layer, vram_slot),
                                         prefetch_ring_buf_[ring_slot].data(),
                                         static_cast<std::size_t>(copy_bytes),
                                         hipMemcpyHostToDevice, stream_.handle()));
-        if (trace_ && trace_->enabled()) trace_->note_transfer("H2D", copy_bytes);
+        if (tt != Trace::kInvalidTransfer) trace_->end_transfer(tt, stream_.handle());
         upload_bytes_ += copy_bytes;
         prefetch_ring_event_[ring_slot]->record(stream_);
         prefetch_ring_pending_[ring_slot] = true;
@@ -2334,6 +2345,10 @@ private:
         std::uint8_t* dst = host_slot_ptr(slot, layer);
         std::uint64_t read_bytes = 0;
         for (int k = 0; k < (c.two_bank ? 2 : 3); ++k) read_bytes += c.sbpe[k];
+        auto span =
+            (trace_ && trace_->enabled())
+                ? trace_->span("cache.read_expert", read_bytes)
+                : Trace::SpanScope();
         read_planes_into(layer, expert, dst, requant_in_.data());
         commit_host_slot(layer, expert, slot, read_bytes);
     }
@@ -2361,11 +2376,15 @@ private:
 
     void launch_staging_to_vram(int layer, int s, std::size_t vram_slot) {
         const std::uint64_t copy_bytes = layer_slot_bytes_[static_cast<std::size_t>(layer)];
+        const std::size_t tt =
+            (trace_ && trace_->enabled())
+                ? trace_->begin_transfer("H2D", copy_bytes, stream_.handle())
+                : Trace::kInvalidTransfer;
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(slot_ptr(layer, vram_slot),
                                         staging_buf_[s].data(),
                                         static_cast<std::size_t>(copy_bytes),
                                         hipMemcpyHostToDevice, stream_.handle()));
-        if (trace_ && trace_->enabled()) trace_->note_transfer("H2D", copy_bytes);
+        if (tt != Trace::kInvalidTransfer) trace_->end_transfer(tt, stream_.handle());
         upload_bytes_ += copy_bytes;
         staging_event_[s]->record(stream_);
         staging_pending_[s] = true;
@@ -2409,6 +2428,12 @@ private:
     void copy_host_to_vram(int layer, std::size_t vram_slot, std::size_t host_slot) {
         const std::uint64_t copy_bytes = layer_slot_bytes_[static_cast<std::size_t>(layer)];
         ensure_copy_pipeline();
+        const bool trace_on = trace_ && trace_->enabled();
+        const hipStream_t copy_stream =
+            copy_stream_enabled_ ? copy_stream_->handle() : stream_.handle();
+        const std::size_t tt = trace_on
+                                    ? trace_->begin_transfer("H2D", copy_bytes, copy_stream)
+                                    : Trace::kInvalidTransfer;
         if (copy_stream_enabled_) {
             pipelined_copy(layer, vram_slot, host_slot_ptr(host_slot, layer), host_slot,
                            copy_bytes);
@@ -2430,7 +2455,7 @@ private:
                 sev->record(stream_);
             }
         }
-        if (trace_ && trace_->enabled()) trace_->note_transfer("H2D", copy_bytes);
+        if (trace_on && tt != Trace::kInvalidTransfer) trace_->end_transfer(tt, copy_stream);
         upload_bytes_ += copy_bytes;
     }
 
@@ -2475,6 +2500,10 @@ private:
     }
 
     void load_via_staging(int layer, int expert, std::size_t vram_slot) {
+        auto span =
+            (trace_ && trace_->enabled())
+                ? trace_->span("cache.read_staging", layer_slot_bytes_[static_cast<std::size_t>(layer)])
+                : Trace::SpanScope();
         const int s = acquire_staging();
         std::uint8_t* dst = static_cast<std::uint8_t*>(staging_buf_[s].data());
         read_planes_into(layer, expert, dst, requant_in_.data());
@@ -2548,6 +2577,10 @@ private:
     }
 
     std::size_t load_expert_vram(int layer, int expert) {
+        auto span =
+            (trace_ && trace_->enabled())
+                ? trace_->span("cache.load_expert", layer_slot_bytes_[static_cast<std::size_t>(layer)])
+                : Trace::SpanScope();
         const std::size_t slot = alloc_vram_slot(layer, expert);
         if (slot == kNoSlot) {
             const int lq = (layer >= 0 && std::size_t(layer) < vram_quota_.size())
@@ -2670,7 +2703,9 @@ private:
         if (dense_ring_slots_ == 0)
             throw std::runtime_error("WeightCache: unpinned dense weight '" + t.name +
                                      "' with no dense ring");
-        const std::uint64_t key = t.file_offset + offset;
+        // file_offset is shard-relative; include the shard index so equal offsets in
+        // different GGUF parts cannot alias in the dense ring.
+        const std::uint64_t key = (std::uint64_t(t.part) << 56) ^ (t.file_offset + offset);
         auto it = dense_index_.find(key);
         if (it != dense_index_.end()) {
             ++hits_;
@@ -3840,18 +3875,25 @@ struct GenericRuntime::Impl {
         }
     }
 
-    // Qwen4-35B-A3B DFlash2 companion (a `dflash` GGUF beside a qwen4exp text model): validate
-    // the drafter against the target's geometry and reserve its weights, context rings, tap
-    // capture and workspace from the WeightCache budget before the cache is sized.
-    void prepare_qwen4exp_dflash2() {
+    // Qwen4-35B-A3B / Muse-Glimmer dense DFlash2 companion (a `dflash` GGUF beside the target):
+    // validate the drafter against the target's geometry and reserve its weights, context rings,
+    // tap capture and workspace from the WeightCache budget before the cache is sized.
+    // `muse` selects the Muse-Glimmer target and the `--dflash` companion path; otherwise the
+    // qwen4exp target and the `--mtp` companion path are used.
+    void prepare_qwen4exp_dflash2(bool muse = false) {
         Q4Df2& d = q4_df2;
-        d.gguf = std::make_unique<GgufFile>(artifact::parse_gguf_file(options.mtp_model_path));
+        d.muse = muse;
+        const std::string target_arch = muse ? "muse-glimmer" : "qwen4exp";
+        const auto& companion_path =
+            muse ? options.dflash_model_path : options.mtp_model_path;
+        d.gguf = std::make_unique<GgufFile>(artifact::parse_gguf_file(companion_path));
         d.files = std::make_unique<MappedFiles>(d.gguf->part_paths());
         GgufFile& mg = *d.gguf;
         const std::string darch =
             mg.value("general.architecture").require_string("general.architecture");
         if (darch != "dflash")
-            throw std::runtime_error("qwen4exp DFlash2: expected general.architecture=dflash, got '" +
+            throw std::runtime_error(std::string(target_arch) +
+                                     " DFlash2: expected general.architecture=dflash, got '" +
                                      darch + "'");
         auto MU = [&](const char* key) -> std::uint64_t {
             const std::string k = std::string("dflash.") + key;
@@ -3883,26 +3925,36 @@ struct GenericRuntime::Impl {
         if (mg.contains("dflash.selector_softcap"))
             d.softcap = static_cast<float>(MF("selector_softcap"));
         const int t_layers = static_cast<int>(
-            gguf.value("qwen4exp.block_count").require_u64("qwen4exp.block_count"));
+            gguf.value(target_arch + ".block_count")
+                .require_u64((target_arch + ".block_count").c_str()));
         const int t_hidden = static_cast<int>(
-            gguf.value("qwen4exp.embedding_length").require_u64("qwen4exp.embedding_length"));
+            gguf.value(target_arch + ".embedding_length")
+                .require_u64((target_arch + ".embedding_length").c_str()));
         const int t_q = static_cast<int>(
-            gguf.value("qwen4exp.attention.head_count").require_u64("qwen4exp.attention.head_count"));
-        const int t_kv = static_cast<int>(gguf.value("qwen4exp.attention.head_count_kv")
-                                             .require_u64("qwen4exp.attention.head_count_kv"));
+            gguf.value(target_arch + ".attention.head_count")
+                .require_u64((target_arch + ".attention.head_count").c_str()));
+        const int t_kv = static_cast<int>(
+            gguf.value(target_arch + ".attention.head_count_kv")
+                .require_u64((target_arch + ".attention.head_count_kv").c_str()));
         if (!gguf.has_tensor("token_embd.weight"))
-            throw std::runtime_error("qwen4exp DFlash2: target has no token_embd.weight");
+            throw std::runtime_error(target_arch + " DFlash2: target has no token_embd.weight");
         const auto& te = gguf.tensor("token_embd.weight");
         if (te.dims.size() != 2 || static_cast<int>(te.dims[0]) != t_hidden)
-            throw std::runtime_error("qwen4exp DFlash2: target token_embd shape invalid");
+            throw std::runtime_error(target_arch + " DFlash2: target token_embd shape invalid");
         const int t_vocab = static_cast<int>(te.dims[1]);
+        // qwen4exp's drafter shares the target's Q/KV head counts; Muse-Glimmer's drafter
+        // uses its own grouped-query geometry (32 Q / 8 KV for the 30B) as long as the
+        // ratio is a valid GQA ratio.
+        const bool target_qkv_ok =
+            muse ? (d.q_heads > 0 && d.kv_heads > 0 && d.q_heads % d.kv_heads == 0 &&
+                    d.q_heads / d.kv_heads <= 8)
+                 : (d.q_heads == t_q && d.kv_heads == t_kv);
         if (d.layers < 1 || d.layers > 8 || d.hidden != t_hidden || d.hidden % 16 != 0 ||
-            d.ff <= 0 || d.ff % 32 != 0 || d.q_heads != t_q || d.kv_heads != t_kv ||
-            d.q_heads % d.kv_heads != 0 || d.q_heads / d.kv_heads > 8 || d.head_dim != 128 ||
+            d.ff <= 0 || d.ff % 32 != 0 || !target_qkv_ok || d.head_dim != 128 ||
             value_dim != 128 || d.block < 2 || d.block > 16 || d.window < 1 || d.window > 8192 ||
             conv_kernel != 2 || conv_group != 16 || d.rank != 256 || d.topk != 16 ||
             d.theta <= 0.0)
-            throw std::runtime_error("qwen4exp DFlash2: unsupported drafter geometry");
+            throw std::runtime_error(target_arch + " DFlash2: unsupported drafter geometry");
         d.q_width = d.q_heads * d.head_dim;
         d.kv_width = d.kv_heads * d.head_dim;
         d.groups = d.hidden / conv_group;
@@ -3926,10 +3978,10 @@ struct GenericRuntime::Impl {
                 (j > 0 && d.target_layers[static_cast<std::size_t>(j)] <=
                               d.target_layers[static_cast<std::size_t>(j - 1)]))
                 throw std::runtime_error("qwen4exp DFlash2: target_layers invalid");
-        // The last tap's attention read is the next block's, so the last tap cannot be the
-        // final block.
-        if (d.target_layers.back() >= t_layers - 1)
-            throw std::runtime_error("qwen4exp DFlash2: last tap must leave a block after it");
+        // Taps are layer inputs, so index t_layers-1 (the last layer's input) is the highest
+        // valid tap.
+        if (d.target_layers.back() >= t_layers)
+            throw std::runtime_error("qwen4exp DFlash2: last tap out of range");
         d.tap_slot_of_layer.assign(static_cast<std::size_t>(t_layers), -1);
         for (int j = 0; j < d.taps; ++j)
             d.tap_slot_of_layer[static_cast<std::size_t>(d.target_layers[static_cast<std::size_t>(j)])] =
@@ -3977,14 +4029,18 @@ struct GenericRuntime::Impl {
         for (const char* name : {"selector_predecessor.weight", "selector_successor.weight"}) {
             const auto& t = need(name);
             const std::uint64_t row_bytes =
-                t.type == 8 ? 272ull : (t.type == 12 ? 144ull : (t.type == 42 ? 72ull : 0ull));
+                t.type == 8 ? 272ull
+                             : (t.type == 12 ? 144ull
+                                              : (t.type == 42 ? 72ull : (t.type == 30 ? 512ull : 0ull)));
             if (row_bytes == 0 || t.dims.size() != 2 ||
                 t.dims[0] != static_cast<std::uint64_t>(d.rank) ||
                 t.dims[1] != static_cast<std::uint64_t>(d.target_vocab) ||
                 t.nbytes != static_cast<std::uint64_t>(d.target_vocab) * row_bytes)
                 throw std::runtime_error(
-                    std::string("qwen4exp DFlash2: codebooks must be Q8_0, Q4_K or Q2_0 "
-                                "[256, vocab] (got ") + name + ")");
+                    std::string(target_arch) +
+                    " DFlash2: codebooks must be Q8_0, Q4_K, Q2_0 or BF16 "
+                    "[256, vocab] (got " +
+                    name + ")");
         }
         if (need("selector_predecessor.weight").type != need("selector_successor.weight").type)
             throw std::runtime_error(
@@ -4502,19 +4558,27 @@ struct GenericRuntime::Impl {
             t_layers <= 0)
             throw std::runtime_error("deepseek4 MTP: unsupported target geometry");
         float swiglu_limit = 10.0f;
-        if (gguf.contains("deepseek4.swiglu_clamp_exp")) {
-            const auto& v = gguf.value("deepseek4.swiglu_clamp_exp");
+        auto read_clamp = [&](const char* key, float& out) {
+            if (!gguf.contains(key)) return;
+            const auto& v = gguf.value(key);
             std::vector<float> lim;
-            if (v.array_element == artifact::GgufValueType::Float32 ||
-                v.array_element == artifact::GgufValueType::Float64) {
-                const auto& fv = v.require_floats("deepseek4.swiglu_clamp_exp");
+            if (v.is_float()) {
+                lim.push_back(static_cast<float>(v.require_f64(key)));
+            } else if (v.is_integer()) {
+                lim.push_back(static_cast<float>(v.require_i64(key)));
+            } else if (v.array_element == artifact::GgufValueType::Float32 ||
+                       v.array_element == artifact::GgufValueType::Float64) {
+                const auto& fv = v.require_floats(key);
                 lim.assign(fv.begin(), fv.end());
             } else {
-                const auto& iv = v.require_ints("deepseek4.swiglu_clamp_exp");
+                const auto& iv = v.require_ints(key);
                 for (std::int64_t x : iv) lim.push_back(static_cast<float>(x));
             }
-            if (!lim.empty()) swiglu_limit = lim.back();
-        }
+            if (!lim.empty()) out = lim.back();
+        };
+        read_clamp("deepseek4.swiglu_clamp_exp", swiglu_limit);
+        float swiglu_limit_shexp = swiglu_limit;
+        read_clamp("deepseek4.swiglu_clamp_shexp", swiglu_limit_shexp);
         if (!gguf.has_tensor("token_embd.weight"))
             throw std::runtime_error("deepseek4 MTP: target has no token_embd.weight");
         const auto& te = gguf.tensor("token_embd.weight");
@@ -4664,6 +4728,7 @@ struct GenericRuntime::Impl {
         d.hc_eps = hc_eps;
         d.routed_scale = routed_scale;
         d.swiglu_limit = swiglu_limit;
+        d.swiglu_limit_shexp = swiglu_limit_shexp;
 
         std::uint64_t bytes = 0;
         for (const auto& t : cg.tensors) bytes += (t.nbytes + 255ull) & ~255ull;
@@ -4713,6 +4778,7 @@ struct GenericRuntime::Impl {
     PinnedBuffer logits_pin, argmax_ids_pin;
     DeviceBuffer row_src;
     PinnedBuffer row_pin;
+    PinnedBuffer row_ids_pin;
     std::unordered_map<const void*, DeviceBuffer> gpu_tensor_cache_;
     struct PrepackedQ8Entry {
         DeviceBuffer qs;
@@ -5036,6 +5102,7 @@ struct GenericRuntime::Impl {
         int rank = 0, topk = 0, mask_id = 0, target_vocab = 0, domain = 0;
         int tap_rows_cap = 0, ctx_batch = 0, max_k = 0, target_layers_count = 0;
         bool causal = true;
+        bool muse = false;
         float eps = 1e-6f, softcap = 0.0f;
         double theta = 1e7;
         std::vector<int> target_layers;
@@ -5142,6 +5209,7 @@ struct GenericRuntime::Impl {
             o_lora = 0, o_rows = 0, window = 0, ring = 0, experts = 0, top_k = 0, expert_ff = 0,
             vocab = 0, max_batch = 64, hist_rows = 256;
         float eps = 1e-6f, hc_eps = 1e-6f, routed_scale = 1.5f, swiglu_limit = 10.0f;
+        float swiglu_limit_shexp = 10.0f;
         DeviceBuffer window_cache, hist_h, pending_h, feed_h;
         DeviceBuffer tok_emb, e_norm, e_proj, h_norm, x_in, x_normed, mixes;
         DeviceBuffer hc_pre[2], hc_post[2], hc_comb[2];
@@ -5679,9 +5747,13 @@ struct GenericRuntime::Impl {
             }
         }
         if (!options.dflash_model_path.empty()) {
-            if (families::family_kind(arch) != families::FamilyKind::laguna)
-                throw std::runtime_error("DFlash draft model is only supported for laguna");
-            prepare_dflash();
+            if (families::family_kind(arch) == families::FamilyKind::laguna)
+                prepare_dflash();
+            else if (arch == "muse-glimmer")
+                prepare_qwen4exp_dflash2(true);
+            else
+                throw std::runtime_error(
+                    "DFlash draft model is only supported for laguna and muse-glimmer");
         }
         if (!options.mtp_model_path.empty()) {
             if (families::family_kind(arch) != families::FamilyKind::qwen35moe && families::family_kind(arch) != families::FamilyKind::inkling2 && families::family_kind(arch) != families::FamilyKind::deepseek41 &&
@@ -6997,9 +7069,10 @@ struct GenericRuntime::Impl {
                    // this predicate: it is a workspace-capacity check. Doing so made the
                    // first-use A8 path unreachable for non-Q8 and unpinned projections;
                    // Q8 had a separate pinned-only allocation workaround.
-                   const bool dense_i8_candidate =
-                       x_row_ids == nullptr && tokens > 8 && (k & 31) == 0 &&
-                       kernel_policy_.dense_a8_dot4 &&
+                    const bool dense_i8_candidate =
+                        x_row_ids == nullptr &&
+                        (tokens > 8 || std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr) &&
+                        (k & 31) == 0 && kernel_policy_.dense_a8_dot4 &&
                        std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") == nullptr &&
                        ops::ggml::ggml_i8_type_supported(type);
                    if (dense_i8_candidate) {
@@ -7364,6 +7437,36 @@ struct GenericRuntime::Impl {
         last_plan_seconds = now_seconds() - t0;
     }
 
+    void wait_row_staging() {
+        if (!row_pin_pending) return;
+        row_pin_event->synchronize();
+        if (trace.enabled()) trace.note_sync();
+        row_pin_pending = false;
+    }
+
+    void mark_row_staging(hipStream_t s) {
+        row_pin_event->record(s);
+        row_pin_pending = true;
+    }
+
+    /// @brief Upload host row ids through a persistent pinned buffer.
+    ///
+    /// The H2D source must outlive the asynchronous copy. Reuse of `row_ids_pin` is
+    /// protected by wait_row_staging(), which waits for the event recorded after the
+    /// gather kernel that reads `row_ids_dev`.
+    const int* copy_row_ids_to_device(const int* host_ids, int count, hipStream_t s) {
+        const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(int);
+        if (row_ids_dev.bytes() < bytes)
+            row_ids_dev = DeviceBuffer::allocate(bytes, "row_ids");
+        if (row_ids_pin.bytes() < bytes)
+            row_ids_pin = PinnedBuffer::allocate(bytes, 0);
+        std::memcpy(row_ids_pin.data(), host_ids, bytes);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(row_ids_dev.data(), row_ids_pin.data(), bytes,
+                                         hipMemcpyHostToDevice, s));
+        if (trace.enabled()) trace.note_transfer("H2D", bytes);
+        return row_ids_dev.as<int>();
+    }
+
     void lookup_rows_dequant(const GgufTensor& t, const std::vector<int>& row_ids,
                              float* out_dev) {
         const TensorMeta m = meta_of(t);
@@ -7381,18 +7484,17 @@ struct GenericRuntime::Impl {
         const std::uint64_t total_bytes = std::uint64_t(count) * row_bytes;
         traced("gather.dequant_rows", type_name, count, row_elems, 0, 0, total_bytes,
                std::uint64_t(count) * row_elems * 4ull, 0.0, [&] {
+                    wait_row_staging();
                     const std::uint64_t tensor_bytes = rows_total * row_bytes;
                     auto it = gpu_tensor_cache_.find(&t);
                     if (it != gpu_tensor_cache_.end()) {
-                        if (row_ids_dev.bytes() < static_cast<std::size_t>(count) * sizeof(int))
-                            row_ids_dev = DeviceBuffer::allocate(static_cast<std::size_t>(count) * sizeof(int), "row_ids");
-                        ROCMINFER_HIP_CHECK(hipMemcpyAsync(row_ids_dev.data(), row_ids.data(),
-                                                        static_cast<std::size_t>(count) * sizeof(int),
-                                                        hipMemcpyHostToDevice, stream.handle()));
-                        if (trace.enabled()) trace.note_transfer("H2D", static_cast<std::uint64_t>(count) * sizeof(int));
-                        ops::ggml::gather_dequant_rows_f32(type, it->second.data(), row_ids_dev.as<int>(),
-                                                           static_cast<int>(rows_total), count, row_elems,
-                                                           out_dev, stream.handle());
+                        const int* ids_ptr = copy_row_ids_to_device(
+                            row_ids.data(), count, stream.handle());
+                        ops::ggml::gather_dequant_rows_f32(
+                            type, it->second.data(), ids_ptr,
+                            static_cast<int>(rows_total), count, row_elems, out_dev,
+                            stream.handle());
+                        mark_row_staging(stream.handle());
                         return;
                     }
                     // Cold path: upload only requested rows (avoids full-table H2D for prefill/decode).
@@ -7405,8 +7507,7 @@ struct GenericRuntime::Impl {
                         std::size_t off = 0;
                         while (off < tensor_bytes) {
                             const std::size_t n = std::min(chunk, static_cast<std::size_t>(tensor_bytes - off));
-                            const std::uint8_t* src = files.at(t.part, t.file_offset + off, n);
-                            std::memcpy(row_pin.data(), src, n);
+                            files.read_at(t.part, t.file_offset + off, row_pin.data(), n);
                             ROCMINFER_HIP_CHECK(hipMemcpyAsync(static_cast<std::uint8_t*>(dev.data()) + off,
                                                             row_pin.data(), n, hipMemcpyHostToDevice, stream.handle()));
                             ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream.handle()));
@@ -7414,38 +7515,40 @@ struct GenericRuntime::Impl {
                         }
                         if (trace.enabled()) trace.note_transfer("H2D", tensor_bytes);
                         it = gpu_tensor_cache_.emplace(&t, std::move(dev)).first;
-                        DeviceBuffer ids_dev = DeviceBuffer::allocate(static_cast<std::size_t>(count) * sizeof(int), "row_ids");
-                        ROCMINFER_HIP_CHECK(hipMemcpyAsync(ids_dev.data(), row_ids.data(),
-                                                        static_cast<std::size_t>(count) * sizeof(int),
-                                                        hipMemcpyHostToDevice, stream.handle()));
-                        if (trace.enabled()) trace.note_transfer("H2D", static_cast<std::uint64_t>(count) * sizeof(int));
-                        ops::ggml::gather_dequant_rows_f32(type, it->second.data(), ids_dev.as<int>(),
-                                                           static_cast<int>(rows_total), count, row_elems,
-                                                           out_dev, stream.handle());
+                        const int* ids_ptr = copy_row_ids_to_device(
+                            row_ids.data(), count, stream.handle());
+                        ops::ggml::gather_dequant_rows_f32(
+                            type, it->second.data(), ids_ptr,
+                            static_cast<int>(rows_total), count, row_elems, out_dev,
+                            stream.handle());
+                        mark_row_staging(stream.handle());
                         return;
                     }
                     std::vector<int> identity(static_cast<std::size_t>(count));
+                    std::vector<artifact::MultiReadRequest> requests(static_cast<std::size_t>(count));
+                    auto* row_dst = static_cast<std::uint8_t*>(row_pin.data());
                     for (int i = 0; i < count; ++i) {
                         identity[static_cast<std::size_t>(i)] = i;
                         const std::uint64_t row = static_cast<std::uint64_t>(row_ids[static_cast<std::size_t>(i)]);
-                        const std::uint8_t* src = files.at(t.part,
-                                                            t.file_offset + row * row_bytes,
-                                                            static_cast<std::size_t>(row_bytes));
-                        std::memcpy(static_cast<std::uint8_t*>(row_pin.data()) + static_cast<std::size_t>(i) * static_cast<std::size_t>(row_bytes),
-                                    src, static_cast<std::size_t>(row_bytes));
+                        requests[static_cast<std::size_t>(i)] = artifact::MultiReadRequest{
+                            t.part, t.file_offset + row * row_bytes,
+                            row_dst + static_cast<std::size_t>(i) * static_cast<std::size_t>(row_bytes),
+                            row_bytes};
                     }
-                    DeviceBuffer compact_dev = DeviceBuffer::allocate(static_cast<std::size_t>(compact_bytes), "emb_rows");
-                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(compact_dev.data(), row_pin.data(),
+                    // Positioned batched reads avoid faulting the large GGUF mapping for a
+                    // handful of embedding rows; on Windows this submits the whole batch
+                    // before waiting, rather than paying one mapped-page fault per row.
+                    files.read_batch(requests.data(), count);
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(row_src.data(), row_pin.data(),
                                                     static_cast<std::size_t>(compact_bytes),
                                                     hipMemcpyHostToDevice, stream.handle()));
-                    DeviceBuffer ids_dev = DeviceBuffer::allocate(static_cast<std::size_t>(count) * sizeof(int), "row_ids");
-                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(ids_dev.data(), identity.data(),
-                                                    static_cast<std::size_t>(count) * sizeof(int),
-                                                    hipMemcpyHostToDevice, stream.handle()));
-                    if (trace.enabled()) trace.note_transfer("H2D", compact_bytes + static_cast<std::uint64_t>(count) * sizeof(int));
-                    ops::ggml::gather_dequant_rows_f32(type, compact_dev.data(), ids_dev.as<int>(),
+                    const int* ids_ptr = copy_row_ids_to_device(
+                        identity.data(), count, stream.handle());
+                    if (trace.enabled()) trace.note_transfer("H2D", compact_bytes);
+                    ops::ggml::gather_dequant_rows_f32(type, row_src.data(), ids_ptr,
                                                        count, count, row_elems,
                                                        out_dev, stream.handle());
+                    mark_row_staging(stream.handle());
                 });
     }
 
@@ -7517,7 +7620,9 @@ struct GenericRuntime::Impl {
     // True when this dense projection can consume the shared int8 activation layout.
     // This is deliberately independent of workspace allocation/capacity.
     bool dense_a8_candidate(const GgufTensor& tensor, int tokens, int k) const {
-        if (tokens <= 8 || k <= 0 || (k & 31) != 0 ||
+        const bool allow_decode = std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr;
+        const std::uint32_t type = gemm_type_id(tensor.type);
+        if ((tokens <= 8 && !allow_decode) || tokens <= 0 || k <= 0 || (k & 31) != 0 ||
             !kernel_policy_.dense_a8_dot4 ||
             std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") != nullptr)
             return false;
@@ -8141,8 +8246,8 @@ struct GenericRuntime::Impl {
         if (std::getenv("ROCMINFER_RDNA2_NO_GROUPED_MOE") ||
             std::getenv("ROCMINFER_RDNA2_NO_FUSED_MOE"))
             return false;
-        if (gate_type != up_type || !ops::ggml::fused_moe_supported(gate_type) ||
-            !ops::ggml::fused_moe_supported(down_type))
+        if (gate_type != up_type || !ops::ggml::grouped_moe_supported(gate_type) ||
+            !ops::ggml::grouped_moe_supported(down_type))
             return false;
         if (moe_route_max_routes <= 0 || routes > static_cast<std::size_t>(moe_route_max_routes))
             return false;
@@ -8509,10 +8614,20 @@ struct GenericRuntime::Impl {
                        }
                        if (!ok) throw std::runtime_error("grouped_moe_down failed");
                    });
-            // The down kernel is still reading these expert slots asynchronously. Do not
-            // unpin and let the next batch acquire evict a slot the GPU has not consumed.
-            stream.synchronize();
-            if (trace.enabled()) trace.note_sync();
+            // The down kernel is still reading these expert slots asynchronously. With the
+            // default same-stream H2D path, a later acquire that reuses a slot is ordered
+            // after this kernel, and host/staging buffers have their own completion events.
+            // Let the next layer/batch enqueue immediately instead of synchronizing after
+            // every MoE layer. A/B on Qwen3.5-35B (100 tokens, identical IDs) improved
+            // prefill 82.4 -> 91.3 and decode 27.96 -> 34.14 tok/s. Keep an explicit
+            // force-sync escape hatch and wait automatically for the dedicated copy stream.
+            const bool defer_batch_sync =
+                !cache->copy_stream_enabled() &&
+                std::getenv("ROCMINFER_RDNA2_FORCE_GROUPED_SYNC") == nullptr;
+            if (!defer_batch_sync) {
+                stream.synchronize();
+                if (trace.enabled()) trace.note_sync();
+            }
             for (int i = 0; i < nb; ++i) {
                 const int idx = b0 + i;
                 const int e = active_e[static_cast<std::size_t>(idx)];
@@ -9330,6 +9445,8 @@ struct GenericRuntime::Impl {
     void laguna_forward_chunk(const std::vector<int>& ids, int pos0) {
         const rocminfer::families::laguna::LagunaConfig& c = lag;
         const int T = static_cast<int>(ids.size());
+        if (T <= 0 || pos0 < 0 || pos0 + T > max_context)
+            throw std::runtime_error("laguna: chunk exceeds max_context");
         const int H = c.hidden;
         const int KV = c.kv_heads * c.head_dim;
         const int E = c.experts;
@@ -9553,7 +9670,12 @@ struct GenericRuntime::Impl {
                 std::fputc('\n', route_log);
             }
             std::memset(counts, 0, std::size_t(E) * sizeof(int));
-            for (std::size_t i = 0; i < routes; ++i) ++counts[r_ids[i]];
+            for (std::size_t i = 0; i < routes; ++i) {
+                const int e = r_ids[i];
+                if (e < 0 || e >= E)
+                    throw std::runtime_error("laguna route id out of range");
+                ++counts[e];
+            }
             offsets[0] = 0;
             for (int e = 0; e < E; ++e) {
                 offsets[e + 1] = offsets[e] + counts[e];
@@ -9697,6 +9819,8 @@ struct GenericRuntime::Impl {
     void qwen35d_forward_chunk(const std::vector<int>& ids, int pos0) {
         const Qwen35DenseConfig& c = q35d;
         const int T = static_cast<int>(ids.size());
+        if (T <= 0 || pos0 < 0 || pos0 + T > max_context)
+            throw std::runtime_error("qwen35: chunk exceeds max_context");
         const int H = c.hidden;
         const int Q = c.heads * c.head_dim;
         const int KV = c.kv_heads * c.head_dim;
@@ -9773,16 +9897,10 @@ struct GenericRuntime::Impl {
                                              c.head_dim, stream_h);
                 ops::ggml::rmsnorm_heads_f32(k, w.k_norm_dev.as<float>(), c.eps, T, c.kv_heads,
                                              c.head_dim, stream_h);
-                {
-                    int _p = pos0;
-                    std::memcpy(decode_pos_host.data(), &_p, 4);
-                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(decode_pos_dev.data(), decode_pos_host.data(), 4,
-                                                      hipMemcpyHostToDevice, stream_h));
-                }
-                ops::ggml::rope_pos_dev_f32(q, decode_pos_dev.as<int>(), T, c.heads, c.head_dim, 0, c.rope_dim,
-                                            inv_freq_dev.as<float>(), false, stream_h);
-                ops::ggml::rope_pos_dev_f32(k, decode_pos_dev.as<int>(), T, c.kv_heads, c.head_dim, 0, c.rope_dim,
-                                            inv_freq_dev.as<float>(), false, stream_h);
+                ops::ggml::rope_pos_f32(q, pos0, T, c.heads, c.head_dim, 0, c.rope_dim,
+                                        inv_freq_dev.as<float>(), false, stream_h);
+                ops::ggml::rope_pos_f32(k, pos0, T, c.kv_heads, c.head_dim, 0, c.rope_dim,
+                                        inv_freq_dev.as<float>(), false, stream_h);
                 if (generic_kv_rot4) {
                     ops::ggml::kv_store_rot(generic_rot_k_bits, generic_rot_v_bits,
                                             w.k_cache.as<std::uint8_t>(),
@@ -10166,6 +10284,11 @@ struct GenericRuntime::Impl {
         const int Q = c.heads * c.head_dim;
         const int KV = c.kv_heads * c.head_dim;
         const int FF = c.inter;
+        const bool df2_capture = q4_df2_available && q4_df2_active && q4_df2.muse;
+        if (df2_capture) {
+            q4_df2.last_rows = T;
+            q4_df2.last_pos = pos0;
+        }
         auto* x = x_buf.as<float>();
         auto* norm = norm_buf.as<float>();
         auto* proj = proj_buf.as<float>();
@@ -10181,21 +10304,31 @@ struct GenericRuntime::Impl {
             const TensorMeta m = meta_of(*dense_tok_embd);
             const int row_elems = static_cast<int>(dense_tok_embd->dims[0]);
             const std::uint32_t type = gemm_type_id(dense_tok_embd->type);
-            const int* tok_src = token_dev_override ? token_dev_override : decode_token_dev.as<int>();
             const void* base = cache->pinned_tensor_ptr(*dense_tok_embd);
-            if (base) {
-                ops::ggml::gather_dequant_rows_f32(
-                    type, base, tok_src, static_cast<int>(m.rows), 1, row_elems,
-                    x, stream.handle());
-            } else {
-                auto it = gpu_tensor_cache_.find(dense_tok_embd);
-                if (it != gpu_tensor_cache_.end()) {
+            const bool cached = gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
+            if (base != nullptr || cached) {
+                // Device-chained decode already has the token id on the device.
+                // Eager single-token prefill / score_tokens have only host ids, so
+                // upload the 4-byte id into the persistent row-id buffer instead
+                // of reading the uninitialized decode_token_dev slot.
+                const int* tok_src = token_dev_override;
+                if (tok_src == nullptr) {
+                    wait_row_staging();
+                    tok_src = copy_row_ids_to_device(ids.data(), 1, stream.handle());
+                }
+                if (base) {
+                    ops::ggml::gather_dequant_rows_f32(
+                        type, base, tok_src, static_cast<int>(m.rows), 1, row_elems,
+                        x, stream.handle());
+                } else {
+                    const auto it = gpu_tensor_cache_.find(dense_tok_embd);
                     ops::ggml::gather_dequant_rows_f32(
                         type, it->second.data(), tok_src,
                         static_cast<int>(m.rows), 1, row_elems, x, stream.handle());
-                } else {
-                    lookup_rows_dequant(*dense_tok_embd, ids, x);
                 }
+                if (token_dev_override == nullptr) mark_row_staging(stream.handle());
+            } else {
+                lookup_rows_dequant(*dense_tok_embd, ids, x);
             }
         } else {
             lookup_rows_dequant(*dense_tok_embd, ids, x);
@@ -10208,6 +10341,18 @@ struct GenericRuntime::Impl {
                                  "ggml.rmsnorm", T, H, H);
         }
         for (int l = 0; l < c.layers; ++l) {
+            // DFlash2 tap: llama.cpp extracts each target layer id's *input* hidden state
+            // (res->t_layer_inp[il] at the top of layer il), so capture this layer's residual
+            // input before any norm/attention work.
+            if (df2_capture && T <= q4_df2.tap_rows_cap) {
+                const int slot = q4_df2.tap_slot_of_layer[static_cast<std::size_t>(l)];
+                if (slot >= 0)
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+                        q4_df2.tap_buf.as<float>() +
+                            static_cast<std::size_t>(slot) * q4_df2.tap_rows_cap * H,
+                        x, static_cast<std::size_t>(T) * H * 4u, hipMemcpyDeviceToDevice,
+                        stream.handle()));
+            }
             const rocminfer::families::dense::DenseLayer& w = dense_layers[static_cast<std::size_t>(l)];
             const bool qkv_a8 = dense_a8_candidate(*w.attn_q, T, H) &&
                                 dense_a8_candidate(*w.attn_k, T, H) &&
@@ -10222,13 +10367,13 @@ struct GenericRuntime::Impl {
             linear(*w.attn_q, 0, Q, H, norm, T, Q, q, nullptr, true, -1, qkv_a8);
             linear(*w.attn_k, 0, KV, H, norm, T, KV, k, nullptr, true, -1, qkv_a8);
             linear(*w.attn_v, 0, KV, H, norm, T, KV, v, nullptr, true, -1, qkv_a8);
-            if (c.has_q_bias)
+            if (c.has_q_bias && w.q_bias_dev.data())
                 ROCMINFER_TRACE_CALL(ops::ggml::add_bias_rows_f32(q, w.q_bias_dev.as<float>(), T, Q, stream.handle()),
                                   "ggml.add_bias_rows", T, Q, 0);
-            if (c.has_k_bias)
+            if (c.has_k_bias && w.k_bias_dev.data())
                 ROCMINFER_TRACE_CALL(ops::ggml::add_bias_rows_f32(k, w.k_bias_dev.as<float>(), T, KV, stream.handle()),
                                   "ggml.add_bias_rows", T, KV, 0);
-            if (c.has_v_bias)
+            if (c.has_v_bias && w.v_bias_dev.data())
                 ROCMINFER_TRACE_CALL(ops::ggml::add_bias_rows_f32(v, w.v_bias_dev.as<float>(), T, KV, stream.handle()),
                                   "ggml.add_bias_rows", T, KV, 0);
             if (c.muse) {
@@ -10245,24 +10390,36 @@ struct GenericRuntime::Impl {
             // GGUF Qwen2 and BitNet keep HF's split-half (NEOX) rotation; the llama
             // converter permutes Q/K rows into consecutive-pair layout.
             const bool rope_interleaved = !(c.qwen2 || c.bitnet);
-            if (pos_dev_override == nullptr) {
-                int _p = pos0;
-                std::memcpy(decode_pos_host.data(), &_p, 4);
-                ROCMINFER_HIP_CHECK(hipMemcpyAsync(decode_pos_dev.data(), decode_pos_host.data(), 4,
-                                                  hipMemcpyHostToDevice, stream.handle()));
-            }
-            const int* pos_use = pos_dev_override ? pos_dev_override : decode_pos_dev.as<int>();
+            // Only the device decode chain provides a device-side position. Eager
+            // prefill/decode know pos0 on the host, so using decode_pos_dev here would
+            // add a 4-byte H2D copy and reuse a pinned staging buffer without waiting.
+            const int* pos_use = pos_dev_override;
             // Muse-Glimmer applies RoPE only on sliding-window layers; global layers use none.
             const bool muse_rope = !c.muse || w.swa;
             if (muse_rope) {
-                ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_dev_f32(q, pos_use, T, c.heads, c.head_dim, 0,
-                                                          c.rope_dim, inv_freq_dev.as<float>(), rope_interleaved,
-                                                          stream.handle()),
-                                  "ggml.rope", T, Q, c.rope_dim);
-                ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_dev_f32(k, pos_use, T, c.kv_heads, c.head_dim, 0,
-                                                          c.rope_dim, inv_freq_dev.as<float>(), rope_interleaved,
-                                                          stream.handle()),
-                                  "ggml.rope", T, KV, c.rope_dim);
+                if (pos_use != nullptr) {
+                    ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_dev_f32(
+                                              q, pos_use, T, c.heads, c.head_dim, 0,
+                                              c.rope_dim, inv_freq_dev.as<float>(),
+                                              rope_interleaved, stream.handle()),
+                                          "ggml.rope", T, Q, c.rope_dim);
+                    ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_dev_f32(
+                                              k, pos_use, T, c.kv_heads, c.head_dim, 0,
+                                              c.rope_dim, inv_freq_dev.as<float>(),
+                                              rope_interleaved, stream.handle()),
+                                          "ggml.rope", T, KV, c.rope_dim);
+                } else {
+                    ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_f32(
+                                              q, pos0, T, c.heads, c.head_dim, 0,
+                                              c.rope_dim, inv_freq_dev.as<float>(),
+                                              rope_interleaved, stream.handle()),
+                                          "ggml.rope", T, Q, c.rope_dim);
+                    ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_f32(
+                                              k, pos0, T, c.kv_heads, c.head_dim, 0,
+                                              c.rope_dim, inv_freq_dev.as<float>(),
+                                              rope_interleaved, stream.handle()),
+                                          "ggml.rope", T, KV, c.rope_dim);
+                }
             }
             const int window = (c.muse && w.swa) ? c.window : 0;
             if (generic_kv_rot4) {
@@ -10471,11 +10628,11 @@ struct GenericRuntime::Impl {
     void dense_chain_decode(int start_token, int pos0, int steps, std::int32_t* out_ids) {
         if (steps <= 0 || steps > 64 || pos0 < 0 || pos0 + steps > max_context)
             throw std::runtime_error("dense: invalid device decode chain");
-        // Optional GPU duty-cycle cap (percent). Default 90 so long-running sessions do
-        // not hold the card at 100% utilization; set ROCMINFER_RDNA2_GPU_UTIL=0 to disable.
+        // Optional GPU duty-cycle cap (percent). Default 0 (no artificial throttle);
+        // set ROCMINFER_RDNA2_GPU_UTIL=1..99 to deliberately pace dense-chain decode.
         static const int gpu_util_cap = []() {
             const char* e = std::getenv("ROCMINFER_RDNA2_GPU_UTIL");
-            const int v = e ? std::atoi(e) : 90;
+            const int v = e ? std::atoi(e) : 0;
             return (v > 0 && v < 100) ? v : 0;
         }();
         auto* cdev = decode_chain_ids_dev.as<std::int32_t>();
@@ -11036,7 +11193,8 @@ struct GenericRuntime::Impl {
                         *w.ffn_down_exps, gu_type, gu_type, down_type, "gemma4",
                         g4_route_ids_dev.as<std::int32_t>(),
                         g4_route_weights_dev.as<float>(), 1.0f, norm, gate_buf, down_buf,
-                        moe_out, "gemma4.moe_gate_up_geglu", "gemma4.moe_down", nullptr,
+                        moe_out, "gemma4.moe_gate_up_geglu", "gemma4.moe_down",
+                        g4_expert_scale_dev.as<float>() + std::size_t(l) * std::size_t(E),
                         true, 2, false, nullptr, 0.0f, 0.0f, true);
                 }
                 if (!grouped_used && moe_route_max_routes >= static_cast<int>(routes)) {
@@ -12395,10 +12553,10 @@ struct GenericRuntime::Impl {
                 ops::qwen4::hc_read_combine_f32(xn, hc_gate, hc_down, T, S, H, LR, mixed,
                                                  w_inj, true, stream_h);
             });
-            // DFlash2 tap: block (l - 1)'s feature is this block's attention read of the
-            // streams, the BF16 input of its attention.
-            if (q4_df2_available && q4_df2_active && l >= 1 && T <= q4_df2.tap_rows_cap) {
-                const int slot = q4_df2.tap_slot_of_layer[static_cast<std::size_t>(l - 1)];
+            // DFlash2 tap: layer l's input is this block's attention read of the streams
+            // (matches llama.cpp's res->t_layer_inp[il] = attn_mix.cur for embeddings_layer_inp_attn).
+            if (q4_df2_available && q4_df2_active && T <= q4_df2.tap_rows_cap) {
+                const int slot = q4_df2.tap_slot_of_layer[static_cast<std::size_t>(l)];
                 if (slot >= 0)
                     ROCMINFER_HIP_CHECK(hipMemcpyAsync(
                         q4_df2.tap_buf.as<float>() +
@@ -12799,9 +12957,15 @@ struct GenericRuntime::Impl {
                         ops::ggml::rmsnorm_heads_f32(q4_idx_q.as<float>(),
                                                      w.idx_q_norm_dev.as<float>(), c.eps, T, IE,
                                                      ID, stream_h);
-                        ops::ggml::rope_pos_f32(q4_idx_q.as<float>(), pos0, T, IE, ID, 0,
-                                                c.rope_dim, q4_freq_dev.as<float>(), false,
-                                                stream_h);
+                        if (q4_batch) {
+                            ops::ggml::rope_rows_f32(
+                                q4_idx_q.as<float>(), q4_batch_positions.data(), T, IE, ID, 0,
+                                c.rope_dim, q4_freq_dev.as<float>(), false, stream_h);
+                        } else {
+                            ops::ggml::rope_pos_f32(
+                                q4_idx_q.as<float>(), pos0, T, IE, ID, 0, c.rope_dim,
+                                q4_freq_dev.as<float>(), false, stream_h);
+                        }
                         for_each_qsa_segment([&](int start, int len, int seq, int pos) {
                             const int max_v = (pos + len) / 4;
                             if (max_v <= q4_idx_budget_blocks) return;
@@ -13672,6 +13836,18 @@ struct GenericRuntime::Impl {
                                    reinterpret_cast<const int*>(db + 320), 1, TOPK, H,
                                    ffn_out, stream_h);
                            });
+                    // Slot pointers remain live until all three grouped kernels and the
+                    // reduction have completed. With the default same-stream H2D path a
+                    // later acquire reusing a slot is stream-ordered after these kernels, so
+                    // releasing the pins here is safe. With the opt-in copy stream the next
+                    // H2D can run concurrently: wait on a completion event before allowing
+                    // eviction/reuse (FULL_CODE_REVIEW P2 / O-03).
+                    if (cache->copy_stream_enabled()) {
+                        Event t1_done(device);
+                        t1_done.record(stream_h);
+                        if (!t1_done.ready()) t1_done.synchronize();
+                        if (trace.enabled()) trace.note_sync();
+                    }
                     for (int i = 0; i < TOPK; ++i)
                         cache->unpin_expert((l << 10) | sort_e[i]);
                     grouped_used = true;
@@ -14702,6 +14878,7 @@ struct GenericRuntime::Impl {
         const int PER = NA / GGROUPS;
         const int GKU = PER * D;
         const int EF = c.expert_ff;
+        const int SF = (c.shared_ff > 0) ? c.shared_ff : EF;
         const int E = c.experts;
         const int TOPK = c.top_k;
         const int IHEADS = c.index_heads;
@@ -15094,11 +15271,11 @@ struct GenericRuntime::Impl {
                                                    stream_h);
                 }
             }
-            linear(*w.ffn_gate_shexp, 0, EF, H, x, T, EF, gate_buf, nullptr, true);
-            linear(*w.ffn_up_shexp, 0, EF, H, x, T, EF, up_buf, nullptr, true);
-            ops::ds41::clamped_swiglu(gate_buf, up_buf, T, EF, w.swiglu_limit, gate_buf,
+            linear(*w.ffn_gate_shexp, 0, SF, H, x, T, SF, gate_buf, nullptr, true);
+            linear(*w.ffn_up_shexp, 0, SF, H, x, T, SF, up_buf, nullptr, true);
+            ops::ds41::clamped_swiglu(gate_buf, up_buf, T, SF, w.swiglu_limit_shexp, gate_buf,
                                       stream_h);
-            linear(*w.ffn_down_shexp, 0, H, EF, gate_buf, T, H, ybuf, nullptr, true);
+            linear(*w.ffn_down_shexp, 0, H, SF, gate_buf, T, H, ybuf, nullptr, true);
             ops::ggml::add_inplace_f32(ffn_out, ybuf, T * H, stream_h);
             ops::ds41::hc_post(h, ffn_out, post_slots[1], comb_slots[1], T, S, H, stream_h);
         }
@@ -15488,7 +15665,7 @@ struct GenericRuntime::Impl {
                        gate_buf, "ds4_mtp.shexp_gate");
         ds4_mtp_linear(ds4_mt(p + "ffn_up_shexp.weight"), d.x_normed.as<float>(), 1, EF, up_buf,
                        "ds4_mtp.shexp_up");
-        ops::ds41::clamped_swiglu(gate_buf, up_buf, 1, EF, d.swiglu_limit, gate_buf, sh);
+        ops::ds41::clamped_swiglu(gate_buf, up_buf, 1, EF, d.swiglu_limit_shexp, gate_buf, sh);
         ds4_mtp_linear(ds4_mt(p + "ffn_down_shexp.weight"), gate_buf, 1, H, d.y_buf.as<float>(),
                        "ds4_mtp.shexp_down");
         ops::ggml::add_inplace_f32(d.ffn_out.as<float>(), d.y_buf.as<float>(), H, sh);
@@ -15913,6 +16090,8 @@ struct GenericRuntime::Impl {
             const int new_slot = next_slot++;
             float* dst = state_ptr(new_slot);
             if (v.block_start) {
+                if (blocks.size() + 1 > 32)
+                    throw std::runtime_error("inkling2: too many active state blocks for mix");
                 blocks.push_back(inp_slot);
                 ops::ggml::copy_f32(ink_attn_conv.as<float>(), dst, T * H, stream_h);
             } else {
@@ -15953,8 +16132,10 @@ struct GenericRuntime::Impl {
                 ink_route_weights_dev.as<float>(), ink_pair_scale_dev.as<float>(), stream_h);
             const std::size_t routes = std::size_t(T) * TOPK;
             const std::size_t rbytes = routes * 4;
-            const std::uint32_t dev_gu_type = gemm_type_id(w.ffn_gate_up->type);
-            const std::uint32_t dev_down_type = gemm_type_id(w.ffn_down->type);
+            const std::uint32_t dev_gu_type =
+                gemm_type_id(cache->expert_type(v.layer, *w.ffn_gate_up));
+            const std::uint32_t dev_down_type =
+                gemm_type_id(cache->expert_type(v.layer, *w.ffn_down));
             bool device_moe = false;
             const bool moe_debug = std::getenv("ROCMINFER_RDNA2_MOE_DEBUG") != nullptr;
             const auto moe_t0 = moe_debug ? std::chrono::steady_clock::now()
@@ -15962,6 +16143,14 @@ struct GenericRuntime::Impl {
             if (moe_dev_layers == c.layers && moe_dev_experts == E &&
                 static_cast<int>(routes) <= moe_dev_max_routes &&
                 moe_layer_device_ready(v.layer, E)) {
+                // Grouped launches (T > 8) have one block per expert id, so pair_scale must be
+                // expert-indexed (gu_scale_dev). Ungrouped launches (T <= 8) have one block per
+                // job/route, so the token-major per-route scale array is already indexed by
+                // blockIdx.y. Passing the token-major array to a grouped launch was C1/O-02.
+                const float* dev_pair_scale =
+                    (T > 8)
+                        ? (w.gu_scale_dev.data() ? w.gu_scale_dev.as<float>() : nullptr)
+                        : ink_pair_scale_dev.as<float>();
                 device_moe = run_grouped_moe_device(
                     v.layer, T, E, H, EF, TOPK, *w.ffn_gate_up, *w.ffn_gate_up,
                     *w.ffn_down, dev_gu_type, dev_gu_type, dev_down_type, "inkling2",
@@ -15969,7 +16158,7 @@ struct GenericRuntime::Impl {
                     ink_route_weights_dev.as<float>(), 1.0f, ffn_normed,
                     ink_group_act.as<float>(), ink_group_partial.as<float>(),
                     ink_moe_out.as<float>(), "moe.gate_up", "moe.down", nullptr, true, 3,
-                    false, ink_pair_scale_dev.as<float>(), c.gate_cap, c.up_cap);
+                    false, dev_pair_scale, c.gate_cap, c.up_cap);
             }
             if (moe_debug) {
                 stream.synchronize();
@@ -16033,19 +16222,23 @@ struct GenericRuntime::Impl {
             ROCMINFER_HIP_CHECK(hipMemsetAsync(ink_moe_out.data(), 0, std::size_t(T) * H * 4,
                                             stream_h));
             prefetch_active_experts(v.layer, counts);
-            const std::uint32_t gu_type = gemm_type_id(w.ffn_gate_up->type);
-            const std::uint32_t down_type = gemm_type_id(w.ffn_down->type);
+            const std::uint32_t gu_type =
+                gemm_type_id(cache->expert_type(v.layer, *w.ffn_gate_up));
+            const std::uint32_t down_type =
+                gemm_type_id(cache->expert_type(v.layer, *w.ffn_down));
             const std::uint32_t gu_slice32 = static_cast<std::uint32_t>(w.gu_slice_bytes);
             const std::uint32_t down_slice32 = static_cast<std::uint32_t>(w.down_slice_bytes);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(ink_pair_scale_dev.data(), grouped_ps.data(),
-                                            rbytes, hipMemcpyHostToDevice, stream_h));
+            // Host-grouped launches index pair_scale by expert id, so pass gu_scale_dev
+            // (expert-indexed), not the grouped route array (see C1/O-02).
+            const float* host_grouped_pair_scale =
+                w.gu_scale_dev.data() ? w.gu_scale_dev.as<float>() : nullptr;
             const bool host_grouped = run_grouped_moe_layer(
                 v.layer, T, TOPK, E, H, EF, *w.ffn_gate_up, *w.ffn_gate_up, *w.ffn_down,
                 gu_type, gu_type, down_type, "inkling2", counts.data(), offsets.data(),
                 grouped_ids.data(), grouped_w.data(), route_of_token.data(), ffn_normed, T,
                 ink_group_act.as<float>(), ink_group_partial.as<float>(),
                 ink_moe_out.as<float>(), "moe.gate_up", "moe.down", 0.0f, true, 3,
-                ink_pair_scale_dev.as<float>(), c.gate_cap, c.up_cap);
+                host_grouped_pair_scale, c.gate_cap, c.up_cap);
             auto* group_ids_dev = ink_group_ids_dev.as<std::int32_t>();
             auto* group_w_dev = ink_group_w_dev.as<float>();
             if (!host_grouped)
@@ -16335,15 +16528,17 @@ struct GenericRuntime::Impl {
                 const bool dev_route =
                     T <= 8 && !std::getenv("ROCMINFER_RDNA2_NO_DEV_ROUTE") && ds2_grouped_ok &&
                     moe_layer_device_ready(l, E);
+                bool dev_used = false;
                 if (dev_route) {
-                    run_grouped_moe_device(
+                    dev_used = run_grouped_moe_device(
                         l, T, E, H, eF, topk, *w.ffn_gate_exps, *w.ffn_up_exps,
                         *w.ffn_down_exps, ds2_gate_type, ds2_up_type, ds2_down_type,
                         ds2_type_name, ds2_route_ids_dev.as<std::int32_t>(),
                         ds2_route_weights_dev.as<float>(), ds2.expert_weight_scale, norm,
                         ds2_grouped_gate.as<float>(), ds2_grouped_down.as<float>(), ffn_out,
                         "qwen4.moe_gate_up_silu", "qwen4.moe_down_scatter");
-                } else {
+                }
+                if (!dev_used) {
                 const std::size_t bytes = routes * 4;
                 ROCMINFER_HIP_CHECK(hipMemcpyAsync(ds2_route_ids_pin.data(),
                                                 ds2_route_ids_dev.data(), bytes,
@@ -16359,8 +16554,12 @@ struct GenericRuntime::Impl {
                 const auto* r_ids = static_cast<const std::int32_t*>(ds2_route_ids_pin.data());
                 const auto* r_w = static_cast<const float*>(ds2_route_weights_pin.data());
                 std::vector<int> counts(static_cast<std::size_t>(E), 0);
-                for (std::size_t i = 0; i < routes; ++i)
-                    ++counts[static_cast<std::size_t>(r_ids[i])];
+                for (std::size_t i = 0; i < routes; ++i) {
+                    const int e = r_ids[i];
+                    if (e < 0 || e >= E)
+                        throw std::runtime_error("deepseek2 route id out of range");
+                    ++counts[static_cast<std::size_t>(e)];
+                }
                 std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
                 for (int e = 0; e < E; ++e)
                     offsets[static_cast<std::size_t>(e) + 1] =
@@ -16544,6 +16743,7 @@ struct GenericRuntime::Impl {
         const int PER = NA / GGROUPS;
         const int GKU = PER * D;
         const int EF = c.expert_ff;
+        const int SF = (c.shared_ff > 0) ? c.shared_ff : EF;
         const int E = c.experts;
         const int TOPK = c.top_k;
         const int IHEADS = c.index_heads;
@@ -16926,8 +17126,12 @@ struct GenericRuntime::Impl {
                 r_w_host[i] = r_w[i];
             }
             std::vector<int> counts(static_cast<std::size_t>(E), 0);
-            for (std::size_t i = 0; i < routes; ++i)
-                ++counts[static_cast<std::size_t>(r_ids_host[i])];
+            for (std::size_t i = 0; i < routes; ++i) {
+                const int e = r_ids_host[i];
+                if (e < 0 || e >= E)
+                    throw std::runtime_error("deepseek41 route id out of range");
+                ++counts[static_cast<std::size_t>(e)];
+            }
             std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
             for (int e = 0; e < E; ++e)
                 offsets[static_cast<std::size_t>(e) + 1] =
@@ -16986,7 +17190,7 @@ struct GenericRuntime::Impl {
                     *w.ffn_down_exps, ds41_gate_type, ds41_up_type, ds41_down_type,
                     ds41_type_name, counts.data(), offsets.data(), grouped_ids_host.data(),
                     grouped_w_host.data(), token_routes.data(), x, T, gate_buf, down_buf, ffn_out,
-                    "ds41.moe_gate_up_clamped", "ds41.moe_down_scatter", c.swiglu_limit);
+                    "ds41.moe_gate_up_clamped", "ds41.moe_down_scatter", w.swiglu_limit);
             }
             if (!ds41_grouped_used)
             for (int e = 0; e < E; ++e) {
@@ -17005,7 +17209,7 @@ struct GenericRuntime::Impl {
                        false, expert_key);
                 traced("ds41.clamped_swiglu", "deepseek41", cnt, EF, 0, 0, 0,
                        std::uint64_t(cnt) * EF * 4ull, 0.0, [&] {
-                           ops::ds41::clamped_swiglu(gate_buf, up_buf, cnt, EF, c.swiglu_limit,
+                           ops::ds41::clamped_swiglu(gate_buf, up_buf, cnt, EF, w.swiglu_limit,
                                                      gate_buf, stream_h);
                        });
                 linear(*w.ffn_down_exps, eoff * down_slice_bytes, H, EF, gate_buf, cnt, H,
@@ -17017,14 +17221,14 @@ struct GenericRuntime::Impl {
                        });
             }
             // Shared expert, added to the routed sum.
-            linear(*w.ffn_gate_shexp, 0, EF, H, x, T, EF, gate_buf, nullptr, true);
-            linear(*w.ffn_up_shexp, 0, EF, H, x, T, EF, up_buf, nullptr, true);
-            traced("ds41.clamped_swiglu", "deepseek41", T, EF, 0, 0, 0,
-                   std::uint64_t(T) * EF * 4ull, 0.0, [&] {
-                       ops::ds41::clamped_swiglu(gate_buf, up_buf, T, EF, c.swiglu_limit, gate_buf,
-                                                 stream_h);
+            linear(*w.ffn_gate_shexp, 0, SF, H, x, T, SF, gate_buf, nullptr, true);
+            linear(*w.ffn_up_shexp, 0, SF, H, x, T, SF, up_buf, nullptr, true);
+            traced("ds41.clamped_swiglu", "deepseek41", T, SF, 0, 0, 0,
+                   std::uint64_t(T) * SF * 4ull, 0.0, [&] {
+                       ops::ds41::clamped_swiglu(gate_buf, up_buf, T, SF, w.swiglu_limit_shexp,
+                                                 gate_buf, stream_h);
                    });
-            linear(*w.ffn_down_shexp, 0, H, EF, gate_buf, T, H, ybuf, nullptr, true);
+            linear(*w.ffn_down_shexp, 0, H, SF, gate_buf, T, H, ybuf, nullptr, true);
             traced("ggml.add_inplace", "ggml", T, H, 0, 0,
                    std::uint64_t(T) * H * 8ull, std::uint64_t(T) * H * 4ull, 0.0, [&] {
                        ops::ggml::add_inplace_f32(ffn_out, ybuf, T * H, stream_h);
@@ -17217,6 +17421,8 @@ struct GenericRuntime::Impl {
 
     void qwen3moe_forward_chunk(const std::vector<int>& ids, int pos0) {
         const int T = static_cast<int>(ids.size());
+        if (T <= 0 || pos0 < 0 || pos0 + T > max_context)
+            throw std::runtime_error("qwen3moe: chunk exceeds max_context");
         const int H = q3.hidden;
         const int Q = q3.heads * q3.head_dim;
         const int KV = q3.kv_heads * q3.head_dim;
@@ -17344,7 +17550,12 @@ struct GenericRuntime::Impl {
             const auto* r_ids = static_cast<const std::int32_t*>(route_ids_pin.data());
             const auto* r_w = static_cast<const float*>(route_weights_pin.data());
             std::vector<int> counts(static_cast<std::size_t>(E), 0);
-            for (std::size_t i = 0; i < routes; ++i) ++counts[static_cast<std::size_t>(r_ids[i])];
+            for (std::size_t i = 0; i < routes; ++i) {
+                const int e = r_ids[i];
+                if (e < 0 || e >= E)
+                    throw std::runtime_error("qwen3moe route id out of range");
+                ++counts[static_cast<std::size_t>(e)];
+            }
             std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
             for (int e = 0; e < E; ++e)
                 offsets[static_cast<std::size_t>(e) + 1] =
@@ -17640,15 +17851,19 @@ struct GenericRuntime::Impl {
                                       route_weights_dev.as<float>(), stream_h);
             const std::size_t routes = std::size_t(T) * topk;
             const std::size_t bytes = routes * 4;
+            const bool trace_on = trace.enabled();
+            const std::size_t route_tt =
+                trace_on ? trace.begin_transfer("D2H", 2 * bytes, stream_h)
+                          : Trace::kInvalidTransfer;
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(route_ids_pin.data(), route_ids_dev.data(), bytes,
                                             hipMemcpyDeviceToHost, stream_h));
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(route_weights_pin.data(), route_weights_dev.data(),
                                             bytes, hipMemcpyDeviceToHost, stream_h));
+            if (trace_on && route_tt != Trace::kInvalidTransfer)
+                trace.end_transfer(route_tt, stream_h);
+            const double route_sync_t0 = trace_on ? now_seconds() : 0.0;
             stream.synchronize();
-            if (trace.enabled()) {
-                trace.note_transfer("D2H", 2 * bytes);
-                trace.note_sync();
-            }
+            if (trace_on) trace.note_sync((now_seconds() - route_sync_t0) * 1e6);
             const auto* r_ids = static_cast<const std::int32_t*>(route_ids_pin.data());
             const auto* r_w = static_cast<const float*>(route_weights_pin.data());
             std::vector<int> counts(static_cast<std::size_t>(E), 0);
@@ -17878,7 +18093,7 @@ struct GenericRuntime::Impl {
                                           stream_h);
             }
             ops::ggml::add_inplace_f32(x, ffn_out, T * H, stream_h);
-            if (q35m_df2_available && q35m_df2_active) {
+            if (q35m_df2_available && q35m_df2_active && T <= q35m_df2.tap_rows_cap) {
                 const int slot = q35m_df2.tap_slot_of_layer[static_cast<std::size_t>(l)];
                 if (slot >= 0)
                     ROCMINFER_HIP_CHECK(hipMemcpyAsync(
@@ -18463,9 +18678,11 @@ struct GenericRuntime::Impl {
 
     void load_qwen4exp_dflash2() {
         Q4Df2& d = q4_df2;
-        const rocminfer::families::qwen4exp::Qwen4Config& c = q4;
-        if (c.hidden != d.hidden || c.vocab != d.target_vocab)
-            throw std::runtime_error("qwen4exp DFlash2: target geometry mismatch");
+        const int target_hidden = d.muse ? dense.hidden : q4.hidden;
+        const int target_vocab = d.muse ? dense.vocab : q4.vocab;
+        if (target_hidden != d.hidden || target_vocab != d.target_vocab)
+            throw std::runtime_error(d.muse ? "muse-glimmer DFlash2: target geometry mismatch"
+                                             : "qwen4exp DFlash2: target geometry mismatch");
         GgufFile& mg = *d.gguf;
         MappedFiles& src = *d.files;
         std::uint64_t max_nbytes = 1;
@@ -18548,17 +18765,23 @@ struct GenericRuntime::Impl {
         d.host = PinnedBuffer::allocate(64, 0);
         d.last_rows = 0;
         d.last_pos = 0;
-        q4_df2_active = options.mtp_draft_tokens > 0;
+        q4_df2_active = d.muse
+                             ? (options.mtp_draft_tokens > 0 || options.dflash_draft_tokens > 0 ||
+                                !options.dflash_model_path.empty())
+                             : (options.mtp_draft_tokens > 0);
         q4_df2_available = true;
         // The tap is a block's attention read; when the target's one PLE layer is the
         // block after a tap, that read includes PLE while the product's attention_read
         // excludes it (acceptance-only, never output correctness).
-        for (int j = 0; j < d.taps; ++j)
-            if (c.ple_layer == d.target_layers[static_cast<std::size_t>(j)] + 1)
-                std::fprintf(stderr,
-                             "[df2] note: PLE layer %d is tap %d's capture layer; the tap "
-                             "includes PLE\n",
-                             c.ple_layer, j);
+        if (!d.muse) {
+            const rocminfer::families::qwen4exp::Qwen4Config& c = q4;
+            for (int j = 0; j < d.taps; ++j)
+                if (c.ple_layer == d.target_layers[static_cast<std::size_t>(j)] + 1)
+                    std::fprintf(stderr,
+                                 "[df2] note: PLE layer %d is tap %d's capture layer; the tap "
+                                 "includes PLE\n",
+                                 c.ple_layer, j);
+        }
     }
 
     // Materialize the committed rows [pos0, pos0 + rows) of the last forward into the
@@ -18609,7 +18832,9 @@ struct GenericRuntime::Impl {
                   FF = d.ff, G4 = 4 * d.groups, F = pos;
         std::vector<int> ids(static_cast<std::size_t>(W), d.mask_id);
         ids[0] = anchor;
-        lookup_rows_dequant(*q4.tok_embd, ids, d.x.as<float>());
+        const GgufTensor& tok_embd = d.muse ? *dense_tok_embd : *q4.tok_embd;
+        const GgufTensor& output = d.muse ? *dense_output : *q4.output;
+        lookup_rows_dequant(tok_embd, ids, d.x.as<float>());
         for (int l = 0; l < d.layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             const float* attn_base = q4_df2_t(p + "attn_conv_base").dev.as<float>();
@@ -18665,8 +18890,19 @@ struct GenericRuntime::Impl {
         ops::inkling2::rmsnorm_rows_f32(d.x.as<float>() + H,
                                         q4_df2_t("output_norm.weight").dev.as<float>(), k, H,
                                         d.eps, d.hidden_buf.as<float>(), sh);
-        linear(*q4.output, 0, d.target_vocab, H, d.hidden_buf.as<float>(), k, d.target_vocab,
+        linear(output, 0, d.target_vocab, H, d.hidden_buf.as<float>(), k, d.target_vocab,
                d.logits.as<float>(), nullptr, true);
+        if (d.muse) {
+            // Muse-Glimmer target logits are `output_multiplier * logits` followed by the
+            // final tanh softcap (see dense_logits_rows / llama.cpp muse-glimmer.cpp). The
+            // DFlash2 selector consumes those post-processed logits as its unary scores, so
+            // the drafter must apply the same transform before top-k/selector.
+            const std::int64_t n = static_cast<std::int64_t>(k) * d.target_vocab;
+            if (dense.logit_scale != 1.0f)
+                ops::ggml::scale_inplace_f32(d.logits.as<float>(), n, dense.logit_scale, sh);
+            if (dense.logit_softcap > 0.0f)
+                ops::ggml::softcap_f32(d.logits.as<float>(), n, dense.logit_softcap, sh);
+        }
         ops::dflash2::topk_f32(d.logits.as<float>(), k, d.target_vocab, d.domain, d.topk,
                                d.cand_ids.as<std::int32_t>(), d.cand_scores.as<float>(), sh);
         q4_df2_linear(q4_df2_t("selector_hidden.weight"), k, H, d.rank, d.hidden_buf.as<float>(),
@@ -18695,6 +18931,10 @@ struct GenericRuntime::Impl {
                 ops::dflash2::selector_step_q8_0_f32(pred, succ, gi, ci, si,
                                                      d.prev.as<std::int32_t>(), di, d.rank,
                                                      d.topk, d.softcap, sh);
+            } else if (cb_type == 30) {
+                ops::dflash2::selector_step_bf16_f32(
+                    pred, succ, gi, ci, si, d.prev.as<std::int32_t>(), di, d.rank, d.topk,
+                    d.softcap, sh);
             } else {
                 throw std::runtime_error("qwen4exp DFlash2: unsupported codebook type");
             }
@@ -19467,6 +19707,7 @@ struct GenericRuntime::Impl {
         else if (families::family_kind(arch) == families::FamilyKind::laguna) laguna_logits_rows(hidden_rows, rows);
         else if (families::family_kind(arch) == families::FamilyKind::gemma4) gemma4_logits_rows(hidden_rows, rows);
         else if (families::family_kind(arch) == families::FamilyKind::flint) flint_logits_rows(hidden_rows, rows);
+        else if (families::family_kind(arch) == families::FamilyKind::dense) dense_logits_rows(hidden_rows, rows);
         else if (families::family_kind(arch) == families::FamilyKind::hy4) hy4_logits_rows(hidden_rows, rows);
         else throw std::runtime_error("logits_rows: unsupported architecture '" + arch + "'");
     }

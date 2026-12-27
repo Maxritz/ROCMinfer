@@ -237,6 +237,11 @@ if(ROCMINFER_BUILD_TESTS)
   rocminfer_stage_runtime(rocminfer_test_device)
   add_test(NAME core_device COMMAND rocminfer_test_device)
 
+  add_executable(rocminfer_test_trace tests/core/test_trace.cpp)
+  target_link_libraries(rocminfer_test_trace PRIVATE rocminfer_core)
+  rocminfer_stage_runtime(rocminfer_test_trace)
+  add_test(NAME core_trace COMMAND rocminfer_test_trace)
+
   add_executable(rocminfer_test_gguf tests/artifact/test_gguf.cpp)
   target_link_libraries(rocminfer_test_gguf PRIVATE rocminfer_artifact)
   add_test(NAME artifact_gguf COMMAND rocminfer_test_gguf)
@@ -345,8 +350,28 @@ endforeach()
 
 if(ROCMINFER_BUILD_TESTS)
   add_executable(rocminfer_test_types tests/ops/test_types.cpp)
-  target_link_libraries(rocminfer_test_types PRIVATE rocminfer_ops)
+  target_link_libraries(rocminfer_test_types PRIVATE rocminfer_ops rocminfer_artifact)
   add_test(NAME ops_types COMMAND rocminfer_test_types)
+
+  add_executable(rocminfer_test_quant_coverage tests/ops/test_quant_coverage.cpp)
+  target_link_libraries(rocminfer_test_quant_coverage PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_quant_coverage)
+  add_test(NAME ops_quant_coverage COMMAND rocminfer_test_quant_coverage)
+
+  add_executable(rocminfer_test_rdna2_gemv_probe tests/ops/test_rdna2_gemv_probe.hip)
+  target_link_libraries(rocminfer_test_rdna2_gemv_probe PRIVATE rocminfer_core)
+  set_source_files_properties(tests/ops/test_rdna2_gemv_probe.hip PROPERTIES
+    LANGUAGE CXX COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
+  rocminfer_stage_runtime(rocminfer_test_rdna2_gemv_probe)
+  add_test(NAME ops_rdna2_gemv_probe COMMAND rocminfer_test_rdna2_gemv_probe)
+
+  add_executable(rocminfer_test_rdna2_wgp_local_scmu tests/ops/test_rdna2_wgp_local_scmu.hip)
+  target_link_libraries(rocminfer_test_rdna2_wgp_local_scmu PRIVATE rocminfer_core)
+  set_source_files_properties(tests/ops/test_rdna2_wgp_local_scmu.hip PROPERTIES
+    LANGUAGE CXX COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
+  rocminfer_stage_runtime(rocminfer_test_rdna2_wgp_local_scmu)
+  add_test(NAME ops_rdna2_wgp_local_scmu COMMAND rocminfer_test_rdna2_wgp_local_scmu)
+  set_tests_properties(ops_rdna2_wgp_local_scmu PROPERTIES TIMEOUT 60)
 
   add_executable(rocminfer_test_q8_tiled tests/ops/test_q8_tiled.cpp)
   target_link_libraries(rocminfer_test_q8_tiled PRIVATE rocminfer_ops)
@@ -358,10 +383,19 @@ if(ROCMINFER_BUILD_TESTS)
   rocminfer_stage_runtime(rocminfer_test_attention_oracles)
   add_test(NAME ops_attention_oracles COMMAND rocminfer_test_attention_oracles)
 
+  add_executable(rocminfer_test_grouped_moe_oracles tests/ops/test_grouped_moe_oracles.cpp)
+  target_link_libraries(rocminfer_test_grouped_moe_oracles PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_grouped_moe_oracles)
+  add_test(NAME ops_grouped_moe_oracles COMMAND rocminfer_test_grouped_moe_oracles)
+
   add_executable(rocminfer_test_matmul_oracles tests/ops/test_matmul_oracles.cpp)
   target_link_libraries(rocminfer_test_matmul_oracles PRIVATE rocminfer_ops)
   rocminfer_stage_runtime(rocminfer_test_matmul_oracles)
   add_test(NAME ops_matmul_oracles COMMAND rocminfer_test_matmul_oracles)
+
+  add_executable(rocminfer_bench_matmul_dispatch tests/ops/bench_matmul_dispatch.cpp)
+  target_link_libraries(rocminfer_bench_matmul_dispatch PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_bench_matmul_dispatch)
 
   add_executable(rocminfer_test_kernel_policy tests/ops/test_kernel_policy.cpp)
   target_include_directories(rocminfer_test_kernel_policy PRIVATE

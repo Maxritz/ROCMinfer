@@ -362,7 +362,10 @@ void GenericRuntime::Impl::init_laguna() {
             max_qdim = std::max<std::size_t>(max_qdim, static_cast<std::size_t>(w.q_dim));
         }
         const std::size_t KV = kv_width;
-        const std::size_t FF = std::max<std::size_t>(c.dense_ff, c.shared_ff);
+        const std::size_t FF =
+            std::max<std::size_t>({static_cast<std::size_t>(c.dense_ff),
+                                    static_cast<std::size_t>(c.shared_ff),
+                                    static_cast<std::size_t>(c.expert_ff)});
         const std::size_t routes = T * static_cast<std::size_t>(c.top_k);
         x_buf = DeviceBuffer::allocate(T * H * 4, "laguna_x");
         norm_buf = DeviceBuffer::allocate(T * H * 4, "laguna_norm");

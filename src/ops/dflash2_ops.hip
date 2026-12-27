@@ -288,7 +288,15 @@ __device__ __forceinline__ float q8_0_row_value(const std::uint8_t* row, int idx
     return d * float(static_cast<std::int8_t>(blk[2 + off]));
 }
 
-// CB: 0 = Q4_K rows (144 B / 256), 1 = Q2_0 rows (72 B / 256), 2 = Q8_0 rows (272 B / 256).
+// BF16 row value: one little-endian bf16 per element (512 B per 256-value row).
+__device__ __forceinline__ float bf16_row_value(const std::uint8_t* row, int idx) {
+    const std::uint16_t bits = static_cast<std::uint16_t>(row[2 * idx]) |
+                                static_cast<std::uint16_t>(static_cast<std::uint16_t>(row[2 * idx + 1]) << 8);
+    return bf16_to_f32(bits);
+}
+
+// CB: 0 = Q4_K rows (144 B / 256), 1 = Q2_0 rows (72 B / 256), 2 = Q8_0 rows (272 B / 256),
+// 3 = BF16 rows (512 B / 256).
 template <int CB>
 __launch_bounds__(256) __global__ void selector_step_kernel(
     const std::uint8_t* __restrict__ pred_cb, const std::uint8_t* __restrict__ succ_cb,
@@ -302,11 +310,12 @@ __launch_bounds__(256) __global__ void selector_step_kernel(
     __shared__ float red[8];
     const int tid = int(threadIdx.x);
     const int p = *prev;
-    constexpr int kRowBytes[3] = {144, 72, 272};
+    constexpr int kRowBytes[4] = {144, 72, 272, 512};
     const int row_bytes = kRowBytes[CB];
     auto row_value = [](const std::uint8_t* base, int idx) {
         if constexpr (CB == 1) return q2_0_row_value(base, idx);
         else if constexpr (CB == 2) return q8_0_row_value(base, idx);
+        else if constexpr (CB == 3) return bf16_row_value(base, idx);
         else return q4k_row_value(base, idx);
     };
     const float pv = row_value(pred_cb + std::int64_t(p) * row_bytes, tid);
@@ -466,6 +475,22 @@ void selector_step_q2_0_f32(const std::uint8_t* pred_codebook, const std::uint8_
         "df2.selector_q2_0", 1, 1, 1, 256, 1, 1, 0,
         std::uint64_t(count) * 2ull * 72ull, 8ull);
     selector_step_kernel<1><<<1, 256, 0, stream>>>(pred_codebook, succ_codebook, g, cand_ids,
+                                                   cand_scores, prev, draft, count, softcap,
+                                                   ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+void selector_step_bf16_f32(const std::uint8_t* pred_codebook, const std::uint8_t* succ_codebook,
+                            const float* g, const std::int32_t* cand_ids,
+                            const float* cand_scores, std::int32_t* prev, std::int32_t* draft,
+                            int rank, int count, float softcap, hipStream_t stream) {
+    if (rank != 256 || count < 1 || count > 16)
+        throw std::invalid_argument("dflash2::selector_step_bf16_f32: rank 256 and 1..16 candidates");
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "df2.selector_bf16", 1, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(count) * 2ull * 512ull, 8ull);
+    selector_step_kernel<3><<<1, 256, 0, stream>>>(pred_codebook, succ_codebook, g, cand_ids,
                                                    cand_scores, prev, draft, count, softcap,
                                                    ts.slot, ts.block_end);
     ::rocminfer::detail::trace_end_kernel();

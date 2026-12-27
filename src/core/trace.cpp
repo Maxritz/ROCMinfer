@@ -150,7 +150,7 @@ void Trace::note_allocations() {
     alloc_start_live_ = s.live_bytes;
 }
 
-void Trace::note_sync() {
+void Trace::note_sync(double wait_us) {
     ++host_syncs_;
     if (!options_.enabled) return;
     SyncRecord r;
@@ -159,10 +159,11 @@ void Trace::note_sync() {
     r.host_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
                                                           trace_start_)
                     .count();
+    r.wait_us = wait_us;
     syncs_.push_back(r);
 }
 
-void Trace::note_transfer(const char* kind, std::uint64_t bytes) {
+void Trace::note_transfer(const char* kind, std::uint64_t bytes, double duration_us) {
     const std::string k = kind ? kind : "";
     if (k == "H2D") {
         ++h2d_ops_;
@@ -183,7 +184,82 @@ void Trace::note_transfer(const char* kind, std::uint64_t bytes) {
     r.host_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
                                                           trace_start_)
                     .count();
+    r.duration_us = duration_us;
     transfers_.push_back(r);
+}
+
+void Trace::note_span(const char* name, double host_us, std::uint64_t bytes) {
+    if (!options_.enabled) return;
+    SpanRecord r;
+    r.phase = current_phase_;
+    r.step = current_step_;
+    r.name = name ? name : "";
+    r.host_us = host_us;
+    r.bytes = bytes;
+    spans_.push_back(r);
+}
+
+std::size_t Trace::begin_transfer(const char* kind, std::uint64_t bytes, hipStream_t stream) {
+    if (!options_.enabled) return kInvalidTransfer;
+    note_transfer(kind, bytes, -1.0);
+    TimedTransfer tt;
+    tt.record = transfers_.size() - 1;
+    ROCMINFER_HIP_CHECK(hipEventCreate(&tt.start));
+    ROCMINFER_HIP_CHECK(hipEventCreate(&tt.stop));
+    ROCMINFER_HIP_CHECK(hipEventRecord(tt.start, stream));
+    timed_transfers_.push_back(tt);
+    return timed_transfers_.size() - 1;
+}
+
+void Trace::end_transfer(std::size_t token, hipStream_t stream) {
+    if (!options_.enabled || token >= timed_transfers_.size()) return;
+    TimedTransfer& tt = timed_transfers_[token];
+    if (tt.stop) ROCMINFER_HIP_CHECK(hipEventRecord(tt.stop, stream));
+}
+
+Trace::SpanScope::SpanScope(Trace* trace, const char* name, std::uint64_t bytes)
+    : trace_(trace), name_(name ? name : ""), bytes_(bytes) {
+    if (trace_ && trace_->enabled()) {
+        start_ = std::chrono::steady_clock::now();
+        active_ = true;
+    }
+}
+
+Trace::SpanScope::~SpanScope() { finish(); }
+
+Trace::SpanScope::SpanScope(SpanScope&& other) noexcept
+    : trace_(other.trace_), name_(other.name_), bytes_(other.bytes_), start_(other.start_),
+      active_(other.active_) {
+    other.active_ = false;
+    other.trace_ = nullptr;
+}
+
+Trace::SpanScope& Trace::SpanScope::operator=(SpanScope&& other) noexcept {
+    if (this != &other) {
+        finish();
+        trace_ = other.trace_;
+        name_ = other.name_;
+        bytes_ = other.bytes_;
+        start_ = other.start_;
+        active_ = other.active_;
+        other.active_ = false;
+        other.trace_ = nullptr;
+    }
+    return *this;
+}
+
+void Trace::SpanScope::finish() {
+    if (!active_ || !trace_) return;
+    active_ = false;
+    const double us = std::chrono::duration<double, std::micro>(
+                           std::chrono::steady_clock::now() - start_)
+                           .count();
+    trace_->note_span(name_, us, bytes_);
+    trace_ = nullptr;
+}
+
+Trace::SpanScope Trace::span(const char* name, std::uint64_t bytes) {
+    return SpanScope(this, name, bytes);
 }
 
 Trace::OpScope::OpScope(Trace* trace, hipStream_t stream, const char* op, const char* route,
@@ -384,10 +460,26 @@ void Trace::write_trap_row(const char* name, const std::string& fields_json) {
     }
 }
 
+void Trace::resolve_transfer_timings() {
+    for (auto& tt : timed_transfers_) {
+        if (tt.start && tt.stop) {
+            (void)hipEventSynchronize(tt.stop);
+            float ms = 0.0f;
+            if (hipEventElapsedTime(&ms, tt.start, tt.stop) == hipSuccess &&
+                tt.record < transfers_.size())
+                transfers_[tt.record].duration_us = double(ms) * 1000.0;
+        }
+        if (tt.start) (void)hipEventDestroy(tt.start);
+        if (tt.stop) (void)hipEventDestroy(tt.stop);
+    }
+    timed_transfers_.clear();
+}
+
 void Trace::finish() {
     if (!options_.enabled || finished_) return;
     finished_ = true;
     resolve_pending();
+    resolve_transfer_timings();
 
     // Resolve absolute ticks -> trace-relative timeline and gaps.
     unsigned long long t0 = std::numeric_limits<unsigned long long>::max();
@@ -470,7 +562,12 @@ void Trace::finish() {
                 have_kernel_bytes = true;
             }
         }
-        if (have_kernel_bytes) {
+        op.kernel_read_bytes = kernel_read;
+        op.kernel_write_bytes = kernel_write;
+        // Preserve the byte counts the op site declared. Kernel byte estimates only fill
+        // in when the op did not report any; overwriting declared counts with kernel sums
+        // silently changed the units/meaning reported for an op.
+        if (have_kernel_bytes && op.read_bytes == 0 && op.write_bytes == 0) {
             op.read_bytes = kernel_read;
             op.write_bytes = kernel_write;
         }
@@ -587,7 +684,9 @@ void Trace::finish() {
                  << ",\"weight_bytes\":" << r.weight_bytes << ",\"read_bytes\":" << r.read_bytes
                  << ",\"write_bytes\":" << r.write_bytes << ",\"flops\":" << r.flops
                  << ",\"host_ms\":" << r.host_ms << ",\"device_ms\":" << r.device_ms
-                 << ",\"span_ms\":" << r.span_ms << ",\"idle_ms\":" << r.idle_ms << "}\n";
+                 << ",\"span_ms\":" << r.span_ms << ",\"idle_ms\":" << r.idle_ms
+                 << ",\"kernel_read_bytes\":" << r.kernel_read_bytes
+                 << ",\"kernel_write_bytes\":" << r.kernel_write_bytes << "}\n";
         }
         const std::size_t first = r.kernel_first;
         const std::size_t count = r.kernel_count;
@@ -629,7 +728,8 @@ void Trace::finish() {
         } else {
             out_ << "{\"kind\":\"transfer\",\"phase\":\"" << json_escape(t.phase)
                  << "\",\"step\":" << t.step << ",\"transfer\":\"" << t.kind
-                 << "\",\"bytes\":" << t.bytes << ",\"host_us\":" << t.host_us << "}\n";
+                 << "\",\"bytes\":" << t.bytes << ",\"host_us\":" << t.host_us
+                 << ",\"duration_us\":" << t.duration_us << "}\n";
         }
     }
     for (const auto& s : syncs_) {
@@ -638,7 +738,15 @@ void Trace::finish() {
                  << ",,,,,,,,,,,,,,,,,,,,,,,,,,\"" << s.host_us << "\"\n";
         } else {
             out_ << "{\"kind\":\"sync\",\"phase\":\"" << json_escape(s.phase)
-                 << "\",\"step\":" << s.step << ",\"host_us\":" << s.host_us << "}\n";
+                 << "\",\"step\":" << s.step << ",\"host_us\":" << s.host_us
+                 << ",\"wait_us\":" << s.wait_us << "}\n";
+        }
+    }
+    if (options_.format == TraceFormat::Jsonl) {
+        for (const auto& s : spans_) {
+            out_ << "{\"kind\":\"span\",\"phase\":\"" << json_escape(s.phase)
+                 << "\",\"step\":" << s.step << ",\"name\":\"" << json_escape(s.name)
+                 << "\",\"host_us\":" << s.host_us << ",\"bytes\":" << s.bytes << "}\n";
         }
     }
 
@@ -646,6 +754,22 @@ void Trace::finish() {
         timeline_us > 0.0 ? double(total_read + total_write) / (timeline_us * 1000.0) : 0.0;
     const double achieved_tflops =
         timeline_us > 0.0 ? total_flops / (timeline_us * 1e6) : 0.0;
+    std::uint64_t timed_transfer_ops = 0;
+    double timed_transfer_us = 0.0;
+    for (const auto& t : transfers_) {
+        if (t.duration_us >= 0.0) {
+            ++timed_transfer_ops;
+            timed_transfer_us += t.duration_us;
+        }
+    }
+    double measured_sync_us = 0.0;
+    std::uint64_t measured_syncs = 0;
+    for (const auto& s : syncs_) {
+        if (s.wait_us >= 0.0) {
+            ++measured_syncs;
+            measured_sync_us += s.wait_us;
+        }
+    }
 
     if (options_.format == TraceFormat::Jsonl) {
         {
@@ -690,8 +814,13 @@ void Trace::finish() {
             f << "\"h2d_ops\":" << h2d_ops_ << ",\"h2d_bytes\":" << h2d_bytes_
               << ",\"d2h_ops\":" << d2h_ops_ << ",\"d2h_bytes\":" << d2h_bytes_
               << ",\"d2d_ops\":" << d2d_ops_ << ",\"d2d_bytes\":" << d2d_bytes_
-              << ",\"transfer_device_time\":\"not separately timed in device-timestamp mode; "
-                 "copy latency appears in adjacent kernel gaps\"";
+              << ",\"timed_transfers\":" << timed_transfer_ops
+              << ",\"timed_transfer_us\":" << timed_transfer_us
+              << ",\"untimed_transfers\":"
+              << (h2d_ops_ + d2h_ops_ + d2d_ops_ - timed_transfer_ops)
+              << ",\"transfer_device_time\":\"duration_us is HIP-event measured for timed transfers; "
+                 "untimed transfers only have byte counts and their latency appears in adjacent "
+                 "kernel gaps\"";
             write_trap_row("transfer", f.str());
         }
         {
@@ -700,6 +829,12 @@ void Trace::finish() {
               << ",\"timeline_us\":" << timeline_us << ",\"device_us\":" << total_kernel_us
               << ",\"idle_gap_us\":" << total_gap_us << ",\"max_gap_us\":" << max_gap_us;
             write_trap_row("dependency", f.str());
+        }
+        {
+            std::ostringstream f;
+            f << "\"host_spans\":" << spans_.size() << ",\"measured_syncs\":" << measured_syncs
+              << ",\"measured_sync_us\":" << measured_sync_us;
+            write_trap_row("host_spans", f.str());
         }
         write_trap_row("accuracy",
                        "\"status\":\"numeric correctness is checked by test_ops/test_e2e and saved "
@@ -725,6 +860,9 @@ void Trace::finish() {
              << ",\"d2h_bytes\":" << d2h_bytes_ << ",\"d2d_ops\":" << d2d_ops_
              << ",\"d2d_bytes\":" << d2d_bytes_ << ",\"alloc_calls_during_trace\":"
              << alloc_calls_delta << ",\"alloc_bytes_during_trace\":" << alloc_bytes_delta
+             << ",\"host_spans\":" << spans_.size() << ",\"timed_transfers\":"
+             << timed_transfer_ops << ",\"timed_transfer_us\":" << timed_transfer_us
+             << ",\"measured_sync_us\":" << measured_sync_us
              << ",\"trace_overflow\":" << (overflow_ ? "true" : "false") << "}\n";
     } else {
         out_ << "summary,,,,,,,,,,,,,,,,,,,,,,,,,,\"ops\"," << op_total_ << "\n";

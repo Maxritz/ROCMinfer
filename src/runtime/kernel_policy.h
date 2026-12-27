@@ -94,9 +94,9 @@ struct KernelPolicy {
 
     const char* default_route =
         dense_q8_default ? "a8-dot4-q8-family"
-        : dense_q35_default ? "a8-dot4-q35-family"
-        : dense_ds2_default ? "a8-dot4-ds2-family"
-        : "a8-dot4";
+         : dense_q35_default ? "a8-dot4-q35-family"
+         : dense_ds2_default ? "a8-dot4-ds2-family"
+         : "a8-dot4";
     p.dense_route = p.dense_a8_dot4 ? (dot4_opt_in ? "a8-dot4" : default_route)
                                       : "a16-fp32";
     p.moe_route = p.moe_a8_dot4 ? (p.a8_x2 ? "i8-dot4-x2" : "i8-dot4") : "fp32";

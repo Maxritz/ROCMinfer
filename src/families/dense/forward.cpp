@@ -314,6 +314,7 @@ void GenericRuntime::Impl::init_dense() {
         // Dense-only runtimes do not call configure_experts normally; finalize the cache so a
         // tight budget with partially pinned dense weights allocates its fallback tile ring.
         cache->configure_experts({}, nullptr, nullptr);
+        if (q4_df2_planned) load_qwen4exp_dflash2();
 }
 
 } // namespace rocminfer

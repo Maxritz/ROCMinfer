@@ -351,6 +351,11 @@ void GenericRuntime::Impl::init_qwen35d() {
                 static_cast<std::size_t>(c.hidden + gdn_v_dim + c.inter);
             if (signs.size() != sign_total)
                 throw std::runtime_error("qwen35 dense: sign values length mismatch");
+            // The attention output Hadamard uses the GDN-V sign table in forward
+            // (`signs_gdn`). Only widths equal to GDN_V have a valid sign region.
+            if (c.heads * c.head_dim != gdn_v_dim)
+                throw std::runtime_error(
+                    "qwen35 dense: rotated artifacts require heads*head_dim == gdn_v_dim");
             std::vector<float> host_signs(sign_total);
             for (std::size_t i = 0; i < sign_total; ++i) {
                 const std::int64_t v = static_cast<std::int64_t>(signs[i]);
@@ -505,6 +510,14 @@ void GenericRuntime::Impl::init_qwen35d() {
             cache->pin_tensor(*w.ffn_gate);
             cache->pin_tensor(*w.ffn_up);
             cache->pin_tensor(*w.ffn_down);
+        }
+        // Pre-provision the A8 activation workspace for the widest projection so
+        // the first default prefill does not allocate device buffers mid-forward.
+        if (kernel_policy_.dense_a8_dot4 || kernel_policy_.moe_a8_dot4) {
+            const int dense_k = std::max({c.hidden, c.heads * c.head_dim,
+                                           c.kv_heads * c.head_dim,
+                                           c.gdn_v_heads * c.gdn_head_dim});
+            configure_quant_i8(static_cast<int>(T), dense_k, 0, 0);
         }
         // Dense-only runtime: finalize the weight cache so a tight context budget leaves a
         // dense streaming ring for weights that did not fit in the pinned region.

@@ -573,7 +573,7 @@ inline float e2m1_value(unsigned n) {
 
 // One 32-value MXFP4 block (17 B: E8M0 scale byte + 16 packed nibbles) dotted with x[0..31].
 inline float dot_mxfp4(const std::uint8_t* blk, const float* x) {
-    const float d = std::ldexp(1.0f, int(blk[0]) - 127);
+    const float d = e8m0_to_f32(blk[0]);
     const std::uint8_t* qs = blk + 1;
     float acc = 0.0f;
     for (int j = 0; j < 16; ++j) {

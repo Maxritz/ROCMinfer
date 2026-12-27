@@ -64,5 +64,10 @@ void selector_step_q8_0_f32(const std::uint8_t* pred_codebook, const std::uint8_
                             const float* g, const std::int32_t* cand_ids,
                             const float* cand_scores, std::int32_t* prev, std::int32_t* draft,
                             int rank, int count, float softcap, hipStream_t stream);
+// Same selector over BF16 (type 30) codebook rows: 256 values = 256 bf16 = 512 B.
+void selector_step_bf16_f32(const std::uint8_t* pred_codebook, const std::uint8_t* succ_codebook,
+                            const float* g, const std::int32_t* cand_ids,
+                            const float* cand_scores, std::int32_t* prev, std::int32_t* draft,
+                            int rank, int count, float softcap, hipStream_t stream);
 
 } // namespace rocminfer::ops::dflash2

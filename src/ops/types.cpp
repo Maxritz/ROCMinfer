@@ -35,7 +35,7 @@ constexpr TypeInfo kTypes[] = {
     {GgmlType::IQ1_M, "IQ1_M", 256, 56, true},
     {GgmlType::TQ1_0, "TQ1_0", 256, 54, true},
     {GgmlType::TQ2_0, "TQ2_0", 256, 66, true},
-    {GgmlType::NVFP4, "NVFP4", 256, 36, true},
+    {GgmlType::NVFP4, "NVFP4", 64, 36, true},
     {GgmlType::Q2_0, "Q2_0", 64, 18, true},
     {GgmlType::Q4_0_ROCMFP4, "Q4_0_ROCMFP4", 32, 18, true},
     {GgmlType::Q4_0_ROCMFP4_FAST, "Q4_0_ROCMFP4_FAST", 32, 17, true},

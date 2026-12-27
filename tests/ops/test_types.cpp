@@ -1,10 +1,12 @@
 // Type registry contract: geometry per type, block-aligned byte arithmetic and
 // explicit rejection of unknown ids. Exits non-zero on failure.
+#include "artifact/gguf.h"
 #include "ops/types.h"
 
 #include <cstdio>
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 
 using rocminfer::ops::GgmlType;
 using rocminfer::ops::row_bytes;
@@ -35,7 +37,7 @@ void expect_throw(Fn&& fn, const char* what) {
 }  // namespace
 
 int main() {
-    // Every registry entry is well formed.
+    // Every registry entry is well formed and agrees with the artifact GGUF type table.
     for (std::uint32_t id = 0; id < 256; ++id) {
         const auto* t = type_info(id);
         if (!t) continue;
@@ -43,6 +45,10 @@ int main() {
         expect(t->block_bytes > 0, "block_bytes > 0");
         expect(t->block_elems == 1 || t->block_elems % 32 == 0,
                "block is dense or a multiple of 32 elements");
+        const auto a = rocminfer::artifact::gguf_type_info(id);
+        expect(a.block_elems == t->block_elems && a.block_bytes == t->block_bytes,
+               "ops and artifact type geometry agree");
+        expect(std::string_view(a.name) == t->name, "ops and artifact type name agree");
     }
     // Spot checks against the reference geometry.
     expect(type_info(GgmlType::F32)->block_elems == 1 && type_info(GgmlType::F32)->block_bytes == 4,
@@ -55,6 +61,9 @@ int main() {
     expect(type_info(GgmlType::Q2_0)->block_elems == 64 &&
                type_info(GgmlType::Q2_0)->block_bytes == 18,
            "Q2_0 is 64/18");
+    expect(type_info(GgmlType::NVFP4)->block_elems == 64 &&
+               type_info(GgmlType::NVFP4)->block_bytes == 36,
+           "NVFP4 is 64/36");
     expect(type_info(GgmlType::Q4_K_NATIVE)->block_bytes == 148, "Q4_K_NATIVE is 148 bytes");
     expect(type_info(9u) == nullptr, "type 9 is unknown");
     expect(type_info(255u) == nullptr, "type 255 is unknown");

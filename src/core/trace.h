@@ -50,6 +50,8 @@ struct OpRecord {
     double device_ms = 0.0;
     double span_ms = 0.0;
     double idle_ms = 0.0;
+    std::uint64_t kernel_read_bytes = 0;
+    std::uint64_t kernel_write_bytes = 0;
     std::uint32_t kernel_first = 0;
     std::uint32_t kernel_count = 0;
 };
@@ -60,12 +62,22 @@ struct TransferRecord {
     const char* kind = "H2D";
     std::uint64_t bytes = 0;
     double host_us = 0.0;
+    double duration_us = -1.0; // HIP-event measured copy duration when available
 };
 
 struct SyncRecord {
     const char* phase = "run";
     int step = 0;
     double host_us = 0.0;
+    double wait_us = -1.0; // measured wait duration when available
+};
+
+struct SpanRecord {
+    const char* phase = "run";
+    int step = 0;
+    const char* name = "";
+    double host_us = 0.0;
+    std::uint64_t bytes = 0;
 };
 
 // Always-compiled instrumentation (CLI --trace). Device time comes from wall_clock64
@@ -87,9 +99,40 @@ public:
 
     void metadata(const std::string& key, const std::string& value);
     void set_step(const char* phase, int step);
-    void note_sync();
-    void note_transfer(const char* kind, std::uint64_t bytes);
+    void note_sync(double wait_us = -1.0);
+    void note_transfer(const char* kind, std::uint64_t bytes, double duration_us = -1.0);
+    void note_span(const char* name, double host_us, std::uint64_t bytes = 0);
+    // Start/stop a HIP-event timed transfer. begin_transfer records the start
+    // event on `stream` and returns a token (or -1 when trace is disabled);
+    // end_transfer records the stop event after the copy has been enqueued.
+    // Duration is resolved in finish() and written as duration_us.
+    static constexpr std::size_t kInvalidTransfer = static_cast<std::size_t>(-1);
+    std::size_t begin_transfer(const char* kind, std::uint64_t bytes, hipStream_t stream);
+    void end_transfer(std::size_t token, hipStream_t stream);
     void note_allocations();
+
+    // Host-side named timing scope (file read, cache wait, route planning,
+    // conversion, host enqueue, ...). It is always compiled in and emits a
+    // "span" row with the measured microsecond duration when trace is active.
+    class SpanScope {
+    public:
+        SpanScope() = default;
+        SpanScope(Trace* trace, const char* name, std::uint64_t bytes = 0);
+        ~SpanScope();
+        SpanScope(const SpanScope&) = delete;
+        SpanScope& operator=(const SpanScope&) = delete;
+        SpanScope(SpanScope&& other) noexcept;
+        SpanScope& operator=(SpanScope&& other) noexcept;
+
+    private:
+        void finish();
+        Trace* trace_ = nullptr;
+        const char* name_ = nullptr;
+        std::uint64_t bytes_ = 0;
+        std::chrono::steady_clock::time_point start_{};
+        bool active_ = false;
+    };
+    SpanScope span(const char* name, std::uint64_t bytes = 0);
 
     class OpScope {
     public:
@@ -136,6 +179,7 @@ private:
 
     void ensure_header();
     void resolve_pending();
+    void resolve_transfer_timings();
     void write_trap_row(const char* name, const std::string& fields_json);
     static std::string json_escape(const std::string& value);
 
@@ -159,6 +203,13 @@ private:
     std::vector<KernelRecord> kernels_;
     std::vector<TransferRecord> transfers_;
     std::vector<SyncRecord> syncs_;
+    std::vector<SpanRecord> spans_;
+    struct TimedTransfer {
+        hipEvent_t start = nullptr;
+        hipEvent_t stop = nullptr;
+        std::size_t record = 0;
+    };
+    std::vector<TimedTransfer> timed_transfers_;
     const char* current_phase_ = "run";
     int current_step_ = 0;
     bool overflow_ = false;

@@ -342,6 +342,7 @@ GgufTypeInfo gguf_type_info(std::uint32_t type) {
     case 117: return {"IQ2_XS_128", 128, 38};
     case 142: return {"PQ2_0", 128, 34};
     case 143: return {"PTQ1_0", 128, 28};
+    case 150: return {"Q4_K_NATIVE", 256, 148};
     default: return {"unknown", 0, 0};
     }
 }

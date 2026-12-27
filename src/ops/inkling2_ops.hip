@@ -57,8 +57,8 @@ __launch_bounds__(256) __global__ void mix_kernel(
     unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     __shared__ float red[8];
-    __shared__ float rmsv[8];
-    __shared__ float score[8];
+    __shared__ float rmsv[32];
+    __shared__ float score[32];
     const int task = int(blockIdx.x);
     const int t = task / n_queries;
     const int qi = task - t * n_queries;
@@ -86,7 +86,7 @@ __launch_bounds__(256) __global__ void mix_kernel(
     float mx = -INFINITY;
     for (int s = 0; s < n_states; ++s) mx = fmaxf(mx, score[s]);
     float sum = 0.0f;
-    float wt[8];
+    float wt[32];
     for (int s = 0; s < n_states; ++s) {
         wt[s] = expf(score[s] - mx);
         sum += wt[s];

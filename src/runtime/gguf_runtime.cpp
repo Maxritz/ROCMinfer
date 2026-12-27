@@ -365,9 +365,19 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     const bool q35_df2_use = families::family_kind(im.arch) == families::FamilyKind::qwen35moe /*qwen35moe*/ && im.q35m_df2_available &&
                              im.q35m_df2_active && im.options.mtp_draft_tokens > 0 &&
                              go.max_new_tokens > 1;
-    const bool q4_df2_use = families::family_kind(im.arch) == families::FamilyKind::qwen4exp /*qwen4exp*/ && im.q4_df2_available &&
-                            im.q4_df2_active && im.options.mtp_draft_tokens > 0 &&
-                            go.max_new_tokens > 1;
+    const bool q4_df2_muse =
+        families::family_kind(im.arch) == families::FamilyKind::dense && im.dense.muse;
+    const bool q4_df2_arch =
+        families::family_kind(im.arch) == families::FamilyKind::qwen4exp /*qwen4exp*/ ||
+        q4_df2_muse;
+    const int q4_df2_requested =
+        im.options.mtp_draft_tokens > 0
+            ? im.options.mtp_draft_tokens
+            : (im.options.dflash_draft_tokens > 0
+                   ? im.options.dflash_draft_tokens
+                   : (q4_df2_muse && !im.options.dflash_model_path.empty() ? 3 : 0));
+    const bool q4_df2_use = q4_df2_arch && im.q4_df2_available && im.q4_df2_active &&
+                             q4_df2_requested > 0 && go.max_new_tokens > 1;
     const bool ds4_mtp_use = families::family_kind(im.arch) == families::FamilyKind::deepseek4 /*deepseek4*/ && im.ds4_mtp_available &&
                              im.ds4_mtp_active && im.options.mtp_draft_tokens > 0 &&
                              go.max_new_tokens > 1;
@@ -491,9 +501,12 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
         (!dflash_use && spec_arch && im.options.lookup_draft_tokens > 0)
             ? std::min(7, im.options.lookup_draft_tokens)
             : 0;
-    const int mtp_max = mtp_use ? std::min(7, im.options.mtp_draft_tokens) : 0;
-    const int spec_max = std::max(lookup_max, mtp_max);
-    const bool use_mtp_drafts = mtp_max > 0;
+    const int df2_max = q4_df2_use ? std::min(7, q4_df2_requested) : 0;
+    const int mtp_max = (mtp_use && im.options.mtp_draft_tokens > 0)
+                             ? std::min(7, im.options.mtp_draft_tokens)
+                             : 0;
+    const int spec_max = std::max(std::max(lookup_max, mtp_max), df2_max);
+    const bool use_mtp_drafts = mtp_max > 0 || df2_max > 0;
     std::vector<int> history;
     std::vector<float> verify_logits;
     std::vector<std::int32_t> verify_ids;
@@ -618,12 +631,12 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
         }
         if (spec_max > 0) {
             const int remaining = go.max_new_tokens - static_cast<int>(result.output_token_ids.size());
-            const int active_max = use_mtp_drafts ? mtp_max : spec_max;
+            const int active_max = mtp_max > 0 ? mtp_max : (df2_max > 0 ? df2_max : spec_max);
             const int want = std::max(0, std::min({active_max, remaining,
                                                    im.options.max_context - pos - 1}));
             std::vector<int> drafts;
             std::vector<int> tree_parent;
-            if (want > 0 && use_mtp_drafts && families::family_kind(im.arch) == families::FamilyKind::qwen4exp /*qwen4exp*/ && im.q4_df2_active) {
+            if (want > 0 && use_mtp_drafts && q4_df2_arch && im.q4_df2_active) {
                 im.trace.set_step("draft", decode_step);
                 drafts = im.q4_df2_draft(token, pos, want);
             } else if (want > 0 && use_mtp_drafts && families::family_kind(im.arch) == families::FamilyKind::qwen4exp /*qwen4exp*/) {
@@ -918,7 +931,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                 else if (accepted < K && families::family_kind(im.arch) == families::FamilyKind::qwen35moe /*qwen35moe*/ &&
                          (q35_mtp_use || q35_df2_use))
                     im.qwen35moe_restore_verified_state(accepted, batch);
-                if (use_mtp_drafts && families::family_kind(im.arch) == families::FamilyKind::qwen4exp /*qwen4exp*/ && im.q4_df2_active) {
+                if (use_mtp_drafts && q4_df2_arch && im.q4_df2_active) {
                     im.q4_df2_inject(accepted, pos);
                 } else if (use_mtp_drafts && families::family_kind(im.arch) == families::FamilyKind::qwen4exp /*qwen4exp*/) {
                     const int j = accepted - 1;
@@ -1039,18 +1052,9 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             }
         }
         im.trace.set_step("decode", decode_step++);
-        // Device-side token + position uploads (dense family only; other families
-        // consume the host token directly via forward({token}, pos)).
-        if (families::family_kind(im.arch) == families::FamilyKind::dense) {
-            int _t = token;
-            int _p = pos;
-            std::memcpy(im.decode_token_host.data(), &_t, 4);
-            std::memcpy(im.decode_pos_host.data(), &_p, 4);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(im.decode_token_dev.data(), im.decode_token_host.data(), 4,
-                                              hipMemcpyHostToDevice, im.stream.handle()));
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(im.decode_pos_dev.data(), im.decode_pos_host.data(), 4,
-                                              hipMemcpyHostToDevice, im.stream.handle()));
-        }
+        // Eager decode passes host ids/positions to the family forward. Dense forward
+        // uploads only the 4-byte row id into its guarded staging buffer when needed;
+        // the device decode chain uses its own device-side token/position buffers.
         im.forward({token}, pos);
         if (ink_ds_use) im.ink_ds_inject(1, pos);
         if (q35_df2_use) im.q35m_df2_inject(1, pos);

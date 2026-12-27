@@ -7,7 +7,7 @@
 namespace rocminfer::ops::inkling2 {
 
 struct MixPtrs {
-    const float* p[8];
+    const float* p[32];
 };
 
 // y = x * rsqrt(mean(x^2) + eps) * (w ? w : 1), FP32 output.
