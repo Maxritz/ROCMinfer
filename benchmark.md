@@ -63,6 +63,8 @@ Baseline IDs for p29:
 | + head-shared MLA decode HPB=4 | 715.9 | 55.18 | 292.5 | 91.78 | match |
 | + split-KV decode, split=0 | 709.9 (3-run median) | 54.54 (3-run median) | 281.1 (3-run median) | 89.70 (3-run median) | match |
 | + split-KV decode, split=16 (default) | **712.7** (3-run median) | **82.32** (3-run median) | 275.5 (3-run median) | **90.98** (3-run median) | match |
+| + batched MLA absorb, shared IQ tables, fast IQ decode, f16 dot2 prefill/MoE | **744.9** (3-run median) | **94.20** (3-run median) | — | — | match |
+| + grouped-MoE dot2 (single run) | **751.1** | **94.78** | **296.7** | **109.44** | match |
 
 Split-KV individual runs (all identical IDs):
 
@@ -81,8 +83,8 @@ p29 decode 90.77 / 88.68 / 91.78.
 
 | Workload | RocmInfer | llama.cpp ROCm |
 | --- | ---: | ---: |
-| pp29 / tg16 | 275.5-281.1 / 89.7-91.0 | 530.60 / 103.12 |
-| pp333 / tg16 | 712.7 / 82.32 | 1569.01 / 104.97 |
+| pp29 / tg16 | 296.7 / 109.44 (single run after latest changes) | 530.60 / 103.12 |
+| pp333 / tg16 | 744.9-751.1 / 94.2-94.8 | 1569.01 / 104.97 |
 | pp512 / tg128 | not run | 1881.18 / 104.59 |
 
 DeepSeek2 remains slower than llama.cpp on prefill (712.7 vs 1569.01) because grouped MoE is
@@ -149,6 +151,8 @@ Warm runs (`--context 512 --warmup 1 --ids`):
 | p12 / 32 | 20480 MiB | 118.9 | 40.37 | `350 378 29653 17218 350 110 1919 4433 405 330 5996 462 13885 11051 377 25445 81 22317 17114 81 372 340 12164 377 5684 372 3896 83 524 8433 1013 445` |
 | p12 / 32 | auto (7811 MiB) | 119.7 | 39.30 | same IDs as above |
 | p333 / 16 | 20480 MiB | 271.9 | 32.12 | `78055 5804 372 901 5747 83 14173 78055 9520 367 2409 340 956 377 4820 6153` |
+| p333 / 4 (after f16 dense/MoE changes, NT=8) | 20480 MiB | 338.9 | 35.90 | `78055 5804 372 901` |
+| p333 / 4 (same build, NT=16) | 20480 MiB | 316.6 | 34.08 | `78055 5804 372 901` |
 
 Correctness: greedy text matches llama.cpp ROCm exactly:
 RocmInfer output: `## Submission Guidelines\n\nI'm looking` for the 12-token prompt.
@@ -159,7 +163,7 @@ llama.cpp ROCm reference (`llama-bench -fa 1`):
 | Test | llama.cpp ROCm | RocmInfer (warm) |
 | --- | ---: | ---: |
 | pp12 | 121.85 ± 4.37 | 118.5-119.7 |
-| pp333 | 494.48 ± 25.27 | 271.9 |
+| pp333 | 494.48 ± 25.27 | 271.9-338.9 |
 | tg32 | 36.65 ± 0.11 | 39.3-40.4 |
 
 Warm trace (`--tokens 4 --host-mib 20480 --warmup 1`), kernel totals over the traced
@@ -180,18 +184,45 @@ llama.cpp ROCm (`llama-bench -fa 1`): pp12 **90.76 tok/s**, tg8 **19.47 tok/s**.
 `llama-completion.exe` raw completion: prompt eval 21.08 tok/s, eval 19.53 tok/s,
 greedy text `<|start|>assistant to=user<|message|>In a` (leading `<|eom|>` EOG hidden by llama.cpp).
 
-RocmInfer as of the support commit (before dense-residency optimization):
-prefill **4.1-5.4 tok/s**, decode **1.56-1.72 tok/s**.
-IDs for 8 tokens: `200007 200022 140680 328 76976 200023 592 262`
-(`<|eom|><|start|>assistant to=user<|message|>In a`) — matches llama.cpp apart from
-the leading `<|eom|>` that llama.cpp suppresses.
-Tokenization matches `llama-tokenize`:
-`200000,10064,262,4243,8428,1509,262,18209,7600,328,12602,26`.
+RocmInfer after support and subsequent kernel fixes (`--context 512 --warmup 1 --ids`):
 
-Startup reason for the slow pre-optimization speed:
+| Configuration | Prefill tok/s | Decode tok/s | IDs |
+| --- | ---: | ---: | --- |
+| Support commit (tile2 FP32, old IQ decode) | 17.6 | 14.60 | `200007 200022 140680 328 76976 200023 592 262` |
+| Fast decode256/128 + shared IQ tables + f16 dot2 tile (`TOKS=16, TPT=1` for p12; `TOKS=128, TPT=8` for p333) | **47.3** (p12) / **184.9** (p333) | **16.5-16.7** | identical |
+| Debug overrides for the FP16 tile | 39.1 (`TOKS=16, TPT=2`), 41.7 (`TOKS=32, TPT=2`), 32.2 (`TOKS=64, TPT=4`), 25.2 (`TOKS=64, TPT=8`) | 16.5-16.7 | identical |
+
+llama.cpp ROCm reference: pp12 99.27 ± 3.17, pp333 181.84 ± 0.59, tg32 24.01 ± 0.03.
+RocmInfer now matches/beats llama.cpp on Muse p333 prefill (184.9 vs 181.84) but is still
+behind on p12 prefill (47.3 vs 99.27) and decode (16.5 vs 24.01).
+
+Muse decode trace after the IQ decode optimizations (`--tokens 4 --warmup 1`): decode device
+time 346.0 ms over 6 steps (57.7 ms/step), of which `matmul_decode_kernel` is 326.83 ms
+(54.5 ms/step, reading 64,484 MB over 6 steps = 10.7 GB per decode token at ~196 GB/s).
+Prefill device time 496.8 ms over 2 passes (248 ms per 12-token pass), all in
+`matmul_tile64x128_f16_kernel` (482.83 ms, 241 ms/pass = 3.70 TFLOPs padded work).
+
+Per-quant decode matmul bandwidth on Muse (before -> after shared IQ tables + fast decoders):
+
+| Type | Before GB/s | After GB/s |
+| --- | ---: | ---: |
+| IQ3_S | 182.9 | 224.6 |
+| IQ3_XXS | 171.1 | 218.0 |
+| Q3_K | 179.9 | 174.4 |
+| IQ2_S | 119.5 | 179.1 |
+| IQ4_XS | 241.1 | 281.1 |
+| IQ2_XS | 88.3 | 102.8 |
+| IQ2_XXS | 81.5 | 88.3 |
+| Q2_K | 202.5 | 200.5 |
+| Q8_0 | 314.1 | 310.6 |
+| Q4_K | 244.1 | 246.5 |
+
+Startup reason for the original slow speed:
 `pinned_slots=10416 cache_slots=0 cache_budget_mib=10480`; the 13.44 GB of weights do
 not fit the VRAM cache budget, so the overflow is served by the 16 MiB dense fallback ring
-(disk read + H2D per token).
+(disk read + H2D per token). After deferring the 2.5 GiB `token_embd` table from VRAM
+pinning, all 52 layers + `output.weight` are pinned in VRAM and only per-token embedding row
+lookups read from the host mapping.
 
 ## Dense Qwen3.5-9B Q4_K_M (architecture `qwen35`)
 

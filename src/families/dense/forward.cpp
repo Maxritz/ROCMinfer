@@ -230,9 +230,16 @@ void GenericRuntime::Impl::init_dense() {
                      dense_route_weights_dev.bytes() + dense_gather_ids_dev.bytes() +
                      dense_gather_w_dev.bytes() : 0);
         // Pin dense weights: head first (tied head shares token_embd), then every layer matrix.
+        // The token embedding table is read by row and can stay in the mmap (host) when it is
+        // large relative to the VRAM cache (e.g. Muse-Glimmer: 2.5 GiB table + 9.4 GiB of
+        // layers vs a 10.5 GiB budget). Small tables are pinned up front as before; large ones
+        // are deferred until after the layers and pinned only if room remains.
         if (c.muse) fill_ones_to_device(c.hidden, dense_embed_ones_dev);
+        const bool defer_tok_embd =
+            dense_output != dense_tok_embd &&
+            dense_tok_embd->nbytes > (cache->budget_bytes() / 8);
         cache->pin_tensor(*dense_output);
-        if (dense_output != dense_tok_embd)
+        if (dense_output != dense_tok_embd && !defer_tok_embd)
             cache->pin_tensor(*dense_tok_embd);
         if (dense_output == dense_tok_embd && c.moe)
             cache->pin_tensor(*dense_tok_embd);
@@ -254,6 +261,9 @@ void GenericRuntime::Impl::init_dense() {
                 cache->pin_tensor(*w.ffn_down);
             }
         }
+        if (dense_output != dense_tok_embd && defer_tok_embd &&
+            cache->can_pin(dense_tok_embd->nbytes))
+            cache->pin_tensor(*dense_tok_embd);
         // Pre-allocate the shared A8 activation workspace at the largest dimensions this
         // dense model will use, so the first prefill layer does not pay a 20ms
         // reallocation gap mid-trace.

@@ -625,11 +625,104 @@ __device__ __forceinline__ float decode_value_small(const std::uint8_t* blk, int
     }
 }
 
+/**
+ * @brief Pointers to the small read-only IQ lookup tables used by the block-256 decoders.
+ *
+ * The tables are normally declared `__constant__`, but on AMD GPUs a divergent constant load
+ * (every lane indexing a different entry) is serialized. Kernels that decode IQ formats mirror
+ * the tables they need into shared memory once per block and pass this descriptor to
+ * `decode128`/`decode256`; callers that do not stage tables use `iq_tables_global()`.
+ */
+struct IqTables {
+    const std::uint32_t* iq3s_grid;   // kIq3sGrid, 512 entries
+    const std::uint64_t* iq2s_grid;   // kIq2sGrid, 1024 entries
+    const std::uint64_t* iq2xxs_grid; // kIq2xxsGrid, 256 entries
+    const std::uint64_t* iq2xs_grid;  // kIq2xsGrid, 512 entries
+    const std::uint32_t* iq3xxs_grid; // kIq3xxsGrid, 256 entries
+    const std::uint8_t* signs;        // kSignsIq2xs, 128 entries
+    const std::int8_t* iq4nl;         // kValuesIq4nl, 16 entries
+    const std::uint32_t* iq1s_grid;   // kIq1sGridGpu, 2048 entries
+};
+
+__device__ __forceinline__ IqTables iq_tables_global() {
+    return IqTables{kIq3sGrid, kIq2sGrid, kIq2xxsGrid, kIq2xsGrid, kIq3xxsGrid, kSignsIq2xs,
+                     kValuesIq4nl, kIq1sGridGpu};
+}
+
+/**
+ * @brief Number of 32-bit shared-memory words needed to mirror the IQ tables of `Type`.
+ *
+ * The layout packs the tables in this fixed order: IQ grid (u32 words), signs (32 words for
+ * 128 bytes), IQ4_NL values (4 words for 16 bytes). Kernels use this compile-time size so
+ * only the tables relevant to their template `Type` consume LDS.
+ */
+template <std::uint32_t Type>
+constexpr int iq_table_words() {
+    if constexpr (Type == kIQ2_S) return 2048;
+    else if constexpr (Type == kIQ2_XS) return 1024;
+    else if constexpr (Type == kIQ2_XXS) return 512;
+    else if constexpr (Type == kIQ1_S || Type == kIQ1_M) return 2048;
+    else if constexpr (Type == kIQ3_S) return 512;
+    else if constexpr (Type == kIQ3_XXS) return 256;
+    else return 0;
+}
+
+/**
+ * @brief Mirror the IQ lookup tables needed by `Type` into shared memory and build a descriptor.
+ *
+ * @param s_grid  Shared array of at least `iq_table_words<Type>()` 32-bit words.
+ * @param s_signs Shared array of at least 32 32-bit words (128 sign bytes).
+ * @param s_iq4nl Shared array of at least 4 32-bit words (16 IQ4_NL values).
+ * @param tid      Thread index in the block; all threads of the block must call this together.
+ * @param nthreads Threads per block.
+ * @return Descriptor pointing at the shared-memory copies for the tables `Type` needs and at
+ *         the global constant tables otherwise.
+ */
+template <std::uint32_t Type>
+__device__ __forceinline__ IqTables load_iq_tables(std::uint32_t* s_grid,
+                                                   std::uint8_t* s_signs,
+                                                   std::int8_t* s_iq4nl, int tid,
+                                                   int nthreads) {
+    if constexpr (Type == kIQ2_S) {
+        auto* g64 = reinterpret_cast<std::uint64_t*>(s_grid);
+        for (int i = tid; i < 1024; i += nthreads) g64[i] = kIq2sGrid[i];
+    } else if constexpr (Type == kIQ2_XS) {
+        auto* g64 = reinterpret_cast<std::uint64_t*>(s_grid);
+        for (int i = tid; i < 512; i += nthreads) g64[i] = kIq2xsGrid[i];
+        for (int i = tid; i < 128; i += nthreads) s_signs[i] = kSignsIq2xs[i];
+    } else if constexpr (Type == kIQ2_XXS) {
+        auto* g64 = reinterpret_cast<std::uint64_t*>(s_grid);
+        for (int i = tid; i < 256; i += nthreads) g64[i] = kIq2xxsGrid[i];
+        for (int i = tid; i < 128; i += nthreads) s_signs[i] = kSignsIq2xs[i];
+    } else if constexpr (Type == kIQ3_S) {
+        for (int i = tid; i < 512; i += nthreads) s_grid[i] = kIq3sGrid[i];
+    } else if constexpr (Type == kIQ3_XXS) {
+        for (int i = tid; i < 256; i += nthreads) s_grid[i] = kIq3xxsGrid[i];
+        for (int i = tid; i < 128; i += nthreads) s_signs[i] = kSignsIq2xs[i];
+    } else if constexpr (Type == kIQ1_S || Type == kIQ1_M) {
+        for (int i = tid; i < 2048; i += nthreads) s_grid[i] = kIq1sGridGpu[i];
+    } else if constexpr (Type == kIQ4_NL || Type == kIQ4_XS) {
+        for (int i = tid; i < 16; i += nthreads) s_iq4nl[i] = kValuesIq4nl[i];
+    }
+    IqTables tab = iq_tables_global();
+    if constexpr (Type == kIQ2_S) tab.iq2s_grid = reinterpret_cast<const std::uint64_t*>(s_grid);
+    else if constexpr (Type == kIQ2_XS) tab.iq2xs_grid = reinterpret_cast<const std::uint64_t*>(s_grid);
+    else if constexpr (Type == kIQ2_XXS) tab.iq2xxs_grid = reinterpret_cast<const std::uint64_t*>(s_grid);
+    else if constexpr (Type == kIQ1_S || Type == kIQ1_M) tab.iq1s_grid = s_grid;
+    else if constexpr (Type == kIQ3_S) tab.iq3s_grid = s_grid;
+    else if constexpr (Type == kIQ3_XXS) tab.iq3xxs_grid = s_grid;
+    else if constexpr (Type == kIQ4_NL || Type == kIQ4_XS) tab.iq4nl = s_iq4nl;
+    if constexpr (Type == kIQ2_XS || Type == kIQ2_XXS || Type == kIQ3_XXS)
+        tab.signs = reinterpret_cast<const std::uint8_t*>(s_signs);
+    return tab;
+}
+
 // Decode one 128-value half of a 256-value superblock across a warp: each lane receives four
 // values (K-quant formats). `half` selects K values [0,128) or [128,256); idx is local to 0..127.
 template <std::uint32_t Type>
 __device__ __forceinline__ void decode128(const std::uint8_t* blk, int half, int lane,
-                                          float (&v)[4], int (&idx)[4]) {
+                                          float (&v)[4], int (&idx)[4],
+                                          const IqTables& tab) {
     if constexpr (Type == kQ4_K) {
         const std::uint32_t d2w = detail::load_bytes<std::uint32_t>(blk);
         const float dall = dev::fp16_to_f32(std::uint16_t(d2w & 0xFFFFu));
@@ -708,9 +801,115 @@ __device__ __forceinline__ void decode128(const std::uint8_t* blk, int half, int
                float(int((q0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32);
         v[3] = d * float(scales[is + 6]) *
                float(int((q1 >> 4) | (((qhv >> 6) & 3) << 4)) - 32);
-    } else if constexpr (Type == kQ2_K || Type == kQ3_K || Type == kIQ3_XXS ||
-                         Type == kIQ1_S || Type == kIQ3_S || Type == kIQ2_S ||
-                         Type == kIQ4_XS || Type == kTQ1_0 || Type == kTQ2_0) {
+    } else if constexpr (Type == kQ2_K) {
+        // Lane l owns four consecutive values starting at half*128 + 4*l, all inside one
+        // 32-value slice; the 4 values share scale, min and code shift.
+        const int j0 = half * 128 + 4 * lane;
+        const int s = j0 >> 5;
+        const int v0 = j0 & 31;
+        const int h = s >> 2;
+        const int jj = s & 3;
+        const unsigned sc = blk[2 * s + (v0 >> 4)];
+        const float dw = detail::half_at(blk + 80) * float(sc & 15u);
+        const float mb = detail::half_at(blk + 82) * float(sc >> 4);
+        const std::uint8_t* cp = blk + 16 + 32 * h + v0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int code = (int(cp[j]) >> (2 * jj)) & 3;
+            idx[j] = 4 * lane + j;
+            v[j] = dw * float(code) - mb;
+        }
+    } else if constexpr (Type == kQ3_K) {
+        const int j0 = half * 128 + 4 * lane;
+        const int s = j0 >> 5;
+        const int v0 = j0 & 31;
+        const int h = s >> 2;
+        const int jj = s & 3;
+        const int kk = 8 * h + 2 * jj + (v0 >> 4);
+        const int sc = int(((blk[96 + (kk & 7)] >> (4 * (kk / 8))) & 15u) |
+                            (((blk[104 + (kk & 3)] >> (2 * (kk / 4))) & 3u) << 4)) - 32;
+        const float fac = detail::half_at(blk + 108) * float(sc);
+        const std::uint8_t* lop = blk + 32 + 32 * h + v0;
+        const std::uint8_t* hip = blk + v0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int low = (int(lop[j]) >> (2 * jj)) & 3;
+            const int high = (int(hip[j]) >> (4 * h + jj)) & 1;
+            idx[j] = 4 * lane + j;
+            v[j] = fac * float(low + 4 * high - 4);
+        }
+    } else if constexpr (Type == kIQ4_XS) {
+        const int j0 = half * 128 + 4 * lane;
+        const int s = j0 >> 5;
+        const int v0 = j0 & 31;
+        const unsigned sh = detail::load_bytes<std::uint16_t>(blk + 2);
+        const unsigned ls =
+            ((unsigned(blk[4 + (s >> 1)]) >> (4 * (s & 1))) & 15u) |
+            (((sh >> (2 * s)) & 3u) << 4);
+        const float fac = detail::half_at(blk) * float(int(ls) - 32);
+        const bool high = v0 >= 16;
+        const std::uint8_t* qp = blk + 8 + 16 * s + (v0 & 15);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int code = high ? int(qp[j] >> 4) : int(qp[j] & 15u);
+            idx[j] = 4 * lane + j;
+            v[j] = fac * float(int(tab.iq4nl[code]));
+        }
+    } else if constexpr (Type == kIQ3_XXS) {
+        const int j0 = half * 128 + 4 * lane;
+        const int s = j0 >> 5;
+        const int v0 = j0 & 31;
+        const int l = v0 >> 3;
+        const int g = (v0 >> 2) & 1;
+        const std::uint32_t aux = detail::load_bytes<std::uint32_t>(blk + 66 + 4 * s);
+        const std::uint32_t signs = tab.signs[(aux >> (7 * l)) & 127u];
+        const float fac = detail::half_at(blk) * (0.5f + float(aux >> 28)) * 0.5f;
+        const std::uint32_t grid = tab.iq3xxs_grid[blk[2 + 8 * s + 2 * l + g]];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float gv = float((grid >> (8 * j)) & 0xFFu);
+            idx[j] = 4 * lane + j;
+            v[j] = fac * gv * (((signs >> (4 * g + j)) & 1u) ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == kIQ3_S) {
+        const int j0 = half * 128 + 4 * lane;
+        const int s = j0 >> 5;
+        const int v0 = j0 & 31;
+        const int g = v0 >> 2;
+        const int qh = blk[66 + s];
+        const int gi = blk[2 + 8 * s + g] | (((qh >> g) & 1) << 8);
+        const std::uint32_t grid = tab.iq3s_grid[gi];
+        const unsigned sign_byte = blk[74 + 4 * s + (v0 >> 3)];
+        const int sbit0 = v0 & 7;
+        const int sc = (int(blk[106 + (s >> 1)]) >> (4 * (s & 1))) & 15;
+        const float fac = detail::half_at(blk) * float(1 + 2 * sc);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float gv = float((grid >> (8 * j)) & 0xFFu);
+            idx[j] = 4 * lane + j;
+            v[j] = fac * gv * (((sign_byte >> (sbit0 + j)) & 1u) ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == kIQ2_S) {
+        const int j0 = half * 128 + 4 * lane;
+        const int s = j0 >> 5;
+        const int v0 = j0 & 31;
+        const int l = v0 >> 3;
+        const int jj0 = v0 & 7;
+        const int qh = blk[66 + s];
+        const int gi = blk[2 + 4 * s + l] | ((qh << (8 - 2 * l)) & 0x300);
+        const std::uint64_t grid = tab.iq2s_grid[gi];
+        const unsigned sign_byte = blk[34 + 4 * s + l];
+        const unsigned sc = blk[74 + s];
+        const float fac = detail::half_at(blk) *
+            (0.5f + float(l < 2 ? (sc & 15u) : (sc >> 4))) * 0.25f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int jj = jj0 + j;
+            const float gv = float((grid >> (8 * jj)) & 0xFFu);
+            idx[j] = 4 * lane + j;
+            v[j] = fac * gv * (((sign_byte >> jj) & 1u) ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == kIQ1_S || Type == kTQ1_0 || Type == kTQ2_0) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             idx[j] = 4 * lane + j;
@@ -730,8 +929,8 @@ __device__ __forceinline__ void decode128(const std::uint8_t* blk, int half, int
             const std::uint8_t* q2 = blk + 2 + 8 * ib;
             const std::uint32_t aux32 = detail::load_bytes<std::uint32_t>(q2 + 4);
             const float d = d0 * (0.5f + float(aux32 >> 28)) * 0.25f;
-            const std::uint32_t signs = kSignsIq2xs[(aux32 >> (7 * il)) & 127u];
-            const std::uint64_t grid = kIq2xxsGrid[q2[il]];
+            const std::uint32_t signs = tab.signs[(aux32 >> (7 * il)) & 127u];
+            const std::uint64_t grid = tab.iq2xxs_grid[q2[il]];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int jj = part * 4 + j;
@@ -746,8 +945,8 @@ __device__ __forceinline__ void decode128(const std::uint8_t* blk, int half, int
             const std::uint8_t sc = blk[66 + ib];
             const float d =
                 d0 * (0.5f + float((sc >> (4 * (il >> 1))) & 0xF)) * 0.25f;
-            const std::uint32_t signs = kSignsIq2xs[q2 >> 9];
-            const std::uint64_t grid = kIq2xsGrid[q2 & 511u];
+            const std::uint32_t signs = tab.signs[q2 >> 9];
+            const std::uint64_t grid = tab.iq2xs_grid[q2 & 511u];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int jj = part * 4 + j;
@@ -778,7 +977,7 @@ __device__ __forceinline__ void decode128(const std::uint8_t* blk, int half, int
                 (qhb & (0x08u << shift)) ? (-1.125f) : (-0.875f);
             const std::uint32_t grid_index =
                 std::uint32_t(qs[4 * ib + il]) | (std::uint32_t((qhb >> shift) & 7) << 8);
-            const std::uint32_t grid = kIq1sGridGpu[grid_index];
+            const std::uint32_t grid = tab.iq1s_grid[grid_index];
             const std::uint32_t g = part == 0 ? (grid & 0x0F0F0F0Fu)
                                               : ((grid >> 4) & 0x0F0F0F0Fu);
 #pragma unroll
@@ -793,10 +992,26 @@ __device__ __forceinline__ void decode128(const std::uint8_t* blk, int half, int
     }
 }
 
-// Decode a 256-value superblock across a full warp: each lane receives 8 values at `idx`.
+// Four-argument overload for callers that use the global constant tables.
+template <std::uint32_t Type>
+__device__ __forceinline__ void decode128(const std::uint8_t* blk, int half, int lane,
+                                          float (&v)[4], int (&idx)[4]) {
+    decode128<Type>(blk, half, lane, v, idx, iq_tables_global());
+}
+
+/**
+ * @brief Decode a 256-value superblock across a full warp: each lane receives 8 values at `idx`.
+ *
+ * The order in which lanes decode the block matters because `load_x8`/`load_x8_padded` load
+ * the matching activation values. Q2_K, Q3_K, IQ4_XS, IQ3_XXS, IQ3_S and IQ2_S each decode
+ * eight consecutive values per lane with one shared scale/sign/grid load per lane (instead of
+ * eight independent `decode_value_256` calls), matching the `idx = 8*lane + j` activation order.
+ *
+ * @param tab Lookup-table pointers (shared-memory copies where the kernel mirrors them).
+ */
 template <std::uint32_t Type>
 __device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, float (&v)[8],
-                                          int (&idx)[8]) {
+                                          int (&idx)[8], const IqTables& tab) {
     if constexpr (Type == kQ4_K) {
         const std::uint32_t d2w = detail::load_bytes<std::uint32_t>(blk);
         const float dall = dev::fp16_to_f32(std::uint16_t(d2w & 0xFFFFu));
@@ -881,9 +1096,110 @@ __device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, flo
             idx[t] = 8 * lane + t;
             v[t] = fmaf(ds, float(code), bias);
         }
-    } else if constexpr (Type == kQ2_K || Type == kQ3_K || Type == kIQ3_XXS ||
-                         Type == kIQ1_S || Type == kIQ3_S || Type == kIQ2_S ||
-                         Type == kIQ4_XS || Type == kTQ1_0 || Type == kTQ2_0) {
+    } else if constexpr (Type == kQ2_K) {
+        // Lane l owns [8*l, 8*l+8): within one 32-value slice (s = l>>2); halves of the slice
+        // share one 4-bit scale (sc = blk[2*s + (lane&3)>>1]).
+        const int s = lane >> 2;
+        const int h = s >> 2;
+        const int jj = s & 3;
+        const unsigned sc = blk[2 * s + ((lane & 3) >> 1)];
+        const float dw = detail::half_at(blk + 80) * float(sc & 15u);
+        const float mb = detail::half_at(blk + 82) * float(sc >> 4);
+        const std::uint8_t* cp = blk + 16 + 32 * h + 8 * (lane & 3);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const int code = (int(cp[t]) >> (2 * jj)) & 3;
+            idx[t] = 8 * lane + t;
+            v[t] = dw * float(code) - mb;
+        }
+    } else if constexpr (Type == kQ3_K) {
+        const int s = lane >> 2;
+        const int h = s >> 2;
+        const int jj = s & 3;
+        const int kk = 8 * h + 2 * jj + ((lane & 3) >> 1);
+        const int sc = int(((blk[96 + (kk & 7)] >> (4 * (kk / 8))) & 15u) |
+                            (((blk[104 + (kk & 3)] >> (2 * (kk / 4))) & 3u) << 4)) - 32;
+        const float fac = detail::half_at(blk + 108) * float(sc);
+        const int sh = 4 * h + jj;
+        const std::uint8_t* lop = blk + 32 + 32 * h + 8 * (lane & 3);
+        const std::uint8_t* hip = blk + 8 * (lane & 3);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const int low = (int(lop[t]) >> (2 * jj)) & 3;
+            const int high = (int(hip[t]) >> sh) & 1;
+            idx[t] = 8 * lane + t;
+            v[t] = fac * float(low + 4 * high - 4);
+        }
+    } else if constexpr (Type == kIQ4_XS) {
+        const int s = lane >> 2;
+        const int lb = lane & 3;
+        const unsigned sh = detail::load_bytes<std::uint16_t>(blk + 2);
+        const unsigned ls =
+            ((unsigned(blk[4 + (s >> 1)]) >> (4 * (s & 1))) & 15u) |
+            (((sh >> (2 * s)) & 3u) << 4);
+        const float fac = detail::half_at(blk) * float(int(ls) - 32);
+        const std::uint8_t* qp = blk + 8 + 16 * s + 8 * (lb & 1);
+        const bool high = lb >= 2;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const int code = high ? int(qp[t] >> 4) : int(qp[t] & 15u);
+            idx[t] = 8 * lane + t;
+            v[t] = fac * float(int(tab.iq4nl[code]));
+        }
+    } else if constexpr (Type == kIQ3_XXS) {
+        const int s = lane >> 2;
+        const int lb = lane & 3;
+        const std::uint32_t aux = detail::load_bytes<std::uint32_t>(blk + 66 + 4 * s);
+        const std::uint32_t signs = tab.signs[(aux >> (7 * lb)) & 127u];
+        const float fac = detail::half_at(blk) * (0.5f + float(aux >> 28)) * 0.5f;
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const std::uint32_t grid = tab.iq3xxs_grid[blk[2 + 8 * s + 2 * lb + g]];
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj) {
+                const float gv = float((grid >> (8 * jj)) & 0xFFu);
+                const int pos = 4 * g + jj;
+                idx[pos] = 8 * lane + pos;
+                v[pos] = fac * gv * (((signs >> (4 * g + jj)) & 1u) ? -1.0f : 1.0f);
+            }
+        }
+    } else if constexpr (Type == kIQ3_S) {
+        const int s = lane >> 2;
+        const int g0 = 2 * (lane & 3);
+        const int qh = blk[66 + s];
+        const int n0 = blk[2 + 8 * s + g0] | (((qh >> g0) & 1) << 8);
+        const int n1 = blk[2 + 8 * s + g0 + 1] | (((qh >> (g0 + 1)) & 1) << 8);
+        const std::uint32_t grid0 = tab.iq3s_grid[n0];
+        const std::uint32_t grid1 = tab.iq3s_grid[n1];
+        const unsigned sign_byte = blk[74 + 4 * s + (lane & 3)];
+        const float fac = detail::half_at(blk) *
+            float(1 + 2 * ((blk[106 + (s >> 1)] >> (4 * (s & 1))) & 15));
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const float g0v = float((grid0 >> (8 * t)) & 0xFFu);
+            const float g1v = float((grid1 >> (8 * t)) & 0xFFu);
+            idx[t] = 8 * lane + t;
+            idx[t + 4] = 8 * lane + t + 4;
+            v[t] = fac * g0v * ((sign_byte >> t) & 1u ? -1.0f : 1.0f);
+            v[t + 4] = fac * g1v * ((sign_byte >> (t + 4)) & 1u ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == kIQ2_S) {
+        const int s = lane >> 2;
+        const int lb = lane & 3;
+        const int qh = blk[66 + s];
+        const int gi = blk[2 + 4 * s + lb] | ((qh << (8 - 2 * lb)) & 0x300);
+        const std::uint64_t grid = tab.iq2s_grid[gi];
+        const unsigned sign_byte = blk[34 + 4 * s + lb];
+        const unsigned sc = blk[74 + s];
+        const float fac = detail::half_at(blk) *
+            (0.5f + float(lb < 2 ? (sc & 15u) : (sc >> 4))) * 0.25f;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const float gv = float((grid >> (8 * t)) & 0xFFu);
+            idx[t] = 8 * lane + t;
+            v[t] = fac * gv * ((sign_byte >> t) & 1u ? -1.0f : 1.0f);
+        }
+    } else if constexpr (Type == kIQ1_S || Type == kTQ1_0 || Type == kTQ2_0) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             idx[j] = 8 * lane + j;
@@ -896,8 +1212,8 @@ __device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, flo
         const std::uint8_t* q2 = blk + 2 + 8 * ib;
         const std::uint32_t aux32 = detail::load_bytes<std::uint32_t>(q2 + 4);
         const float d = d0 * (0.5f + float(aux32 >> 28)) * 0.25f;
-        const std::uint32_t signs = kSignsIq2xs[(aux32 >> (7 * il)) & 127u];
-        const std::uint64_t grid = kIq2xxsGrid[q2[il]];
+        const std::uint32_t signs = tab.signs[(aux32 >> (7 * il)) & 127u];
+        const std::uint64_t grid = tab.iq2xxs_grid[q2[il]];
         const int base = 32 * ib + 8 * il;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -914,8 +1230,8 @@ __device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, flo
         const std::uint8_t sc = blk[66 + ib];
         const float d =
             d0 * (0.5f + float((sc >> (4 * (il >> 1))) & 0xF)) * 0.25f;
-        const std::uint32_t signs = kSignsIq2xs[q2 >> 9];
-        const std::uint64_t grid = kIq2xsGrid[q2 & 511u];
+        const std::uint32_t signs = tab.signs[q2 >> 9];
+        const std::uint64_t grid = tab.iq2xs_grid[q2 & 511u];
         const int base = 32 * ib + 8 * il;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -947,7 +1263,7 @@ __device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, flo
             (qhb & (0x08u << shift)) ? (-1.0f - 0.125f) : (-1.0f + 0.125f);
         const std::uint32_t grid_index =
             std::uint32_t(qs[4 * ib + il]) | (std::uint32_t((qhb >> shift) & 7) << 8);
-        const std::uint32_t grid = kIq1sGridGpu[grid_index];
+        const std::uint32_t grid = tab.iq1s_grid[grid_index];
         const std::uint32_t g0 = grid & 0x0F0F0F0Fu;
         const std::uint32_t g1 = (grid >> 4) & 0x0F0F0F0Fu;
         const int base = 32 * ib + 8 * il;
@@ -963,6 +1279,13 @@ __device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, flo
     } else {
         static_assert(Type == 0xFFFFFFFFu, "decode256: unsupported type");
     }
+}
+
+// Four-argument overload for callers that use the global constant tables.
+template <std::uint32_t Type>
+__device__ __forceinline__ void decode256(const std::uint8_t* blk, int lane, float (&v)[8],
+                                          int (&idx)[8]) {
+    decode256<Type>(blk, lane, v, idx, iq_tables_global());
 }
 
 // Load the eight activation values that match the decoded v[0..7] ordering of decode256.
@@ -1043,6 +1366,42 @@ __device__ __forceinline__ void load_x8_padded(const float* sx, int lane, float 
     } else {
 #pragma unroll
         for (int j = 0; j < 8; ++j) x[j] = 0.0f;
+    }
+}
+
+// Load eight activation values as four half2 pairs from a padded shared-memory k-block of
+// FP16 values (same physical layout and per-format index mapping as load_x8_padded above).
+// Used by the V_DOT2_F32_F16 grouped-MoE path.
+template <std::uint32_t Type>
+__device__ __forceinline__ void load_x8_h_padded(const __half* sx, int lane,
+                                                 __half2 (&x)[4]) {
+    if constexpr (Type == kQ4_K) {
+        const int il = lane >> 3;
+        const int ir = lane & 7;
+        const int b0 = 2 * il;
+        const int off = 4 * ir;
+        x[0] = *reinterpret_cast<const __half2*>(sx + b0 * 36 + off);
+        x[1] = *reinterpret_cast<const __half2*>(sx + b0 * 36 + off + 2);
+        x[2] = *reinterpret_cast<const __half2*>(sx + (b0 + 1) * 36 + off);
+        x[3] = *reinterpret_cast<const __half2*>(sx + (b0 + 1) * 36 + off + 2);
+    } else if constexpr (Type == kQ5_K || Type == kQ6_K) {
+        const int base = (lane >> 2) * 36 + 8 * (lane & 3);
+        x[0] = *reinterpret_cast<const __half2*>(sx + base);
+        x[1] = *reinterpret_cast<const __half2*>(sx + base + 2);
+        x[2] = *reinterpret_cast<const __half2*>(sx + base + 4);
+        x[3] = *reinterpret_cast<const __half2*>(sx + base + 6);
+    } else if constexpr (Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ1_M) {
+        const int base = (lane & 7) * 36 + 8 * (lane >> 3);
+        x[0] = *reinterpret_cast<const __half2*>(sx + base);
+        x[1] = *reinterpret_cast<const __half2*>(sx + base + 2);
+        x[2] = *reinterpret_cast<const __half2*>(sx + base + 4);
+        x[3] = *reinterpret_cast<const __half2*>(sx + base + 6);
+    } else {
+        const int base = (lane >> 2) * 36 + (lane & 3) * 8;
+        x[0] = *reinterpret_cast<const __half2*>(sx + base);
+        x[1] = *reinterpret_cast<const __half2*>(sx + base + 2);
+        x[2] = *reinterpret_cast<const __half2*>(sx + base + 4);
+        x[3] = *reinterpret_cast<const __half2*>(sx + base + 6);
     }
 }
 

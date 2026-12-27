@@ -646,6 +646,12 @@ public:
         return it->second.ptr;
     }
 
+    // True when `bytes` would still fit in the pinned dense region (256-byte aligned) without
+    // evicting anything. Used to decide whether optional dense tensors can be pinned.
+    [[nodiscard]] bool can_pin(std::uint64_t bytes) const {
+        return pinned_cursor_ + align_up(bytes, 256) <= pinned_limit_;
+    }
+
     void rebuild_protected_pins(bool prefer_combined) {
         protected_expert_.assign(layers_, {});
         pin_quota_.assign(layers_, 0);
@@ -910,7 +916,11 @@ public:
             budget_bytes_ > pinned_reserved_ ? budget_bytes_ - pinned_reserved_ : 0;
         dense_ring_bytes_ = 0;
         if (dense_pin_failed_) {
-            const std::uint64_t cap = std::min<std::uint64_t>(16ull << 20, remaining / 4);
+            // Dense-only models have no expert region, so give the overflow ring everything
+            // left after the pins instead of a 16 MiB stub.
+            const std::uint64_t cap = active_layers_.empty()
+                ? remaining
+                : std::min<std::uint64_t>(16ull << 20, remaining / 4);
             dense_ring_bytes_ = cap & ~((1ull << 20) - 1);
             if (dense_ring_bytes_ == 0 && remaining >= (1ull << 20)) dense_ring_bytes_ = 1ull << 20;
         }

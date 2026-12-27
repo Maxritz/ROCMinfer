@@ -53,6 +53,12 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
     constexpr bool kStageX = SK == 1 && IsBlock32<Type>::value;
     __shared__ int s_src[NT];
     __shared__ float s_part[SK > 1 ? SK : 1][NT];
+    // Mirror the IQ lookup tables used by this Type into shared memory: divergent
+    // __constant__ reads serialize on AMD GPUs.
+    constexpr int kTabWords = iq_table_words<Type>();
+    __shared__ std::uint32_t s_iq_grid[kTabWords > 0 ? kTabWords : 1];
+    __shared__ std::uint8_t s_iq_signs[128];
+    __shared__ std::int8_t s_iq4nl[16];
     // With one warp per row (SK=1), eight warps in a block share the same activation rows.
     // Staging a 256-value activation strip in LDS once per block removes the 8x duplicate
     // global/L1 reads of x that otherwise dominate Q8_0/K-quant decode bandwidth.
@@ -63,6 +69,10 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
     if (tid < NT) {
         const int dst = token0 + tid;
         s_src[tid] = (dst < tokens) ? (x_row_ids ? x_row_ids[dst] : dst) : -1;
+    }
+    IqTables iq_tab = iq_tables_global();
+    if constexpr (kTabWords > 0 || Type == kIQ4_NL || Type == kIQ4_XS) {
+        iq_tab = load_iq_tables<Type>(s_iq_grid, s_iq_signs, s_iq4nl, tid, int(blockDim.x));
     }
     __syncthreads();
     int row = 0;
@@ -393,15 +403,16 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
                         const std::uint8_t* p1 = p0 + kBlockBytes;
                         float v0[8], v1[8];
                         int i0[8], i1[8];
-                        decode256<Type>(p0, lane, v0, i0);
-                        decode256<Type>(p1, lane, v1, i1);
+                        decode256<Type>(p0, lane, v0, i0, iq_tab);
+                        decode256<Type>(p1, lane, v1, i1, iq_tab);
                         dot_block(v0, xp[0], b, 0);
                         dot_block(v1, xp[0], b + 1, 0);
                     }
                     if (b < blocks) {
                         float v[8];
                         int idx[8];
-                        decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v, idx);
+                        decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v, idx,
+                                         iq_tab);
                         dot_block(v, xp[0], b, 0);
                     }
                 } else {
@@ -410,7 +421,7 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
                         float v[8];
                         int idx[8];
                         decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v,
-                                        idx);
+                                         idx, iq_tab);
                         dot_block(v, xp[0], b, 0);
                     }
                 }
@@ -419,7 +430,8 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
                     if (!row_active) continue;
                     float v[8];
                     int idx[8];
-                    decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v, idx);
+                    decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v, idx,
+                                     iq_tab);
                     const int kbase = b * 256;
 #pragma unroll
                     for (int t = 0; t < NT; ++t) {
@@ -440,7 +452,7 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
             for (int b = split_id; b < blocks; b += SK) {
                 float v[8];
                 int idx[8];
-                decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v, idx);
+                decode256<Type>(wrow + std::uint64_t(b) * kBlockBytes, lane, v, idx, iq_tab);
                 const int kbase = b * 256;
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
@@ -1371,12 +1383,13 @@ constexpr int tile2_bk() {
     return IsBlock32<Type>::value ? 64 : 128;
 }
 
-template <std::uint32_t Type>
+template <std::uint32_t Type, int TOKS>
 __launch_bounds__(256) __global__ void matmul_tile2_kernel(
     const std::uint8_t* __restrict__ w, int rows, int k, const float* __restrict__ x,
     int tokens, int out_stride, float* __restrict__ out, const int* __restrict__ x_row_ids,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    static_assert(TOKS == 16 || TOKS == 32, "matmul_tile2_kernel supports 16 or 32 tokens");
     constexpr int kBK = tile2_bk<Type>();
     constexpr int kStride = kBK + 4; // float4-aligned rows, bank-spread
     extern __shared__ __align__(16) unsigned char t2_smem[];
@@ -1386,9 +1399,9 @@ __launch_bounds__(256) __global__ void matmul_tile2_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int row_base = int(blockIdx.x) * kT2BM;
-    const int token_base = int(blockIdx.y) * kT2BN;
+    const int token_base = int(blockIdx.y) * TOKS;
     const int tr = tid >> 4; // 0..15 -> rows 4*tr .. 4*tr+3
-    const int tt = tid & 15; // 0..15 -> tokens tt and tt+16
+    const int tt = tid & 15; // 0..15 -> tokens tt (and tt+16 when TOKS == 32)
     const int rbase = tr * 4;
     const int t0 = tt;
     const int t1 = tt + 16;
@@ -1456,10 +1469,10 @@ __launch_bounds__(256) __global__ void matmul_tile2_kernel(
             }
         }
 
-        // Stage activation rows [token_base, token_base+32) x [k0, k0+kBK) into sx.
+        // Stage activation rows [token_base, token_base+TOKS) x [k0, k0+kBK) into sx.
         {
             constexpr int kVecPerTok = kBK / 4;
-            constexpr int kXVec = kT2BN * kVecPerTok;
+            constexpr int kXVec = TOKS * kVecPerTok;
             constexpr int kXIters = (kXVec + 255) / 256;
 #pragma unroll
             for (int it = 0; it < kXIters; ++it) {
@@ -1486,29 +1499,31 @@ __launch_bounds__(256) __global__ void matmul_tile2_kernel(
         for (int kk = 0; kk < kBK; kk += 4) {
             float4 wv[4];
             float4 x0 = *reinterpret_cast<const float4*>(sx + t0 * kStride + kk);
-            float4 x1 = *reinterpret_cast<const float4*>(sx + t1 * kStride + kk);
+            float4 x1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if constexpr (TOKS == 32)
+                x1 = *reinterpret_cast<const float4*>(sx + t1 * kStride + kk);
 #pragma unroll
             for (int ri = 0; ri < 4; ++ri)
                 wv[ri] = *reinterpret_cast<const float4*>(sw + (rbase + ri) * kStride + kk);
 #pragma unroll
             for (int ri = 0; ri < 4; ++ri) {
                 acc[ri][0] = fmaf(wv[ri].x, x0.x, acc[ri][0]);
-                acc[ri][1] = fmaf(wv[ri].x, x1.x, acc[ri][1]);
+                if constexpr (TOKS == 32) acc[ri][1] = fmaf(wv[ri].x, x1.x, acc[ri][1]);
             }
 #pragma unroll
             for (int ri = 0; ri < 4; ++ri) {
                 acc[ri][0] = fmaf(wv[ri].y, x0.y, acc[ri][0]);
-                acc[ri][1] = fmaf(wv[ri].y, x1.y, acc[ri][1]);
+                if constexpr (TOKS == 32) acc[ri][1] = fmaf(wv[ri].y, x1.y, acc[ri][1]);
             }
 #pragma unroll
             for (int ri = 0; ri < 4; ++ri) {
                 acc[ri][0] = fmaf(wv[ri].z, x0.z, acc[ri][0]);
-                acc[ri][1] = fmaf(wv[ri].z, x1.z, acc[ri][1]);
+                if constexpr (TOKS == 32) acc[ri][1] = fmaf(wv[ri].z, x1.z, acc[ri][1]);
             }
 #pragma unroll
             for (int ri = 0; ri < 4; ++ri) {
                 acc[ri][0] = fmaf(wv[ri].w, x0.w, acc[ri][0]);
-                acc[ri][1] = fmaf(wv[ri].w, x1.w, acc[ri][1]);
+                if constexpr (TOKS == 32) acc[ri][1] = fmaf(wv[ri].w, x1.w, acc[ri][1]);
             }
         }
     }
@@ -1520,7 +1535,8 @@ __launch_bounds__(256) __global__ void matmul_tile2_kernel(
         const int gr = row_base + rbase + ri;
         if (gr < rows) {
             if (gt0 < tokens) out[std::uint64_t(gt0) * out_stride + gr] = acc[ri][0];
-            if (gt1 < tokens) out[std::uint64_t(gt1) * out_stride + gr] = acc[ri][1];
+            if constexpr (TOKS == 32)
+                if (gt1 < tokens) out[std::uint64_t(gt1) * out_stride + gr] = acc[ri][1];
         }
     }
 }
@@ -2284,6 +2300,192 @@ void launch_matmul_tile64x128(const std::uint8_t* wb, int rows, int k, const flo
     ::rocminfer::detail::trace_end_kernel();
 }
 
+/**
+ * @brief FP16-operand / FP32-accumulate variant of the 64-row prefill GEMM.
+ *
+ * RDNA2 executes `V_DOT2_F32_F16` (`__builtin_amdgcn_fdot2`) at 2.06x the FP32 FMA rate while
+ * still accumulating in FP32. Decoded weights and staged activations are stored in shared
+ * memory as FP16, which also halves LDS traffic and cuts the shared-memory footprint from
+ * 52 KiB to 26 KiB per block. Each thread owns a 4-row x 8-token register tile and issues one
+ * dot2 per (row, token) pair.
+ *
+ * `TOKS` is the token tile width (16, 32, 64 or 128) and `TPT` is the number of tokens per
+ * thread (1, 2, 4 or 8). The block has `16 * (TOKS / TPT)` threads (16 row groups x
+ * TOKS/TPT token groups), so short prompts can trade per-thread register reuse for more
+ * warps per block (parallel weight decode and latency hiding) while avoiding a wide token
+ * tile that would pad most columns with zeros.
+ * Only the operand precision changes (weights were already low-bit quantized; activations are
+ * rounded to FP16), the accumulation stays FP32.
+ */
+template <std::uint32_t Type, int TOKS, int TPT>
+__launch_bounds__(16 * (TOKS / TPT)) __global__ void matmul_tile64x128_f16_kernel(
+    const std::uint8_t* __restrict__ w, int rows, int k, const float* __restrict__ x,
+    int tokens, int out_stride, float* __restrict__ out, const int* __restrict__ x_row_ids,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    static_assert(TOKS == 16 || TOKS == 32 || TOKS == 64 || TOKS == 128, "TOKS");
+    static_assert(TPT == 1 || TPT == 2 || TPT == 4 || TPT == 8, "TPT");
+    constexpr int kBM = 64;
+    constexpr int kBN = TOKS;
+    constexpr int kBK = 128;
+    constexpr int kSwStride = 132, kSxStride = 36;
+    constexpr int kThreads = 16 * (TOKS / TPT);
+    constexpr int kWarps = kThreads / 32;
+    constexpr int kTG = TOKS / TPT; // token groups
+    constexpr int kTabWords = iq_table_words<Type>();
+    __shared__ std::uint32_t s_iq_grid[kTabWords > 0 ? kTabWords : 1];
+    __shared__ std::uint8_t s_iq_signs[128];
+    __shared__ std::int8_t s_iq4nl[16];
+    extern __shared__ __align__(16) unsigned char t64x128_smem[];
+    __half* sw = reinterpret_cast<__half*>(t64x128_smem);
+    __half* sx = sw + kBM * kSwStride;
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row_base = int(blockIdx.x) * kBM;
+    const int token_base = int(blockIdx.y) * kBN;
+    const int rg = tid & 15; // 0..15 -> rows rg + 16*ri
+    const int tg = tid >> 4; // 0..kTG-1 -> tokens tg + kTG*ti
+    IqTables iq_tab = iq_tables_global();
+    if constexpr (kTabWords > 0 || Type == kIQ4_NL || Type == kIQ4_XS) {
+        iq_tab = load_iq_tables<Type>(s_iq_grid, s_iq_signs, s_iq4nl, tid, kThreads);
+    }
+    float acc[4][TPT];
+#pragma unroll
+    for (int ri = 0; ri < 4; ++ri)
+#pragma unroll
+        for (int ti = 0; ti < TPT; ++ti) acc[ri][ti] = 0.0f;
+#pragma unroll 1
+    for (int k0 = 0; k0 < k; k0 += kBK) {
+        __syncthreads();
+        for (int rr = warp; rr < kBM; rr += kWarps) {
+            const int grow = row_base + rr;
+            __half* dst = sw + rr * kSwStride;
+            if (grow >= rows) {
+#pragma unroll
+                for (int j = lane; j < kBK; j += 32) dst[j] = __float2half_rn(0.0f);
+            } else {
+                constexpr int kBlockBytes = BlockBytes<Type>::value;
+                const int blocks = k >> 8;
+                const std::uint8_t* wrow =
+                    w + std::uint64_t(grow) * std::uint64_t(blocks) * kBlockBytes;
+                float v[4];
+                int idx[4];
+                decode128<Type>(wrow + std::uint64_t(k0 >> 8) * kBlockBytes, (k0 >> 7) & 1,
+                                 lane, v, idx, iq_tab);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) dst[idx[j]] = __float2half_rn(v[j]);
+            }
+        }
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            if (sub > 0) __syncthreads();
+            const int ksub = k0 + sub * 32;
+            {
+                constexpr int kVecPerTok = 8;
+                constexpr int kXVec = kBN * kVecPerTok;
+                constexpr int kXIters = (kXVec + kThreads - 1) / kThreads;
+#pragma unroll
+                for (int it = 0; it < kXIters; ++it) {
+                    const int idx = tid + it * kThreads;
+                    if (idx >= kXVec) break;
+                    const int ld_tok = idx / kVecPerTok;
+                    const int ld_j = idx - ld_tok * kVecPerTok;
+                    const int gt = token_base + ld_tok;
+                    int src = -1;
+                    if (gt < tokens) src = x_row_ids ? x_row_ids[gt] : gt;
+                    float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (src >= 0) {
+                        const float* xp = x + std::uint64_t(src) * k + ksub + ld_j * 4;
+                        val = *reinterpret_cast<const float4*>(xp);
+                    }
+                    __half* d = sx + ld_tok * kSxStride + ld_j * 4;
+                    d[0] = __float2half_rn(val.x);
+                    d[1] = __float2half_rn(val.y);
+                    d[2] = __float2half_rn(val.z);
+                    d[3] = __float2half_rn(val.w);
+                }
+            }
+            __syncthreads();
+            const int sw_base = sub * 32;
+#pragma unroll 1
+            for (int kk = 0; kk < 32; kk += 2) {
+                __half2 wv[4], xv[TPT];
+#pragma unroll
+                for (int ti = 0; ti < TPT; ++ti)
+                    xv[ti] = *reinterpret_cast<const __half2*>(
+                        sx + (tg + ti * kTG) * kSxStride + kk);
+#pragma unroll
+                for (int ri = 0; ri < 4; ++ri)
+                    wv[ri] = *reinterpret_cast<const __half2*>(
+                        sw + (rg + ri * 16) * kSwStride + sw_base + kk);
+#pragma unroll
+                for (int ri = 0; ri < 4; ++ri)
+#pragma unroll
+                    for (int ti = 0; ti < TPT; ++ti)
+                        acc[ri][ti] =
+                            __builtin_amdgcn_fdot2(wv[ri], xv[ti], acc[ri][ti], false);
+            }
+        }
+    }
+#pragma unroll
+    for (int ti = 0; ti < TPT; ++ti) {
+        const int gt = token_base + tg + ti * kTG;
+        if (gt >= tokens) continue;
+#pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            const int gr = row_base + rg + ri * 16;
+            if (gr < rows) out[std::uint64_t(gt) * out_stride + gr] = acc[ri][ti];
+        }
+    }
+}
+
+template <std::uint32_t Type>
+void launch_matmul_tile64x128_f16(const std::uint8_t* wb, int rows, int k, const float* x,
+                                   int tokens, int out_stride, float* out, hipStream_t stream,
+                                   const int* x_row_ids, std::uint64_t wbytes,
+                                   std::uint64_t out_bytes) {
+    const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
+    auto go = [&](auto toks_tag, auto tpt_tag) {
+        constexpr int TOKS = decltype(toks_tag)::value;
+        constexpr int TPT = decltype(tpt_tag)::value;
+        constexpr int kThreads = 16 * (TOKS / TPT);
+        const unsigned gy = static_cast<unsigned>((tokens + TOKS - 1) / TOKS);
+        constexpr std::size_t smem = std::size_t(64 * 132 + TOKS * 36) * sizeof(__half);
+        auto ts = ::rocminfer::detail::trace_begin_kernel(
+            "matmul_tile64x128_f16_kernel", gx, gy, 1, kThreads, 1, 1,
+            static_cast<unsigned>(smem), wbytes * gy + std::uint64_t(k) * 4ull, out_bytes);
+        matmul_tile64x128_f16_kernel<Type, TOKS, TPT><<<dim3(gx, gy, 1), kThreads, smem,
+                                                          stream>>>(
+            wb, rows, k, x, tokens, out_stride, out, x_row_ids, ts.slot, ts.block_end);
+        ::rocminfer::detail::trace_end_kernel();
+    };
+    const char* toks_env = std::getenv("ROCMINFER_RDNA2_F16_TOKS");
+    const char* tpt_env = std::getenv("ROCMINFER_RDNA2_F16_TPT");
+    const int want_toks = toks_env ? std::atoi(toks_env) : 0;
+    const int want_tpt = tpt_env ? std::atoi(tpt_env) : 0;
+    int ntoks = want_toks;
+    if (ntoks != 16 && ntoks != 32 && ntoks != 64 && ntoks != 128)
+        ntoks = tokens <= 16 ? 16 : tokens <= 32 ? 32 : tokens <= 64 ? 64 : 128;
+    int ntpt = want_tpt;
+    if (ntpt <= 0) ntpt = ntoks <= 16 ? 1 : (ntoks <= 32 ? 2 : (ntoks <= 64 ? 4 : 8));
+    if (ntoks == 16) {
+        if (ntpt == 8) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
+        else if (ntpt == 4) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
+        else if (ntpt == 2) go(std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{});
+        else go(std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{});
+    } else if (ntoks == 32) {
+        if (ntpt == 8) go(std::integral_constant<int, 32>{}, std::integral_constant<int, 8>{});
+        else if (ntpt == 4) go(std::integral_constant<int, 32>{}, std::integral_constant<int, 4>{});
+        else go(std::integral_constant<int, 32>{}, std::integral_constant<int, 2>{});
+    } else if (ntoks == 64) {
+        if (ntpt == 4) go(std::integral_constant<int, 64>{}, std::integral_constant<int, 4>{});
+        else go(std::integral_constant<int, 64>{}, std::integral_constant<int, 8>{});
+    } else {
+        go(std::integral_constant<int, 128>{}, std::integral_constant<int, 8>{});
+    }
+}
+
 // Small-row projection (rows <= 8, dense F32/F16/BF16): two warps per block, each warp
 // holds four tokens and shares each weight load across the four token accumulators.
 template <std::uint32_t Type>
@@ -2805,15 +3007,28 @@ template <std::uint32_t Type>
 void launch_matmul_tile2(const std::uint8_t* wb, int rows, int k, const float* x, int tokens,
                          int out_stride, float* out, hipStream_t stream,
                          const int* x_row_ids, std::uint64_t wbytes, std::uint64_t out_bytes) {
-    const unsigned gx = static_cast<unsigned>((rows + kT2BM - 1) / kT2BM);
-    const unsigned gy = static_cast<unsigned>((tokens + kT2BN - 1) / kT2BN);
     constexpr int kStride = tile2_bk<Type>() + 4;
     constexpr std::size_t t2_smem =
         std::size_t(kT2BM + kT2BN) * kStride * sizeof(float);
+    if (tokens <= 16) {
+        constexpr int TOKS = 16;
+        const unsigned gx = static_cast<unsigned>((rows + kT2BM - 1) / kT2BM);
+        const unsigned gy = static_cast<unsigned>((tokens + TOKS - 1) / TOKS);
+        auto ts = ::rocminfer::detail::trace_begin_kernel(
+            "matmul_tile2_kernel", gx, gy, 1, 256, 1, 1, static_cast<unsigned>(t2_smem),
+            wbytes * gy + std::uint64_t(k) * 4ull, out_bytes);
+        matmul_tile2_kernel<Type, TOKS><<<dim3(gx, gy, 1), 256, t2_smem, stream>>>(
+            wb, rows, k, x, tokens, out_stride, out, x_row_ids, ts.slot, ts.block_end);
+        ::rocminfer::detail::trace_end_kernel();
+        return;
+    }
+    constexpr int TOKS = 32;
+    const unsigned gx = static_cast<unsigned>((rows + kT2BM - 1) / kT2BM);
+    const unsigned gy = static_cast<unsigned>((tokens + TOKS - 1) / TOKS);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "matmul_tile2_kernel", gx, gy, 1, 256, 1, 1, static_cast<unsigned>(t2_smem),
         wbytes * gy + std::uint64_t(k) * 4ull, out_bytes);
-    matmul_tile2_kernel<Type><<<dim3(gx, gy, 1), 256, t2_smem, stream>>>(
+    matmul_tile2_kernel<Type, TOKS><<<dim3(gx, gy, 1), 256, t2_smem, stream>>>(
         wb, rows, k, x, tokens, out_stride, out, x_row_ids, ts.slot, ts.block_end);
     ::rocminfer::detail::trace_end_kernel();
 }
@@ -2988,8 +3203,13 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
                     return;
                 }
                 if (std::strcmp(tile_mode, "64x128") == 0) {
-                    launch_matmul_tile64x128<Type>(wb, rows, k, x, tokens, out_stride, out,
-                                                    stream, x_row_ids, wbytes, out_bytes);
+                    if (std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr)
+                        launch_matmul_tile64x128_f16<Type>(wb, rows, k, x, tokens, out_stride,
+                                                            out, stream, x_row_ids, wbytes,
+                                                            out_bytes);
+                    else
+                        launch_matmul_tile64x128<Type>(wb, rows, k, x, tokens, out_stride, out,
+                                                        stream, x_row_ids, wbytes, out_bytes);
                     return;
                 }
                 if (std::strcmp(tile_mode, "tile2") == 0) {
@@ -3007,17 +3227,29 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
         }
         if (tokens <= 8 || (k & (kAlign - 1)) != 0) {
             launch_decode_range(0, tokens);
+        } else if (IsBlock256<Type>::value &&
+                   std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr) {
+            // FP16-operand V_DOT2_F32_F16 tile for every block-256 prefill shape; TOKS is
+            // chosen from the prompt length (16/32/64/128 tokens).
+            if constexpr (IsBlock256<Type>::value)
+                launch_matmul_tile64x128_f16<Type>(wb, rows, k, x, tokens, out_stride, out,
+                                                     stream, x_row_ids, wbytes, out_bytes);
         } else if (IsBlock256<Type>::value && tokens >= 128) {
             if constexpr (IsBlock256<Type>::value) {
                 const unsigned blocks64 =
                     static_cast<unsigned>((rows + 63) / 64) *
                     static_cast<unsigned>((tokens + 127) / 128);
-                if (blocks64 >= 40)
-                    launch_matmul_tile64x128<Type>(wb, rows, k, x, tokens, out_stride, out,
-                                                   stream, x_row_ids, wbytes, out_bytes);
-                else
+                if (blocks64 >= 40) {
+                    if (std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr)
+                        launch_matmul_tile64x128_f16<Type>(wb, rows, k, x, tokens, out_stride,
+                                                            out, stream, x_row_ids, wbytes,
+                                                            out_bytes);
+                    else
+                        launch_matmul_tile64x128<Type>(wb, rows, k, x, tokens, out_stride, out,
+                                                        stream, x_row_ids, wbytes, out_bytes);
+                } else
                     launch_matmul_tile32x128<Type>(wb, rows, k, x, tokens, out_stride, out,
-                                                   stream, x_row_ids, wbytes, out_bytes);
+                                                    stream, x_row_ids, wbytes, out_bytes);
             }
         } else if (IsBlock256<Type>::value && tokens >= 56 && rows < 2048) {
             if constexpr (IsBlock256<Type>::value)
@@ -10996,7 +11228,7 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
     const int r1s = active1 ? row1 : 0;
     const std::uint8_t* wg = wg_ptrs[expert];
     const std::uint8_t* wu = (Planes == 2) ? wu_ptrs[expert] : nullptr;
-    __shared__ float s_x[IsBlock256<Type>::value ? NT * 288 : 1];
+    __shared__ __half s_xh[IsBlock256<Type>::value ? NT * 288 : 1];
 
     for (int t0 = 0; t0 < count; t0 += NT) {
         const float* xp[NT];
@@ -11185,16 +11417,22 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
                 (Planes == 2) ? wu + std::uint64_t(r1s) * blocks * kBlockBytes : nullptr;
             for (int b = 0; b < blocks; ++b) {
                 const int kbase = b * 256;
-                float xv_direct[8];
+                __half2 xv_direct[4];
                 if constexpr (NT == 1) {
-                    if (any_row && xp[0] != nullptr)
-                        load_x8<Type>(xp[0] + kbase, lane, xv_direct);
+                    if (any_row && xp[0] != nullptr) {
+                        float xv[8];
+                        load_x8<Type>(xp[0] + kbase, lane, xv);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            xv_direct[j] = __floats2half2_rn(xv[2 * j], xv[2 * j + 1]);
+                    }
                 } else {
                     __syncthreads();
                     const int sw = (tid >> 5) * 36 + (tid & 31);
 #pragma unroll
                     for (int t = 0; t < NT; ++t)
-                        if (xp[t] != nullptr) s_x[t * 288 + sw] = xp[t][kbase + tid];
+                        if (xp[t] != nullptr)
+                            s_xh[t * 288 + sw] = __float2half_rn(xp[t][kbase + tid]);
                     __syncthreads();
                 }
                 if (!any_row) continue;
@@ -11208,22 +11446,35 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
                 if constexpr (Planes == 2) {
                     decode256<Type>(wu1 + std::uint64_t(b) * kBlockBytes, lane, vu1, iu1);
                 }
+                // Pair decoded weights for V_DOT2_F32_F16 (two FP16 products into FP32 acc).
+                __half2 hg0[4], hu0[4], hg1[4], hu1[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    hg0[j] = __floats2half2_rn(vg0[2 * j], vg0[2 * j + 1]);
+                    hg1[j] = __floats2half2_rn(vg1[2 * j], vg1[2 * j + 1]);
+                    if constexpr (Planes == 2) {
+                        hu0[j] = __floats2half2_rn(vu0[2 * j], vu0[2 * j + 1]);
+                        hu1[j] = __floats2half2_rn(vu1[2 * j], vu1[2 * j + 1]);
+                    }
+                }
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     if (xp[t] == nullptr) continue;
-                    float xv[8];
+                    __half2 xv[4];
                     if constexpr (NT == 1) {
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) xv[j] = xv_direct[j];
+                        for (int j = 0; j < 4; ++j) xv[j] = xv_direct[j];
                     } else {
-                        load_x8_padded<Type>(s_x + t * 288, lane, xv);
+                        load_x8_h_padded<Type>(s_xh + t * 288, lane, xv);
                     }
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        ag0[t] = fmaf(vg0[j], xv[j], ag0[t]);
-                        if constexpr (Planes == 2) au0[t] = fmaf(vu0[j], xv[j], au0[t]);
-                        ag1[t] = fmaf(vg1[j], xv[j], ag1[t]);
-                        if constexpr (Planes == 2) au1[t] = fmaf(vu1[j], xv[j], au1[t]);
+                    for (int j = 0; j < 4; ++j) {
+                        ag0[t] = __builtin_amdgcn_fdot2(hg0[j], xv[j], ag0[t], false);
+                        if constexpr (Planes == 2)
+                            au0[t] = __builtin_amdgcn_fdot2(hu0[j], xv[j], au0[t], false);
+                        ag1[t] = __builtin_amdgcn_fdot2(hg1[j], xv[j], ag1[t], false);
+                        if constexpr (Planes == 2)
+                            au1[t] = __builtin_amdgcn_fdot2(hu1[j], xv[j], au1[t], false);
                     }
                 }
             }
@@ -11358,7 +11609,7 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
     const int r0s = active0 ? row0 : 0;
     const int r1s = active1 ? row1 : 0;
     const std::uint8_t* w = w_ptrs[expert];
-    __shared__ float s_x[IsBlock256<Type>::value ? NT * 288 : 1];
+    __shared__ __half s_xh[IsBlock256<Type>::value ? NT * 288 : 1];
 
     for (int t0 = 0; t0 < count; t0 += NT) {
         const float* xp[NT];
@@ -11507,16 +11758,22 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
             const std::uint8_t* wrow1 = w + std::uint64_t(r1s) * blocks * kBlockBytes;
             for (int b = 0; b < blocks; ++b) {
                 const int kbase = b * 256;
-                float xv_direct[8];
+                __half2 xv_direct[4];
                 if constexpr (NT == 1) {
-                    if (any_row && xp[0] != nullptr)
-                        load_x8<Type>(xp[0] + kbase, lane, xv_direct);
+                    if (any_row && xp[0] != nullptr) {
+                        float xv[8];
+                        load_x8<Type>(xp[0] + kbase, lane, xv);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            xv_direct[j] = __floats2half2_rn(xv[2 * j], xv[2 * j + 1]);
+                    }
                 } else {
                     __syncthreads();
                     const int sw = (tid >> 5) * 36 + (tid & 31);
 #pragma unroll
                     for (int t = 0; t < NT; ++t)
-                        if (xp[t] != nullptr) s_x[t * 288 + sw] = xp[t][kbase + tid];
+                        if (xp[t] != nullptr)
+                            s_xh[t * 288 + sw] = __float2half_rn(xp[t][kbase + tid]);
                     __syncthreads();
                 }
                 if (!any_row) continue;
@@ -11524,20 +11781,26 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
                 int idx0[8], idx1[8];
                 decode256<Type>(wrow0 + std::uint64_t(b) * kBlockBytes, lane, vw0, idx0);
                 decode256<Type>(wrow1 + std::uint64_t(b) * kBlockBytes, lane, vw1, idx1);
+                __half2 hw0[4], hw1[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    hw0[j] = __floats2half2_rn(vw0[2 * j], vw0[2 * j + 1]);
+                    hw1[j] = __floats2half2_rn(vw1[2 * j], vw1[2 * j + 1]);
+                }
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     if (xp[t] == nullptr) continue;
-                    float xv[8];
+                    __half2 xv[4];
                     if constexpr (NT == 1) {
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) xv[j] = xv_direct[j];
+                        for (int j = 0; j < 4; ++j) xv[j] = xv_direct[j];
                     } else {
-                        load_x8_padded<Type>(s_x + t * 288, lane, xv);
+                        load_x8_h_padded<Type>(s_xh + t * 288, lane, xv);
                     }
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        acc0[t] = fmaf(vw0[j], xv[j], acc0[t]);
-                        acc1[t] = fmaf(vw1[j], xv[j], acc1[t]);
+                    for (int j = 0; j < 4; ++j) {
+                        acc0[t] = __builtin_amdgcn_fdot2(hw0[j], xv[j], acc0[t], false);
+                        acc1[t] = __builtin_amdgcn_fdot2(hw1[j], xv[j], acc1[t], false);
                     }
                 }
             }
@@ -11629,12 +11892,18 @@ void launch_grouped_gate_up_impl(const std::uint8_t* const* wg, const std::uint8
             out, swiglu_limit, pair_scale, gate_cap, up_cap, ts.slot, ts.block_end);
         ::rocminfer::detail::trace_end_kernel();
     };
+    const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
+    const int force_nt = nt_env ? std::atoi(nt_env) : 0;
     if (max_count <= 1)
         launch(std::integral_constant<int, 1>{});
     else if (max_count <= 2)
         launch(std::integral_constant<int, 2>{});
     else if (max_count <= 4)
         launch(std::integral_constant<int, 4>{});
+    else if (force_nt >= 32)
+        launch(std::integral_constant<int, 32>{});
+    else if (force_nt >= 16)
+        launch(std::integral_constant<int, 16>{});
     else
         launch(std::integral_constant<int, 8>{});
 }
@@ -11691,12 +11960,18 @@ void launch_grouped_down(const std::uint8_t* const* w, const int* counts, const 
             ts.block_end);
         ::rocminfer::detail::trace_end_kernel();
     };
+    const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
+    const int force_nt = nt_env ? std::atoi(nt_env) : 0;
     if (max_count <= 1)
         launch(std::integral_constant<int, 1>{});
     else if (max_count <= 2)
         launch(std::integral_constant<int, 2>{});
     else if (max_count <= 4)
         launch(std::integral_constant<int, 4>{});
+    else if (force_nt >= 32)
+        launch(std::integral_constant<int, 32>{});
+    else if (force_nt >= 16)
+        launch(std::integral_constant<int, 16>{});
     else if (max_count <= 8)
         launch(std::integral_constant<int, 8>{});
     else if constexpr (IsBlock64<Type>::value || IsNvfp4<Type>::value)

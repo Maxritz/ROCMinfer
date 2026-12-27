@@ -492,8 +492,65 @@ Full verification after this change: `cmake --build build -j 9` RC=0;
       served from the 16 MiB fallback dense ring (disk/H2D on every token). This is the
       next optimization target.
 
-Full verification after this change: `cmake --build build -j 9` RC=0;
-`ctest --test-dir build --output-on-failure` = 16/16 passed.
+28. **Muse-Glimmer dense residency fix** (`src/families/dense/forward.cpp`,
+    `src/runtime/gguf_runtime_impl.h`):
+    - `WeightCache::can_pin(bytes)` added. `init_dense` now defers pinning `token_embd`
+      when its size exceeds `budget/8` (2.5 GiB here) until after output/layer weights, then
+      pins it only if room remains. The embedding table is read by row through the host
+      mapping, so this frees VRAM for the compute weights. Dense-only fallback ring now uses
+      all remaining budget instead of a 16 MiB stub.
+    - Result: all 52 layers + `output.weight` are pinned; Muse p12 went from 16.9 / 14.53 to
+      47.3 / 16.5 tok/s (with the FP16 tile below) and p333 to 184.9 / 14.8 tok/s with
+      identical IDs (`200007 200022 140680 328 76976 200023 592 262`).
+
+29. **Shared IQ lookup tables and fast IQ decoders** (`src/ops/ggml_quant.cuh`,
+    `src/ops/ggml_ops.hip`, `tests/ops/test_matmul_oracles.cpp`):
+    - Divergent `__constant__` table loads serialize on AMD GPUs. Added `IqTables`,
+      `iq_table_words<Type>()` and `load_iq_tables<Type>()`; `matmul_decode_kernel` and the
+      FP16 tile kernel mirror only the tables their template `Type` needs into shared memory.
+    - `decode256` now decodes eight consecutive values per lane with one shared
+      scale/grid/sign load for Q2_K, Q3_K, IQ4_XS, IQ3_XXS, IQ3_S and IQ2_S (previously
+      eight `decode_value_256` calls per lane). `decode128` got the same fast paths for
+      prefill.
+    - Measured per-type decode matmul bandwidth on Muse (GB/s before -> after): IQ3_S
+      182.9 -> 224.6, IQ3_XXS 171.1 -> 218.0, IQ2_S 119.5 -> 179.1, IQ4_XS 241.1 -> 281.1,
+      IQ2_XS 88.3 -> 102.8, IQ2_XXS 81.5 -> 88.3, Q2_K 202.5 -> 200.5, Q3_K 179.9 -> 174.4.
+      Muse decode matmul total 376.1 -> 326.8 ms over 6 steps; Muse decode 14.60 -> 16.68
+      tok/s.
+    - Oracle extended from 13 to 21 types (added Q2_K, Q3_K, IQ2_XXS, IQ2_XS, IQ3_XXS,
+      IQ3_S, IQ2_S, IQ4_XS) plus a `{2048, 256, 256}` shape that exercises the 64x128 tile
+      and an explicit `ROCMINFER_RDNA2_NO_F16_DOT2=1` FP32-reference pass: all PASS.
+
+30. **FP16 `V_DOT2_F32_F16` prefill tile** (`src/ops/ggml_ops.hip`):
+    - Added `matmul_tile64x128_f16_kernel<Type, TOKS, TPT>`: FP16 weights/activations in
+      shared memory (26 KiB at TOKS=128 instead of 52 KiB) with FP32 accumulation via
+      `__builtin_amdgcn_fdot2`. `TOKS` in {16, 32, 64, 128} and `TPT` in {1, 2, 4, 8}
+      select padding vs per-thread reuse. Defaults: TOKS 16/32/64/128 by prompt length,
+      TPT 1/2/4/8. `ROCMINFER_RDNA2_NO_F16_DOT2=1` restores the FP32 kernels;
+      `ROCMINFER_RDNA2_F16_TOKS` / `ROCMINFER_RDNA2_F16_TPT` override tuning.
+      Block-256 prefill dispatch now uses this kernel for all block-256 types.
+    - Muse p333 88.2 -> **184.9 tok/s** (2.1x, llama.cpp 181.84), p12 17.9 -> **47.3 tok/s**
+      with identical IDs. DeepSeek2 p333 IDs unchanged. The matmul oracle was updated with an
+      FP16-operand reference for block-256 prefill shapes: all PASS.
+
+31. **FP16 dot2 in grouped MoE A16 kernels** (`src/ops/ggml_ops.hip`,
+    `src/ops/ggml_quant.cuh`): `load_x8_h_padded` and half2 staging used in the block-256
+    branch of `grouped_gate_up_r2_kernel` and `grouped_down_r2_kernel`. DeepSeek2 p333
+    prefill 745.0 -> 751.1 tok/s (small; the grouped kernel is dominated by staging/
+    barriers/weight decode rather than FMA), IDs unchanged. Re-tested `ROCMINFER_RDNA2_MOE_NT`:
+    DeepSeek2 p333 NT=8 750.8, NT=16 767.2, NT=32 607.6; Laguna p333 NT=8 338.9, NT=16
+    316.6. Default remains NT=8 (Laguna regresses at 16).
+
+32. **Batched MLA K absorption** (`src/ops/ggml_ops.hip`): `mla_absorb_q4k_kernel<NT>`
+    processes up to NT consecutive tokens per block (default NT=4; NT=1 for <4 tokens;
+    `ROCMINFER_RDNA2_MLA_ABSORB_NT=1|4|8` override). Trace on DeepSeek2 p333:
+    `mla_absorb_q4k_kernel` 30.34 -> 14.25 ms (2.1x). DeepSeek2 p333 after all changes:
+    **744.9-751.1 tok/s prefill / 94.2-94.8 tok/s decode**, IDs identical; p29
+    **296.7 / 109.44**, IDs identical.
+
+Full verification after these changes: `cmake --build build -j 9` RC=0;
+`ctest --test-dir build --output-on-failure` = 16/16 passed (oracles now 21 types × 11 shapes,
+2.1 s -> ~30 s total).
 
 ## Measured comparisons (CPU vs GPU, same artifacts)
 
@@ -507,8 +564,8 @@ All runs were exclusive on the RX 6700 XT with default engine settings unless no
 | Qwen3-Coder-53B-A3B Q4_K_M | p28 / tg16 | 32.2 prefill / 13.51 decode | 8.52 / 5.16 | — |
 | Qwen3.6-35B-A3B Q4_K_L | p28 / tg16 | 170.7 / 35.00 | — | — |
 | Qwen3.6-35B-A3B Q4_K_L | p333 / tg16 | 212.5 / 28.25 | — | — |
-| DeepSeek-Coder-V2-Lite Q4_K_M | p29 / tg16 | **293.8 / 90.3** (281.0 / 89.0 repeat) | not run | 530.60 / 103.12 |
-| DeepSeek-Coder-V2-Lite Q4_K_M | p333 / tg16 | **712.7 / 82.3** (was 565.9 / 52.0) | not run | 1569.01 / 104.97 |
+| DeepSeek-Coder-V2-Lite Q4_K_M | p29 / tg16 | **296.7 / 109.4** (single run) | not run | 530.60 / 103.12 |
+| DeepSeek-Coder-V2-Lite Q4_K_M | p333 / tg16 | **751.1 / 94.8** (single run; 744.9 / 94.2 3-run median) | not run | 1569.01 / 104.97 |
 
 Conclusion: CPU is not beating the GPU on any measured artifact. On dense Qwen3.5-9B,
 the A8 `sdot4` Q4_K route now matches/beats llama.cpp ROCm's p333 prefill (799.5 vs
