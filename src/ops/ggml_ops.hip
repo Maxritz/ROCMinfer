@@ -2527,7 +2527,7 @@ __launch_bounds__(RG * (TOKS / TPT)) __global__ void matmul_tile64x128_f16_kerne
     static_assert(TOKS == 16 || TOKS == 32 || TOKS == 64 || TOKS == 128, "TOKS");
     static_assert(TPT == 1 || TPT == 2 || TPT == 4 || TPT == 8, "TPT");
     static_assert(RG == 16 || RG == 32, "RG");
-    static_assert(BM == 64 || BM == 128, "BM");
+    static_assert(BM == 16 || BM == 64 || BM == 128, "BM");
     static_assert(BM % RG == 0, "BM/RG");
     constexpr int kBM = BM;
     constexpr int kBN = TOKS;
@@ -2691,23 +2691,31 @@ void launch_matmul_tile64x128_f16(const std::uint8_t* wb, int rows, int k, const
                                    int tokens, int out_stride, float* out, hipStream_t stream,
                                    const int* x_row_ids, std::uint64_t wbytes,
                                    std::uint64_t out_bytes) {
-    const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
+    const unsigned gx = static_cast<unsigned>((rows + (IsBlock32<Type>::value ? 15 : 63)) /
+                                               (IsBlock32<Type>::value ? 16 : 64));
     auto go = [&](auto toks_tag, auto tpt_tag, auto rg_tag) {
         constexpr int TOKS = decltype(toks_tag)::value;
         constexpr int TPT = decltype(tpt_tag)::value;
-        constexpr int RG = decltype(rg_tag)::value;
+        constexpr int RG = IsBlock32<Type>::value ?
+            16 : decltype(rg_tag)::value;
+        // Block-32 types use a 16-row tile: for a 512-row projection the 64-row
+        // tile only created 8 workgroups on a 40-CU gfx1031 (20% occupancy), while
+        // the 16-row tile keeps the same 256-thread mapping with 32 workgroups and
+        // lower register pressure. Larger types keep the 64-row tile.
+        constexpr int BM = IsBlock32<Type>::value ? 16 : 64;
         constexpr int kThreads = RG * (TOKS / TPT);
         const unsigned gy = static_cast<unsigned>((tokens + TOKS - 1) / TOKS);
         constexpr int kSwStride = RG == 32 ? 134 : 132;
-        constexpr std::size_t smem = std::size_t(64 * kSwStride + TOKS * 36) * sizeof(__half);
+        constexpr std::size_t smem =
+            std::size_t(BM * kSwStride + TOKS * 36) * sizeof(__half);
         auto ts = ::rocminfer::detail::trace_begin_kernel(
             Type == kMXFP4 ? "matmul_mxfp4_prefill_kernel"
                             : (RG == 32 ? "matmul_tile64x128_f16_kernel_rg32"
                                          : "matmul_tile64x128_f16_kernel"),
             gx, gy, 1, kThreads, 1, 1,
             static_cast<unsigned>(smem), wbytes * gy + std::uint64_t(k) * 4ull, out_bytes);
-        matmul_tile64x128_f16_kernel<Type, TOKS, TPT, RG><<<dim3(gx, gy, 1), kThreads, smem,
-                                                                 stream>>>(
+        matmul_tile64x128_f16_kernel<Type, TOKS, TPT, RG, BM><<<dim3(gx, gy, 1), kThreads,
+                                                                 smem, stream>>>(
             wb, rows, k, x, tokens, out_stride, out, x_row_ids, ts.slot, ts.block_end);
         ::rocminfer::detail::trace_end_kernel();
     };
@@ -3519,6 +3527,32 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
             t0 += nt;
         }
     };
+    // Shape-aware small-M guard: on gfx1031 the tiled prefill kernels lose to the
+    // multi-token decode range when the prompt is short or the row count is small,
+    // because their workgroup grid under-fills the 40 CUs. Measured in
+    // build/rocminfer_bench_matmul_dispatch.exe (rows 512/4096, k=2048):
+    //   MXFP4 M=12 rows=512: decode 0.021 ms vs tile4s 0.168 ms
+    //   MXFP4 M=12 rows=4096: decode 0.118 ms vs tile4s 0.238 ms
+    //   Q8_0  M=12 rows=512: decode 0.019 ms vs tile4s 0.110 ms
+    //   Q4_K  M=12 rows=512: decode 0.019 ms vs f16 tile 0.087 ms
+    //   MXFP4 M=28 rows=512: decode 0.045 ms vs f16 tile 0.075 ms
+    //   MXFP4 M=64 rows=4096: f16 tile 0.258 ms vs decode 0.563 ms
+    // Decode wins for M <= 16 everywhere and for M <= 32 with rows <= 1024. Dense
+    // types keep their own route. PREFILL_TILE and MXFP4_PREFILL=1 remain explicit
+    // overrides for controlled experiments.
+    if constexpr (Tile2Supported<Type>::value && !IsDense<Type>::value) {
+        const char* shape_mode = std::getenv("ROCMINFER_RDNA2_PREFILL_TILE");
+        bool forced_f16 = false;
+        if constexpr (Type == kMXFP4) {
+            const char* e = std::getenv("ROCMINFER_RDNA2_MXFP4_PREFILL");
+            forced_f16 = e != nullptr && std::strcmp(e, "1") == 0;
+        }
+        if (shape_mode == nullptr && !forced_f16 &&
+            (tokens <= 16 || (tokens <= 32 && rows <= 1024))) {
+            launch_decode_range(0, tokens);
+            return;
+        }
+    }
     if constexpr (Type == kF32) {
         if (tokens == 1 && x_row_ids == nullptr && rows <= 512) {
             const unsigned block = rows <= 128 ? 256u : 128u;
@@ -3574,10 +3608,25 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
                         std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr) {
                         if (force_f16_tile) {
                             use_f16_tile = true;
-                        } else if constexpr (Type == kMXFP4) {
-                            use_f16_tile =
-                                !force_tile4s &&
-                                std::getenv("ROCMINFER_RDNA2_MXFP4_PREFILL") != nullptr;
+                        } else {
+                            // Shape-aware default for every block-32 format: the tiled prefill
+                            // tile wins once M >= 17 (small-M decode is handled by the shared
+                            // guard above), and on small-N prompts at larger M. MXFP4_PREFILL=0
+                            // disables this tile; PREFILL_TILE forces a specific route.
+                            const char* mxfp4_env =
+                                std::getenv("ROCMINFER_RDNA2_MXFP4_PREFILL");
+                            bool default_select = true;
+                            if constexpr (Type == kMXFP4) {
+                                if (mxfp4_env != nullptr &&
+                                    std::strcmp(mxfp4_env, "0") == 0) {
+                                    default_select = false;
+                                } else if (mxfp4_env != nullptr &&
+                                           std::strcmp(mxfp4_env, "1") == 0) {
+                                    default_select = true;
+                                }
+                            }
+                            (void)mxfp4_env;
+                            use_f16_tile = !force_tile4s && default_select;
                         }
                     }
                     if (use_f16_tile) {
@@ -11851,7 +11900,8 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
     const int r1s = active1 ? row1 : 0;
     const std::uint8_t* wg = wg_ptrs[expert];
     const std::uint8_t* wu = (Planes == 2) ? wu_ptrs[expert] : nullptr;
-    __shared__ __half s_xh[IsBlock256<Type>::value ? NT * 288 : 1];
+    __shared__ __align__(16) __half
+        s_xh[(IsBlock256<Type>::value || IsBlock32<Type>::value) ? NT * 288 : 1];
 
     for (int t0 = 0; t0 < count; t0 += NT) {
         const float* xp[NT];
@@ -11970,62 +12020,86 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
                 }
             }
         } else if constexpr (IsBlock32<Type>::value) {
-            if (any_row) {
-                constexpr int kBlockBytes = BlockBytes<Type>::value;
-                const int blocks = k >> 5;
-                const std::uint8_t* wg0 = wg + std::uint64_t(r0s) * blocks * kBlockBytes;
-                const std::uint8_t* wu0 =
-                    (Planes == 2) ? wu + std::uint64_t(r0s) * blocks * kBlockBytes : nullptr;
-                const std::uint8_t* wg1 = wg + std::uint64_t(r1s) * blocks * kBlockBytes;
-                const std::uint8_t* wu1 =
-                    (Planes == 2) ? wu + std::uint64_t(r1s) * blocks * kBlockBytes : nullptr;
-                const int block_local = lane >> 2;
-                const int sub = lane & 3;
-                const int ngroups = (blocks + 7) >> 3;
-                for (int g = 0; g < ngroups; ++g) {
-                    const int b = g * 8 + block_local;
-                    if (b >= blocks) continue;
-                    float vg0[8], vu0[8], vg1[8], vu1[8];
-                    decode32_sub8<Type>(wg0 + std::uint64_t(b) * kBlockBytes, sub, vg0);
-                    if constexpr (Planes == 2)
-                        decode32_sub8<Type>(wu0 + std::uint64_t(b) * kBlockBytes, sub, vu0);
-                    decode32_sub8<Type>(wg1 + std::uint64_t(b) * kBlockBytes, sub, vg1);
-                    if constexpr (Planes == 2)
-                        decode32_sub8<Type>(wu1 + std::uint64_t(b) * kBlockBytes, sub, vu1);
+            // Block-32 (MXFP4/Q8_0/Q4/Q5) grouped gate+up:
+            //  - stage each 256-K activation group for all routes in padded LDS
+            //    (8 blocks x 36 half) once per workgroup, then reuse it across
+            //    all 8 warps;
+            //  - decode the current 32-value weight block for each of the four
+            //    rows owned by this warp, pair the values, and accumulate with
+            //    FP16-operand V_DOT2_F32_F16 (same numeric contract as the
+            //    block-256 path).
+            constexpr int kBlockBytes = BlockBytes<Type>::value;
+            const int blocks = k >> 5;
+            const std::uint8_t* wg0 = wg + std::uint64_t(r0s) * blocks * kBlockBytes;
+            const std::uint8_t* wu0 =
+                (Planes == 2) ? wu + std::uint64_t(r0s) * blocks * kBlockBytes : nullptr;
+            const std::uint8_t* wg1 = wg + std::uint64_t(r1s) * blocks * kBlockBytes;
+            const std::uint8_t* wu1 =
+                (Planes == 2) ? wu + std::uint64_t(r1s) * blocks * kBlockBytes : nullptr;
+            const int block_local = lane >> 2;
+            const int sub = lane & 3;
+            const int ngroups = (blocks + 7) >> 3;
+            const int sw = (tid >> 5) * 36 + (tid & 31);
+            for (int g = 0; g < ngroups; ++g) {
+                __syncthreads();
+                const int kbase_g = g * 256;
+                const int valid = min(8, blocks - g * 8) * 32;
+                if (tid < valid) {
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        if (xp[t] != nullptr)
+                            s_xh[t * 288 + sw] = __float2half_rn(xp[t][kbase_g + tid]);
+                    }
+                }
+                __syncthreads();
+                if (!any_row) continue;
+                const int b = g * 8 + block_local;
+                if (b >= blocks) continue;
+                float vg0[8], vu0[8], vg1[8], vu1[8];
+                decode32_sub8<Type>(wg0 + std::uint64_t(b) * kBlockBytes, sub, vg0);
+                if constexpr (Planes == 2)
+                    decode32_sub8<Type>(wu0 + std::uint64_t(b) * kBlockBytes, sub, vu0);
+                decode32_sub8<Type>(wg1 + std::uint64_t(b) * kBlockBytes, sub, vg1);
+                if constexpr (Planes == 2)
+                    decode32_sub8<Type>(wu1 + std::uint64_t(b) * kBlockBytes, sub, vu1);
+                __half2 hg0[4], hu0[4], hg1[4], hu1[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    hg0[j] = __floats2half2_rn(vg0[2 * j], vg0[2 * j + 1]);
+                    hg1[j] = __floats2half2_rn(vg1[2 * j], vg1[2 * j + 1]);
+                    if constexpr (Planes == 2) {
+                        hu0[j] = __floats2half2_rn(vu0[2 * j], vu0[2 * j + 1]);
+                        hu1[j] = __floats2half2_rn(vu1[2 * j], vu1[2 * j + 1]);
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    if (xp[t] == nullptr) continue;
+                    __half2 xv[4];
                     if constexpr (Type == kQ8_0) {
-                        const int kbase = b * 32 + sub * 8;
-#pragma unroll
-                        for (int t = 0; t < NT; ++t) {
-                            if (xp[t] == nullptr) continue;
-                            const float4 xa = *reinterpret_cast<const float4*>(xp[t] + kbase);
-                            const float4 xb = *reinterpret_cast<const float4*>(xp[t] + kbase + 4);
-                            const float xv[8] = {xa.x, xa.y, xa.z, xa.w,
-                                                 xb.x, xb.y, xb.z, xb.w};
-#pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                ag0[t] = fmaf(vg0[j], xv[j], ag0[t]);
-                                if constexpr (Planes == 2) au0[t] = fmaf(vu0[j], xv[j], au0[t]);
-                                ag1[t] = fmaf(vg1[j], xv[j], ag1[t]);
-                                if constexpr (Planes == 2) au1[t] = fmaf(vu1[j], xv[j], au1[t]);
-                            }
-                        }
+                        const __half* xp0 =
+                            s_xh + t * 288 + block_local * 36 + sub * 8;
+                        xv[0] = *reinterpret_cast<const __half2*>(xp0 + 0);
+                        xv[1] = *reinterpret_cast<const __half2*>(xp0 + 2);
+                        xv[2] = *reinterpret_cast<const __half2*>(xp0 + 4);
+                        xv[3] = *reinterpret_cast<const __half2*>(xp0 + 6);
                     } else {
-                        const int kbase = b * 32 + sub * 4;
+                        // Low nibble owns K positions 0..15 of the block, high nibble 16..31.
+                        const __half* xl =
+                            s_xh + t * 288 + block_local * 36 + sub * 4;
+                        xv[0] = *reinterpret_cast<const __half2*>(xl + 0);
+                        xv[1] = *reinterpret_cast<const __half2*>(xl + 2);
+                        xv[2] = *reinterpret_cast<const __half2*>(xl + 16);
+                        xv[3] = *reinterpret_cast<const __half2*>(xl + 18);
+                    }
 #pragma unroll
-                        for (int t = 0; t < NT; ++t) {
-                            if (xp[t] == nullptr) continue;
-                            const float4 xl = *reinterpret_cast<const float4*>(xp[t] + kbase);
-                            const float4 xh = *reinterpret_cast<const float4*>(xp[t] + kbase + 16);
-                            const float xv[8] = {xl.x, xl.y, xl.z, xl.w,
-                                                 xh.x, xh.y, xh.z, xh.w};
-#pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                ag0[t] = fmaf(vg0[j], xv[j], ag0[t]);
-                                if constexpr (Planes == 2) au0[t] = fmaf(vu0[j], xv[j], au0[t]);
-                                ag1[t] = fmaf(vg1[j], xv[j], ag1[t]);
-                                if constexpr (Planes == 2) au1[t] = fmaf(vu1[j], xv[j], au1[t]);
-                            }
-                        }
+                    for (int j = 0; j < 4; ++j) {
+                        ag0[t] = __builtin_amdgcn_fdot2(hg0[j], xv[j], ag0[t], false);
+                        if constexpr (Planes == 2)
+                            au0[t] = __builtin_amdgcn_fdot2(hu0[j], xv[j], au0[t], false);
+                        ag1[t] = __builtin_amdgcn_fdot2(hg1[j], xv[j], ag1[t], false);
+                        if constexpr (Planes == 2)
+                            au1[t] = __builtin_amdgcn_fdot2(hu1[j], xv[j], au1[t], false);
                     }
                 }
             }
@@ -12237,7 +12311,8 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
     const int r0s = active0 ? row0 : 0;
     const int r1s = active1 ? row1 : 0;
     const std::uint8_t* w = w_ptrs[expert];
-    __shared__ __half s_xh[IsBlock256<Type>::value ? NT * 288 : 1];
+    __shared__ __align__(16) __half
+        s_xh[(IsBlock256<Type>::value || IsBlock32<Type>::value) ? NT * 288 : 1];
 
     for (int t0 = 0; t0 < count; t0 += NT) {
         const float* xp[NT];
@@ -12314,68 +12389,63 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
                 }
             }
         } else if constexpr (IsBlock32<Type>::value) {
-            if (any_row) {
-                constexpr int kBlockBytes = BlockBytes<Type>::value;
-                const int blocks = k >> 5;
-                const std::uint8_t* wrow0 = w + std::uint64_t(r0s) * blocks * kBlockBytes;
-                const std::uint8_t* wrow1 = w + std::uint64_t(r1s) * blocks * kBlockBytes;
-                const int block_local = lane >> 2;
-                const int sub = lane & 3;
-                const int ngroups = (blocks + 7) >> 3;
-                for (int g = 0; g < ngroups; ++g) {
-                    const int b = g * 8 + block_local;
-                    if (b >= blocks) continue;
-                    float vw0[8], vw1[8];
-                    decode32_sub8<Type>(wrow0 + std::uint64_t(b) * kBlockBytes, sub, vw0);
-                    decode32_sub8<Type>(wrow1 + std::uint64_t(b) * kBlockBytes, sub, vw1);
+            // Block-32 grouped down: stage each 256-K activation group for all routes
+            // in padded LDS, then accumulate with FP16-operand V_DOT2_F32_F16.
+            constexpr int kBlockBytes = BlockBytes<Type>::value;
+            const int blocks = k >> 5;
+            const std::uint8_t* wrow0 = w + std::uint64_t(r0s) * blocks * kBlockBytes;
+            const std::uint8_t* wrow1 = w + std::uint64_t(r1s) * blocks * kBlockBytes;
+            const int block_local = lane >> 2;
+            const int sub = lane & 3;
+            const int ngroups = (blocks + 7) >> 3;
+            const int sw = (tid >> 5) * 36 + (tid & 31);
+            for (int g = 0; g < ngroups; ++g) {
+                __syncthreads();
+                const int kbase_g = g * 256;
+                const int valid = min(8, blocks - g * 8) * 32;
+                if (tid < valid) {
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        if (xp[t] != nullptr)
+                            s_xh[t * 288 + sw] = __float2half_rn(xp[t][kbase_g + tid]);
+                    }
+                }
+                __syncthreads();
+                if (!any_row) continue;
+                const int b = g * 8 + block_local;
+                if (b >= blocks) continue;
+                float vw0[8], vw1[8];
+                decode32_sub8<Type>(wrow0 + std::uint64_t(b) * kBlockBytes, sub, vw0);
+                decode32_sub8<Type>(wrow1 + std::uint64_t(b) * kBlockBytes, sub, vw1);
+                __half2 hw0[4], hw1[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    hw0[j] = __floats2half2_rn(vw0[2 * j], vw0[2 * j + 1]);
+                    hw1[j] = __floats2half2_rn(vw1[2 * j], vw1[2 * j + 1]);
+                }
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    if (xp[t] == nullptr) continue;
+                    __half2 xv[4];
                     if constexpr (Type == kQ8_0) {
-                        const int kbase = b * 32 + sub * 8;
-#pragma unroll
-                        for (int t = 0; t < NT; ++t) {
-                            if (xp[t] == nullptr) continue;
-                            const float4 xa = *reinterpret_cast<const float4*>(xp[t] + kbase);
-                            const float4 xb = *reinterpret_cast<const float4*>(xp[t] + kbase + 4);
-                            acc0[t] = fmaf(vw0[0], xa.x, acc0[t]);
-                            acc1[t] = fmaf(vw1[0], xa.x, acc1[t]);
-                            acc0[t] = fmaf(vw0[1], xa.y, acc0[t]);
-                            acc1[t] = fmaf(vw1[1], xa.y, acc1[t]);
-                            acc0[t] = fmaf(vw0[2], xa.z, acc0[t]);
-                            acc1[t] = fmaf(vw1[2], xa.z, acc1[t]);
-                            acc0[t] = fmaf(vw0[3], xa.w, acc0[t]);
-                            acc1[t] = fmaf(vw1[3], xa.w, acc1[t]);
-                            acc0[t] = fmaf(vw0[4], xb.x, acc0[t]);
-                            acc1[t] = fmaf(vw1[4], xb.x, acc1[t]);
-                            acc0[t] = fmaf(vw0[5], xb.y, acc0[t]);
-                            acc1[t] = fmaf(vw1[5], xb.y, acc1[t]);
-                            acc0[t] = fmaf(vw0[6], xb.z, acc0[t]);
-                            acc1[t] = fmaf(vw1[6], xb.z, acc1[t]);
-                            acc0[t] = fmaf(vw0[7], xb.w, acc0[t]);
-                            acc1[t] = fmaf(vw1[7], xb.w, acc1[t]);
-                        }
+                        const __half* xp0 =
+                            s_xh + t * 288 + block_local * 36 + sub * 8;
+                        xv[0] = *reinterpret_cast<const __half2*>(xp0 + 0);
+                        xv[1] = *reinterpret_cast<const __half2*>(xp0 + 2);
+                        xv[2] = *reinterpret_cast<const __half2*>(xp0 + 4);
+                        xv[3] = *reinterpret_cast<const __half2*>(xp0 + 6);
                     } else {
-                        const int kbase = b * 32 + sub * 4;
+                        const __half* xl =
+                            s_xh + t * 288 + block_local * 36 + sub * 4;
+                        xv[0] = *reinterpret_cast<const __half2*>(xl + 0);
+                        xv[1] = *reinterpret_cast<const __half2*>(xl + 2);
+                        xv[2] = *reinterpret_cast<const __half2*>(xl + 16);
+                        xv[3] = *reinterpret_cast<const __half2*>(xl + 18);
+                    }
 #pragma unroll
-                        for (int t = 0; t < NT; ++t) {
-                            if (xp[t] == nullptr) continue;
-                            const float4 xl = *reinterpret_cast<const float4*>(xp[t] + kbase);
-                            const float4 xh = *reinterpret_cast<const float4*>(xp[t] + kbase + 16);
-                            acc0[t] = fmaf(vw0[0], xl.x, acc0[t]);
-                            acc1[t] = fmaf(vw1[0], xl.x, acc1[t]);
-                            acc0[t] = fmaf(vw0[1], xl.y, acc0[t]);
-                            acc1[t] = fmaf(vw1[1], xl.y, acc1[t]);
-                            acc0[t] = fmaf(vw0[2], xl.z, acc0[t]);
-                            acc1[t] = fmaf(vw1[2], xl.z, acc1[t]);
-                            acc0[t] = fmaf(vw0[3], xl.w, acc0[t]);
-                            acc1[t] = fmaf(vw1[3], xl.w, acc1[t]);
-                            acc0[t] = fmaf(vw0[4], xh.x, acc0[t]);
-                            acc1[t] = fmaf(vw1[4], xh.x, acc1[t]);
-                            acc0[t] = fmaf(vw0[5], xh.y, acc0[t]);
-                            acc1[t] = fmaf(vw1[5], xh.y, acc1[t]);
-                            acc0[t] = fmaf(vw0[6], xh.z, acc0[t]);
-                            acc1[t] = fmaf(vw1[6], xh.z, acc1[t]);
-                            acc0[t] = fmaf(vw0[7], xh.w, acc0[t]);
-                            acc1[t] = fmaf(vw1[7], xh.w, acc1[t]);
-                        }
+                    for (int j = 0; j < 4; ++j) {
+                        acc0[t] = __builtin_amdgcn_fdot2(hw0[j], xv[j], acc0[t], false);
+                        acc1[t] = __builtin_amdgcn_fdot2(hw1[j], xv[j], acc1[t], false);
                     }
                 }
             }
@@ -12515,8 +12585,9 @@ void launch_grouped_gate_up_impl(const std::uint8_t* const* wg, const std::uint8
         constexpr int NT = decltype(nt_tag)::value;
         auto ts = ::rocminfer::detail::trace_begin_kernel(
             kernel_name, gx, gy, 1, 256, 1, 1,
-            static_cast<unsigned>(IsBlock256<Type>::value ? NT * 288 * sizeof(__half)
-                                                           : sizeof(__half)),
+            static_cast<unsigned>((IsBlock256<Type>::value || IsBlock32<Type>::value)
+                                       ? NT * 288 * sizeof(__half)
+                                       : sizeof(__half)),
             wbytes + std::uint64_t(x_tokens) * k * 4ull,
             std::uint64_t(x_tokens) * rows * 4ull);
         grouped_gate_up_r2_kernel<Type, NT, Act, Planes><<<dim3(gx, gy, 1), 256, 0, stream>>>(
@@ -12586,8 +12657,9 @@ void launch_grouped_down(const std::uint8_t* const* w, const int* counts, const 
         constexpr int NT = decltype(nt_tag)::value;
         auto ts = ::rocminfer::detail::trace_begin_kernel(
             "grouped_moe_down_r2_kernel", gx, gy, 1, 256, 1, 1,
-            static_cast<unsigned>(IsBlock256<Type>::value ? NT * 288 * sizeof(__half)
-                                                           : sizeof(__half)),
+            static_cast<unsigned>((IsBlock256<Type>::value || IsBlock32<Type>::value)
+                                       ? NT * 288 * sizeof(__half)
+                                       : sizeof(__half)),
             wbytes, std::uint64_t(max_count) * rows * 4ull);
         grouped_down_r2_kernel<Type, NT><<<dim3(gx, gy, 1), 256, 0, stream>>>(
             w, counts, offsets, n_experts, rows, k, x, x_stride, out, out_stride, ts.slot,

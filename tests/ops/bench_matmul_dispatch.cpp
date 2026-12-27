@@ -180,7 +180,8 @@ int main(int argc, char** argv) {
         int rows;
         int k;
     };
-    const Shape shapes[] = {{4096, 2048}, {2048, 512}};
+    const Shape shapes[] = {{512, 2048},  {1024, 2048}, {2048, 2048},
+                              {4096, 2048}, {8192, 2048}, {2048, 512}};
     const int ms[] = {1, 4, 8, 12, 16, 28, 32, 64, 128, 256, 512};
     const Mode modes[] = {
         {"default", nullptr, false},
@@ -202,12 +203,14 @@ int main(int argc, char** argv) {
         if (!info) continue;
         for (const auto& sh : shapes) {
             if (quick && sh.k != 2048) continue;
+            if (quick && sh.rows != 512 && sh.rows != 4096) continue;
             std::vector<std::uint8_t> w = make_weights(ty.id, sh.rows, sh.k);
             const std::size_t row_bytes =
                 std::size_t(sh.k) / info->block_elems * info->block_bytes;
             const std::uint64_t weight_bytes = std::uint64_t(sh.rows) * row_bytes;
             for (int m : ms) {
-                if (quick && m != 12 && m != 28 && m != 32 && m != 64) continue;
+                if (quick && m != 12 && m != 16 && m != 28 && m != 32 && m != 48 && m != 64)
+                    continue;
                 std::mt19937 rng(0x1234u + ty.id * 17u + m * 31u + sh.k);
                 std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
                 std::vector<float> x(std::size_t(m) * sh.k);

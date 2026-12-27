@@ -13,10 +13,12 @@
 #include "core/hip_check.h"
 #include "ops/ggml_kernels.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <vector>
 
 using namespace rocminfer;
@@ -24,8 +26,267 @@ using namespace rocminfer;
 namespace {
 
 constexpr std::uint32_t kF32 = 0;
+constexpr std::uint32_t kQ8_0 = 8;
 constexpr std::uint32_t kIQ2_XS = 17;
 constexpr std::uint32_t kIQ3_XXS = 18;
+constexpr std::uint32_t kMXFP4 = 39;
+
+float f16_to_f32(std::uint16_t h) {
+    const std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
+    const std::uint32_t exp = (h >> 10) & 0x1fu;
+    const std::uint32_t man = h & 0x3ffu;
+    auto bits = [](std::uint32_t u) {
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    if (exp == 0) {
+        if (man == 0) return bits(sign);
+        const float v = std::ldexp(float(man), -24);
+        return sign ? -v : v;
+    }
+    if (exp == 31) return bits(sign | 0x7f800000u | (man << 13));
+    return bits(sign | ((exp + 112u) << 23) | (man << 13));
+}
+
+float f32_to_f16_to_f32(float value) {
+    std::uint32_t u;
+    std::memcpy(&u, &value, 4);
+    const std::uint32_t sign = (u >> 16) & 0x8000u;
+    const int exp = int((u >> 23) & 0xffu) - 127;
+    std::uint32_t man = (u >> 13) & 0x3ffu;
+    std::uint16_t h;
+    if (exp < -14) {
+        const std::uint64_t sig = (std::uint64_t(1) << 23) | std::uint64_t(u & 0x7fffffu);
+        const int shift = -(exp + 1);
+        if (shift >= 64) {
+            h = static_cast<std::uint16_t>(sign);
+        } else {
+            std::uint64_t m = sig >> shift;
+            const std::uint64_t rem = sig & ((std::uint64_t(1) << shift) - 1u);
+            const std::uint64_t halfway = std::uint64_t(1) << (shift - 1);
+            if (rem > halfway || (rem == halfway && (m & 1u))) ++m;
+            if (m >= 0x400u) h = static_cast<std::uint16_t>(sign | 0x0400u);
+            else h = static_cast<std::uint16_t>(sign | std::uint32_t(m));
+        }
+    } else if (exp > 15) {
+        h = static_cast<std::uint16_t>(sign | 0x7c00u);
+    } else {
+        const std::uint32_t rest = u & 0x1fffu;
+        std::uint32_t m = man;
+        if (rest > 0x1000u || (rest == 0x1000u && (m & 1u))) ++m;
+        int e = exp + 15;
+        if (m >= 0x400u) {
+            m = 0;
+            ++e;
+        }
+        h = static_cast<std::uint16_t>(sign | (std::uint32_t(e) << 10) | m);
+    }
+    return f16_to_f32(h);
+}
+
+float e2m1(unsigned n) {
+    static const float kVal[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+    return kVal[n & 15u];
+}
+
+float e8m0(unsigned e) {
+    return e == 0 ? std::ldexp(1.0f, -127) : std::ldexp(1.0f, int(e) - 127);
+}
+
+void decode_block32(std::uint32_t type, const std::uint8_t* blk, float* out) {
+    if (type == kMXFP4) {
+        const float d = e8m0(blk[0]);
+        for (int j = 0; j < 16; ++j) {
+            const std::uint8_t q = blk[1 + j];
+            out[j] = e2m1(q & 15u) * d;
+            out[j + 16] = e2m1(q >> 4) * d;
+        }
+    } else {
+        const float d = f16_to_f32(std::uint16_t(blk[0]) | (std::uint16_t(blk[1]) << 8));
+        const std::int8_t* qs = reinterpret_cast<const std::int8_t*>(blk + 2);
+        for (int j = 0; j < 32; ++j) out[j] = d * float(int(qs[j]));
+    }
+}
+
+std::vector<float> decode_row32(std::uint32_t type, const std::uint8_t* row, int k) {
+    const int block_bytes = type == kMXFP4 ? 17 : 34;
+    const int blocks = k / 32;
+    std::vector<float> out(static_cast<std::size_t>(k));
+    for (int b = 0; b < blocks; ++b)
+        decode_block32(type, row + std::size_t(b) * block_bytes,
+                        out.data() + std::size_t(b) * 32);
+    return out;
+}
+
+// Validates the block-32 grouped gate/up + down FP16-dot2 kernels against a CPU reference.
+bool run_block32_grouped_case(std::uint32_t type, const char* name) {
+    const int n_experts = 2;
+    const int rows = 4;
+    const int k = 256;
+    const int routes = 4;
+    const int x_tokens = 2;
+    const int counts_host[2] = {2, 2};
+    const int offsets_host[2] = {0, 2};
+    const int row_ids_host[4] = {0, 1, 0, 1};
+    const int block_bytes = type == kMXFP4 ? 17 : 34;
+    const std::size_t row_bytes = std::size_t(k / 32) * block_bytes;
+    const std::size_t expert_bytes = std::size_t(rows) * row_bytes;
+
+    std::mt19937 rng(0xB10Cu ^ (type * 2654435761u));
+    auto make_weights = [&]() {
+        std::vector<std::uint8_t> w(std::size_t(n_experts) * expert_bytes);
+        for (auto& b : w) b = static_cast<std::uint8_t>(rng() & 0xFFu);
+        for (int e = 0; e < n_experts; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                std::uint8_t* row = w.data() + (std::size_t(e) * rows + r) * row_bytes;
+                for (int b = 0; b < k / 32; ++b) {
+                    std::uint8_t* blk = row + std::size_t(b) * block_bytes;
+                    if (type == kMXFP4) {
+                        blk[0] = static_cast<std::uint8_t>(120 + ((e + r + b) % 5));
+                    } else {
+                        const std::uint16_t one = 0x3c00u; // fp16 1.0
+                        std::memcpy(blk, &one, 2);
+                    }
+                }
+            }
+        }
+        return w;
+    };
+    std::vector<std::uint8_t> gate_w = make_weights();
+    std::vector<std::uint8_t> up_w = make_weights();
+    std::vector<std::uint8_t> down_w = make_weights();
+
+    std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+    std::vector<float> x(std::size_t(x_tokens) * k);
+    for (auto& v : x) v = dist(rng);
+    std::vector<float> gx_in(std::size_t(routes) * k);
+    for (auto& v : gx_in) v = dist(rng);
+
+    Device device;
+    auto stream = device.create_stream();
+    DeviceBuffer gwd = DeviceBuffer::allocate(gate_w.size(), "b32_g");
+    DeviceBuffer uwd = DeviceBuffer::allocate(up_w.size(), "b32_u");
+    DeviceBuffer dwd = DeviceBuffer::allocate(down_w.size(), "b32_d");
+    DeviceBuffer xd = DeviceBuffer::allocate(x.size() * 4, "b32_x");
+    DeviceBuffer gxd = DeviceBuffer::allocate(gx_in.size() * 4, "b32_gx");
+    ROCMINFER_HIP_CHECK(hipMemcpy(gwd.data(), gate_w.data(), gate_w.size(),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(uwd.data(), up_w.data(), up_w.size(),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(dwd.data(), down_w.data(), down_w.size(),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(xd.data(), x.data(), x.size() * 4,
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(gxd.data(), gx_in.data(), gx_in.size() * 4,
+                                    hipMemcpyHostToDevice));
+
+    const void* gate_ptrs_host[2] = {
+        static_cast<const std::uint8_t*>(gwd.data()) + 0,
+        static_cast<const std::uint8_t*>(gwd.data()) + expert_bytes};
+    const void* up_ptrs_host[2] = {
+        static_cast<const std::uint8_t*>(uwd.data()) + 0,
+        static_cast<const std::uint8_t*>(uwd.data()) + expert_bytes};
+    const void* down_ptrs_host[2] = {
+        static_cast<const std::uint8_t*>(dwd.data()) + 0,
+        static_cast<const std::uint8_t*>(dwd.data()) + expert_bytes};
+    DeviceBuffer gptrs = DeviceBuffer::allocate(sizeof(gate_ptrs_host), "b32_gp");
+    DeviceBuffer uptrs = DeviceBuffer::allocate(sizeof(up_ptrs_host), "b32_up");
+    DeviceBuffer dptrs = DeviceBuffer::allocate(sizeof(down_ptrs_host), "b32_dp");
+    DeviceBuffer counts = DeviceBuffer::allocate(sizeof(counts_host), "b32_cnt");
+    DeviceBuffer offsets = DeviceBuffer::allocate(sizeof(offsets_host), "b32_off");
+    DeviceBuffer row_ids = DeviceBuffer::allocate(sizeof(row_ids_host), "b32_rids");
+    ROCMINFER_HIP_CHECK(hipMemcpy(gptrs.data(), gate_ptrs_host, sizeof(gate_ptrs_host),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(uptrs.data(), up_ptrs_host, sizeof(up_ptrs_host),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(dptrs.data(), down_ptrs_host, sizeof(down_ptrs_host),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(counts.data(), counts_host, sizeof(counts_host),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(offsets.data(), offsets_host, sizeof(offsets_host),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(row_ids.data(), row_ids_host, sizeof(row_ids_host),
+                                    hipMemcpyHostToDevice));
+
+    // gate/up
+    std::vector<float> gu_out(std::size_t(routes) * rows, 0.0f);
+    DeviceBuffer gu = DeviceBuffer::allocate(gu_out.size() * 4, "b32_gu");
+    const bool gu_ok = ops::ggml::grouped_moe_gate_up_silu_f32(
+        type, reinterpret_cast<const void* const*>(gptrs.data()),
+        reinterpret_cast<const void* const*>(uptrs.data()), counts.as<int>(),
+        offsets.as<int>(), n_experts, rows, k, xd.as<float>(), x_tokens, 2,
+        row_ids.as<int>(), rows, gu.as<float>(), stream->handle());
+    stream->synchronize();
+    ROCMINFER_HIP_CHECK(hipMemcpy(gu_out.data(), gu.data(), gu_out.size() * 4,
+                                    hipMemcpyDeviceToHost));
+
+    bool pass = gu_ok;
+    double gu_max = 0.0, gu_peak = 0.0;
+    for (int e = 0; e < n_experts; ++e) {
+        for (int rr = 0; rr < rows; ++rr) {
+            const std::uint8_t* g_row = gate_w.data() +
+                                          (std::size_t(e) * rows + rr) * row_bytes;
+            const std::uint8_t* u_row = up_w.data() +
+                                          (std::size_t(e) * rows + rr) * row_bytes;
+            const std::vector<float> gw = decode_row32(type, g_row, k);
+            const std::vector<float> uw = decode_row32(type, u_row, k);
+            for (int r = offsets_host[e]; r < offsets_host[e] + counts_host[e]; ++r) {
+                const int tok = row_ids_host[r];
+                double gacc = 0.0, uacc = 0.0;
+                for (int j = 0; j < k; ++j) {
+                    const float wgv = f32_to_f16_to_f32(gw[std::size_t(j)]);
+                    const float wuv = f32_to_f16_to_f32(uw[std::size_t(j)]);
+                    const float xv = f32_to_f16_to_f32(x[std::size_t(tok) * k + j]);
+                    gacc += double(wgv) * double(xv);
+                    uacc += double(wuv) * double(xv);
+                }
+                const double ref = (double(gacc) / (1.0 + std::exp(-double(gacc)))) * double(uacc);
+                const double got = double(gu_out[std::size_t(r) * rows + rr]);
+                gu_peak = std::max(gu_peak, std::abs(ref));
+                gu_max = std::max(gu_max, std::abs(ref - got));
+            }
+        }
+    }
+    pass = pass && std::isfinite(gu_max) && gu_max <= 1e-4 + 1e-4 * gu_peak;
+
+    // down
+    std::vector<float> down_out(std::size_t(routes) * rows, 0.0f);
+    DeviceBuffer dn = DeviceBuffer::allocate(down_out.size() * 4, "b32_dn");
+    const bool dn_ok = ops::ggml::grouped_moe_down_f32(
+        type, reinterpret_cast<const void* const*>(dptrs.data()), counts.as<int>(),
+        offsets.as<int>(), n_experts, rows, k, gxd.as<float>(), k, dn.as<float>(), rows, 2,
+        stream->handle());
+    stream->synchronize();
+    ROCMINFER_HIP_CHECK(hipMemcpy(down_out.data(), dn.data(), down_out.size() * 4,
+                                    hipMemcpyDeviceToHost));
+    pass = pass && dn_ok;
+    double dn_max = 0.0, dn_peak = 0.0;
+    for (int e = 0; e < n_experts; ++e) {
+        for (int rr = 0; rr < rows; ++rr) {
+            const std::uint8_t* row = down_w.data() +
+                                       (std::size_t(e) * rows + rr) * row_bytes;
+            const std::vector<float> wrow = decode_row32(type, row, k);
+            for (int r = offsets_host[e]; r < offsets_host[e] + counts_host[e]; ++r) {
+                double acc = 0.0;
+                for (int j = 0; j < k; ++j) {
+                    const float wv = f32_to_f16_to_f32(wrow[std::size_t(j)]);
+                    const float xv =
+                        f32_to_f16_to_f32(gx_in[std::size_t(r) * k + j]);
+                    acc += double(wv) * double(xv);
+                }
+                const double got = double(down_out[std::size_t(r) * rows + rr]);
+                dn_peak = std::max(dn_peak, std::abs(acc));
+                dn_max = std::max(dn_max, std::abs(acc - got));
+            }
+        }
+    }
+    pass = pass && std::isfinite(dn_max) && dn_max <= 1e-4 + 1e-4 * dn_peak;
+    std::printf("grouped %-6s gate/up max_abs=%.4g peak=%.4g down max_abs=%.4g peak=%.4g %s\n",
+                name, gu_max, gu_peak, dn_max, dn_peak, pass ? "PASS" : "FAIL");
+    return pass;
+}
 
 bool run_pair_scale_order_case() {
     const int n_experts = 2;
@@ -213,6 +474,8 @@ bool run_route_tile_case(std::uint32_t type, const char* name, int count, bool g
 int main() {
     bool ok = true;
     ok = run_pair_scale_order_case() && ok;
+    ok = run_block32_grouped_case(kMXFP4, "MXFP4") && ok;
+    ok = run_block32_grouped_case(kQ8_0, "Q8_0") && ok;
     const int counts[] = {47, 48, 49, 96, 97};
     for (int count : counts) {
         ok = run_route_tile_case(kIQ2_XS, "IQ2_XS", count, false) && ok;

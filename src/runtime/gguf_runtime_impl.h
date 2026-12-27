@@ -6487,12 +6487,24 @@ struct GenericRuntime::Impl {
             if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
                 const bool tight_context =
                     max_context >= 131072 && chunk_capacity <= 128;
-                const std::uint64_t general_reserve = 1024ull << 20;
+                // WDDM/driver and desktop usage need headroom beyond our own workspace.
+                // Measured on RX 6700 XT (12 GB, Windows EWD): ~9.6 GB weight cache plus
+                // pinned tensors/workspace/KV ran Qwen3.5-35B at 92.9 tok/s prefill, while
+                // an ~7.6 GB cache ran at 121.3 tok/s with identical IDs. Reserve 2 GiB on
+                // the total side and 1 GiB on the free side before subtracting aux.
+                // ROCMINFER_RDNA2_VRAM_RESERVE_MIB overrides the total-side reserve.
+                int reserve_mib = 2048;
+                if (const char* rv = std::getenv("ROCMINFER_RDNA2_VRAM_RESERVE_MIB"))
+                    if (*rv) reserve_mib = std::max(0, std::atoi(rv));
+                const std::uint64_t general_reserve =
+                    static_cast<std::uint64_t>(reserve_mib) << 20;
                 const std::uint64_t reserve = general_reserve + workspace_reserve;
                 const std::uint64_t by_total = total_bytes > reserve ? total_bytes - reserve
                                                                      : total_bytes / 2;
+                const std::uint64_t free_floor_mib =
+                    reserve_mib >= 1024 ? 1024ull : 512ull;
                 const std::uint64_t free_floor =
-                    ((tight_context ? 384ull : 512ull) << 20) + workspace_reserve;
+                    ((tight_context ? 768ull : free_floor_mib) << 20) + workspace_reserve;
                 const std::uint64_t by_free = free_bytes > free_floor ? free_bytes - free_floor
                                                                       : free_bytes / 2;
                 budget = std::min(by_total, by_free);
@@ -17790,65 +17802,96 @@ struct GenericRuntime::Impl {
                         ba, std::size_t(T) * std::size_t(2 * c.gdn_v_heads) * 4u,
                         hipMemcpyDeviceToDevice, stream_h));
                 }
-                ops::qwen4::gdn_prep_f32(qkvz, w.ssm_conv_dev.as<float>(),
-                                         w.conv_state.as<float>(), T, c.gdn_v_heads,
-                                         c.gdn_k_heads, c.gdn_head_dim, QKVZ, c.eps, stream_h);
+                ROCMINFER_TRACE_CALL(
+                    ops::qwen4::gdn_prep_f32(qkvz, w.ssm_conv_dev.as<float>(),
+                                             w.conv_state.as<float>(), T, c.gdn_v_heads,
+                                             c.gdn_k_heads, c.gdn_head_dim, QKVZ, c.eps,
+                                             stream_h),
+                    "qwen35.gdn_prep", T, QKVZ, QKVZ);
                 if (l == 0) moe_dbg(l, "gdn_prep", qkvz, static_cast<std::size_t>(T) * QKVZ);
-                ops::qwen4::gdn_recurrent_norm_f32(
-                    qkvz, w.recurrent_state.as<float>(), gated, T, c.gdn_v_heads,
-                    c.gdn_k_heads, c.gdn_head_dim, 0, GDN_K, 2 * GDN_K, GDN_QKV, QKVZ, ba,
-                    w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
-                    w.ssm_norm_dev.as<float>(), c.eps, stream_h, /*gate_silu=*/true);
+                ROCMINFER_TRACE_CALL(
+                    ops::qwen4::gdn_recurrent_norm_f32(
+                        qkvz, w.recurrent_state.as<float>(), gated, T, c.gdn_v_heads,
+                        c.gdn_k_heads, c.gdn_head_dim, 0, GDN_K, 2 * GDN_K, GDN_QKV, QKVZ, ba,
+                        w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
+                        w.ssm_norm_dev.as<float>(), c.eps, stream_h, /*gate_silu=*/true),
+                    "qwen35.gdn_recurrent", T, GDN_V, GDN_K);
                 if (l == 0) moe_dbg(l, "gated", gated, static_cast<std::size_t>(T) * GDN_V);
                 linear(*w.ssm_out, 0, H, GDN_V, gated, T, H, proj, nullptr, true);
                 if (l == 0) moe_dbg(l, "ssm_out", proj, static_cast<std::size_t>(T) * H);
             } else {
                 linear(*w.attn_q, 0, 2 * Q, H, norm, T, 2 * Q, qg, nullptr, true);
-                ops::qwen4::qsa_extract_qg_f32(qg, q, gate, T, c.heads, c.head_dim, stream_h);
+                ROCMINFER_TRACE_CALL(
+                    ops::qwen4::qsa_extract_qg_f32(qg, q, gate, T, c.heads, c.head_dim,
+                                                    stream_h),
+                    "qwen35.qsa_extract_qg", T, Q, c.head_dim);
                 linear(*w.attn_k, 0, KV, H, norm, T, KV, k, nullptr, true);
                 linear(*w.attn_v, 0, KV, H, norm, T, KV, v, nullptr, true);
-                ops::ggml::rmsnorm_heads_f32(q, w.q_norm_dev.as<float>(), c.eps, T, c.heads,
-                                             c.head_dim, stream_h);
-                ops::ggml::rmsnorm_heads_f32(k, w.k_norm_dev.as<float>(), c.eps, T, c.kv_heads,
-                                             c.head_dim, stream_h);
-                ops::ggml::rope_pos_f32(q, pos0, T, c.heads, c.head_dim, 0, c.rope_dim,
-                                        inv_freq_dev.as<float>(), false, stream_h);
-                ops::ggml::rope_pos_f32(k, pos0, T, c.kv_heads, c.head_dim, 0, c.rope_dim,
-                                        inv_freq_dev.as<float>(), false, stream_h);
+                ROCMINFER_TRACE_CALL(
+                    ops::ggml::rmsnorm_heads_f32(q, w.q_norm_dev.as<float>(), c.eps, T, c.heads,
+                                                 c.head_dim, stream_h),
+                    "qwen35.q_norm", T, c.heads, c.head_dim);
+                ROCMINFER_TRACE_CALL(
+                    ops::ggml::rmsnorm_heads_f32(k, w.k_norm_dev.as<float>(), c.eps, T,
+                                                 c.kv_heads, c.head_dim, stream_h),
+                    "qwen35.k_norm", T, c.kv_heads, c.head_dim);
+                ROCMINFER_TRACE_CALL(
+                    ops::ggml::rope_pos_f32(q, pos0, T, c.heads, c.head_dim, 0, c.rope_dim,
+                                            inv_freq_dev.as<float>(), false, stream_h),
+                    "qwen35.rope_q", T, c.heads, c.rope_dim);
+                ROCMINFER_TRACE_CALL(
+                    ops::ggml::rope_pos_f32(k, pos0, T, c.kv_heads, c.head_dim, 0, c.rope_dim,
+                                            inv_freq_dev.as<float>(), false, stream_h),
+                    "qwen35.rope_k", T, c.kv_heads, c.rope_dim);
                 if (generic_kv_rot4) {
-                    ops::ggml::kv_store_rot(generic_rot_k_bits, generic_rot_v_bits,
-                                            w.k_cache.as<std::uint8_t>(),
-                                            w.v_cache.as<std::uint8_t>(), k, v, T, pos0,
-                                            c.kv_heads, c.head_dim, max_context, stream_h, 0,
-                                            q, c.heads);
-                    ops::ggml::attention_gqa_rot_f32(
-                        generic_rot_k_bits, generic_rot_v_bits, q,
-                        w.k_cache.as<std::uint8_t>(), w.v_cache.as<std::uint8_t>(), T, pos0,
-                        max_context, c.heads, c.kv_heads, c.head_dim, attn_out, stream_h);
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::kv_store_rot(generic_rot_k_bits, generic_rot_v_bits,
+                                                w.k_cache.as<std::uint8_t>(),
+                                                w.v_cache.as<std::uint8_t>(), k, v, T, pos0,
+                                                c.kv_heads, c.head_dim, max_context, stream_h, 0,
+                                                q, c.heads),
+                        "qwen35.kv_store_rot", T, c.kv_heads, c.head_dim);
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::attention_gqa_rot_f32(
+                            generic_rot_k_bits, generic_rot_v_bits, q,
+                            w.k_cache.as<std::uint8_t>(), w.v_cache.as<std::uint8_t>(), T, pos0,
+                            max_context, c.heads, c.kv_heads, c.head_dim, attn_out, stream_h),
+                        "qwen35.attention_rot", T, c.heads, c.head_dim);
                 } else {
-                    ops::ggml::kv_store_bf16(w.k_cache.as<std::uint16_t>(),
-                                             w.v_cache.as<std::uint16_t>(), k, v, T, pos0,
-                                             c.kv_heads, c.head_dim, max_context, stream_h);
-                    ops::ggml::attention_gqa_f32(
-                        q, w.k_cache.as<std::uint16_t>(), w.v_cache.as<std::uint16_t>(), T,
-                        pos0, max_context, c.heads, c.kv_heads, c.head_dim, attn_out,
-                        stream_h, 1.0f / std::sqrt(float(c.head_dim)));
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::kv_store_bf16(w.k_cache.as<std::uint16_t>(),
+                                                 w.v_cache.as<std::uint16_t>(), k, v, T, pos0,
+                                                 c.kv_heads, c.head_dim, max_context, stream_h),
+                        "qwen35.kv_store", T, c.kv_heads, c.head_dim);
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::attention_gqa_f32(
+                            q, w.k_cache.as<std::uint16_t>(), w.v_cache.as<std::uint16_t>(), T,
+                            pos0, max_context, c.heads, c.kv_heads, c.head_dim, attn_out,
+                            stream_h, 1.0f / std::sqrt(float(c.head_dim))),
+                        "qwen35.attention", T, c.heads, c.head_dim);
                 }
-                ops::qwen4::gate_mul_f32(attn_out, gate, std::int64_t(T) * Q, stream_h);
+                ROCMINFER_TRACE_CALL(
+                    ops::qwen4::gate_mul_f32(attn_out, gate, std::int64_t(T) * Q, stream_h),
+                    "qwen35.attn_gate_mul", T, Q, 0);
                 linear(*w.attn_output, 0, H, Q, attn_out, T, H, proj, nullptr, true);
             }
-            ops::ggml::add_inplace_f32(x, proj, T * H, stream_h);
+            ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, proj, T * H, stream_h),
+                                  "qwen35.attn_residual", T, H, 0);
             if (l == 0) moe_dbg(l, "x_after_attn", x, static_cast<std::size_t>(T) * H);
 
             // MoE block.
-            ops::ggml::rmsnorm_f32(x, w.post_norm_dev.as<float>(), c.eps, T, H, norm,
-                                   stream_h);
+            ROCMINFER_TRACE_CALL(
+                ops::ggml::rmsnorm_f32(x, w.post_norm_dev.as<float>(), c.eps, T, H, norm,
+                                       stream_h),
+                "qwen35.post_norm", T, H, H);
             if (l == 0) moe_dbg(l, "post_norm", norm, static_cast<std::size_t>(T) * H);
             linear(*w.ffn_gate_inp, 0, E, H, norm, T, E, router_logits, nullptr, true);
             if (l == 0) moe_dbg(l, "router_logits", router_logits, static_cast<std::size_t>(T) * E);
-            ops::ggml::route_topk_f32(router_logits, T, E, topk, true,
-                                      route_ids_dev.as<std::int32_t>(),
-                                      route_weights_dev.as<float>(), stream_h);
+            ROCMINFER_TRACE_CALL(
+                ops::ggml::route_topk_f32(router_logits, T, E, topk, true,
+                                          route_ids_dev.as<std::int32_t>(),
+                                          route_weights_dev.as<float>(), stream_h),
+                "qwen35.route_topk", T, E, 0);
             const std::size_t routes = std::size_t(T) * topk;
             const std::size_t bytes = routes * 4;
             const bool trace_on = trace.enabled();
@@ -18064,15 +18107,21 @@ struct GenericRuntime::Impl {
                 }
             }
             // Shared expert, scaled by its scalar sigmoid gate.
-            ops::qwen4::shared_gate_f32(norm, w.shexp_gate_dev.as<float>(), T, H,
-                                        q35m_shexp_gate.as<float>(), stream_h);
+            ROCMINFER_TRACE_CALL(
+                ops::qwen4::shared_gate_f32(norm, w.shexp_gate_dev.as<float>(), T, H,
+                                            q35m_shexp_gate.as<float>(), stream_h),
+                "qwen35.shared_gate", T, H, 0);
             linear(*w.ffn_gate_shexp, 0, SF, H, norm, T, SF, gate_buf, nullptr, true);
             linear(*w.ffn_up_shexp, 0, SF, H, norm, T, SF, up_buf, nullptr, true);
-            ops::ggml::silu_mul_f32(gate_buf, up_buf, T * SF, gate_buf, stream_h);
+            ROCMINFER_TRACE_CALL(
+                ops::ggml::silu_mul_f32(gate_buf, up_buf, T * SF, gate_buf, stream_h),
+                "ggml.silu_mul", T, SF, 0);
             linear(*w.ffn_down_shexp, 0, H, SF, gate_buf, T, H, q35m_shexp_out.as<float>(),
                    nullptr, true);
-            ops::qwen4::scale_add_rows_f32(ffn_out, q35m_shexp_out.as<float>(),
-                                           q35m_shexp_gate.as<float>(), T, H, stream_h);
+            ROCMINFER_TRACE_CALL(
+                ops::qwen4::scale_add_rows_f32(ffn_out, q35m_shexp_out.as<float>(),
+                                               q35m_shexp_gate.as<float>(), T, H, stream_h),
+                "qwen35.shared_scale_add", T, H, 0);
             // CPU share results: merge into ffn_out before the residual add. The GPU has
             // been running the routed and shared experts while the host computed these.
             if (!cpu_routes.empty()) {

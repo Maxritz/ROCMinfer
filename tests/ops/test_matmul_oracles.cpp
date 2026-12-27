@@ -888,22 +888,44 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens,
     // Block-256 prefill shapes (tokens >= 9) run the FP16-operand V_DOT2_F32_F16 tile unless
     // ROCMINFER_RDNA2_NO_F16_DOT2 is set, so the reference rounds the operands the same way.
     // Dense prefill uses that tile only when k is a multiple of 128; for other aligned K
-    // (for example k=96) dispatch falls back to FP32 decode/tile kernels. Block-32 types use
-    // the same tile only through the explicit diagnostic/trial routes.
-    const bool dense_f16 =
-        (type == kF32 || type == kF16 || type == kBF16) && tokens >= 9 && (k & 127) == 0;
+    // (for example k=96) dispatch falls back to FP32 decode/tile kernels. Block-32 MXFP4
+    // uses the same FP16 tile by the shape-aware default (tokens >= 16 or rows <= 1024), or
+    // when ROCMINFER_RDNA2_MXFP4_PREFILL=1 / ROCMINFER_RDNA2_PREFILL_TILE=64x128 forces it.
+    const bool no_f16_dot2 = std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") != nullptr;
+    const bool is_dense_type = type == kF32 || type == kF16 || type == kBF16;
+    const bool dense_f16 = is_dense_type && tokens >= 9 && (k & 127) == 0;
     const char* tile_mode = std::getenv("ROCMINFER_RDNA2_PREFILL_TILE");
     const bool force_f16_tile =
         tile_mode != nullptr &&
         (std::strcmp(tile_mode, "64x128") == 0 || std::strcmp(tile_mode, "mxfp4") == 0);
-    const bool mxfp4_f16 =
-        type == kMXFP4 && tile_mode == nullptr &&
-        std::getenv("ROCMINFER_RDNA2_MXFP4_PREFILL") != nullptr;
-    const bool block32_f16 =
-        be == 32 && tokens >= 9 && (k & 127) == 0 && (force_f16_tile || mxfp4_f16);
+    const bool tile4s_or_decode =
+        tile_mode != nullptr &&
+        (std::strcmp(tile_mode, "tile4s") == 0 || std::strcmp(tile_mode, "decode") == 0);
+    const char* mxfp4_env = std::getenv("ROCMINFER_RDNA2_MXFP4_PREFILL");
+    const bool forced_mxfp4_f16 =
+        type == kMXFP4 && mxfp4_env != nullptr && std::strcmp(mxfp4_env, "1") == 0;
+    // Mirrors launch_matmul_type's shared small-M guard for block-32/block-256 types.
+    const bool small_m_decode =
+        !is_dense_type && tile_mode == nullptr && !forced_mxfp4_f16 &&
+        (tokens <= 16 || (tokens <= 32 && rows <= 1024));
+    bool block32_f16 = false;
+    if (be == 32 && tokens >= 9 && (k & 127) == 0 && !no_f16_dot2 && !small_m_decode) {
+        if (force_f16_tile) {
+            block32_f16 = true;
+        } else if (tile4s_or_decode) {
+            block32_f16 = false;
+        } else if (type == kMXFP4 && mxfp4_env != nullptr &&
+                   std::strcmp(mxfp4_env, "0") == 0) {
+            block32_f16 = false;
+        } else {
+            block32_f16 = true;
+        }
+    }
+    const bool block256_f16 =
+        be == 256 && tokens >= 9 && !small_m_decode && !no_f16_dot2 &&
+        (tile_mode == nullptr || force_f16_tile);
     const bool f16_operands =
-        (be == 256 || dense_f16 || block32_f16) && tokens >= 9 &&
-        std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr;
+        (block256_f16 || dense_f16 || block32_f16) && tokens >= 9 && !no_f16_dot2;
     for (int r = 0; r < rows; ++r) {
         for (std::size_t b = 0; b < blocks_per_row; ++b) {
             const std::uint8_t* blk = w.data() + (std::size_t(r) * blocks_per_row + b) * bb;
@@ -1056,7 +1078,9 @@ bool run_native_q4k_case(int rows, int k, int tokens) {
 
     std::vector<float> ref(std::size_t(tokens) * rows, 0.0f);
     std::vector<float> wblock(256);
-    const bool f16_operands = tokens >= 9 && std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr;
+    const bool small_m_decode = tokens <= 16 || (tokens <= 32 && rows <= 1024);
+    const bool f16_operands = tokens >= 9 && !small_m_decode &&
+                               std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr;
     for (int r = 0; r < rows; ++r) {
         for (std::size_t b = 0; b < blocks_per_row; ++b) {
             const std::uint8_t* blk = w.data() + (std::size_t(r) * blocks_per_row + b) * bb;
@@ -1139,6 +1163,13 @@ int main() {
             ok = run_case(ty.name, ty.id, sh.rows, sh.k, sh.tokens, "not2") && ok;
     }
     clear_env("ROCMINFER_RDNA2_NO_TILE2_PREFILL");
+    // Explicit tile2 route (some shapes are otherwise steered to the small-M decode range).
+    set_env("ROCMINFER_RDNA2_PREFILL_TILE", "tile2");
+    for (const auto& ty : ktypes) {
+        for (const auto& sh : tsp)
+            ok = run_case(ty.name, ty.id, sh.rows, sh.k, sh.tokens, "tile2") && ok;
+    }
+    clear_env("ROCMINFER_RDNA2_PREFILL_TILE");
     // MXFP4 multi-token prefill candidate (opt-in until benchmarked at M=12/16/28/32/64).
     set_env("ROCMINFER_RDNA2_MXFP4_PREFILL", "1");
     const S mxsp[] = {{64, 256, 12},  {64, 256, 16},  {64, 256, 28},

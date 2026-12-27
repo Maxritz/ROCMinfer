@@ -178,10 +178,17 @@ __device__ __forceinline__ float mxfp4_e8m0(unsigned e) {
 // qs[j] and value j+8 in the high nibble. NVFP4 decode math follows Nibbler (MIT, Copyright
 // (c) 2026 Helge Keck) docs/spec/05-nvfp4.md and llama.cpp ggml-quants.c.
 __device__ __forceinline__ float nvfp4_e2m1(unsigned n) {
-    const unsigned e = (n >> 1) & 3u, m = n & 1u;
-    const float a =
-        e == 0 ? (m != 0 ? 0.5f : 0.0f) : __uint_as_float(((e - 1u + 127u) << 23) | (m << 22));
-    return (n & 8u) != 0 ? -a : a;
+    // Branchless E2M1 -> FP32 bit construction.
+    //   magnitude 0 -> 0.0
+    //   magnitude 1 -> 0.5 (exponent -1, mantissa 0)
+    //   magnitudes 2..7 -> exponent (e+126), where e = mag>>1, mantissa bit (mag&1)
+    // Sign is bit 3 of the nibble.
+    const unsigned mag = n & 7u;
+    const unsigned e = mag >> 1;
+    const unsigned mant = mag & 1u;
+    const unsigned mag_bits =
+        (e == 0u) ? (mant ? 0x3F000000u : 0u) : (((e + 126u) << 23) | (mant << 22));
+    return __uint_as_float(mag_bits | ((n & 8u) << 28));
 }
 __device__ __forceinline__ float nvfp4_ue4m3(unsigned x) {
     if (x == 0u || x == 0x7Fu) return 0.0f;
