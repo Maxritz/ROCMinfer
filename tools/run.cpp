@@ -36,8 +36,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: rocminfer_run <model.gguf> <prompt> [--tokens N] [--context M] "
                      "[--chunk C] [--a8] [--vram-mib N] [--host-mib N] [--requests N] "
-                     "[--spec N] [--mtp FILE] [--lookup N] [--trace FILE] [--seed IDS] "
-                     "[--requant N] [--prompt-file FILE]\n");
+                     "[--spec N] [--mtp FILE] [--dflash FILE] [--dflash-tokens N] [--lookup N] "
+                     "[--trace FILE] [--seed IDS] [--requant N] [--prompt-file FILE]\n");
         return 2;
     }
     EngineOptions opt;
@@ -86,6 +86,10 @@ int main(int argc, char** argv) {
             opt.mtp_draft_tokens = spec;
         } else if (a == "--mtp" && i + 1 < argc) {
             opt.mtp_model_path = next();
+        } else if (a == "--dflash" && i + 1 < argc) {
+            opt.dflash_model_path = next();
+        } else if (a == "--dflash-tokens" && i + 1 < argc) {
+            opt.dflash_draft_tokens = std::atoi(next());
         } else if (a == "--lookup" && i + 1 < argc) {
             lookup = std::atoi(next());
             opt.lookup_draft_tokens = lookup;

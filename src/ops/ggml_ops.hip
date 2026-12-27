@@ -61,7 +61,7 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
     __shared__ std::int8_t s_iq4nl[16];
     // With one warp per row (SK=1), eight warps in a block share the same activation rows.
     // Staging a 256-value activation strip in LDS once per block removes the 8x duplicate
-    // global/L1 reads of x that otherwise dominate Q8_0/K-quant decode bandwidth.
+    // global/L1 reads of x: 2 x 256 swizzled floats for block-32 formats.
     __shared__ float s_x[kStageX ? 2 * NT * 256 : 1];
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
@@ -5232,7 +5232,7 @@ __launch_bounds__(1024) __global__ void attention_gqa_grouped_kernel(
     const std::uint16_t* __restrict__ v_cache, int tokens, int pos0, int max_context,
     int q_heads, int kv_heads, int head_dim, float* __restrict__ out, float score_scale,
     int window, int cache_rows, TraceSlot* __restrict__ trace_slot,
-    unsigned int* __restrict__ trace_block_end) {
+    unsigned int* __restrict__ trace_block_end, bool non_causal) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr int kMaxC = 2;
     constexpr int kBatch = 16;
@@ -5264,10 +5264,11 @@ __launch_bounds__(1024) __global__ void attention_gqa_grouped_kernel(
     float m = -INFINITY;
     float l = 0.0f;
     const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
+    const int attend_end = non_causal ? (pos0 + tokens - 1) : qpos;
     const int elems = 2 * head_dim;
-    for (int s0 = s_begin; s0 <= qpos; s0 += kBatch) {
+    for (int s0 = s_begin; s0 <= attend_end; s0 += kBatch) {
         __syncthreads();
-        const int nb = min(kBatch, qpos - s0 + 1);
+        const int nb = min(kBatch, attend_end - s0 + 1);
         for (int pp = 0; pp < nb; ++pp) {
             const int s = s0 + pp;
             const int row = (cache_rows > 0) ? (s % cache_rows) : s;
@@ -5557,7 +5558,7 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
     const std::uint16_t* __restrict__ v_cache, int tokens, int pos0, int max_context,
     int q_heads, int kv_heads, float* __restrict__ out, float score_scale, int window,
     int cache_rows, TraceSlot* __restrict__ trace_slot,
-    unsigned int* __restrict__ trace_block_end) {
+    unsigned int* __restrict__ trace_block_end, bool non_causal) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr int kChunk = D / 32;
     constexpr int BK = 4096 / D; // K + V = 2 * BK * D * 2 bytes = 16 KiB
@@ -5654,7 +5655,8 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
             bool any = false;
 #pragma unroll
             for (int i = 0; i < NQ; ++i) {
-                act[i] = qv_ok[i] && s <= qv_pos[i] && s >= qv_sbegin[i];
+                const int attend_hi = non_causal ? qpos_tile_max : qv_pos[i];
+                act[i] = qv_ok[i] && s <= attend_hi && s >= qv_sbegin[i];
                 any = any || act[i];
             }
             if (!any) continue;
@@ -8353,6 +8355,21 @@ __launch_bounds__(128) __global__ void attn_gate_softplus_mul_kernel(
     const float sp = g > 20.0f ? g : log1pf(expf(g));
     float* p = out + (std::uint64_t(t) * heads + h) * head_dim;
     for (int d = int(threadIdx.x); d < head_dim; d += 128) p[d] *= sp;
+}
+
+__launch_bounds__(128) __global__ void attn_gate_sigmoid_head_mul_kernel(
+    float* __restrict__ out, const float* __restrict__ gate, int tokens, int heads,
+    int head_dim, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int block = int(blockIdx.x);
+    const int t = block / heads;
+    const int h = block % heads;
+    if (t >= tokens) return;
+    const float g = gate[std::uint64_t(t) * heads + h];
+    const float sg = 1.0f / (1.0f + expf(-g));
+    float* p = out + (std::uint64_t(t) * heads + h) * head_dim;
+    for (int d = int(threadIdx.x); d < head_dim; d += 128) p[d] *= sg;
 }
 
 __launch_bounds__(256) __global__ void attn_gate_sigmoid_mul_kernel(
@@ -15477,7 +15494,8 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
                        const std::uint16_t* v_cache, int tokens, int pos0, int max_context,
                        int q_heads, int kv_heads, int head_dim, float* out,
                        hipStream_t stream, float score_scale, int window, int cache_rows,
-                       float* split_state, int split_chunks, const int* pos_dev) {
+                       float* split_state, int split_chunks, const int* pos_dev,
+                       bool non_causal) {
     if (tokens <= 0) return;
     if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
     if (split_state != nullptr && split_chunks > 1 && tokens <= 8) {
@@ -15526,7 +15544,7 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
                 std::uint64_t(tokens) * q_heads * head_dim * 4ull);
             attention_gqa_grouped_kernel<<<grid, threads, gsmem, stream>>>(
                 q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, head_dim,
-                out, score_scale, window, cache_rows, ts.slot, ts.block_end);
+                out, score_scale, window, cache_rows, ts.slot, ts.block_end, non_causal);
             ::rocminfer::detail::trace_end_kernel();
             ROCMINFER_HIP_CHECK(hipGetLastError());
             return;
@@ -15557,7 +15575,7 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
                     static_cast<unsigned>(fsmem), qbytes + kvbytes, qbytes);
                 attention_gqa_prefill_kernel<D, NQ><<<dim3(gx, gy, 1), 256, fsmem, stream>>>(
                     q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-                    score_scale, window, cache_rows, ts.slot, ts.block_end);
+                    score_scale, window, cache_rows, ts.slot, ts.block_end, non_causal);
                 ::rocminfer::detail::trace_end_kernel();
                 ROCMINFER_HIP_CHECK(hipGetLastError());
             };
@@ -17708,6 +17726,19 @@ void attn_gate_sigmoid_mul_f32(float* out, const float* gate, int n, hipStream_t
     auto ts = ::rocminfer::detail::trace_begin_kernel("attn_gate_sigmoid_mul_kernel", grid, 1,
                                                        1, 256, 1, 1, 0, bytes, bytes);
     attn_gate_sigmoid_mul_kernel<<<grid, 256, 0, stream>>>(out, gate, n, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+void attn_gate_sigmoid_head_mul_f32(float* out, const float* gate, int tokens, int heads,
+                                     int head_dim, hipStream_t stream) {
+    if (tokens <= 0 || heads <= 0 || head_dim <= 0) return;
+    const unsigned grid = static_cast<unsigned>(tokens * heads);
+    const std::uint64_t bytes = std::uint64_t(tokens) * heads * head_dim * 4ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel("attn_gate_sigmoid_head_mul_kernel",
+                                                       grid, 1, 1, 128, 1, 1, 0, bytes, bytes);
+    attn_gate_sigmoid_head_mul_kernel<<<grid, 128, 0, stream>>>(out, gate, tokens, heads,
+                                                                 head_dim, ts.slot, ts.block_end);
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }

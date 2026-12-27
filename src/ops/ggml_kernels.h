@@ -146,7 +146,8 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
                        int q_heads, int kv_heads, int head_dim, float* out,
                        hipStream_t stream, float score_scale = 0.0f, int window = 0,
                        int cache_rows = 0, float* split_state = nullptr,
-                       int split_chunks = 0, const int* pos_dev = nullptr);
+                       int split_chunks = 0, const int* pos_dev = nullptr,
+                       bool non_causal = false);
 // Host-staged BF16 GQA attention: accumulate a chunk [chunk_pos0, chunk_pos0 + chunk_rows)
 // of a BF16 K/V staging buffer into per-(token, query head, warp) online-softmax state (same
 // row order as attention_gqa_f32), then finalize all chunks into out.
@@ -306,6 +307,9 @@ void attn_gate_softplus_mul_f32(float* out, const float* gate, int tokens, int h
                                  int head_dim, hipStream_t stream);
 // Elementwise attention output gate: out[i] *= sigmoid(gate[i]) for n elements.
 void attn_gate_sigmoid_mul_f32(float* out, const float* gate, int n, hipStream_t stream);
+// Per-head sigmoid attention output gate: out[t, h, d] *= sigmoid(gate[t, h]).
+void attn_gate_sigmoid_head_mul_f32(float* out, const float* gate, int tokens, int heads,
+                                     int head_dim, hipStream_t stream);
 void row_store_bf16(std::uint16_t* dst, const float* src, int tokens, int pos0, int width,
                     int max_context, hipStream_t stream);
 // DeepSeek-V2 MLA: q_absorbed[t,h,0..512) = W_k[h]^T q_nope[t,h] using Q4_K rows of

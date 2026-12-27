@@ -136,6 +136,22 @@ moves the decode total to ~82 tok/s.
 
 ## Laguna-XS.2 (`E:\Laguna-XS.2-IQ4_XS.gguf`, architecture `laguna`)
 
+### DFlash speculative decoding (opt-in, `--dflash FILE [--dflash-tokens N]`)
+
+The drafter GGUFs `E:\laguna-xs21-dflash-q4.gguf` and
+`E:\Laguna-XS-2.1-DFlash-ik_llama-Q8_0.gguf` load with the official-style layout
+(`qwen35-dflash-draft`, `dflash.fc.weight`, `dflash.aux_hidden_norm.<i>`,
+`dflash.hidden_norm.weight`, `post_attention_norm.weight` as the FFN norm), and the
+drafter attention runs non-causal over the block. Target outputs remain exact, but with
+the Laguna-XS.2 target acceptance is 0 (`accepted=1` every step) and speculative decode
+is slower (~25 tok/s vs ~42 tok/s without DFlash). A PyTorch re-implementation of the
+drafter from the GGUF matches our implementation; sweeping RoPE base (10000/500000),
+interleaved vs half-split RoPE, gate mode (softplus/sigmoid/none), target-layer shift
+(0/1), target layers `1,9,17,36,39`, and skipping the context KV injection all still
+give 0 acceptance. The drafter metadata names Laguna-XS 2.1 while the target is XS.2, so
+the likely cause is a draft/target artifact mismatch. DFlash stays opt-in and disabled by
+default.
+
 Artifact: 18.09 GB, 40 layers, hidden 2048, per-layer heads 48 (every 4th) / 64 (SWA),
 8 KV heads, head 128, 256 experts top-8, shared expert 512, window 512, 100,352 vocab.
 
@@ -233,6 +249,11 @@ lookups read from the host mapping.
 
 IDs for p333:
 `7314 7673 1440 321 1970 9191 13 561 27510 12669 369 264 4618 5792 12669 314`.
+
+Rejected: shared-memory activation staging in `matmul_decode_kernel` for block-256 types
+(two `__syncthreads()` per block) gave p333 prefill 825.2 tok/s but decode 37.10 tok/s
+(3-run median, identical IDs) vs 47.69 tok/s before; Muse p12 decode 12.63 vs 16.5-16.7.
+Reverted; after revert Qwen3.5-9B p333 measured 825.9 / 47.96 tok/s.
 
 ## Llama-3.2-1B-Instruct Q8_0
 

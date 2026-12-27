@@ -3371,6 +3371,7 @@ struct GenericRuntime::Impl {
     int dflash_window = 0;
     float dflash_eps = 1e-6f;
     float dflash_rope_base = 500000.0f;
+    bool dflash_rope_interleaved = false;
     int dflash_state_slots = 1;
     int dflash_cache_rows = 1;
     std::size_t dflash_k_seq_bytes = 0;
@@ -3400,6 +3401,27 @@ struct GenericRuntime::Impl {
         return src;
     }
 
+    /**
+     * @brief Parse and plan a DFlash drafter GGUF for a Laguna target.
+     *
+     * Accepts the legacy RocmInfer companion layout (`general.architecture=dflash`,
+     * `dflash.decoder_arch=laguna`, tensors `fc.weight`, `enc.aux_norm.weight`,
+     * `enc.output_norm.weight`) and official-style descendants (`qwen35-dflash-draft`,
+     * `dflash-draft`) whose metadata lives under `<arch>.`/`<arch>.dflash.` and whose
+     * tensors are aliased (`dflash.fc.weight`/`dflash_fc.weight`,
+     * `dflash.aux_hidden_norm.<i>`/`dflash_aux_hidden_norm.<i>`,
+     * `dflash.hidden_norm.weight`/`dflash_hidden_norm.weight`, and
+     * `post_attention_norm.weight` for the FFN norm).
+     *
+     * Diagnostic overrides (not needed for normal use):
+     *  - `ROCMINFER_RDNA2_DFLASH_DEBUG=1`: print top-5 draft logits per mask position.
+     *  - `ROCMINFER_RDNA2_DFLASH_ROPE_BASE`: override RoPE theta.
+     *  - `ROCMINFER_RDNA2_DFLASH_ROPE_INTERLEAVED=0|1`: select interleaved vs half-split RoPE.
+     *  - `ROCMINFER_RDNA2_DFLASH_GATE=softplus|sigmoid|none`: attention-gate mode.
+     *  - `ROCMINFER_RDNA2_DFLASH_LAYER_SHIFT`: shift captured target layer indices.
+     *  - `ROCMINFER_RDNA2_DFLASH_TARGET_LAYERS=a,b,...`: override target layer list.
+     *  - `ROCMINFER_RDNA2_DFLASH_SKIP_CTX=1`: skip target-feature KV injection.
+     */
     void prepare_dflash() {
         dflash_gguf =
             std::make_unique<GgufFile>(artifact::parse_gguf_file(options.dflash_model_path));
@@ -3407,50 +3429,85 @@ struct GenericRuntime::Impl {
         GgufFile& dg = *dflash_gguf;
         const std::string darch =
             dg.value("general.architecture").require_string("general.architecture");
-        if (darch != "dflash")
-            throw std::runtime_error("DFlash: expected general.architecture=dflash, got " +
-                                     darch);
-        if (!dg.contains("dflash.decoder_arch") ||
-            dg.value("dflash.decoder_arch").require_string("dflash.decoder_arch") != "laguna")
-            throw std::runtime_error("DFlash: only dflash.decoder_arch=laguna is supported");
-        dflash_block_size =
-            static_cast<int>(dg.value("dflash.block_size").require_u64("dflash.block_size"));
-        dflash_layer_count =
-            static_cast<int>(dg.value("dflash.block_count").require_u64("dflash.block_count"));
-        dflash_hidden = static_cast<int>(
-            dg.value("dflash.embedding_length").require_u64("dflash.embedding_length"));
-        dflash_heads = static_cast<int>(dg.value("dflash.attention.head_count")
-                                            .require_u64("dflash.attention.head_count"));
-        dflash_kv_heads = static_cast<int>(dg.value("dflash.attention.head_count_kv")
-                                                .require_u64("dflash.attention.head_count_kv"));
-        dflash_head_dim = static_cast<int>(dg.value("dflash.attention.key_length")
-                                               .require_u64("dflash.attention.key_length"));
-        dflash_ff = static_cast<int>(
-            dg.value("dflash.feed_forward_length").require_u64("dflash.feed_forward_length"));
-        dflash_eps = static_cast<float>(dg.value("dflash.attention.layer_norm_rms_epsilon")
-                                            .require_f64("dflash.attention.layer_norm_rms_epsilon"));
-        if (dg.contains("dflash.rope.freq_base"))
-            dflash_rope_base = static_cast<float>(
-                dg.value("dflash.rope.freq_base").require_f64("dflash.rope.freq_base"));
-        if (dg.contains("dflash.attention.sliding_window"))
-            dflash_window = static_cast<int>(dg.value("dflash.attention.sliding_window")
-                                                 .require_u64("dflash.attention.sliding_window"));
+        // Three DFlash GGUF layouts are accepted:
+        //  * "dflash": legacy RocmInfer companion, keys under "dflash.*", tensors
+        //    "fc.weight", "enc.aux_norm.weight", "enc.output_norm.weight", "output_norm.weight".
+        //  * "qwen35-dflash-draft" / "dflash-draft": official-style dflash GGUFs, metadata
+        //    under "<arch>." (attention/block_count/embedding_length) and "<arch>.dflash."
+        //    (block_size/target_layer_ids/mask_token_id), tensors aliased as
+        //    "dflash.fc.weight" or "dflash_fc.weight", per-layer "dflash.aux_hidden_norm.<i>"
+        //    or "dflash_aux_hidden_norm.<i>", "dflash.hidden_norm.weight" or
+        //    "dflash_hidden_norm.weight", and "post_attention_norm.weight" for the FFN norm.
+        const bool legacy = darch == "dflash";
+        if (!legacy && darch != "qwen35-dflash-draft" && darch != "dflash-draft")
+            throw std::runtime_error("DFlash: unsupported architecture '" + darch + "'");
+        const std::string ak = legacy ? std::string("dflash.") : (darch + ".");
+        const std::string dk = legacy ? std::string("dflash.") : (darch + ".dflash.");
+        auto key_str = [&](const std::string& base, const char* suffix) {
+            return base + suffix;
+        };
+        auto get_u64 = [&](const std::string& key) -> std::uint64_t {
+            return dg.value(key).require_u64(key.c_str());
+        };
+        auto get_f64 = [&](const std::string& key) -> double {
+            return dg.value(key).require_f64(key.c_str());
+        };
+        if (legacy) {
+            if (!dg.contains("dflash.decoder_arch") ||
+                dg.value("dflash.decoder_arch").require_string("dflash.decoder_arch") != "laguna")
+                throw std::runtime_error("DFlash: only dflash.decoder_arch=laguna is supported");
+        } else {
+            const std::string lkey = dk + "laguna";
+            if (dg.contains(lkey) && !dg.value(lkey).require_bool(lkey.c_str()))
+                throw std::runtime_error("DFlash: only laguna drafters are supported");
+        }
+        dflash_block_size = static_cast<int>(get_u64(dk + "block_size"));
+        dflash_layer_count = static_cast<int>(
+            get_u64(key_str(ak, legacy ? "block_count" : "block_count")));
+        dflash_hidden = static_cast<int>(get_u64(ak + "embedding_length"));
+        dflash_heads = static_cast<int>(get_u64(ak + "attention.head_count"));
+        dflash_kv_heads = static_cast<int>(get_u64(ak + "attention.head_count_kv"));
+        dflash_head_dim = static_cast<int>(get_u64(ak + "attention.key_length"));
+        dflash_ff = static_cast<int>(get_u64(ak + "feed_forward_length"));
+        dflash_eps = static_cast<float>(get_f64(ak + "attention.layer_norm_rms_epsilon"));
+        if (dg.contains(ak + "rope.freq_base"))
+            dflash_rope_base = static_cast<float>(get_f64(ak + "rope.freq_base"));
+        if (dg.contains(ak + "attention.sliding_window"))
+            dflash_window = static_cast<int>(get_u64(ak + "attention.sliding_window"));
         else
             // Official Laguna-S-2.1 DFlash trains all 6 decoder layers with SWA 512 (the early
             // GGUF conversions omitted this key; keep the trained mask). The pre-fix metadata
             // caused acceptance collapse past a few thousand tokens.
             dflash_window = 512;
-        const auto& tl = dg.value("dflash.target_layers").require_ints("dflash.target_layers");
-        dflash_target_layers.clear();
-        for (std::uint64_t v : tl) {
-            if (v > 1024) throw std::runtime_error("DFlash: target layer id out of range");
-            dflash_target_layers.push_back(static_cast<int>(v));
+        {
+            const std::string tlkey = dk + (legacy ? "target_layers" : "target_layer_ids");
+            const auto& tl = dg.value(tlkey).require_ints(tlkey.c_str());
+            dflash_target_layers.clear();
+            for (std::uint64_t v : tl) {
+                if (v > 1024) throw std::runtime_error("DFlash: target layer id out of range");
+                dflash_target_layers.push_back(static_cast<int>(v));
+            }
         }
         if (dflash_target_layers.empty())
             throw std::runtime_error("DFlash: target_layers is empty");
-        if (dg.contains("tokenizer.ggml.mask_token_id"))
-            dflash_mask_id = static_cast<int>(dg.value("tokenizer.ggml.mask_token_id")
-                                                  .require_u64("tokenizer.ggml.mask_token_id"));
+        if (const char* tl_env = std::getenv("ROCMINFER_RDNA2_DFLASH_TARGET_LAYERS")) {
+            std::vector<int> override;
+            const std::string text = tl_env;
+            std::size_t p0 = 0;
+            while (p0 <= text.size()) {
+                const std::size_t comma = text.find(',', p0);
+                const std::string part = text.substr(
+                    p0, comma == std::string::npos ? std::string::npos : comma - p0);
+                if (!part.empty()) override.push_back(std::atoi(part.c_str()));
+                if (comma == std::string::npos) break;
+                p0 = comma + 1;
+            }
+            if (!override.empty()) dflash_target_layers = override;
+        }
+        if (dg.contains(dk + "mask_token_id"))
+            dflash_mask_id = static_cast<int>(get_u64(dk + "mask_token_id"));
+        else if (dg.contains("tokenizer.ggml.mask_token_id"))
+            dflash_mask_id = static_cast<int>(get_u64("tokenizer.ggml.mask_token_id"));
         if (dflash_block_size <= 1 || dflash_layer_count <= 0 || dflash_hidden <= 0 ||
             dflash_heads <= 0 || dflash_kv_heads <= 0 || dflash_head_dim <= 0 ||
             dflash_heads % dflash_kv_heads != 0 || dflash_ff <= 0)
@@ -8523,10 +8580,55 @@ struct GenericRuntime::Impl {
             if (id < 0 || id > lag.layers)
                 throw std::runtime_error("DFlash target layer id exceeds Laguna depth");
         if (dflash_aux_norm.meta.name.empty()) {
-            dflash_fc = dflash_load_tensor("fc.weight");
-            dflash_aux_norm = dflash_load_tensor("enc.aux_norm.weight");
-            dflash_enc_output_norm = dflash_load_tensor("enc.output_norm.weight");
-            dflash_output_norm = dflash_load_tensor("output_norm.weight");
+            auto dflash_has = [&](const std::string& n) { return dflash_gguf->has_tensor(n); };
+            auto dflash_load_first = [&](std::initializer_list<const char*> names) {
+                for (const char* n : names)
+                    if (dflash_has(n)) return dflash_load_tensor(n);
+                throw std::runtime_error(std::string("DFlash: missing tensor '") + *names.begin() +
+                                         "'");
+            };
+            dflash_fc = dflash_load_first(
+                {"fc.weight", "dflash.fc.weight", "dflash_fc.weight"});
+            if (dflash_has("enc.aux_norm.weight")) {
+                dflash_aux_norm = dflash_load_tensor("enc.aux_norm.weight");
+            } else {
+                // Official-style GGUFs store one [hidden] aux norm per target layer
+                // (dflash.aux_hidden_norm.<i> or dflash_aux_hidden_norm.<i>). Pack them into
+                // the [aux][hidden] layout expected by rmsnorm_aux_pack_f32.
+                std::string aux_prefix;
+                for (const char* cand : {"dflash.aux_hidden_norm.", "dflash_aux_hidden_norm.",
+                                          "aux_hidden_norm."}) {
+                    if (dflash_has(std::string(cand) + "0.weight")) {
+                        aux_prefix = cand;
+                        break;
+                    }
+                }
+                if (aux_prefix.empty())
+                    throw std::runtime_error("DFlash: missing aux_hidden_norm tensors");
+                const std::size_t aux_ct = dflash_target_layers.size();
+                dflash_aux_norm.meta.name = "enc.aux_norm.weight";
+                dflash_aux_norm.meta.dims = {static_cast<std::uint64_t>(dflash_hidden),
+                                              static_cast<std::uint64_t>(aux_ct)};
+                dflash_aux_norm.dev = DeviceBuffer::allocate(
+                    aux_ct * static_cast<std::size_t>(dflash_hidden) * 4, "enc.aux_norm");
+                for (std::size_t i = 0; i < aux_ct; ++i) {
+                    DFlashTensor part = dflash_load_tensor(
+                        aux_prefix + std::to_string(i) + ".weight");
+                    if (part.meta.dims.size() != 1 ||
+                        static_cast<int>(part.meta.dims[0]) != dflash_hidden)
+                        throw std::runtime_error("DFlash aux_hidden_norm geometry mismatch");
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+                        static_cast<std::uint8_t*>(dflash_aux_norm.dev.data()) +
+                            i * static_cast<std::size_t>(dflash_hidden) * 4,
+                        part.dev.data(), static_cast<std::size_t>(dflash_hidden) * 4,
+                        hipMemcpyDeviceToDevice, stream.handle()));
+                }
+                stream.synchronize();
+            }
+            dflash_enc_output_norm = dflash_load_first(
+                {"enc.output_norm.weight", "dflash.hidden_norm.weight",
+                 "dflash_hidden_norm.weight", "hidden_norm.weight"});
+            dflash_output_norm = dflash_load_first({"output_norm.weight"});
             if (dflash_aux_norm.meta.dims.size() < 2 ||
                 static_cast<int>(dflash_aux_norm.meta.dims[1]) !=
                     static_cast<int>(dflash_target_layers.size()))
@@ -8554,7 +8656,11 @@ struct GenericRuntime::Impl {
                 w.attn_norm = dflash_load_tensor(p + "attn_norm.weight");
                 w.q_norm = dflash_load_tensor(p + "attn_q_norm.weight");
                 w.k_norm = dflash_load_tensor(p + "attn_k_norm.weight");
-                w.ffn_norm = dflash_load_tensor(p + "ffn_norm.weight");
+                // Some conversions name the FFN pre-norm "post_attention_norm" (the HF
+                // post_attention_layernorm); accept either spelling.
+                w.ffn_norm = dflash_has(p + "ffn_norm.weight")
+                                  ? dflash_load_tensor(p + "ffn_norm.weight")
+                                  : dflash_load_tensor(p + "post_attention_norm.weight");
                 w.attn_q = dflash_load_tensor(p + "attn_q.weight");
                 w.attn_k = dflash_load_tensor(p + "attn_k.weight");
                 w.attn_v = dflash_load_tensor(p + "attn_v.weight");
@@ -8570,6 +8676,10 @@ struct GenericRuntime::Impl {
             }
         }
         const int half = dflash_head_dim / 2;
+        if (const char* rb = std::getenv("ROCMINFER_RDNA2_DFLASH_ROPE_BASE"))
+            if (*rb) dflash_rope_base = static_cast<float>(std::atof(rb));
+        if (const char* ri = std::getenv("ROCMINFER_RDNA2_DFLASH_ROPE_INTERLEAVED"))
+            dflash_rope_interleaved = ri != nullptr && std::atoi(ri) != 0;
         std::vector<float> inv_freq(static_cast<std::size_t>(half));
         for (int p = 0; p < half; ++p)
             inv_freq[static_cast<std::size_t>(p)] =
@@ -8640,8 +8750,10 @@ struct GenericRuntime::Impl {
     void dflash_capture_layer(int layer_id, const float* x, int tokens) {
         if (!dflash_active || !dflash_capture_armed) return;
         const int H = dflash_hidden;
+        const char* sh_env = std::getenv("ROCMINFER_RDNA2_DFLASH_LAYER_SHIFT");
+        const int shift = sh_env ? std::atoi(sh_env) : 0;
         for (std::size_t k = 0; k < dflash_target_layers.size(); ++k) {
-            if (dflash_target_layers[k] != layer_id) continue;
+            if (dflash_target_layers[k] + shift != layer_id) continue;
             float* dst = dflash_capture.as<float>() +
                          k * dflash_capture_rows * static_cast<std::size_t>(H);
             ROCMINFER_TRACE_CALL(ops::ggml::copy_f32(x, dst, tokens * H, stream.handle()),
@@ -8684,6 +8796,18 @@ struct GenericRuntime::Impl {
                                                  dflash_eps, rows, H,
                                                  dflash_enc_g.as<float>(), stream_h),
                           "dflash.enc_norm", rows, H, H);
+        if (std::getenv("ROCMINFER_RDNA2_DFLASH_DEBUG")) {
+            std::vector<float> host(static_cast<std::size_t>(rows) * H);
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(host.data(), dflash_enc_g.as<float>(),
+                                                host.size() * 4, hipMemcpyDeviceToHost,
+                                                stream_h));
+            stream.synchronize();
+            double ss = 0.0;
+            for (float xv : host) ss += double(xv) * double(xv);
+            std::fprintf(stderr,
+                         "[dflash-dbg] enc rows=%d rms=%.4f first=%.4f %.4f %.4f %.4f\n", rows,
+                         std::sqrt(ss / double(host.size())), host[0], host[1], host[2], host[3]);
+        }
     }
 
     // Inject `rows` encoded target rows starting at encoder row `row_offset` into DFlash cache
@@ -8699,14 +8823,11 @@ struct GenericRuntime::Impl {
         const float* enc = dflash_enc_g.as<float>() + static_cast<std::size_t>(row_offset) * H;
         auto stream_h = stream.handle();
         for (DFlashLayer& w : dflash_layers) {
-            ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(enc, w.attn_norm.dev.as<float>(),
-                                                     dflash_eps, rows, H,
-                                                     dflash_kv_norm.as<float>(), stream_h),
-                              "dflash.inject_norm", rows, H, H);
-            dflash_linear(w.attn_k, dflash_kv_norm.as<float>(), rows, KV,
-                          dflash_kcur.as<float>(), "dflash.inject_k");
-            dflash_linear(w.attn_v, dflash_kv_norm.as<float>(), rows, KV,
-                          dflash_vcur.as<float>(), "dflash.inject_v");
+            // DFlash formula: K_i = W_i^K H_t and V_i = W_i^V H_t, i.e. the fused target
+            // context features are projected directly without the draft layer's attn_norm
+            // (attn_norm is only applied to draft token embeddings).
+            dflash_linear(w.attn_k, enc, rows, KV, dflash_kcur.as<float>(), "dflash.inject_k");
+            dflash_linear(w.attn_v, enc, rows, KV, dflash_vcur.as<float>(), "dflash.inject_v");
             ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_heads_f32(
                                   dflash_kcur.as<float>(), w.k_norm.dev.as<float>(),
                                   dflash_eps, rows, dflash_kv_heads, dflash_head_dim,
@@ -8715,7 +8836,7 @@ struct GenericRuntime::Impl {
             ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_f32(
                                   dflash_kcur.as<float>(), pos0, rows, dflash_kv_heads,
                                   dflash_head_dim, 0, dflash_head_dim,
-                                  dflash_freq_dev.as<float>(), false, stream_h),
+                                  dflash_freq_dev.as<float>(), dflash_rope_interleaved, stream_h),
                               "dflash.inject_rope", rows, KV, dflash_head_dim);
             if (generic_kv_rot4) {
                 ROCMINFER_TRACE_CALL(ops::ggml::kv_store_rot(
@@ -8740,6 +8861,7 @@ struct GenericRuntime::Impl {
     }
 
     void dflash_process_captured(int rows, int pos0) {
+        if (std::getenv("ROCMINFER_RDNA2_DFLASH_SKIP_CTX")) return;
         dflash_encode_captured(rows);
         dflash_inject_encoded(0, 0, rows, pos0);
     }
@@ -8761,14 +8883,10 @@ struct GenericRuntime::Impl {
         const float* enc = dflash_enc_g.as<float>();
         auto stream_h = stream.handle();
         for (DFlashLayer& w : dflash_layers) {
-            ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(enc, w.attn_norm.dev.as<float>(),
-                                                     dflash_eps, rows, H,
-                                                     dflash_kv_norm.as<float>(), stream_h),
-                              "dflash.inject_norm", rows, H, H);
-            dflash_linear(w.attn_k, dflash_kv_norm.as<float>(), rows, KV,
-                          dflash_kcur.as<float>(), "dflash.inject_k");
-            dflash_linear(w.attn_v, dflash_kv_norm.as<float>(), rows, KV,
-                          dflash_vcur.as<float>(), "dflash.inject_v");
+            // Same as the single-sequence injector: project the fused target features
+            // directly (K_i = W_i^K H_t, V_i = W_i^V H_t), without attn_norm.
+            dflash_linear(w.attn_k, enc, rows, KV, dflash_kcur.as<float>(), "dflash.inject_k");
+            dflash_linear(w.attn_v, enc, rows, KV, dflash_vcur.as<float>(), "dflash.inject_v");
             ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_heads_f32(
                                   dflash_kcur.as<float>(), w.k_norm.dev.as<float>(),
                                   dflash_eps, rows, dflash_kv_heads, dflash_head_dim,
@@ -8777,7 +8895,7 @@ struct GenericRuntime::Impl {
             ROCMINFER_TRACE_CALL(ops::ggml::rope_rows_f32(
                                   dflash_kcur.as<float>(), positions.data(), rows,
                                   dflash_kv_heads, dflash_head_dim, 0, dflash_head_dim,
-                                  dflash_freq_dev.as<float>(), false, stream_h, 0, 0, 1.0f),
+                                  dflash_freq_dev.as<float>(), dflash_rope_interleaved, stream_h, 0, 0, 1.0f),
                               "dflash.inject_rope", rows, KV, dflash_head_dim);
             for (int r = 0; r < rows;) {
                 const int seq = seqs[static_cast<std::size_t>(r)];
@@ -8853,12 +8971,12 @@ struct GenericRuntime::Impl {
                               "dflash.k_norm", Tb, KV, dflash_head_dim);
             ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_f32(q, pos0, Tb, dflash_heads,
                                                       dflash_head_dim, 0, dflash_head_dim,
-                                                      dflash_freq_dev.as<float>(), false,
+                                                      dflash_freq_dev.as<float>(), dflash_rope_interleaved,
                                                       stream_h),
                               "dflash.rope_q", Tb, Q, dflash_head_dim);
             ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_f32(k, pos0, Tb, dflash_kv_heads,
                                                       dflash_head_dim, 0, dflash_head_dim,
-                                                      dflash_freq_dev.as<float>(), false,
+                                                      dflash_freq_dev.as<float>(), dflash_rope_interleaved,
                                                       stream_h),
                               "dflash.rope_k", Tb, KV, dflash_head_dim);
             if (generic_kv_rot4) {
@@ -8888,13 +9006,25 @@ struct GenericRuntime::Impl {
                 ROCMINFER_TRACE_CALL(ops::ggml::attention_gqa_f32(
                                       q, kc, vc, Tb, pos0, max_context, dflash_heads,
                                       dflash_kv_heads, dflash_head_dim, attn_out, stream_h,
-                                      0.0f, dflash_window, dflash_cache_rows),
+                                      0.0f, dflash_window, dflash_cache_rows, nullptr, 0,
+                                      nullptr, true),
                                   "dflash.attention", Tb, Q, dflash_head_dim);
             }
             dflash_linear(w.attn_gate, norm, Tb, dflash_heads, gate, "dflash.attn_gate");
-            ROCMINFER_TRACE_CALL(ops::ggml::attn_gate_softplus_mul_f32(
-                                  attn_out, gate, Tb, dflash_heads, dflash_head_dim, stream_h),
-                              "dflash.attn_gate_mul", Tb, Q, 0);
+            const char* dg_mode = std::getenv("ROCMINFER_RDNA2_DFLASH_GATE");
+            if (dg_mode != nullptr && std::strcmp(dg_mode, "none") == 0) {
+                // diagnostic: no gate multiply
+            } else if (dg_mode != nullptr && std::strcmp(dg_mode, "sigmoid") == 0) {
+                // diagnostic: sigmoid per-head gate
+                ROCMINFER_TRACE_CALL(ops::ggml::attn_gate_sigmoid_head_mul_f32(
+                                          attn_out, gate, Tb, dflash_heads, dflash_head_dim,
+                                          stream_h),
+                                      "dflash.attn_gate_mul", Tb, Q, 0);
+            } else {
+                ROCMINFER_TRACE_CALL(ops::ggml::attn_gate_softplus_mul_f32(
+                                      attn_out, gate, Tb, dflash_heads, dflash_head_dim, stream_h),
+                                  "dflash.attn_gate_mul", Tb, Q, 0);
+            }
             dflash_linear(w.attn_output, attn_out, Tb, H, proj, "dflash.attn_output");
             ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, proj, Tb * H, stream_h),
                               "dflash.add", Tb, H, 0);
@@ -8920,6 +9050,33 @@ struct GenericRuntime::Impl {
         linear(*lag_output, 0, lag.vocab, H, dflash_final.as<float>(), nd, lag.vocab,
                logits_buf.as<float>(), nullptr, true);
         const int valid = static_cast<int>(tokenizer.public_token_count());
+        if (std::getenv("ROCMINFER_RDNA2_DFLASH_DEBUG")) {
+            std::vector<float> host_logits(std::size_t(nd) * std::size_t(lag.vocab));
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(host_logits.data(), logits_buf.as<float>(),
+                                                host_logits.size() * 4,
+                                                hipMemcpyDeviceToHost, stream_h));
+            stream.synchronize();
+            for (int r = 0; r < nd; ++r) {
+                const float* row = host_logits.data() + std::size_t(r) * std::size_t(lag.vocab);
+                int best[5] = {-1, -1, -1, -1, -1};
+                float bv[5] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+                for (int v = 0; v < valid; ++v) {
+                    const float xv = row[v];
+                    if (xv <= bv[4]) continue;
+                    int slot = 4;
+                    while (slot > 0 && xv > bv[slot - 1]) {
+                        bv[slot] = bv[slot - 1];
+                        best[slot] = best[slot - 1];
+                        --slot;
+                    }
+                    bv[slot] = xv;
+                    best[slot] = v;
+                }
+                std::fprintf(stderr, "[dflash-dbg] pos=%d top:", pos0 + 1 + r);
+                for (int j = 0; j < 5; ++j) std::fprintf(stderr, " %d(%.2f)", best[j], bv[j]);
+                std::fprintf(stderr, "\n");
+            }
+        }
         ops::ggml::argmax_rows_f32(logits_buf.as<float>(), nd, lag.vocab, valid,
                                    argmax_ids_dev.as<std::int32_t>(), stream_h);
         const std::size_t bytes = static_cast<std::size_t>(nd) * 4;
@@ -9039,13 +9196,13 @@ struct GenericRuntime::Impl {
                 ROCMINFER_TRACE_CALL(ops::ggml::rope_rows_f32(
                                       q, row_pos.data(), total_rows, dflash_heads,
                                       dflash_head_dim, 0, dflash_head_dim,
-                                      dflash_freq_dev.as<float>(), false, stream_h, 0, 0,
+                                      dflash_freq_dev.as<float>(), dflash_rope_interleaved, stream_h, 0, 0,
                                       1.0f),
                                   "dflash.rope_q", total_rows, Q, dflash_head_dim);
                 ROCMINFER_TRACE_CALL(ops::ggml::rope_rows_f32(
                                       k, row_pos.data(), total_rows, dflash_kv_heads,
                                       dflash_head_dim, 0, dflash_head_dim,
-                                      dflash_freq_dev.as<float>(), false, stream_h, 0, 0,
+                                      dflash_freq_dev.as<float>(), dflash_rope_interleaved, stream_h, 0, 0,
                                       1.0f),
                                   "dflash.rope_k", total_rows, KV, dflash_head_dim);
                 for (const Seg& sg : segs) {

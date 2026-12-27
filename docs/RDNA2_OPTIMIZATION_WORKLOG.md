@@ -552,6 +552,57 @@ Full verification after these changes: `cmake --build build -j 9` RC=0;
 `ctest --test-dir build --output-on-failure` = 16/16 passed (oracles now 21 types × 11 shapes,
 2.1 s -> ~30 s total).
 
+33. **DFlash speculative layer: official GGUF layout support, CLI flags, non-causal block
+    attention, and target-artifact diagnosis** (`src/runtime/gguf_runtime_impl.h`,
+    `src/ops/ggml_ops.hip`, `src/ops/ggml_kernels.h`, `tools/run.cpp`):
+    - `prepare_dflash`/`load_dflash_model` now accept the official-style drafter GGUFs
+      (`general.architecture=qwen35-dflash-draft` or `dflash-draft`, metadata under
+      `<arch>.`/`<arch>.dflash.`, tensors `dflash.fc.weight`/`dflash_fc.weight`,
+      `dflash.aux_hidden_norm.<i>`/`dflash_aux_hidden_norm.<i>`,
+      `dflash.hidden_norm.weight`/`dflash_hidden_norm.weight`, and
+      `post_attention_norm.weight` as the FFN norm) in addition to the legacy
+      `general.architecture=dflash` companion (`dflash.decoder_arch=laguna`). Metadata and
+      tensor aliases are resolved at load; no weight copies or sidecars are written.
+    - `tools/run.cpp` gained `--dflash FILE` and `--dflash-tokens N`.
+    - `attention_gqa_f32`, `attention_gqa_grouped_kernel` and
+      `attention_gqa_prefill_kernel` gained a `non_causal` flag (default `false`) so the
+      drafter's block attention lets every mask position attend to all block tokens; target
+      attention is unchanged.
+    - Target layer features are injected into the drafter KV without `attn_norm` (the fused
+      target features are already normalized), and `attn_gate_sigmoid_head_mul_f32` was
+      added to apply the per-head sigmoid attention gate.
+    - Diagnosis: using `E:\Laguna-XS.2-IQ4_XS.gguf` + `E:\laguna-xs21-dflash-q4.gguf`
+      (and the Q8_0 drafter), the drafter produces valid logits but acceptance is 0
+      (`accepted=1` every step) and decode slows from ~42 to ~25 tok/s; target outputs stay
+      exact. A PyTorch re-implementation of the drafter from the GGUF matches our
+      implementation (RMS-norm, RoPE, gate, FFN), and sweeping rope base 10000/500000,
+      interleaved 0/1, gate softplus/sigmoid/none, target-layer shift 0/1, target layers
+      `1,9,17,36,39`, and skipping the context KV injection all still give 0 acceptance.
+      The drafter metadata names Laguna-XS 2.1 while the target is XS.2, so this is most
+      likely a draft/target artifact mismatch rather than an engine bug; DFlash remains
+      opt-in and does not change target outputs.
+    - Diagnostic env knobs documented in `prepare_dflash`: `ROCMINFER_RDNA2_DFLASH_DEBUG`,
+      `_ROPE_BASE`, `_ROPE_INTERLEAVED`, `_GATE`, `_LAYER_SHIFT`, `_TARGET_LAYERS`,
+      `_SKIP_CTX`.
+    - Verification: `cmake --build build -j 9` RC=0; `ctest --test-dir build --output-on-failure`
+      16/16 passed.
+
+34. **Rejected: shared-memory activation staging for block-256 decode GEMV**
+    (`src/ops/ggml_ops.hip`, `matmul_decode_kernel`): staging the 256-value activation
+    block in LDS once per workgroup (two `__syncthreads()` per block, `s_x[NT*288]`,
+    reading via `load_x8_padded`) was functionally correct (`ops_matmul_oracles` PASS,
+    `matmul oracles PASS`) but slower on every measured model because the two block-wide
+    barriers per 256 values serialize the eight warps and exceed the cost of the duplicate
+    L1 hits on `x`:
+    - Qwen3.5-9B Q4_K_M p333, 3 runs (IDs
+      `7314 7673 1440 321 1970 9191 13 561 27510 12669 369 264 4618 5792 12669 314`,
+      identical): prefill 825.2 / 825.4 / 824.9 tok/s (median 825.2), decode 37.12 / 37.10 /
+      37.09 tok/s (median 37.10) vs **825.1 / 47.69** before the change (-22% decode).
+    - Muse-Glimmer p12: 47.2 prefill / 12.63 decode vs **47.3 / 16.5-16.7** before.
+    - DeepSeek2: 164.4 prefill / 107.86 decode on the 12-token smoke prompt.
+    - Reverted to the unbarriered per-warp `load_x8` path. After revert: Qwen3.5-9B p333
+      825.9 / 47.96, Muse p12 47.4 / 16.50, IDs identical. Build RC=0.
+
 ## Measured comparisons (CPU vs GPU, same artifacts)
 
 All runs were exclusive on the RX 6700 XT with default engine settings unless noted.
