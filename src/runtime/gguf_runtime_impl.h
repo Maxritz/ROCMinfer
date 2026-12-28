@@ -1182,8 +1182,16 @@ public:
             // When there is no bounded host tier and not every expert fits in VRAM, disk
             // misses go through the injected event-gated PrefillStager ring instead of a
             // direct read. (With all experts VRAM-resident the extra ring would be wasted.)
-            tcfg.ring_slots = (host_slots_ == 0 && !all_experts_fit_vram) ? 2 : 0;
-            tcfg.io_threads = 2;
+            // Ring slot count and I/O thread count are env-tunable for the staging idle-gap
+            // investigation (worklog priority #1): a larger ring allows more concurrent disk
+            // reads to overlap with GPU compute; more I/O threads parallelize disk reads.
+            {
+                const int default_ring = (host_slots_ == 0 && !all_experts_fit_vram) ? 2 : 0;
+                const char* rs_env = std::getenv("ROCMINFER_RDNA2_MOE_RING_SLOTS");
+                tcfg.ring_slots = rs_env ? std::max(0, std::atoi(rs_env)) : default_ring;
+                const char* it_env = std::getenv("ROCMINFER_RDNA2_MOE_IO_THREADS");
+                tcfg.io_threads = it_env ? std::max(1, std::atoi(it_env)) : 2;
+            }
             std::vector<int> vram_slots(static_cast<std::size_t>(layers_), 0);
             std::vector<int> host_slots(static_cast<std::size_t>(layers_), 0);
             for (std::size_t l = 0; l < layers_; ++l) {
@@ -8405,7 +8413,14 @@ struct GenericRuntime::Impl {
         auto* dev_row_ids = moe_dev_row_ids_dev.as<int>();
         const bool grouped_routes = tokens > 8;
         const int n_experts_launch = grouped_routes ? E : jobs;
-        const int max_count_launch = grouped_routes ? 48 : 1;
+        // NT cap for the grouped MoE dispatch: the maximum routes-per-expert tile the
+        // kernel processes in one pass. 48 maximizes weight reuse; lower values (16, 32)
+        // reduce register pressure (the NT=32 tiled run regressed from register pressure
+        // per the KERNEL_OPTIMIZATION_DEBATE verdict). Env-tunable for A/B experiments.
+        const int default_max_count = grouped_routes ? 48 : 1;
+        const char* mc_env = std::getenv("ROCMINFER_RDNA2_MOE_MAX_COUNT");
+        const int max_count_launch =
+            (mc_env && grouped_routes) ? std::max(1, std::atoi(mc_env)) : default_max_count;
         if (grouped_routes) {
             traced("moe.group_routes", type_name, tokens, E, topk,
                    std::uint64_t(jobs) * 12ull + std::uint64_t(E) * 32ull,

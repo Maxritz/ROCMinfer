@@ -1644,3 +1644,20 @@ hint to three grouped MoE kernels that were missing it:
 These are compiler hints that cap register usage to guarantee wave occupancy. They don't
 change the kernel algorithm or numerics. A/B gate: ctest 22/22 pass, MXFP4 oracle PASS,
 identical IDs, median kernel time unchanged or improved.
+
+#### 44.8 Configurable staging ring, I/O threads, and MoE NT cap
+
+Three env-tunable parameters for the worklog priority #1 (host-staging idle gaps)
+and the KERNEL_OPTIMIZATION_DEBATE NT experiments:
+
+- `ROCMINFER_RDNA2_MOE_RING_SLOTS=N` — overrides the PrefillStager ring slot count
+  (default 2 when no host tier and experts don't fit VRAM, 0 otherwise). A larger
+  ring allows more concurrent disk reads to overlap with GPU compute. Target: the
+  23.3 s host-staging idle / 93 GB H2D gap on staging-bound models.
+- `ROCMINFER_RDNA2_MOE_IO_THREADS=N` — overrides the PrefillStager I/O worker count
+  (default 2). More threads parallelize disk reads for disk-bound models (DeepSeek4).
+- `ROCMINFER_RDNA2_MOE_MAX_COUNT=N` — overrides the grouped MoE NT cap
+  (`max_count_launch`, default 48). Lower values (16, 32) reduce register pressure
+  (the NT=32 tiled run regressed from register pressure); higher values maximize
+  weight reuse. The tiled kernel NT is separately controlled by
+  `ROCMINFER_RDNA2_MOE_NT` (now fixed — was broken by the NINFER typo).
