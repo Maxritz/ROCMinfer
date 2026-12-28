@@ -10,14 +10,42 @@ same workload and verified with identical greedy IDs before merging.
 
 ---
 
+## Platform
+
+**Windows first.** RocmInfer is developed and tested on Windows 11 with the
+ROCm LLVM toolchain (`C:/Rocm10`) targeting the AMD Radeon RX 6700 XT
+(`gfx1031`) via the WDDM driver. The build system auto-stages the ROCm runtime
+DLLs (`amdhip64_7.dll`, `amd_comgr.dll`, `rocm_kpack.dll`) next to every
+executable at build time, so the `build\` directory is self-contained — no
+system PATH changes required.
+
+All commands below use PowerShell syntax. Backtick (`` ` ``) is the line
+continuation in PowerShell (not `\`). Paths use backslashes.
+
 ## Build
 
-Requires ROCm (default `C:/Rocm10`), CMake >= 3.24 and Ninja.
+Requires [ROCm](https://rocm.docs.amd.com/) (default `C:/Rocm10`), CMake >= 3.24
+and Ninja, all on Windows.
 
-```
+```powershell
 cmake -S . -B build -G Ninja -DROCM_PATH=C:/Rocm10 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 8
 ```
+
+If ROCm is installed elsewhere, point to it:
+
+```powershell
+cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm -DCMAKE_BUILD_TYPE=Release
+```
+
+The build produces four executables in `build\`:
+
+| Executable | Purpose |
+|---|---|
+| `rocminfer_run.exe` | CLI inference — generate text from a prompt |
+| `rocminfer_serve.exe` | HTTP server — OpenAI & Anthropic-compatible API |
+| `rocminfer_tokenize.exe` | Tokenizer probe — encode/decode/roundtrip check |
+| `rocminfer_retile.exe` | Offline trellis tile retiling tool |
 
 ## Test
 
@@ -31,18 +59,209 @@ GEMV probe, the WGP-local SCMU diagnostic, kernel-policy tests, MoE streaming
 tests, the tiered weight cache test, trellis decode correctness, tokenizer
 fast-path exactness, and the pure-ROCm source check.
 
-## Quick start
+---
+
+## How to use
+
+### 1. Generate text (`rocminfer_run`)
 
 ```powershell
-.\build\rocminfer_run.exe 'path\to\model.gguf' 'Write a short story about a robot learning to paint.' `
-  --tokens 100 --context 512 --host-mib 8192 --warmup 1 --ids
+.\build\rocminfer_run.exe <model.gguf> <prompt> [options]
 ```
 
-Or serve an OpenAI/Anthropic-compatible API:
+**Basic generation:**
 
 ```powershell
-.\build\rocminfer_serve.exe 'path\to\model.gguf' --port 8080
+.\build\rocminfer_run.exe 'C:\Models\Llama-3.2-1B-Instruct-Q8_0.gguf' `
+  'Write a short story about a robot learning to paint.' `
+  --tokens 100 --context 512 --warmup 1 --ids
 ```
+
+**MoE model with host RAM expert cache** (for models that don't fit entirely in VRAM):
+
+```powershell
+.\build\rocminfer_run.exe 'C:\Models\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf' `
+  'Explain quantum computing in one paragraph.' `
+  --tokens 100 --context 512 --vram-mib 8000 --host-mib 30000 --warmup 1 --ids
+```
+
+**With trace output** (per-kernel timing, transfers, route synchronization):
+
+```powershell
+.\build\rocminfer_run.exe 'C:\Models\Llama-3.2-1B-Instruct-Q8_0.gguf' `
+  'Hello, world!' --tokens 16 --context 256 --warmup 1 `
+  --trace "$env:TEMP\rocminfer_trace.jsonl"
+```
+
+**Seeded generation** (reproducible token IDs for testing):
+
+```powershell
+.\build\rocminfer_run.exe 'C:\Models\model.gguf' 'Tell me a joke.' `
+  --tokens 32 --seed 271,248068,198 --ids
+```
+
+**Prompt from file** (for long prompts, avoids shell escaping issues):
+
+```powershell
+.\build\rocminfer_run.exe 'C:\Models\model.gguf' - --prompt-file prompt.txt --tokens 100
+```
+
+#### `rocminfer_run` options
+
+| Option | Default | Description |
+|---|---|---|
+| `<model.gguf>` | (required) | Path to GGUF model file |
+| `<prompt>` | (required) | Text prompt (use `-` with `--prompt-file`) |
+| `--tokens N` | 32 | Number of tokens to generate |
+| `--context M` | 4096 | Maximum context window |
+| `--chunk C` | auto | Prefill chunk size (0 = per-family auto) |
+| `--vram-mib N` | auto | VRAM weight cache budget in MiB |
+| `--host-mib N` | auto | Host RAM expert cache budget in MiB |
+| `--warmup N` | 0 | Number of warmup runs (not measured) |
+| `--bench-runs N` | 1 | Number of measured benchmark runs |
+| `--requests N` | 1 | Number of sequential requests |
+| `--a8` | off | Allow A8 linear policy (int8 weights) |
+| `--ids` | off | Print generated token IDs (for verification) |
+| `--seed IDS` | none | Comma-separated seed token IDs for reproducible output |
+| `--trace FILE` | off | Write JSONL per-kernel trace to FILE |
+| `--prompt-file FILE` | off | Read prompt from file |
+| `--requant N` | 0 | Runtime requantize dense weights to N bits |
+| `--ppl` | off | Perplexity evaluation mode |
+| `--ppl-file FILE` | off | Perplexity on a text file |
+| `--bos N` | off | Generate starting from BOS token ID N |
+
+**Speculative decoding options:**
+
+| Option | Description |
+|---|---|
+| `--spec N` | Multi-token prediction (MTP) draft tokens |
+| `--mtp FILE` | Path to MTP draft model |
+| `--dflash FILE` | Path to DFlash draft model |
+| `--dflash-tokens N` | DFlash draft token count |
+| `--lookup N` | Lookup speculation draft token count |
+
+### 2. Serve an API (`rocminfer_serve`)
+
+```powershell
+.\build\rocminfer_serve.exe <model.gguf> [options]
+```
+
+```powershell
+.\build\rocminfer_serve.exe 'C:\Models\Llama-3.2-1B-Instruct-Q8_0.gguf' --port 8080
+```
+
+This starts an HTTP server with three API surfaces:
+
+| Endpoint | API | Streaming |
+|---|---|---|
+| `POST /v1/chat/completions` | OpenAI Chat | Yes (`"stream": true`) |
+| `POST /v1/completions` | OpenAI Completions | — |
+| `POST /v1/messages` | Anthropic Messages | — |
+| `GET /v1/models` | Model list | — |
+
+**Streaming example** (OpenAI SSE):
+
+```powershell
+curl.exe -N http://localhost:8080/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{"model":"rocminfer","messages":[{"role":"user","content":"Hello!"}],"stream":true,"max_tokens":64}'
+```
+
+**Non-streaming example:**
+
+```powershell
+curl.exe http://localhost:8080/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{"model":"rocminfer","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":32}'
+```
+
+#### `rocminfer_serve` options
+
+| Option | Default | Description |
+|---|---|---|
+| `<model.gguf>` | (required) | Path to GGUF model file |
+| `--port N` | 8080 | HTTP listen port |
+| `--context M` | 4096 | Maximum context window |
+| `--chunk C` | auto | Prefill chunk size |
+| `--a8` | off | Allow A8 linear policy |
+
+### 3. Tokenizer probe (`rocminfer_tokenize`)
+
+```powershell
+.\build\rocminfer_tokenize.exe <model.gguf> [text...]
+```
+
+Encodes text arguments and prints token IDs + roundtrip verification. With no
+text arguments, reads raw UTF-8 from stdin (the lossless way to hand UTF-8 to a
+Windows process):
+
+```powershell
+Get-Content prompt.txt -Raw -Encoding UTF8 | .\build\rocminfer_tokenize.exe 'C:\Models\model.gguf'
+```
+
+### 4. Trellis retiling (`rocminfer_retile`)
+
+For trellis-coded expert models (Neutrino-2 / inkling2), retiles the GGUF from
+word-major to lane-major tile layout for coalesced GPU access. Lossless —
+round-trip verified.
+
+```powershell
+.\build\rocminfer_retile.exe 'C:\Models\neutrino2.gguf' 'C:\Models\neutrino2_retiled.gguf'
+```
+
+The original GGUF remains canonical; the retiled layout is opt-in and detected
+from GGUF metadata `trellis.layout_version`.
+
+---
+
+### Environment variables
+
+The engine exposes 130+ opt-in environment variables for optimization features.
+Set them in PowerShell before launching:
+
+```powershell
+$env:ROCMINFER_RDNA2_KV_HOST = "1"          # host-backed KV cache
+$env:ROCMINFER_RDNA2_FREE_TOKEN = "1"       # bandwidth-adaptive CPU/GPU MoE split
+$env:ROCMINFER_RDNA2_MOE_PREFETCH = "1"     # n-gram expert prefetch
+.\build\rocminfer_run.exe 'C:\Models\model.gguf' 'Hello!' --tokens 32
+```
+
+Key variables:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ROCMINFER_RDNA2_KV_HOST` | 0 | Offload KV cache to host RAM (bounded GPU staging) |
+| `ROCMINFER_RDNA2_GRAPH_CAPTURE` | 0 | HIP graph capture for single-token decode |
+| `ROCMINFER_RDNA2_FREE_TOKEN` | 0 | Bandwidth-adaptive CPU/GPU MoE split + async overlap |
+| `ROCMINFER_RDNA2_MOE_PREFETCH` | 0 | N-gram expert prefetch into host tier |
+| `ROCMINFER_RDNA2_INNER_LOOP` | 0 | Training-free inner loop (R re-applications) |
+| `ROCMINFER_RDNA2_ELBOW_ROUTING` | 0 | Per-token dynamic top-K (Kneedle criterion) |
+| `ROCMINFER_RDNA2_HOT_SET` | 0 | Mira per-layer expert hot-set auto-protection (K experts) |
+| `ROCMINFER_RDNA2_PREFIX_CACHE` | unset | Multi-entry exact prompt prefix cache |
+| `ROCMINFER_RDNA2_NO_DEV_ROUTE` | 0 | Disable device-routed MoE decode (host fallback) |
+| `ROCMINFER_RDNA2_NO_TIERED_MOE` | 0 | Disable tiered expert cache (legacy inline logic) |
+| `ROCMINFER_RDNA2_MXFP4_PREFILL` | 0 | 64×128 FP16-operand MXFP4 prefill tile |
+| `ROCMINFER_CPU_BACKEND` | 0 | CPU fallback backend (keeps quants, AVX2 dot product) |
+| `ROCMINFER_RDNA2_F16_RG` | 16 | Prefill FP16 register mapping (16=RG16, 32=RG32 diagnostic) |
+| `ROCMINFER_RDNA2_COPY_STREAM` | unset | Enable dedicated copy stream for expert transfers |
+| `ROCMINFER_RDNA2_CACHE_DEBUG` | unset | Print cache hit/miss stats on shutdown |
+| `ROCMINFER_RDNA2_SECTION_TIMER` | unset | Print per-section timing (attn/moe/ple/hc) on shutdown |
+
+### Windows notes
+
+- **One GPU process at a time.** The WDDM driver does not time-slice VRAM well
+  between processes. Run one `rocminfer_run` or `rocminfer_serve` at a time, with
+  ~15-second spacing between benchmark runs.
+- **Paths with spaces.** Always quote model paths: `'C:\My Models\model.gguf'`.
+- **UTF-8 prompts.** PowerShell may mangle non-ASCII in arguments. For UTF-8
+  prompts, use `--prompt-file` or pipe to `rocminfer_tokenize` via stdin.
+- **VRAM envelope.** `--vram-mib` is the process's whole VRAM budget (weights +
+  KV + scratch). For 12 GB cards, `--vram-mib 8000` is a safe default leaving
+  room for the OS/desktop. `--host-mib` controls how much host RAM is used for
+  the expert cache tier.
+- **GDS is disabled on WDDM.** GPU Dispatch System (device-side global
+  synchronization) is not available on Windows. The SCMU diagnostic is
+  workgroup-local only. A future Linux/KFD backend would enable GDS.
 
 ---
 
@@ -248,27 +467,6 @@ until a candidate passes exact correctness and end-to-end before/after gates.
 
 GDS remains disabled on the Windows/WDDM path. GWS is a future bounded
 work-distribution experiment with an explicit fallback.
-
----
-
-## Environment variables
-
-The engine exposes 130+ opt-in environment variables for tuning. Key ones:
-
-| Variable | Default | Effect |
-|---|---|---|
-| `ROCMINFER_RDNA2_KV_HOST` | 0 | Host-backed KV cache (offload KV to RAM) |
-| `ROCMINFER_RDNA2_GRAPH_CAPTURE` | 0 | HIP graph capture for decode |
-| `ROCMINFER_RDNA2_FREE_TOKEN` | 0 | Bandwidth-adaptive CPU/GPU MoE split |
-| `ROCMINFER_RDNA2_MOE_PREFETCH` | 0 | N-gram expert prefetch |
-| `ROCMINFER_RDNA2_INNER_LOOP` | 0 | Training-free inner loop (R applications) |
-| `ROCMINFER_RDNA2_ELBOW_ROUTING` | 0 | Per-token dynamic top-K |
-| `ROCMINFER_RDNA2_HOT_SET` | 0 | Mira per-layer hot-set auto-protection |
-| `ROCMINFER_RDNA2_NO_DEV_ROUTE` | 0 | Disable device-routed MoE decode |
-| `ROCMINFER_RDNA2_NO_TIERED_MOE` | 0 | Disable tiered expert cache |
-| `ROCMINFER_RDNA2_MXFP4_PREFILL` | 0 | 64x128 FP16-operand MXFP4 prefill tile |
-| `ROCMINFER_CPU_BACKEND` | 0 | CPU fallback backend (keeps quants, AVX2) |
-| `ROCMINFER_RDNA2_F16_RG` | 16 | Prefill FP16 register mapping (16=RG16, 32=RG32) |
 
 ---
 
