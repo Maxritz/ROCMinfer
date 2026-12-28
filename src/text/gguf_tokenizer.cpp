@@ -709,6 +709,40 @@ std::string GgufTokenizer::decode(const std::vector<int>& ids, bool skip_special
     return tokenizer_->decode(ids, opt);
 }
 
+void GgufTokenizer::decode_single(int id, bool skip_special, std::string& out) const {
+    // Fast path for single-token streaming decode. Avoids the per-call
+    // std::vector<int> construction that the streaming SSE path was doing
+    // per generated token (engine.decode({id}, false)).
+    if (gemma4_) {
+        // Gemma4 decode handles byte-fallback edges; for streaming we accept
+        // the same semantics as the batch path by calling it with one id.
+        out += decode_gemma4({id}, skip_special);
+        return;
+    }
+    if (spm_) {
+        // Inline the SPM single-token decode to avoid vector allocation.
+        if (id < 0 || static_cast<std::size_t>(id) >= spm_tokens_.size()) return;
+        const std::uint64_t ty =
+            static_cast<std::size_t>(id) < spm_types_.size()
+                ? spm_types_[static_cast<std::size_t>(id)] : 1;
+        if (ty == 3 || ty == 4) {
+            if (!skip_special) out += spm_tokens_[static_cast<std::size_t>(id)];
+            return;
+        }
+        const std::string& tok = spm_tokens_[static_cast<std::size_t>(id)];
+        if (ty == 6) {
+            const int b = parse_hex_byte(tok);
+            if (b >= 0) { out.push_back(static_cast<char>(b)); return; }
+        }
+        out += tok;
+        return;
+    }
+    // BPE / HuggingFace tokenizer path: delegate to the underlying tokenizer.
+    rocminfer::text::DecodeOptions opt;
+    opt.skip_special_tokens = skip_special;
+    out += tokenizer_->decode({id}, opt);
+}
+
 std::string GgufTokenizer::render_chat(std::string_view user_text, std::string_view system_text,
                                        bool enable_thinking) const {
     std::vector<ChatTurn> turns;

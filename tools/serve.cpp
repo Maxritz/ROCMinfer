@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
                         GenerationOptions go;
                         go.max_new_tokens = max_tokens;
                         go.on_token = [&](int id) {
-                            pending += engine.decode({id}, false);
+                            engine.decode_single(id, false, pending);
                             const std::string piece = take_utf8(pending);
                             if (piece.empty()) return;
                             Json ch;

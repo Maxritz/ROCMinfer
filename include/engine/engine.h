@@ -156,6 +156,9 @@ public:
     [[nodiscard]] std::vector<int> tokenize(std::string_view text) const;
     [[nodiscard]] std::string decode(const std::vector<int>& ids,
                                      bool skip_special = true) const;
+    // Decode a single token ID and append to `out`. Avoids the per-call
+    // vector allocation in streaming SSE paths.
+    void decode_single(int id, bool skip_special, std::string& out) const;
     [[nodiscard]] std::string render_chat(std::string_view user_text,
                                           std::string_view system_text = {},
                                           bool enable_thinking = false) const;
