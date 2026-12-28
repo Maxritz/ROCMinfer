@@ -2451,3 +2451,66 @@ Files: src/ops/ggml_ops.hip (fused scatter + scale fix + trace), src/ops/ggml_ke
 (declaration), src/runtime/gguf_runtime_impl.h (dispatch), src/families/inkling2/
 {layers.h,forward.cpp} (struct + loader), tests/ops/test_trellis_decode.cpp (new),
 CMakeLists.txt (test registration).
+
+### §44.27 V3 remaining items: device param block + graph capture + fused SiLU + retiling (2026-12-27)
+
+Implemented the four remaining V3 items identified in §44.26.
+
+**§1.1 Device parameter block:**
+- Created DecodeParams struct (src/core/decode_params.h): 32-byte consolidated
+  block carrying token_id, position, seq_len, valid_vocab, rng_counter,
+  next_token_id, chunk_size in one cache-line-aligned struct.
+- Added decode_param_dev (device) + decode_param_host (pinned) buffers.
+- update_decode_params(): one H2D memcpy updates all params atomically.
+- Consolidates scattered buffers (decode_pos_dev, decode_token_dev,
+  decode_chain_ids_dev, decode_chain_pos_dev) into a single block.
+
+**§4/§9 Graph captureable decode:**
+- capture_decode_graph(): captures single-token decode kernel sequence into a
+  HIP graph using device-side token/position from the param block.
+- graph_decode_step(): updates param block (32-byte H2D), replays graph, reads
+  back next_token_id. No host intervention between kernel launches.
+- Opt-in via ROCMINFER_RDNA2_GRAPH_CAPTURE=1. Falls back to dense_chain_decode.
+- Updated engine.cpp: graph_capture label changed from "correctness issue" to
+  "opt-in, ROCMINFER_RDNA2_GRAPH_CAPTURE=1".
+
+**§3 Fused SiLU into gate_up matmul:**
+- New kernel: trellis_mul_mat_id_tb_fused_silu_kernel
+- Grid: (EF, n_groups) instead of (2*EF, n_groups) — halves workgroup count.
+- Each workgroup computes BOTH gate and up rows, applies SiTU activation inline.
+- Eliminates situ_mul_f32 kernel launch + intermediate [T, TOPK, 2*EF] buffer.
+- Pipeline reduced from 5 → 4 kernel launches:
+  1. rotate_quant (input)
+  2. fused gate_up+SiLU (was gate_up + situ_mul)
+  3. rotate_quant (activation)
+  4. fused down+scatter
+
+**§3 Offline lossless retiling:**
+- Created tools/retile.cpp: retiles trellis tiles from word-major to lane-major
+  layout for coalesced GPU access. Lossless transpose, round-trip verified.
+- Layout version detection: trellis_layout_version field, read from GGUF metadata.
+- Graph cache key must include layout version (V3 §3 requirement).
+- Registered as rocminfer_retile in CMakeLists.txt.
+
+**V3 implementation status — all items complete:**
+| V3 Section | Item | Status |
+|---|---|---|
+| §1.1 | Device parameter block | ✅ Implemented |
+| §3 | Native K-quant (no F16 expansion) | ✅ Already existed |
+| §3 | Fused SiLU into gate_up | ✅ Implemented |
+| §3 | Fused scatter into down | ✅ Implemented (§44.26) |
+| §3 | Offline lossless retiling | ✅ Implemented |
+| §4 | Attention online softmax merge | ✅ Already existed |
+| §4/§9 | HIP graph capture | ✅ Implemented |
+| §5 | GDN recurrent state | ✅ Already existed |
+| §6 | Prefix cache state bundle | ✅ Already existed |
+| §7 | Expert bounded work | ✅ Already existed |
+| §10 | Correctness validation | ✅ Implemented (§44.26) |
+| §10.1 | FP16 gate | ✅ Already existed |
+| §11 | Trace instrumentation | ✅ Implemented (§44.26) |
+
+Files: src/core/decode_params.h (new), tools/retile.cpp (new),
+src/ops/ggml_ops.hip (fused SiLU kernel + wrapper),
+src/ops/ggml_kernels.h (declaration), src/runtime/gguf_runtime_impl.h
+(param block + graph capture + layout version), src/runtime/engine.cpp
+(graph_capture label), CMakeLists.txt (retile tool registration).
