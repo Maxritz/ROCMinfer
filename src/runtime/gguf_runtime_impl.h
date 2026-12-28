@@ -17922,6 +17922,10 @@ struct GenericRuntime::Impl {
                     static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*w.tb_data));
                 const auto* tb_idx_ptr =
                     static_cast<const std::int32_t*>(cache->pinned_tensor_ptr(*w.tb_index));
+                const auto* tb_data_dn_ptr =
+                    static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*w.tb_data_dn));
+                const auto* tb_idx_dn_ptr =
+                    static_cast<const std::int32_t*>(cache->pinned_tensor_ptr(*w.tb_index_dn));
                 const auto* tb_sc_gu_ptr =
                     static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_scale_gu));
                 const auto* tb_sc_dn_ptr =
@@ -17936,7 +17940,8 @@ struct GenericRuntime::Impl {
                     ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_sign_dn)) : nullptr;
                 const auto* rot_q_dn = w.tb_rot_q_dn
                     ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_q_dn)) : nullptr;
-                if (tb_data_ptr && tb_idx_ptr && tb_sc_gu_ptr && tb_sc_dn_ptr && cb_ptr &&
+                if (tb_data_ptr && tb_idx_ptr && tb_data_dn_ptr && tb_idx_dn_ptr &&
+                    tb_sc_gu_ptr && tb_sc_dn_ptr && cb_ptr &&
                     rot_sign_gu && rot_q_gu && rot_sign_dn && rot_q_dn) {
                     // inkling2 geometry: H=2304, EF=1152, TOPK=8, E=128.
                     // gate_up: n_cols=H=2304, n_tiles=4, n_rows=2*EF=2304.
@@ -17970,24 +17975,21 @@ struct GenericRuntime::Impl {
                         ink_group_act.as<float>(), rot_sign_dn, rot_q_dn,
                         w.tb_y_dn_dev.as<std::uint32_t>(),
                         EF, 9, TOPK, T, stream_h);
-                    // Step 5: trellis down matmul → ink_group_partial [T, TOPK, H].
-                    // shared_input=false: each route has its own activation.
-                    ops::ggml::trellis_mul_mat_id_tb(
-                        tb_data_ptr, w.tb_y_dn_dev.as<std::uint32_t>(),
-                        ink_route_ids_dev.as<std::int32_t>(), tb_idx_ptr,
-                        tb_sc_dn_ptr, cb_ptr, nullptr,
-                        ink_group_partial.as<float>(),
-                        H, EF / 576, TOPK, TOPK, T, E, false, stream_h, false);
-                    // Step 6: scatter_add → ink_moe_out [T, H].
-                    // src is [T*TOPK, H], ids is token index per route, weights is route_w.
+                    // Step 5+6 (fused): trellis down matmul + scatter_add.
+                    // The fused kernel accumulates route_w * sum * scale directly into
+                    // ink_moe_out via atomicAdd, eliminating the separate scatter_add
+                    // kernel launch and the intermediate ink_group_partial read.
+                    // dst is unused when scatter_dst is non-null.
                     ROCMINFER_HIP_CHECK(hipMemsetAsync(ink_moe_out.data(), 0,
                         std::size_t(T) * H * 4, stream_h));
-                    ops::ggml::moe_scatter_add_f32(
-                        ink_moe_out.as<float>(),
+                    ops::ggml::trellis_mul_mat_id_tb(
+                        tb_data_dn_ptr, w.tb_y_dn_dev.as<std::uint32_t>(),
+                        ink_route_ids_dev.as<std::int32_t>(), tb_idx_dn_ptr,
+                        tb_sc_dn_ptr, cb_ptr, nullptr,
                         ink_group_partial.as<float>(),
-                        ink_tb_token_ids_dev.as<std::int32_t>(),
+                        H, EF / 576, TOPK, TOPK, T, E, false, stream_h, false,
                         ink_route_weights_dev.as<float>(),
-                        T * TOPK, H, stream_h);
+                        ink_moe_out.as<float>(), H);
                     device_moe = true;
                 }
             }
@@ -18092,6 +18094,10 @@ struct GenericRuntime::Impl {
                     cache->host_ptr(*w.tb_data, 0, w.tb_data->nbytes));
                 const auto* tb_idx_h = reinterpret_cast<const std::int32_t*>(
                     cache->host_ptr(*w.tb_index, 0, w.tb_index->nbytes));
+                const auto* tb_data_dn_h = reinterpret_cast<const std::uint32_t*>(
+                    cache->host_ptr(*w.tb_data_dn, 0, w.tb_data_dn->nbytes));
+                const auto* tb_idx_dn_h = reinterpret_cast<const std::int32_t*>(
+                    cache->host_ptr(*w.tb_index_dn, 0, w.tb_index_dn->nbytes));
                 const auto* tb_sc_gu_h = reinterpret_cast<const float*>(
                     cache->host_ptr(*w.tb_scale_gu, 0, w.tb_scale_gu->nbytes));
                 const auto* tb_sc_dn_h = reinterpret_cast<const float*>(
@@ -18135,7 +18141,7 @@ struct GenericRuntime::Impl {
                 // n_b=TOPK (per-route activation, not shared).
                 std::vector<float> dn_out(std::size_t(T) * TOPK * H);
                 ops::host::trellis_moe_matmul_host(
-                    tb_data_h, tb_idx_h, tb_sc_dn_h, cb_h,
+                    tb_data_dn_h, tb_idx_dn_h, tb_sc_dn_h, cb_h,
                     rot_sign_dn_h, rot_q_dn_h,
                     r_ids, act.data(),
                     EF, TOPK, T, TOPK, H, E, EF / 576, 9, EF / 9,

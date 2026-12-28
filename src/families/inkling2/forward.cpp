@@ -141,6 +141,17 @@ void GenericRuntime::Impl::init_inkling() {
                 w.tb_index = &tensor(p + "ffn_gate_up_exps.tb_index");
                 w.tb_scale_gu = &tensor(p + "ffn_gate_up_exps.tb_scale");
                 w.tb_scale_dn = &tensor(p + "ffn_down_exps.tb_scale");
+                // Down experts are a separate matrix [H, EF] with their own trellis
+                // codes — they MUST have separate tb_data/tb_index tensors.
+                // Fall back to gate_up's tensors only if the format omits them
+                // (some packed formats may share a combined tile bank).
+                if (gguf.has_tensor(p + "ffn_down_exps.tb_data")) {
+                    w.tb_data_dn = &tensor(p + "ffn_down_exps.tb_data");
+                    w.tb_index_dn = &tensor(p + "ffn_down_exps.tb_index");
+                } else {
+                    w.tb_data_dn = w.tb_data;
+                    w.tb_index_dn = w.tb_index;
+                }
                 if (gguf.has_tensor(p + "ffn_gate_up_exps.tb_rot_sign")) {
                     w.tb_rot_sign_gu = &tensor(p + "ffn_gate_up_exps.tb_rot_sign");
                     w.tb_rot_q_gu = &tensor(p + "ffn_gate_up_exps.tb_rot_q");
@@ -153,7 +164,7 @@ void GenericRuntime::Impl::init_inkling() {
                 // the actual expert data lives in tb_data. The trellis dispatch path
                 // reads tb_* directly and never dereferences ffn_gate_up/ffn_down rows.
                 w.ffn_gate_up = w.tb_data;
-                w.ffn_down = w.tb_data;
+                w.ffn_down = w.tb_data_dn;
                 w.gu_slice_bytes = 0;
                 w.down_slice_bytes = 0;
             } else {
@@ -414,6 +425,8 @@ void GenericRuntime::Impl::init_inkling() {
                 // Pin tile data + metadata so they're in VRAM for the kernels.
                 cache->pin_tensor(*w.tb_data);
                 cache->pin_tensor(*w.tb_index);
+                if (w.tb_data_dn != w.tb_data) cache->pin_tensor(*w.tb_data_dn);
+                if (w.tb_index_dn != w.tb_index) cache->pin_tensor(*w.tb_index_dn);
                 cache->pin_tensor(*w.tb_scale_gu);
                 cache->pin_tensor(*w.tb_scale_dn);
                 if (w.tb_rot_sign_gu) cache->pin_tensor(*w.tb_rot_sign_gu);

@@ -47,8 +47,10 @@ struct InklingLayer {
     // + a shared trellis_codebook + rotation params (tb_rot_sign/tb_rot_q).
     // The expert matmul dispatches to trellis_mul_mat_id_tb instead of matmul_f32.
     bool trellis_experts = false;
-    const rocminfer::artifact::GgufTensor* tb_data = nullptr;       // I32 tiles
-    const rocminfer::artifact::GgufTensor* tb_index = nullptr;      // I32[n_exp, 2]
+    const rocminfer::artifact::GgufTensor* tb_data = nullptr;       // I32 tiles (gate_up)
+    const rocminfer::artifact::GgufTensor* tb_index = nullptr;      // I32[n_exp, 2] (gate_up)
+    const rocminfer::artifact::GgufTensor* tb_data_dn = nullptr;    // I32 tiles (down)
+    const rocminfer::artifact::GgufTensor* tb_index_dn = nullptr;   // I32[n_exp, 2] (down)
     const rocminfer::artifact::GgufTensor* tb_scale_gu = nullptr;   // F32[n_exp, gu_rows]
     const rocminfer::artifact::GgufTensor* tb_scale_dn = nullptr;   // F32[n_exp, dn_rows]
     const rocminfer::artifact::GgufTensor* tb_rot_sign_gu = nullptr;

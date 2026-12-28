@@ -20168,21 +20168,24 @@ void trellis_mul_mat_id_tb_kernel(
     int n_rows, int n_tiles, int n_used, int n_b,
     int n_tokens, int n_as, bool grouped,
     int ids_stride, int y_stride_used, int y_stride_token,
-    int d_stride_used, int d_stride_token, int map_rows) {
+    int d_stride_used, int d_stride_token, int map_rows,
+    const float* __restrict__ route_w,
+    float* __restrict__ scatter_dst,
+    int scatter_stride) {
     const int row   = static_cast<int>(blockIdx.x);
     const int group = static_cast<int>(blockIdx.y);
     if (row >= n_rows) return;
 
-    int a, y_off, d_off;
+    int a, y_off, d_off, token, used;
     if (grouped) {
         if (group >= static_cast<int>(map[0])) return;
         a = static_cast<int>(map[1 + 2 * group]);
         const int id = static_cast<int>(map[map_rows + group]);
-        const int used = id & 0xFFFF, token = id >> 16;
+        used = id & 0xFFFF; token = id >> 16;
         y_off = token * y_stride_token + used * y_stride_used;
         d_off = token * d_stride_token + used * d_stride_used;
     } else {
-        const int token = group / n_used, used = group - token * n_used;
+        token = group / n_used; used = group - token * n_used;
         if (token >= n_tokens) return;
         a = ids[token * ids_stride + used];
         y_off = token * y_stride_token + used * y_stride_used;
@@ -20227,7 +20230,17 @@ void trellis_mul_mat_id_tb_kernel(
         sum += static_cast<float>(isum) * __uint_as_float(y[y_off + tile]);
         base += 32 * n_words;
     }
-    dst[d_off + row] = sum * scale[a * n_rows + row];
+    const float result = sum * scale[a * n_rows + row];
+    if (scatter_dst) {
+        // Fused scatter-add: accumulate weighted result directly into moe_out.
+        // Eliminates the separate moe_scatter_add_f32 kernel + intermediate buffer.
+        // Non-deterministic reduction order (atomicAdd), equivalent to the existing
+        // scatter_add kernel which also uses += accumulation.
+        atomicAdd(scatter_dst + token * scatter_stride + row,
+                  route_w[token * n_used + used] * result);
+    } else {
+        dst[d_off + row] = result;
+    }
 }
 
 void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
@@ -20236,7 +20249,9 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
                             const std::uint32_t* map, float* dst,
                             int n_rows, int n_tiles, int n_used, int n_b,
                             int n_tokens, int n_as, bool grouped,
-                            hipStream_t stream, bool shared_input) {
+                            hipStream_t stream, bool shared_input,
+                            const float* route_w, float* scatter_dst,
+                            int scatter_stride) {
     if (n_tokens <= 0 || n_rows <= 0) return;
     const int n_groups = grouped ? (map ? static_cast<int>(map[0]) : 0) : n_tokens * n_used;
     if (n_groups <= 0) return;
@@ -20255,7 +20270,8 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
         data, y, ids, index, scale, codebook, map, dst,
         n_rows, n_tiles, n_used, n_b, n_tokens, n_as, grouped,
         n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token,
-        grouped && map ? static_cast<int>(map[0]) : 0);
+        grouped && map ? static_cast<int>(map[0]) : 0,
+        route_w, scatter_dst, scatter_stride);
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 

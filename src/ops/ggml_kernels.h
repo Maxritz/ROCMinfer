@@ -568,12 +568,20 @@ void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
 //   (gate_up path — input is ffn_normed, same for all experts).
 // shared_input=false: one rotated vector per (token, route) pair
 //   (down path — input is the per-route activation, different per expert).
+// When scatter_dst != nullptr: fused scatter-add — accumulates the weighted
+//   result (route_w * sum * scale) directly into scatter_dst via atomicAdd,
+//   eliminating the separate moe_scatter_add_f32 kernel + intermediate buffer.
+//   route_w layout: [token, used] = route_w[token * n_used + used].
+//   scatter_dst layout: [token, scatter_stride].
 void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
                             const std::int32_t* ids, const std::int32_t* index,
                             const float* scale, const std::uint32_t* codebook,
                             const std::uint32_t* map, float* dst,
                             int n_rows, int n_tiles, int n_used, int n_b,
                             int n_tokens, int n_as, bool grouped,
-                            hipStream_t stream, bool shared_input = true);
+                            hipStream_t stream, bool shared_input = true,
+                            const float* route_w = nullptr,
+                            float* scatter_dst = nullptr,
+                            int scatter_stride = 0);
 
 } // namespace rocminfer::ops::ggml
