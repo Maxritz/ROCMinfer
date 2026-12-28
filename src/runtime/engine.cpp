@@ -1330,6 +1330,10 @@ std::vector<int> Rdna2Engine::tokenize(std::string_view text) const {
 std::string Rdna2Engine::decode(const std::vector<int>& ids, bool skip_special) const {
     return impl_->tokenizer_ref().decode(ids, skip_special);
 }
+
+void Rdna2Engine::decode_single(int id, bool skip_special, std::string& out) const {
+    impl_->tokenizer_ref().decode_single(id, skip_special, out);
+}
 std::string Rdna2Engine::render_chat(std::string_view user_text, std::string_view system_text,
                                      bool enable_thinking) const {
     return impl_->tokenizer_ref().render_chat(user_text, system_text, enable_thinking);

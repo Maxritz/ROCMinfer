@@ -20,6 +20,11 @@ public:
     [[nodiscard]] std::vector<int> encode(std::string_view text) const;
     [[nodiscard]] std::string decode(const std::vector<int>& ids,
                                      bool skip_special = false) const;
+    // Decode a single token without allocating a vector wrapper. Used by the
+    // streaming SSE path (serve.cpp on_token callback) where per-token vector
+    // construction was the dominant allocation cost. The result is appended to
+    // `out` to avoid a per-call string allocation.
+    void decode_single(int id, bool skip_special, std::string& out) const;
     [[nodiscard]] std::string render_chat(std::string_view user_text,
                                           std::string_view system_text = {},
                                           bool enable_thinking = false) const;

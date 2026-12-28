@@ -193,7 +193,7 @@ int main(int argc, char** argv) {
             gen_ids.insert(gen_ids.begin(), gen_bos_id);
         }
         int total_prefill = 0, total_decode = 0, total_decode_generated = 0;
-        double prefill_s = 0.0, decode_s = 0.0;
+        double prefill_s = 0.0, decode_s = 0.0, prepare_s = 0.0;
         if (requests > 1) {
             std::vector<std::vector<int>> prompts(
                 static_cast<std::size_t>(requests), prompt_ids);
@@ -212,6 +212,7 @@ int main(int argc, char** argv) {
                 total_decode_generated += results[r].decode_generated_tokens;
                 prefill_s += results[r].prefill_seconds;
                 decode_s += results[r].decode_seconds;
+                prepare_s += results[r].prepare_seconds;
             }
         } else {
             const GenerationResult result = engine.generate_tokens(gen_ids, go);
@@ -227,6 +228,7 @@ int main(int argc, char** argv) {
             total_decode_generated = result.decode_generated_tokens;
             prefill_s = result.prefill_seconds;
             decode_s = result.decode_seconds;
+            prepare_s = result.prepare_seconds;
         }
         char decode_report[64];
         if (total_decode_generated > 0 && decode_s > 0.0)
@@ -237,6 +239,12 @@ int main(int argc, char** argv) {
         std::printf("prefill %.1f tok/s  decode %s  (%d + %d tokens)\n",
                     prefill_s > 0 ? total_prefill / prefill_s : 0.0, decode_report,
                     total_prefill, total_decode);
+        // Report tokenization time so users can see it's not the bottleneck
+        // (decode is memory-bound on weight streaming, not tokenization-bound).
+        if (prepare_s > 0.0)
+            std::printf("tokenize %.2f ms  (vs prefill %.1f ms = %.1fx smaller)\n",
+                        prepare_s * 1000.0, prefill_s * 1000.0,
+                        prefill_s > 0 ? prefill_s / prepare_s : 0.0);
         if (!capability_manifest_path.empty()) {
             rocminfer::adaptive::CapabilityManifest cm;
             cm.model_fingerprint = opt.model_path.string();
