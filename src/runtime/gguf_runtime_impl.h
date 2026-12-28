@@ -362,9 +362,15 @@ private:
     std::mutex m_;
     std::condition_variable cv_, done_cv_;
     std::function<void(int, int)> job_;
-    std::uint64_t gen_ = 0;
-    int n_ = 0, use_ = 0, pending_ = 0;
-    bool stop_ = false;
+    // Veltra APEX_POOLPAD lesson: the job generation counter, pending count, and stop flag
+    // are written by different threads under the mutex. Padding them to separate cache lines
+    // prevents false sharing on the mutex-protected critical path. 64 B = one cache line on
+    // both x86 (Intel/AMD) and ARM.
+    alignas(64) std::uint64_t gen_ = 0;
+    alignas(64) int n_ = 0, use_ = 0;
+    alignas(64) int pending_ = 0;
+    alignas(64) bool stop_ = false;
+    char pad_tail_[56] = {};  // fill the last cache line
 };
 
 // One routed expert-route scheduled on the CPU by the expert share.
@@ -9139,8 +9145,17 @@ struct GenericRuntime::Impl {
                            const float* norm_host, float* out_host) {
         if (routes.empty()) return;
         if (!cpu_pool)
-            cpu_pool = std::make_unique<CpuPool>(
-                std::max(0, std::min(15, int(std::thread::hardware_concurrency()) - 1)));
+            // Veltra lesson (CPU_TUNING.md): for memory-bound MoE, fewer threads can beat
+            // all-cores because more threads compete for memory bandwidth. Their Ryzen 9 3900
+            // measured 31.5 GB/s at 6 threads vs 28.9 at 12. Default to physical-core count
+            // (hardware_concurrency/2 on SMT) capped at 15; override via env for A/B.
+            cpu_pool = std::make_unique<CpuPool>([] {
+                const char* env = std::getenv("ROCMINFER_RDNA2_MOE_CPU_THREADS");
+                if (env) return std::max(0, std::atoi(env));
+                const int hc = int(std::thread::hardware_concurrency());
+                // Prefer physical cores (hc/2) on SMT CPUs; fall back to hc-1.
+                return std::max(1, std::min(15, hc > 2 ? hc / 2 : hc - 1));
+            }());
         const int threads = cpu_pool->threads();
         const int chunk = std::min(T, 64);
         const std::size_t worker_out =

@@ -1661,3 +1661,57 @@ and the KERNEL_OPTIMIZATION_DEBATE NT experiments:
   (the NT=32 tiled run regressed from register pressure); higher values maximize
   weight reuse. The tiled kernel NT is separately controlled by
   `ROCMINFER_RDNA2_MOE_NT` (now fixed — was broken by the NINFER typo).
+
+#### 44.9 Veltra/LocalMaxxer reference techniques borrowed + bandwidth gap analysis
+
+**Reference engines examined:**
+- **Veltra** (MrRetslav/veltra-public): CPU-only, Qwen4-35B 38.48 tok/s lossless, MTP +57%.
+- **LocalMaxxer**: Rust+Vulkan, RX 6600 (224 GB/s, gfx1032) → 100 tok/s chat, 240 tok/s
+  prefill (with Turbo/speculative); ~70 tok/s without Turbo.
+
+**Bandwidth efficiency gap (the core metric):**
+| Engine | Card | Bandwidth | Decode tok/s | Bytes/token | Efficiency |
+| --- | --- | ---: | ---: | ---: | ---: |
+| LocalMaxxer | RX 6600 | 224 GB/s | 100 | ~1.75 GB | 78% |
+| LocalMaxxer (no Turbo) | RX 6600 | 224 GB/s | 70 | ~1.75 GB | 55% |
+| RocmInfer | RX 6700 XT | 384 GB/s | 47 | ~1.75 GB | 21% |
+
+LocalMaxxer is 3.7× more bandwidth-efficient than us on weaker hardware. The gap is
+kernel/staging overhead, not raw bandwidth.
+
+**Staging-bound diagnosis (from trace §44.4, qwen35_35b, 8 decode tokens):**
+- 4354.7 MB H2D / 8 tokens = **544 MB/token** → at 27.6 GB/s PCIe = **19.7 ms/token** (66%
+  of 29.8 ms/token decode time)
+- 687 host_syncs / 8 = **86 syncs/token** → ~0.05 ms/sync = **4.3 ms/token** (14%)
+- Only **~20% of decode time is kernel compute**; 80% is staging + sync overhead
+
+This confirms the FreeToken overlap (§44.6) and n-gram prefetch (§44.7) as the right
+attacks: they overlap H2D/disk reads with GPU compute. The remaining lever is reducing the
+544 MB/token H2D itself — either better eviction (keep more experts resident) or the
+prefill device routing (expert-grouped weight reuse).
+
+**Veltra APEX techniques borrowed:**
+
+1. **APEX_POOLPAD** (cache-line padding): CpuPool's `gen_`, `pending_`, `stop_` counters
+   now padded to separate 64-byte cache lines (`alignas(64)`) to prevent false sharing on
+   the mutex-protected critical path.
+
+2. **Bandwidth-based thread count** (CPU_TUNING.md lesson): CpuPool now defaults to
+   physical-core count (`hardware_concurrency/2` on SMT) instead of `hc-1`, because veltra
+   measured 31.5 GB/s at 6 threads vs 28.9 at 12 on their Ryzen 9 3900 — more threads can
+   be slower for memory-bound MoE. Overridable via `ROCMINFER_RDNA2_MOE_CPU_THREADS=N`.
+
+**Veltra APEX techniques NOT borrowed (need compile/test or kernel work):**
+- **APEX_PREP** (quantize activation once per layer): our O-07 equivalent; the grouped MoE
+  path already quantizes once (`quantize_x_i8_f32` before `grouped_gate_up_r2_kernel`), but
+  the dense attention path re-quantizes per-projection. Fixing requires kernel epilogue work.
+- **APEX_FLOW** (down starts when gate/up done): requires splitting the fused host expert
+  function into separate gate/up and down tasks with shared-memory coordination.
+- **APEX_PREFETCH** (idle threads prefetch next-layer weights): our n-gram prefetch
+  (§44.7) covers this conceptually; veltra's version prefetches q/k/v weights specifically.
+
+**LocalMaxxer techniques NOT borrowed:**
+- Vulkan generic path beats our hand-written HIP because their GEMV kernels achieve ~78%
+  bandwidth efficiency vs our ~21%. This is the O1 kernel rewrite (LDS staging, coalesced
+  loads, software pipelining) that requires compile/test.
+- Turbo (speculative decoding) is explicitly deferred per user instruction.
