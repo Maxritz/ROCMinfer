@@ -144,6 +144,10 @@ public:
     bool reserve_nvme(std::uint64_t bytes);
     void release_vram(std::uint64_t bytes);
     void release_host(std::uint64_t bytes);
+    // Set absolute usage (for telemetry sync from cache stats at inference
+    // boundaries). Clamps to budget. Not for per-token use.
+    void set_vram_usage(std::uint64_t bytes);
+    void set_host_usage(std::uint64_t bytes);
     Budget budget() const { return budget_; }
     Usage used() const { return used_; }
     double vram_pressure() const;
@@ -321,6 +325,23 @@ public:
     // ggml::route_histogram_i32). Lock-free; used to observe routing on the
     // device-routed fast path without any host sync.
     void add_routing_counts(int layer, const std::uint32_t* counts, int n);
+    // AIRS error reporting: submit a structured error record. Deduplicates by
+    // signature (class + message prefix). Returns the signature_id. The runtime
+    // calls this from NaN/overflow detection points, allocation failures and
+    // route-validation failures. Publishes an ErrorDetected event.
+    std::string report_error(ErrorClass cls, const std::string& message,
+                             int layer = -1, int expert = -1,
+                             const std::string& context = "");
+    // URIM resource telemetry: update VRAM/host usage from cache stats. Called
+    // at inference boundaries (not per token). Returns vram_pressure() [0,1]
+    // for the runtime to consult before admission/eviction decisions.
+    double update_resource_usage(std::uint64_t vram_used, std::uint64_t host_used);
+    // Publish a typed event (InferenceStarted, InferenceCompleted, etc.) with
+    // the model fingerprint and a JSON payload string.
+    void publish_event(const std::string& type, const std::string& payload = "");
+    // Set URIM budget from device facts (called once at model load).
+    void configure_urim(std::uint64_t vram_total, std::uint64_t host_total,
+                        std::uint64_t nvme_total = 0, int cpu_threads = 4);
     void finalize(const std::string& out_path);
     void inspect_model(const CapabilityManifest& m);
 private:

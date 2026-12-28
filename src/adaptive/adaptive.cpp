@@ -288,6 +288,14 @@ void URIM::release_host(std::uint64_t bytes) {
     std::lock_guard<std::mutex> lk(mu_);
     if (used_.host >= bytes) used_.host -= bytes; else used_.host = 0;
 }
+void URIM::set_vram_usage(std::uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    used_.vram = std::min(bytes, budget_.vram);
+}
+void URIM::set_host_usage(std::uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    used_.host = std::min(bytes, budget_.host);
+}
 double URIM::vram_pressure() const {
     if (budget_.vram == 0) return 0.0;
     return (double)used_.vram / (double)budget_.vram;
@@ -682,6 +690,66 @@ void AdaptiveEngine::add_routing_counts(int layer, const std::uint32_t* counts, 
         if (counts[e] == 0) continue;
         counter(layer, e).v.fetch_add(static_cast<int>(counts[e]), std::memory_order_relaxed);
     }
+}
+
+std::string AdaptiveEngine::report_error(ErrorClass cls, const std::string& message,
+                                         int layer, int expert,
+                                         const std::string& context) {
+    ErrorRecord r;
+    r.cls = cls;
+    r.message = message;
+    r.layer = layer;
+    r.expert = expert;
+    r.context = context;
+    r.backend = mip_.arch;
+    r.model_fingerprint = mip_.model_fingerprint;
+    const std::string sig = airs_.report(r);
+    // Publish an ErrorDetected event so any subscriber (e.g. a future AIRS
+    // research worker) is notified without polling.
+    Event e;
+    e.type = "ErrorDetected";
+    e.model_fingerprint = mip_.model_fingerprint;
+    e.source = "airs";
+    e.payload = "{\"signature\":\"" + sig + "\",\"class\":" +
+                std::to_string(static_cast<int>(cls)) +
+                ",\"layer\":" + std::to_string(layer) +
+                ",\"expert\":" + std::to_string(expert) + "}";
+    events_.publish(e);
+    return sig;
+}
+
+double AdaptiveEngine::update_resource_usage(std::uint64_t vram_used,
+                                             std::uint64_t host_used) {
+    // Update URIM usage from cache telemetry. Called at inference boundaries,
+    // not per token. Returns vram_pressure() [0,1] for the runtime to consult
+    // before admission/eviction decisions. Backpressure is set when pressure
+    // exceeds 0.9 so the runtime can prefer eviction over admission.
+    urim_.set_vram_usage(vram_used);
+    urim_.set_host_usage(host_used);
+    const double pressure = urim_.vram_pressure();
+    urim_.set_backpressure(pressure > 0.9);
+    return pressure;
+}
+
+void AdaptiveEngine::publish_event(const std::string& type, const std::string& payload) {
+    Event e;
+    e.type = type;
+    e.model_fingerprint = mip_.model_fingerprint;
+    e.source = "runtime";
+    e.payload = payload;
+    events_.publish(e);
+}
+
+void AdaptiveEngine::configure_urim(std::uint64_t vram_total, std::uint64_t host_total,
+                                    std::uint64_t nvme_total, int cpu_threads) {
+    // Replace the default budget with measured device facts. URIM's internal
+    // mutex protects budget_; we reconstruct with the new budget.
+    URIM::Budget b;
+    b.vram = vram_total;
+    b.host = host_total;
+    b.nvme = nvme_total > 0 ? nvme_total : (256ull << 30);
+    b.cpu_threads = cpu_threads;
+    urim_ = URIM(b);
 }
 
 bool AdaptiveEngine::load_hot(const std::string& path_prefix) {

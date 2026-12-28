@@ -325,20 +325,21 @@ path — they are the next wiring targets:
 |---|---|---|---|
 | **CapabilityManifest** | ✓ | ✓ | Could be richer (per-layer quant types, KV format, backend states) |
 | **Observer** | ✓ | ✓ | `record_dense_activation` not called for dense models |
-| **MIP** | ✓ | ✓ | `mip_.kernels` now populated (this commit). Task-conditioned profiles not populated. |
-| **AIRS** | ✓ | ✗ | `AIRS::report()` never called. NaN/error detection points in the runtime don't feed AIRS. |
-| **URIM** | ✓ | ✗ | Budget/usage tracking not consulted for admission/eviction decisions. |
+| **MIP** | ✓ | ✓ | `mip_.kernels` now populated. Task-conditioned profiles not populated. |
+| **AIRS** | ✓ | ✓ (this commit) | NaN/overflow detection points now call `report_error()`. ErrorDetected events published. AIRS records persisted in `finalize()`. |
+| **URIM** | ✓ | ✓ (this commit) | Budget configured from device facts at load. Usage synced from cache stats at inference boundaries. `vram_pressure()` returned; backpressure set when >0.9. |
 | **MERM** | ✓ | Partial | `prefetch_hint()` not called (priority comes from `expert_priority` counters instead). `ResidencyInfo` (load_cost_ms, reuse) not tracked. |
-| **KIAE** | ✓ | ✓ (this commit) | Now fed from trace. `best()`/`validate()` not consulted at dispatch time (no autotuning loop yet). |
+| **KIAE** | ✓ | ✓ | Now fed from trace. `best()`/`validate()` not consulted at dispatch time (no autotuning loop yet). |
 | **IVAC** | ✓ | ✗ | `check_f32`/`check_quant` not called during inference for correctness verification. |
 | **ARLS** | ✓ | ✓ | `reward()` called at finalize. `credit_expert()` (causal credit) not called. |
-| **EventBus** | ✓ | ✗ | No events published from the runtime. |
+| **EventBus** | ✓ | ✓ (this commit) | InferenceStarted/Completed, ErrorDetected, CapabilityManifestCreated, ModelProfileExported events published. |
 | **AsyncWorker** | ✓ | ✗ | Worker pool exists but no tasks submitted (finalize runs synchronously). |
 
-**Next wiring priorities:** AIRS error reporting (hook NaN detection to
-`AIRS::report()`), URIM budget consultation (check `vram_pressure()` before
-admission), and EventBus publication (emit `RoutingObserved`, `ErrorDetected`
-events from the existing hook sites).
+**Remaining unwired:** IVAC (correctness verification), AsyncWorker (async
+finalize), MERM prefetch hints (superseded by `expert_priority` counters).
+These are lower priority — IVAC needs golden vectors, AsyncWorker needs careful
+finalize ordering, and MERM is effectively replaced by the lock-free counter
+priority system.
 
 ---
 
@@ -369,11 +370,12 @@ These are kernel-level or require HIP compilation:
    top-K hottest experts per layer from the adaptive routing counters.
 3. **Edge0 incremental stack** — keep previous step's expert stack, rewrite only
    changed slots. Bit-identical output, measurable decode win.
-4. **Wire AIRS** — hook NaN/error detection in the runtime to `AIRS::report()`.
-5. **Wire URIM** — consult `vram_pressure()` before expert admission/eviction.
-6. *(compile/test)* Block64/128 prefill GEMM — the deep review's biggest dispatch hole.
-7. *(compile/test)* Device-side LRU for shared pool — Kraken's 1.55× at equal budget.
-8. *(compile/test)* PagedAttention → Flide → scoring surface — the paper evaluation's
+4. **Wire AIRS** ✓ Done — NaN/overflow detection calls `report_error()`.
+5. **Wire URIM** ✓ Done — budget from device facts, usage synced at inference boundaries.
+6. **Wire EventBus** ✓ Done — InferenceStarted/Completed/ErrorDetected events published.
+7. *(compile/test)* Block64/128 prefill GEMM — the deep review's biggest dispatch hole.
+8. *(compile/test)* Device-side LRU for shared pool — Kraken's 1.55× at equal budget.
+9. *(compile/test)* PagedAttention → Flide → scoring surface — the paper evaluation's
    storage → metadata → consumer order.
 
 ---

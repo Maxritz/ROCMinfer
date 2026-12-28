@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 
 namespace rocminfer {
@@ -214,6 +215,14 @@ struct Rdna2Engine::Impl {
             adaptive = std::make_unique<rocminfer::adaptive::AdaptiveEngine>(
                 options.model_path.string(), arch, fp);
             adaptive->load_hot(options.model_path.string() + ".adaptive.json");
+            // Configure URIM budget from measured device facts (VRAM total,
+            // host RAM estimate, CPU threads). The default budget is a guess;
+            // this replaces it with the actual hardware envelope.
+            {
+                const auto& df = device.facts();
+                adaptive->configure_urim(df.vram_total, std::max<std::uint64_t>(df.vram_total * 4, 16ull << 30),
+                                         0, static_cast<int>(std::thread::hardware_concurrency()));
+            }
             adaptive->inspect_model([&]() {
                 rocminfer::adaptive::CapabilityManifest m;
                 m.model_fingerprint = fp;
@@ -243,6 +252,23 @@ struct Rdna2Engine::Impl {
                 generic->set_hot_set_callback([a](int layer, int k) {
                     return a->hot_experts(layer, k);
                 });
+                // AIRS error reporting: the runtime calls this from NaN/overflow
+                // detection points. ErrorClass is passed as int (0=Numerical).
+                generic->set_error_callback(
+                    [a](int cls, const std::string& msg, int layer, int expert) {
+                        using EC = rocminfer::adaptive::ErrorClass;
+                        return a->report_error(static_cast<EC>(cls), msg, layer, expert);
+                    });
+                // Inference boundary hook: publish InferenceStarted/Completed
+                // events and sync URIM resource telemetry from cache stats.
+                generic->set_inference_callback(
+                    [a](bool started, std::uint64_t vram, std::uint64_t host) {
+                        const double pressure = a->update_resource_usage(vram, host);
+                        a->publish_event(started ? "InferenceStarted" : "InferenceCompleted",
+                                         "{\"vram_used\":" + std::to_string(vram) +
+                                             ",\"host_used\":" + std::to_string(host) +
+                                             ",\"vram_pressure\":" + std::to_string(pressure) + "}");
+                    });
                 // Device-side routing histogram: opt-in (`ROCMINFER_ADAPTIVE_ROUTE_OBS=1`)
                 // because it adds one tiny atomic kernel per layer per token. No host sync.
                 if (std::getenv("ROCMINFER_ADAPTIVE_ROUTE_OBS") != nullptr) {

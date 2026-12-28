@@ -430,6 +430,15 @@ public:
     }
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return pinned_bytes_; }
     [[nodiscard]] std::uint64_t budget_bytes() const noexcept { return budget_bytes_; }
+    // VRAM bytes currently occupied by resident expert slots (for URIM telemetry).
+    [[nodiscard]] std::uint64_t vram_bytes_used() const noexcept {
+        return vram_bytes_used_;
+    }
+    // Host-tier bytes currently filled (for URIM telemetry). Approximated from
+    // filled slot count × average slot stride when exact bytes aren't tracked.
+    [[nodiscard]] std::uint64_t host_filled_bytes() const noexcept {
+        return host_filled_slots() * expert_stride_;
+    }
     [[nodiscard]] std::uint64_t upload_bytes() const noexcept {
         return tiered_ ? tiered_->stats().h2d_bytes : upload_bytes_;
     }
@@ -3706,6 +3715,16 @@ struct GenericRuntime::Impl {
     int hot_set_k_ = -1;            // lazily parsed from env, -1 = not yet parsed
     int hot_set_refresh_counter_ = 0; // counts prefetch_active_experts calls
     std::vector<unsigned char> hot_set_prev_; // previously protected (layer*E+e) -> 1
+    // Optional AIRS error-reporting hook: the runtime calls this from NaN/overflow
+    // detection points and allocation/route failures. Returns the signature_id.
+    // Set by the engine when the adaptive subsystem is active.
+    std::function<std::string(int /*ErrorClass*/, const std::string& /*message*/,
+                              int /*layer*/, int /*expert*/)> adaptive_error_hook;
+    // Optional inference-boundary callback: called at generate_tokens start/end
+    // so the adaptive engine can publish InferenceStarted/Completed events and
+    // sync URIM resource telemetry from cache stats.
+    std::function<void(bool /*started*/, std::uint64_t /*vram_used*/,
+                       std::uint64_t /*host_used*/)> adaptive_inference_hook;
 
     int chunk_capacity = 1;
     int max_context = 1;
@@ -15168,6 +15187,10 @@ struct GenericRuntime::Impl {
                                      "[moe-compare] layer=%d dev_ok=%d max_abs=%.6g mean_abs=%.6g "
                                      "bad=%d\n",
                                      l, int(dev_ok), max_abs, sum_abs / host_ref.size(), bad);
+                        // AIRS: report non-finite MoE comparison results.
+                        // ErrorClass::Numerical = 0.
+                        if (bad > 0 && adaptive_error_hook)
+                            adaptive_error_hook(0, "non-finite MoE compare output", l, -1);
                         ROCMINFER_HIP_CHECK(hipMemcpyAsync(ffn_out, q4_shexp_out.data(), bytes,
                                                         hipMemcpyDeviceToDevice, stream_h));
                     }
@@ -18850,6 +18873,13 @@ struct GenericRuntime::Impl {
             std::fprintf(stderr,
                          "[qwen35moe] layer=%d stage=%s bad=%d min=%.5g max=%.5g\n",
                          layer_idx, stage, bad, mn, mx);
+            // AIRS error reporting: when non-finite values are detected in MoE
+            // router logits or activations, submit a structured error record.
+            // ErrorClass::Numerical = 0 (adaptive/adaptive.h). The adaptive
+            // engine deduplicates by signature so repeated NaNs don't flood.
+            if (bad > 0 && adaptive_error_hook) {
+                adaptive_error_hook(0, "non-finite MoE activation", layer_idx, -1);
+            }
         };
 
         if (q35m_df2_available && q35m_df2_active) {

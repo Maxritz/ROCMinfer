@@ -90,6 +90,14 @@ void GenericRuntime::set_moe_route_counts_sink(
 void GenericRuntime::set_hot_set_callback(std::function<std::vector<int>(int, int)> hook) {
     impl_->adaptive_hot_set_hook = std::move(hook);
 }
+void GenericRuntime::set_error_callback(
+    std::function<std::string(int, const std::string&, int, int)> hook) {
+    impl_->adaptive_error_hook = std::move(hook);
+}
+void GenericRuntime::set_inference_callback(
+    std::function<void(bool, std::uint64_t, std::uint64_t)> hook) {
+    impl_->adaptive_inference_hook = std::move(hook);
+}
 void GenericRuntime::flush_adaptive_route_counts() {
     impl_->flush_adaptive_route_hist();
 }
@@ -311,6 +319,14 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     result.prompt_token_ids = prompt_ids;
     result.prefill_tokens = static_cast<int>(prompt_ids.size());
     const double total_start = now_seconds();
+    // Adaptive inference boundary: publish InferenceStarted event and sync URIM
+    // resource telemetry from cache stats. The adaptive engine uses this to
+    // track resource pressure and emit typed events without per-token overhead.
+    if (im.adaptive_inference_hook) {
+        const std::uint64_t vram_used = im.cache ? im.cache->vram_bytes_used() : 0;
+        const std::uint64_t host_used = im.cache ? im.cache->host_filled_bytes() : 0;
+        im.adaptive_inference_hook(true, vram_used, host_used);
+    }
     im.reset_state();
     if (im.plan_layers > 0 && im.plan_experts > 0) {
         const std::size_t total =
@@ -1095,6 +1111,13 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     if (!go.skip_text_decode) result.text = tok.decode(result.output_token_ids, true);
     im.decode_phase_active = false;
     im.save_route_profile();
+    // Adaptive inference boundary: publish InferenceCompleted event and sync
+    // URIM resource telemetry with final cache stats.
+    if (im.adaptive_inference_hook) {
+        const std::uint64_t vram_used = im.cache ? im.cache->vram_bytes_used() : 0;
+        const std::uint64_t host_used = im.cache ? im.cache->host_filled_bytes() : 0;
+        im.adaptive_inference_hook(false, vram_used, host_used);
+    }
     if (std::getenv("ROCMINFER_RDNA2_SPEC_POS_LOG") || std::getenv("ROCMINFER_RDNA2_SPEC_LOG")) {
         std::fprintf(stderr, "[spec-pos]");
         for (int r = 0; r < 8; ++r)

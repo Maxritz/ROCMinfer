@@ -50,6 +50,13 @@ public:
     // experts non-evictable via TieredWeightCache::set_protected(). Protection
     // only prevents eviction of already-resident experts; it cannot change output.
     void set_hot_set_callback(std::function<std::vector<int>(int, int)> hook);
+    // AIRS error reporting: the runtime calls this from NaN/overflow detection
+    // points and allocation/route failures. ErrorClass is passed as int to avoid
+    // a header dependency. Returns the signature_id (empty when no adaptive engine).
+    void set_error_callback(std::function<std::string(int, const std::string&, int, int)> hook);
+    // Inference boundary hook: called at generate_tokens start/end with cache
+    // VRAM/host usage so the adaptive engine can publish events and sync URIM.
+    void set_inference_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> hook);
     // Push device-side routing histograms to the counts sink (finalize time only).
     void flush_adaptive_route_counts();
 

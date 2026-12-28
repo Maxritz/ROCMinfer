@@ -1908,3 +1908,43 @@ and expert-priority hooks are wired into the runtime. Full evaluation in
 URIM (no budget consultation), IVAC (no correctness verification), EventBus (no
 events published), AsyncWorker (no tasks submitted). These are the next wiring
 targets.
+
+---
+
+### §44.14 Adaptive engine: AIRS + URIM + EventBus wiring (2026-12-27)
+
+Wired three more adaptive subsystems that were defined but not connected to the
+inference path (continuation of §44.13).
+
+**1. AIRS error reporting** — `AdaptiveEngine::report_error(cls, msg, layer, expert)`
+submits a structured `ErrorRecord` to `AIRS::report()`, which deduplicates by
+signature (class + message prefix) and returns the signature_id. Also publishes
+an `ErrorDetected` EventBus event. The runtime calls this from:
+- NaN/non-finite MoE activation detection (`qwen35moe` moe_dbg lambda, ErrorClass::Numerical)
+- NaN/non-finite MoE compare output (device-vs-host comparison, ErrorClass::Numerical)
+AIRS records are already persisted in `finalize()` as `<model>.adaptive.json.airs.json`.
+
+**2. URIM resource telemetry** — `AdaptiveEngine::configure_urim(vram, host, nvme, threads)`
+sets the budget from measured device facts at model load (replaces the hardcoded
+12/32/256 GB defaults). `AdaptiveEngine::update_resource_usage(vram, host)` syncs
+cache stats into URIM at inference boundaries and returns `vram_pressure()` [0,1].
+Backpressure is set when pressure > 0.9 so the runtime can prefer eviction over
+admission. Added `URIM::set_vram_usage()`/`set_host_usage()` for direct telemetry
+sync (instead of reserve/release deltas). The inference hook is called at
+`generate_tokens` start/end with `cache->vram_bytes_used()` and
+`cache->host_filled_bytes()`.
+
+**3. EventBus publication** — `AdaptiveEngine::publish_event(type, payload)` emits
+typed events. The runtime now publishes:
+- `InferenceStarted` / `InferenceCompleted` (with vram_used, host_used, vram_pressure)
+- `ErrorDetected` (with signature, class, layer, expert)
+- `CapabilityManifestCreated`, `ModelProfileExported` (already existed in adaptive.cpp)
+
+**Files changed:** `src/adaptive/adaptive.{h,cpp}` (new methods + URIM set_usage),
+`src/runtime/gguf_runtime.{h,cpp}` (set_error_callback, set_inference_callback,
+inference-boundary hooks), `src/runtime/gguf_runtime_impl.h` (hook members,
+vram_bytes_used/host_filled_bytes accessors, AIRS calls at NaN sites),
+`src/runtime/engine.cpp` (wiring + configure_urim + `<thread>` include).
+
+**Remaining unwired:** IVAC (needs golden vectors), AsyncWorker (needs async
+finalize ordering), MERM prefetch hints (superseded by expert_priority counters).
