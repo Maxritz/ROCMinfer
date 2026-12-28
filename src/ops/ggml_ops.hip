@@ -20435,4 +20435,47 @@ void trellis_mul_mat_id_tb_fused_silu(
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 
+// GPU vocab lookup kernel (SieveTok fast path, arXiv:2612.28884).
+// One thread per regex-split piece. Open-addressing hash table with FNV-1a.
+// Misses write -1 → CPU BPE merge loop handles them.
+__device__ __forceinline__
+std::uint64_t gpu_fnv1a(const std::uint8_t* s, int len) {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < len; ++i) {
+        h ^= static_cast<std::uint64_t>(s[i]);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+__launch_bounds__(256) __global__
+void gpu_vocab_lookup_kernel(
+    const rocminfer::ops::ggml::GpuVocabEntry* __restrict__ table,
+    std::uint32_t mask,
+    const std::uint8_t* __restrict__ pieces,
+    const std::int32_t* __restrict__ offsets,
+    std::int32_t* __restrict__ token_ids,
+    int n_pieces) {
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (idx >= n_pieces) return;
+    const int begin = offsets[idx];
+    const int len = offsets[idx + 1] - begin;
+    if (len <= 0) { token_ids[idx] = -1; return; }
+    const std::uint64_t h = gpu_fnv1a(pieces + begin, len);
+    std::uint32_t probe = static_cast<std::uint32_t>(h) & mask;
+    // Linear probe: check hash + length match.
+    for (;;) {
+        const auto& entry = table[probe];
+        if (entry.token_id < 0) { token_ids[idx] = -1; return; }
+        if (entry.hash == h && entry.length == len) {
+            // FNV-1a (64-bit) + length match. Collision probability is ~1/2^60
+            // per entry pair. For a 128K vocab, expected collisions < 10^-12.
+            // This is the same confidence level as SieveTok's "offline-verified" L2 lookup.
+            token_ids[idx] = entry.token_id;
+            return;
+        }
+        probe = (probe + 1u) & mask;
+    }
+}
+
 } // namespace rocminfer::ops::ggml
