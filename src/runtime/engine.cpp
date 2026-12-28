@@ -1049,6 +1049,20 @@ struct Rdna2Engine::Impl {
           << ", lanes/row=" << lanes_per_row << "\n"
           << "  trace: " << (trace.enabled() ? options.trace.path : std::string("off"))
           << "\n";
+        // Adaptive Phase 0 / deep-review env-var centralization: dump all
+        // active ROCMINFER_RDNA2_* env vars so the scattered policy (108+ unique
+        // vars across runtime + ops) is observable at startup. Env-gated:
+        // ROCMINFER_RDNA2_POLICY_DUMP=1.
+        if (std::getenv("ROCMINFER_RDNA2_POLICY_DUMP") != nullptr) {
+            extern char** environ;
+            o << "  active policy env vars:\n";
+            for (char** ep = environ; ep && *ep; ++ep) {
+                std::string entry(*ep);
+                if (entry.rfind("ROCMINFER_RDNA2_", 0) == 0 ||
+                    entry.rfind("ROCMINFER_ADAPTIVE_", 0) == 0)
+                    o << "    " << entry << "\n";
+            }
+        }
         return o.str();
     }
 
