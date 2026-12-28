@@ -71,6 +71,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -361,9 +362,15 @@ private:
     std::mutex m_;
     std::condition_variable cv_, done_cv_;
     std::function<void(int, int)> job_;
-    std::uint64_t gen_ = 0;
-    int n_ = 0, use_ = 0, pending_ = 0;
-    bool stop_ = false;
+    // Veltra APEX_POOLPAD lesson: the job generation counter, pending count, and stop flag
+    // are written by different threads under the mutex. Padding them to separate cache lines
+    // prevents false sharing on the mutex-protected critical path. 64 B = one cache line on
+    // both x86 (Intel/AMD) and ARM.
+    alignas(64) std::uint64_t gen_ = 0;
+    alignas(64) int n_ = 0, use_ = 0;
+    alignas(64) int pending_ = 0;
+    alignas(64) bool stop_ = false;
+    char pad_tail_[56] = {};  // fill the last cache line
 };
 
 // One routed expert-route scheduled on the CPU by the expert share.
@@ -1181,8 +1188,16 @@ public:
             // When there is no bounded host tier and not every expert fits in VRAM, disk
             // misses go through the injected event-gated PrefillStager ring instead of a
             // direct read. (With all experts VRAM-resident the extra ring would be wasted.)
-            tcfg.ring_slots = (host_slots_ == 0 && !all_experts_fit_vram) ? 2 : 0;
-            tcfg.io_threads = 2;
+            // Ring slot count and I/O thread count are env-tunable for the staging idle-gap
+            // investigation (worklog priority #1): a larger ring allows more concurrent disk
+            // reads to overlap with GPU compute; more I/O threads parallelize disk reads.
+            {
+                const int default_ring = (host_slots_ == 0 && !all_experts_fit_vram) ? 2 : 0;
+                const char* rs_env = std::getenv("ROCMINFER_RDNA2_MOE_RING_SLOTS");
+                tcfg.ring_slots = rs_env ? std::max(0, std::atoi(rs_env)) : default_ring;
+                const char* it_env = std::getenv("ROCMINFER_RDNA2_MOE_IO_THREADS");
+                tcfg.io_threads = it_env ? std::max(1, std::atoi(it_env)) : 2;
+            }
             std::vector<int> vram_slots(static_cast<std::size_t>(layers_), 0);
             std::vector<int> host_slots(static_cast<std::size_t>(layers_), 0);
             for (std::size_t l = 0; l < layers_; ++l) {
@@ -1229,9 +1244,17 @@ public:
         // This is an expert-map warm start, not a full RAM residency preload. Seed only a
         // small hot subset and let the bounded host tier fill lazily from streaming demand
         // and the prefetch workers. Loading every host slot here was both a startup stall
-        // and a violation of the streaming MoE design.
-        const std::uint64_t warm_budget =
-            std::min<std::uint64_t>(host_capacity_bytes_, 256ull << 20);
+        // and a violation of the streaming MoE design. The budget is env-tunable: a larger
+        // warm-start seeds more hot experts into the host tier before the first token,
+        // reducing cold-start disk reads. Veltra uses up to 2048 MiB for prompt cache;
+        // 256 MiB is conservative, 512-1024 MiB is a good A/B range for chat workloads.
+        const std::uint64_t warm_budget = [] {
+            const char* env = std::getenv("ROCMINFER_RDNA2_WARM_START_MIB");
+            const std::uint64_t cap =
+                env ? static_cast<std::uint64_t>(std::atoll(env)) << 20
+                    : (256ull << 20);
+            return std::min<std::uint64_t>(host_capacity_bytes_, cap);
+        }();
         if (tiered_) {
             std::vector<std::vector<int>> ranked(static_cast<std::size_t>(layers_));
             for (std::size_t li = 0; li < layers_; ++li) {
@@ -5345,6 +5368,12 @@ struct GenericRuntime::Impl {
     std::size_t q35m_cpu_worker_out_elems = 0;
     std::size_t q35m_cpu_worker_act_elems = 0;
     std::unique_ptr<Event> q35m_cpu_norm_event;
+    // N-gram expert prefetch (arXiv:2612.13265): records which experts were active per layer
+    // in the last decode step, then prefetches them into the host tier before the next step's
+    // MoE so disk reads overlap with GPU attention/MoE. Host-tier only — never speculative
+    // VRAM copies. Behind ROCMINFER_RDNA2_MOE_PREFETCH=1.
+    std::vector<std::vector<int>> moe_last_active_;
+    bool moe_prefetch_enabled_ = false;
     // Standalone qwen35moe-mtp.gguf head (resident drafter, opt-in with ROCMINFER_RDNA2_MTP_FILE).
     struct Q35MtPTensor {
         GgufTensor meta;
@@ -8082,6 +8111,10 @@ struct GenericRuntime::Impl {
         moe_dev_experts = experts;
         moe_dev_topk = topk;
         moe_dev_max_routes = std::max(topk, max_routes);
+        // N-gram expert prefetch state (arXiv:2612.13265): one active-expert list per layer.
+        moe_last_active_.assign(static_cast<std::size_t>(layers), {});
+        moe_prefetch_enabled_ =
+            std::getenv("ROCMINFER_RDNA2_MOE_PREFETCH") != nullptr;
         const std::size_t table_bytes =
             std::size_t(layers) * std::size_t(experts) * 8ull;
         moe_slot_table_dev = DeviceBuffer::allocate(table_bytes, "moe_slot_table");
@@ -8394,7 +8427,14 @@ struct GenericRuntime::Impl {
         auto* dev_row_ids = moe_dev_row_ids_dev.as<int>();
         const bool grouped_routes = tokens > 8;
         const int n_experts_launch = grouped_routes ? E : jobs;
-        const int max_count_launch = grouped_routes ? 48 : 1;
+        // NT cap for the grouped MoE dispatch: the maximum routes-per-expert tile the
+        // kernel processes in one pass. 48 maximizes weight reuse; lower values (16, 32)
+        // reduce register pressure (the NT=32 tiled run regressed from register pressure
+        // per the KERNEL_OPTIMIZATION_DEBATE verdict). Env-tunable for A/B experiments.
+        const int default_max_count = grouped_routes ? 48 : 1;
+        const char* mc_env = std::getenv("ROCMINFER_RDNA2_MOE_MAX_COUNT");
+        const int max_count_launch =
+            (mc_env && grouped_routes) ? std::max(1, std::atoi(mc_env)) : default_max_count;
         if (grouped_routes) {
             traced("moe.group_routes", type_name, tokens, E, topk,
                    std::uint64_t(jobs) * 12ull + std::uint64_t(E) * 32ull,
@@ -9113,8 +9153,17 @@ struct GenericRuntime::Impl {
                            const float* norm_host, float* out_host) {
         if (routes.empty()) return;
         if (!cpu_pool)
-            cpu_pool = std::make_unique<CpuPool>(
-                std::max(0, std::min(15, int(std::thread::hardware_concurrency()) - 1)));
+            // Veltra lesson (CPU_TUNING.md): for memory-bound MoE, fewer threads can beat
+            // all-cores because more threads compete for memory bandwidth. Their Ryzen 9 3900
+            // measured 31.5 GB/s at 6 threads vs 28.9 at 12. Default to physical-core count
+            // (hardware_concurrency/2 on SMT) capped at 15; override via env for A/B.
+            cpu_pool = std::make_unique<CpuPool>([] {
+                const char* env = std::getenv("ROCMINFER_RDNA2_MOE_CPU_THREADS");
+                if (env) return std::max(0, std::atoi(env));
+                const int hc = int(std::thread::hardware_concurrency());
+                // Prefer physical cores (hc/2) on SMT CPUs; fall back to hc-1.
+                return std::max(1, std::min(15, hc > 2 ? hc / 2 : hc - 1));
+            }());
         const int threads = cpu_pool->threads();
         const int chunk = std::min(T, 64);
         const std::size_t worker_out =
@@ -18840,6 +18889,20 @@ struct GenericRuntime::Impl {
                                   "qwen35.attn_residual", T, H, 0);
             if (l == 0) moe_dbg(l, "x_after_attn", x, static_cast<std::size_t>(T) * H);
 
+            // N-gram expert prefetch (arXiv:2612.13265): now that all attention GPU commands
+            // are queued, prefetch the experts that were active in the previous decode step
+            // into the host tier. The synchronous disk read overlaps with the GPU executing
+            // the attention/residual kernels above. Only prefetch experts not already in VRAM.
+            // Safe: prefetch_host is a no-op if the expert is already host-resident, and this
+            // never touches VRAM or changes routing/output. Behind ROCMINFER_RDNA2_MOE_PREFETCH.
+            if (moe_prefetch_enabled_ && T == 1 &&
+                static_cast<std::size_t>(l) < moe_last_active_.size()) {
+                for (int e : moe_last_active_[static_cast<std::size_t>(l)]) {
+                    if (!cache->vram_has(l, e))
+                        (void)cache->prefetch_host(l, e);
+                }
+            }
+
             // MoE block.
             ROCMINFER_TRACE_CALL(
                 ops::ggml::rmsnorm_f32(x, w.post_norm_dev.as<float>(), c.eps, T, H, norm,
@@ -18883,6 +18946,7 @@ struct GenericRuntime::Impl {
             std::uint32_t cpu_gate_type = 0;
             std::uint32_t cpu_down_type = 0;
             std::vector<CpuMoeRoute> cpu_routes;
+            std::future<void> cpu_share_future;
             if (!device_moe_done) {
             const std::size_t bytes = routes * 4;
             const bool trace_on = trace.enabled();
@@ -18911,24 +18975,45 @@ struct GenericRuntime::Impl {
                                              " tokens=" + std::to_string(T));
                 ++counts[static_cast<std::size_t>(e)];
             }
-            // CPU expert share (ROCMINFER_RDNA2_CPU_SHARE = percent of the host-resident misses):
-            // these experts are computed on the CPU from their pinned host copies while the GPU
-            // runs the rest, so their VRAM copies are skipped.
+            // Record the active expert set for n-gram prefetch (arXiv:2612.13265). The next
+            // decode step will prefetch these into the host tier before this layer's MoE.
+            if (moe_prefetch_enabled_ && T == 1 &&
+                static_cast<std::size_t>(l) < moe_last_active_.size()) {
+                auto& active = moe_last_active_[static_cast<std::size_t>(l)];
+                active.clear();
+                for (int e = 0; e < E; ++e)
+                    if (counts[static_cast<std::size_t>(e)] > 0) active.push_back(e);
+            }
+            // CPU expert share: active experts missing from VRAM are computed on the CPU from
+            // their pinned host copies while the GPU runs the rest, so their VRAM copies are
+            // skipped.
+            //   ROCMINFER_RDNA2_CPU_SHARE=P  — fixed P% of host-resident misses go to CPU.
+            //   ROCMINFER_RDNA2_FREE_TOKEN=1 — FreeToken (arXiv:2608.16157) bandwidth-adaptive
+            //       split: q* = m * B_Host / (B_PCIe + B_Host) missing experts go to CPU, chosen
+            //       hot-first, and the CPU computation is dispatched asynchronously so it
+            //       overlaps with the GPU routed/shared expert work instead of stalling it.
+            //       Overrides the fixed-percent mode when both are set.
+            //   ROCMINFER_RDNA2_FREE_TOKEN_BPCIE=GB/s — PCIe H2D bandwidth (default 27.6).
+            //   ROCMINFER_RDNA2_FREE_TOKEN_BHOST=GB/s — CPU expert compute bandwidth (default 12.0,
+            //       measured from the prior regression: ~8 ms per expert at Q4_K ~87 MB).
             cpu_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
             const std::uint32_t cpu_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
             cpu_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
+            const char* ft_env = std::getenv("ROCMINFER_RDNA2_FREE_TOKEN");
+            const bool free_token_mode = ft_env && std::atoi(ft_env) != 0;
             const char* cpu_share_env = std::getenv("ROCMINFER_RDNA2_CPU_SHARE");
             const int cpu_share_pct =
                 cpu_share_env ? std::clamp(std::atoi(cpu_share_env), 0, 100) : 0;
+            const bool cpu_share_enabled = free_token_mode || cpu_share_pct > 0;
             std::vector<char> on_cpu(static_cast<std::size_t>(E), 0);
             cpu_routes.clear();
             const int cpu_gu_be = ops::host::stored_block_elems(cpu_gate_type);
             const int cpu_d_be = ops::host::stored_block_elems(cpu_down_type);
             const bool cpu_share_ok =
-                cpu_share_pct > 0 && cache->host_slot_count() > 0 &&
+                cpu_share_enabled && cache->host_slot_count() > 0 &&
                 cpu_gate_type == cpu_up_type && cpu_gu_be != 0 && cpu_d_be != 0 &&
                 (H % cpu_gu_be) == 0 && (EF % cpu_gu_be) == 0 && (EF % cpu_d_be) == 0;
-            if (cpu_share_pct > 0 && !cpu_share_ok && std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+            if (cpu_share_enabled && !cpu_share_ok && std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
                 std::fprintf(stderr,
                              "[cpu-share-off] layer=%d host_slots=%zu gate_type=%u up_type=%u "
                              "down_type=%u H=%d EF=%d\n",
@@ -18941,18 +19026,39 @@ struct GenericRuntime::Impl {
                     // Active expert missing from VRAM is a CPU-share candidate. The host
                     // copy is pulled only for the selected share below (prefetch_host_expert
                     // is a synchronous positioned read), and only if the host tier has room.
-                    // Measured 2026-12-26 on qwen35moe: now the share is non-empty
-                    // (e.g. layer 0: 32 experts / 56 routes at 50%), but it is a net LOSS:
-                    // decode 39.5 -> 24.4 tok/s at 25% (warm host cache, warmup 3) and
-                    // -> 21.0 at 50%. The host tier read is on the hot path and the per-layer
-                    // normalisation sync + CPU expert math run while the GPU waits. Keep the
-                    // path functional for explicit experiments; do not enable by default.
+                    // Prior measurement (2026-12-26, fixed-percent mode without async overlap):
+                    // decode 39.5 -> 24.4 tok/s at 25% — a net loss because the CPU sync +
+                    // compute ran AFTER all GPU MoE work, leaving the GPU idle. The FreeToken
+                    // async overlap (ROCMINFER_RDNA2_FREE_TOKEN=1) dispatches the CPU compute
+                    // before the GPU MoE so they overlap; the q* formula picks the split that
+                    // balances CPU time against GPU staging time. Re-measure with FreeToken
+                    // enabled before drawing conclusions. Keep off by default until verified.
                     if (cache->host_has_expert(l, e) || cache->host_slot_count() > 0)
                         cand.push_back(e);
                 }
-                const std::size_t take = std::min(
-                    cand.size(),
-                    (cand.size() * static_cast<std::size_t>(cpu_share_pct) + 99) / 100);
+                // Select how many of the m missing experts go to the CPU.
+                // Fixed-percent mode: take = ceil(m * pct / 100).
+                // FreeToken mode: q* = round(m * B_Host / (B_PCIe + B_Host)) — balance CPU
+                // compute time against GPU staging time so the async dispatch (below) overlaps
+                // without the CPU overrunning the GPU.
+                std::size_t take;
+                if (free_token_mode) {
+                    const char* bpc_env = std::getenv("ROCMINFER_RDNA2_FREE_TOKEN_BPCIE");
+                    const char* bhs_env = std::getenv("ROCMINFER_RDNA2_FREE_TOKEN_BHOST");
+                    const double b_pcie = bpc_env ? std::atof(bpc_env) : 27.6;
+                    const double b_host = bhs_env ? std::atof(bhs_env) : 12.0;
+                    const double denom = b_pcie + b_host;
+                    const double q_star =
+                        denom > 0.0
+                            ? std::round(static_cast<double>(cand.size()) * b_host / denom)
+                            : 0.0;
+                    take = std::min(cand.size(),
+                                    static_cast<std::size_t>(std::max<double>(q_star, 0.0)));
+                } else {
+                    take = std::min(
+                        cand.size(),
+                        (cand.size() * static_cast<std::size_t>(cpu_share_pct) + 99) / 100);
+                }
                 std::partial_sort(
                     cand.begin(), cand.begin() + std::ptrdiff_t(take), cand.end(),
                     [&](int a, int b) {
@@ -18985,10 +19091,32 @@ struct GenericRuntime::Impl {
                     if (!q35m_cpu_norm_event)
                         q35m_cpu_norm_event = std::make_unique<Event>(device);
                     q35m_cpu_norm_event->record(stream_h);
+                    // FreeToken overlap (arXiv:2608.16157): dispatch the CPU expert
+                    // computation now — before the GPU routed/shared expert work — so the
+                    // CPU pool runs concurrently with the GPU instead of stalling it. The
+                    // async thread waits on the norm event (D2H copy) before reading
+                    // norm_host. The result is merged into ffn_out after the GPU work
+                    // finishes; the merge order is unchanged so greedy IDs are identical to
+                    // the synchronous path. cpu_routes is captured by value so the lambda
+                    // is safe even if an exception unwinds the local before merge.
+                    const std::size_t ft_elems = std::size_t(T) * std::size_t(H);
+                    q35m_cpu_out_host.assign(ft_elems, 0.0f);
+                    cpu_share_future = std::async(
+                        std::launch::async,
+                        [this, l, T, H, EF, cpu_gate_type, cpu_down_type,
+                         routes_copy = cpu_routes]() {
+                            q35m_cpu_norm_event->synchronize();
+                            run_cpu_moe_share(l, T, H, EF, cpu_gate_type, cpu_down_type,
+                                              routes_copy,
+                                              static_cast<const float*>(
+                                                  q35m_cpu_norm_pin.data()),
+                                              q35m_cpu_out_host.data());
+                        });
                 }
                 if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-                    std::fprintf(stderr, "[cpu-share] layer=%d experts=%zu routes=%zu\n", l,
-                                 take, cpu_routes.size());
+                    std::fprintf(stderr, "[cpu-share] layer=%d experts=%zu routes=%zu%s\n",
+                                 l, take, cpu_routes.size(),
+                                 free_token_mode ? " (freetoken)" : "");
             }
             std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
             for (int e = 0; e < E; ++e)
@@ -19114,15 +19242,14 @@ struct GenericRuntime::Impl {
                 ops::qwen4::scale_add_rows_f32(ffn_out, q35m_shexp_out.as<float>(),
                                                q35m_shexp_gate.as<float>(), T, H, stream_h),
                 "qwen35.shared_scale_add", T, H, 0);
-            // CPU share results: merge into ffn_out before the residual add. The GPU has
-            // been running the routed and shared experts while the host computed these.
-            if (!cpu_routes.empty()) {
-                q35m_cpu_norm_event->synchronize();
+            // CPU share results: merge into ffn_out before the residual add. The CPU
+            // computation was dispatched asynchronously (FreeToken overlap) before the GPU
+            // routed/shared expert work — here we just wait for it to finish, upload, and
+            // add. The merge order (GPU routed → GPU shared → CPU add) is unchanged, so
+            // greedy IDs match the synchronous path.
+            if (cpu_share_future.valid()) {
+                cpu_share_future.get();
                 const std::size_t elems = std::size_t(T) * std::size_t(H);
-                q35m_cpu_out_host.assign(elems, 0.0f);
-                run_cpu_moe_share(l, T, H, EF, cpu_gate_type, cpu_down_type, cpu_routes,
-                                  static_cast<const float*>(q35m_cpu_norm_pin.data()),
-                                  q35m_cpu_out_host.data());
                 if (q35m_cpu_out_cap < elems) {
                     q35m_cpu_out_dev = DeviceBuffer::allocate(elems * 4, "q35m_cpu_share_out");
                     q35m_cpu_out_cap = elems;

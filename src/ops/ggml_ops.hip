@@ -10938,7 +10938,8 @@ __device__ __forceinline__ std::uint32_t iq2xs_signed_bytes(std::uint32_t bytes,
 }
 
 template <std::uint32_t Type, int NT, bool LoopTiles, bool GeGLU = true>
-__launch_bounds__(256) __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
+__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
+__global__ void grouped_gate_up_geglu_i8_tiled_kernel(
     const std::uint8_t* const* __restrict__ wg_ptrs,
     const std::uint8_t* const* __restrict__ wu_ptrs,
     const int* __restrict__ counts, const int* __restrict__ slot_offsets, int n_experts,
@@ -12004,7 +12005,8 @@ __launch_bounds__(256) __global__ void grouped_moe_reduce_kernel(
 // and both projections; Block256 paths stage activations in a bank-conflict-free padded LDS
 // layout (32-value blocks padded to 36 floats).
 template <std::uint32_t Type, int NT, int Act, int Planes = 2>
-__launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
+__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 8)))
+__global__ void grouped_gate_up_r2_kernel(
     const std::uint8_t* const* __restrict__ wg_ptrs,
     const std::uint8_t* const* __restrict__ wu_ptrs,
     const int* __restrict__ counts, const int* __restrict__ slot_offsets, int n_experts,
@@ -12496,7 +12498,8 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
 }
 
 template <std::uint32_t Type, int NT>
-__launch_bounds__(256) __global__ void grouped_down_r2_kernel(
+__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 8)))
+__global__ void grouped_down_r2_kernel(
     const std::uint8_t* const* __restrict__ w_ptrs, const int* __restrict__ counts,
     const int* __restrict__ slot_offsets, int n_experts, int rows, int k,
     const float* __restrict__ x, int x_stride, float* __restrict__ out, int out_stride,
@@ -15808,7 +15811,7 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
     if (type == kQ8_0 && q8_tiled != nullptr && std::strcmp(q8_tiled, "0") == 0) {
         return false;
     }
-    if (tile64_type && std::getenv("NINFER_RDNA2_NO_TILE64") == nullptr) {
+    if (tile64_type && std::getenv("ROCMINFER_RDNA2_NO_TILE64") == nullptr) {
         auto launch64 = [&](auto type_tag) {
             constexpr std::uint32_t Type = decltype(type_tag)::value;
             const int g64 = (tokens + 63) / 64;
@@ -15883,7 +15886,7 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
             return launch64(std::integral_constant<std::uint32_t, kQ2_0_ROCMFPX>{});
         return false;
     }
-    const bool use_tile32 = prefer_tile32 || std::getenv("NINFER_RDNA2_TILE32") != nullptr;
+    const bool use_tile32 = prefer_tile32 || std::getenv("ROCMINFER_RDNA2_TILE32") != nullptr;
     const unsigned gx = static_cast<unsigned>((tokens + 31) / 32);
     const unsigned gy = static_cast<unsigned>((rows + (use_tile32 ? 31 : 63)) /
                                               (use_tile32 ? 32 : 64));
@@ -16215,8 +16218,8 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
     const auto* wg = reinterpret_cast<const std::uint8_t* const*>(gate_ptrs);
     const auto* wu = reinterpret_cast<const std::uint8_t* const*>(up_ptrs);
     if ((type == kIQ2_XS || type == kIQ3_XXS) && (k & 255) == 0 && max_count > 8 &&
-        std::getenv("NINFER_RDNA2_NO_TILED_MOE") == nullptr) {
-        const char* nt_env = std::getenv("NINFER_RDNA2_MOE_NT");
+        std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr) {
+        const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
         const int nt = nt_env ? std::atoi(nt_env)
                               : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : 48));
         auto go = [&](auto type_tag) {
@@ -16268,8 +16271,8 @@ bool grouped_moe_gate_up_geglu_i8_f32(std::uint32_t type, const void* const* gat
     const auto* wg = reinterpret_cast<const std::uint8_t* const*>(gate_ptrs);
     const auto* wu = reinterpret_cast<const std::uint8_t* const*>(up_ptrs);
     if ((type == kIQ2_XS || type == kIQ3_XXS) && (k & 255) == 0 && max_count > 8 &&
-        std::getenv("NINFER_RDNA2_NO_TILED_MOE") == nullptr) {
-        const char* nt_env = std::getenv("NINFER_RDNA2_MOE_NT");
+        std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr) {
+        const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
         const int nt = nt_env ? std::atoi(nt_env)
                               : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : 48));
         auto dispatch = [&](auto type_tag) {
@@ -16318,8 +16321,8 @@ bool grouped_moe_down_i8_f32(std::uint32_t type, const void* const* w_ptrs, cons
         return false;
     const auto* w = reinterpret_cast<const std::uint8_t* const*>(w_ptrs);
     if (type == kIQ4_NL && max_count > 8 &&
-        std::getenv("NINFER_RDNA2_NO_TILED_MOE") == nullptr) {
-        const char* nt_env = std::getenv("NINFER_RDNA2_MOE_NT");
+        std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr) {
+        const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
         const int nt = nt_env ? std::atoi(nt_env)
                               : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : 48));
         auto go = [&](auto nt_tag) {
@@ -17345,8 +17348,8 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
     }
     if (tokens >= 8 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
         kv_heads > 0 && q_heads % kv_heads == 0 &&
-        std::getenv("NINFER_RDNA2_NO_TILE_ATTN") == nullptr &&
-        std::getenv("NINFER_RDNA2_NO_FLASH_ATTN") == nullptr) {
+        std::getenv("ROCMINFER_RDNA2_NO_TILE_ATTN") == nullptr &&
+        std::getenv("ROCMINFER_RDNA2_NO_FLASH_ATTN") == nullptr) {
         const int q_per_kv = q_heads / kv_heads;
         // The kernel has 8 warps x NQ query vectors (NQ = 4 for D <= 256, 2 for D = 512),
         // so it can serve any q_per_kv that leaves bq = (8 * NQ) / q_per_kv >= 1.
@@ -17379,9 +17382,9 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
         }
     }
     if (tokens >= 8 && head_dim <= 512 && (head_dim & 3) == 0 && kv_heads > 0 &&
-        q_heads % kv_heads == 0 && std::getenv("NINFER_RDNA2_NO_TILE_ATTN") == nullptr) {
+        q_heads % kv_heads == 0 && std::getenv("ROCMINFER_RDNA2_NO_TILE_ATTN") == nullptr) {
         const int q_per_kv = q_heads / kv_heads;
-        const char* tmode = std::getenv("NINFER_RDNA2_TILE_ATTN_MODE");
+        const char* tmode = std::getenv("ROCMINFER_RDNA2_TILE_ATTN_MODE");
         const bool mode_ok = tmode == nullptr || !*tmode ||
                              (tmode[0] == 's' && head_dim <= 256) ||
                              (tmode[0] == 'f' && head_dim > 256);
