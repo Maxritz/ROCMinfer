@@ -5162,6 +5162,16 @@ struct GenericRuntime::Impl {
 
     // Shared workspace
     DeviceBuffer x_buf, norm_buf, proj_buf, ffn_out_buf, logits_buf;
+    // Inner-loop inference (arXiv:2602.14759): baseline h(0) saved at the loop
+    // boundary for regularized interpolation. Allocated lazily when looping is
+    // enabled. Env: ROCMINFER_RDNA2_INNER_LOOP=R ROCMINFER_RDNA2_LOOP_START=s
+    // ROCMINFER_RDNA2_LOOP_END=e ROCMINFER_RDNA2_LOOP_REG=uniform|moving_avg|none
+    DeviceBuffer loop_baseline_buf;
+    int inner_loop_r_ = -1;       // repetitions, -1 = not yet parsed
+    int inner_loop_start_ = -1;   // first looped layer
+    int inner_loop_end_ = -1;     // layer after the loop
+    int inner_loop_reg_ = 0;      // 0=uniform, 1=moving_avg, 2=none
+    float inner_loop_eta_ = 0.3f; // moving_avg blend factor
     DeviceBuffer pos_dev, inv_freq_dev;
     DeviceBuffer argmax_ids_dev;
     PinnedBuffer logits_pin, argmax_ids_pin;
@@ -18920,8 +18930,40 @@ struct GenericRuntime::Impl {
         lookup_rows_dequant(*q35m_tok_embd, ids, x);
         moe_dbg(-1, "embed", x, static_cast<std::size_t>(T) * H);
 
-        for (int l = 0; l < c.layers; ++l) {
+        // Inner-loop inference (arXiv:2602.14759): re-apply a selected block range
+        // R times with regularized interpolation. Training-free: works on frozen
+        // models. The loop region defaults to ~40-60% of layers (the paper's
+        // finding). Env: ROCMINFER_RDNA2_INNER_LOOP=R.
+        if (inner_loop_r_ < 0) {
+            const char* il = std::getenv("ROCMINFER_RDNA2_INNER_LOOP");
+            inner_loop_r_ = (il && *il) ? std::max(0, std::atoi(il)) : 0;
+            const char* ls = std::getenv("ROCMINFER_RDNA2_LOOP_START");
+            inner_loop_start_ = (ls && *ls) ? std::atoi(ls) : (c.layers * 2 / 5);
+            const char* le = std::getenv("ROCMINFER_RDNA2_LOOP_END");
+            inner_loop_end_ = (le && *le) ? std::atoi(le) : (c.layers * 3 / 5);
+            inner_loop_start_ = std::max(0, std::min(inner_loop_start_, c.layers - 1));
+            inner_loop_end_ = std::max(inner_loop_start_ + 1, std::min(inner_loop_end_, c.layers));
+            const char* lr = std::getenv("ROCMINFER_RDNA2_LOOP_REG");
+            inner_loop_reg_ = (!lr || !*lr || lr[0] == 'u') ? 0
+                             : (lr[0] == 'm') ? 1 : 2;
+            const char* eta = std::getenv("ROCMINFER_RDNA2_LOOP_ETA");
+            inner_loop_eta_ = (eta && *eta) ? std::max(0.01f, std::min(0.99f, float(std::atof(eta)))) : 0.3f;
+        }
+        const bool inner_loop_active = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_;
+        if (inner_loop_active && loop_baseline_buf.bytes() < std::size_t(T) * H * 4u)
+            loop_baseline_buf = DeviceBuffer::allocate(std::size_t(T) * H * 4u, "loop_baseline");
+        auto* loop_baseline = loop_baseline_buf.as<float>();
+        int inner_loop_count = 0;
+
+        int l = 0;
+        while (l < c.layers) {
             const rocminfer::families::qwen35moe::Qwen35MoeLayer& w = q35m_layers[static_cast<std::size_t>(l)];
+            // At the loop boundary: save the baseline hidden state h(0).
+            if (inner_loop_active && l == inner_loop_start_ && inner_loop_count == 0) {
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(loop_baseline, x,
+                    std::size_t(T) * H * 4u, hipMemcpyDeviceToDevice, stream_h));
+                if (trace.enabled()) trace.note_transfer("D2D", std::size_t(T) * H * 4u);
+            }
             ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(x, w.attn_norm_dev.as<float>(), c.eps, T, H,
                                                      norm, stream_h),
                               "ggml.rmsnorm", T, H, H);
@@ -19418,6 +19460,37 @@ struct GenericRuntime::Impl {
                         x, static_cast<std::size_t>(T) * H * 4u, hipMemcpyDeviceToDevice,
                         stream_h));
             }
+            // Inner-loop inference (arXiv:2602.14759): at the end of the loop
+            // range, apply regularization and jump back to the loop start.
+            // The MoE router is re-evaluated on each loop (arXiv:2605.09165:
+            // routing divergence recovers expressivity). The KV cache is
+            // overwritten naturally (ELR last-loop KV, arXiv:2610.12582).
+            if (inner_loop_active && l == inner_loop_end_ - 1 &&
+                inner_loop_count < inner_loop_r_) {
+                ++inner_loop_count;
+                // Regularization: blend current state with baseline h(0).
+                // Uniform (paper's best): h_hat = t/(t+1) * h(t) + 1/(t+1) * h(0)
+                // Moving average: h_hat = (1-eta)*h(t) + eta*h(0)
+                // None (naive): no blend — paper says this degrades.
+                if (inner_loop_reg_ == 0) {
+                    const float a = float(inner_loop_count) / float(inner_loop_count + 1);
+                    const float b = 1.0f / float(inner_loop_count + 1);
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::lerp_inplace_f32(x, loop_baseline, T * H, a, b, stream_h),
+                        "loop.lerp_uniform", T, H, 0);
+                } else if (inner_loop_reg_ == 1) {
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::lerp_inplace_f32(x, loop_baseline, T * H,
+                                                    1.0f - inner_loop_eta_,
+                                                    inner_loop_eta_, stream_h),
+                        "loop.lerp_moving_avg", T, H, 0);
+                }
+                if (inner_loop_count < inner_loop_r_) {
+                    l = inner_loop_start_; // jump back
+                    continue;
+                }
+            }
+            ++l;
         }
     }
 

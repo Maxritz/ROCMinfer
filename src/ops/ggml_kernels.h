@@ -113,6 +113,9 @@ void relu2_mul_f32(const float* gate, const float* up, int n, float* out,
 void gelu_tanh_mul_f32(const float* gate, const float* up, int n, float* out,
                        hipStream_t stream);
 void scale_inplace_f32(float* x, int n, float s, hipStream_t stream);
+// Inner-loop regularization (arXiv:2602.14759): x = alpha * x + beta * src.
+void lerp_inplace_f32(float* x, const float* src, int n, float alpha, float beta,
+                      hipStream_t stream);
 void scale_cols_f32(float* x, const float* scale, int rows, int width, hipStream_t stream);
 // Logit soft cap (Gemma 4): x[i] = cap * tanh(x[i] / cap) in place.
 void softcap_f32(float* x, int n, float cap, hipStream_t stream);

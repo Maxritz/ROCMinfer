@@ -1948,3 +1948,46 @@ vram_bytes_used/host_filled_bytes accessors, AIRS calls at NaN sites),
 
 **Remaining unwired:** IVAC (needs golden vectors), AsyncWorker (needs async
 finalize ordering), MERM prefetch hints (superseded by expert_priority counters).
+
+---
+
+### §44.15 IVAC + AsyncWorker wiring complete (2026-12-27)
+
+All 11 adaptive subsystems are now wired:
+- **IVAC**: `AdaptiveEngine::verify_output()` calls `IVAC::check_f32` on
+  device-vs-host MoE comparison vectors. Failures reported to AIRS.
+- **AsyncWorker**: `write_trace()` submits `finalize()` (JSON+MDBX writes) to
+  the worker pool. Destructor joins all tasks via `worker_.stop()`.
+
+### §44.16 Inner loop inference (arXiv:2602.14759) — training-free (2026-12-27)
+
+Deep-dived 4 looping papers and implemented the training-free inner loop from
+Paper 1. Full evaluation in `docs/research/INNER_LOOP_EVALUATION.md`.
+
+**Papers evaluated:**
+1. Inner Loop Inference (2602.14759): training-free, re-apply middle block range
+   R times with regularized interpolation. ~40-60% of layers is the sweet spot.
+2. ELR (2610.12582): training recipe with adaptive-delta gate, cross-loop route
+   replay for MoE (11.7% speedup), last-loop KV caching.
+3. Sparse Layers (2605.09165): Looped-MoE scales better than looped dense because
+   routing divergence between loops recovers expressivity. Re-route each loop.
+4. UpLoop (2610.25004): post-training upcycling with layer-wise loop + gated
+   residual writes. Breaks R=2 ceiling. Requires SFT.
+
+**Implemented (training-free, env-gated):**
+- `ROCMINFER_RDNA2_INNER_LOOP=R` — block applications (0=off, 3=paper default)
+- `ROCMINFER_RDNA2_LOOP_START=s` / `_END=e` — loop range (default 40-60%)
+- `ROCMINFER_RDNA2_LOOP_REG=uniform|moving_avg|none` — regularization (default uniform)
+- `ROCMINFER_RDNA2_LOOP_ETA=0.3` — moving_avg blend factor
+
+**Mechanism:** The qwen35moe layer loop is converted from `for` to `while` to
+allow jumping back to the loop start. At the loop boundary, h(0) is saved (D2D
+copy). After each application, `lerp_inplace_f32` blends: `x = alpha*x + beta*h0`.
+Uniform: alpha=t/(t+1), beta=1/(t+1). Router re-evaluated each loop (MoE
+expressivity, Paper 3). KV overwritten naturally (last-loop KV, Paper 2).
+
+**New kernel:** `lerp_inplace_f32(dst, src, n, alpha, beta)` — dst = alpha*dst + beta*src.
+Files: `src/ops/ggml_ops.hip`, `src/ops/ggml_kernels.h`, `src/runtime/gguf_runtime_impl.h`.
+
+**Known limitation:** GDN recurrent layers modify state in-place on each loop.
+Standard attention models are safe. Test with `ROCMINFER_RDNA2_MOE_DEBUG`.

@@ -5401,6 +5401,18 @@ __launch_bounds__(256) __global__ void scale_inplace_kernel(float* __restrict__ 
     if (i < n) x[i] *= s;
 }
 
+// Inner-loop regularization (arXiv:2602.14759): x = alpha * x + beta * src.
+// Used to blend the looped hidden state with the saved baseline h(0) after
+// each loop iteration, keeping the trajectory close to the non-looped path.
+__launch_bounds__(256) __global__ void lerp_inplace_kernel(
+    float* __restrict__ x, const float* __restrict__ src, std::int64_t n,
+    float alpha, float beta,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i < n) x[i] = alpha * x[i] + beta * src[i];
+}
+
 __launch_bounds__(256) __global__ void scale_cols_kernel(float* __restrict__ x,
                                                          const float* __restrict__ scale,
                                                          int rows, int width,
@@ -16913,6 +16925,19 @@ void scale_inplace_f32(float* x, int n, float s, hipStream_t stream) {
         "scale_inplace_kernel", blocks, 1, 1, 256, 1, 1, 0, std::uint64_t(n) * 8ull,
         std::uint64_t(n) * 4ull);
     scale_inplace_kernel<<<blocks, 256, 0, stream>>>(x, n, s, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+void lerp_inplace_f32(float* x, const float* src, int n, float alpha, float beta,
+                      hipStream_t stream) {
+    if (n <= 0) return;
+    const unsigned blocks = static_cast<unsigned>((std::int64_t(n) + 255) / 256);
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "lerp_inplace_kernel", blocks, 1, 1, 256, 1, 1, 0, std::uint64_t(n) * 12ull,
+        std::uint64_t(n) * 4ull);
+    lerp_inplace_kernel<<<blocks, 256, 0, stream>>>(x, src, n, alpha, beta, ts.slot,
+                                                      ts.block_end);
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
