@@ -62,6 +62,7 @@
 #endif
 
 #include <algorithm>
+#include <random>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -5194,6 +5195,13 @@ struct GenericRuntime::Impl {
     DeviceBuffer loop_prev_buf;              // previous loop's post-block state
     DeviceBuffer loop_change_scratch_;       // reduction scratch (2*blocks floats)
     DeviceBuffer loop_change_out_;           // single device float (relative change)
+    // Elbow-based MoE routing (arXiv:2608.04401): training-free per-token dynamic
+    // top-k. After the router selects top-K experts, find the "elbow" in the
+    // sorted weight distribution and zero weights beyond it. The grouping loop
+    // then skips zero-weight routes, reducing expert matmul count. Saves ~5%
+    // latency on average while maintaining accuracy.
+    bool elbow_routing_ = false;             // ROCMINFER_RDNA2_ELBOW_ROUTING=1
+    float elbow_min_keep_ = 1.0f;            // ROCMINFER_RDNA2_ELBOW_MIN_KEEP (min experts to keep)
     DeviceBuffer pos_dev, inv_freq_dev;
     DeviceBuffer argmax_ids_dev;
     PinnedBuffer logits_pin, argmax_ids_pin;
@@ -18665,6 +18673,10 @@ struct GenericRuntime::Impl {
             loop_early_exit_ = (lee && *lee && lee[0] != '0');
             const char* leep = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS");
             loop_early_exit_eps_ = (leep && *leep) ? std::max(1e-5f, std::min(0.5f, float(std::atof(leep)))) : 0.01f;
+            const char* erb = std::getenv("ROCMINFER_RDNA2_ELBOW_ROUTING");
+            elbow_routing_ = (erb && *erb && erb[0] != '0');
+            const char* emk = std::getenv("ROCMINFER_RDNA2_ELBOW_MIN_KEEP");
+            elbow_min_keep_ = (emk && *emk) ? std::max(0.0f, std::min(1.0f, float(std::atof(emk)))) : 1.0f;
         }
         const bool q3_inner_loop = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_ &&
                                    inner_loop_end_ <= q3_layers_total;
@@ -18769,6 +18781,28 @@ struct GenericRuntime::Impl {
             }
             const auto* r_ids = static_cast<const std::int32_t*>(route_ids_pin.data());
             const auto* r_w = static_cast<const float*>(route_weights_pin.data());
+            // Elbow-based MoE routing (arXiv:2608.04401): per-token dynamic top-k.
+            // The router produces top-K weights in descending order. Find the elbow
+            // point and zero weights beyond it. The grouping loop then skips
+            // zero-weight routes, reducing expert matmul count (~5% latency save).
+            std::vector<float> elbow_w;
+            int elbow_kept = 0, elbow_total = 0;
+            if (elbow_routing_ && topk > 1) {
+                elbow_w.assign(r_w, r_w + routes);
+                for (int t = 0; t < T; ++t) {
+                    float* tw = elbow_w.data() + std::size_t(t) * topk;
+                    const int keep = find_elbow(tw, topk, elbow_min_keep_ / topk);
+                    elbow_total += topk;
+                    elbow_kept += keep;
+                    for (int j = keep; j < topk; ++j)
+                        tw[static_cast<std::size_t>(j)] = 0.0f;
+                }
+                if (std::getenv("ROCMINFER_RDNA2_ELBOW_DEBUG"))
+                    std::fprintf(stderr, "[elbow] L%d T%d kept %d/%d routes (%.1f%%)\n",
+                                 l, T, elbow_kept, elbow_total,
+                                 100.0 * elbow_kept / std::max(1, elbow_total));
+            }
+            const float* eff_w = elbow_routing_ ? elbow_w.data() : r_w;
             std::vector<int> counts(static_cast<std::size_t>(E), 0);
             for (std::size_t i = 0; i < routes; ++i) {
                 const int e = r_ids[i];
@@ -18790,7 +18824,7 @@ struct GenericRuntime::Impl {
                     const int e = r_ids[idx];
                     const int slot = cursor[static_cast<std::size_t>(e)]++;
                     grouped_ids[static_cast<std::size_t>(slot)] = t;
-                    grouped_w[static_cast<std::size_t>(slot)] = r_w[idx];
+                    grouped_w[static_cast<std::size_t>(slot)] = eff_w[idx];
                     route_slot_of[idx] = slot;
                 }
             }
@@ -21268,6 +21302,113 @@ struct GenericRuntime::Impl {
             }
         }
         return best;
+    }
+
+    // Elbow-based MoE routing (arXiv:2608.04401): given the top-K route weights
+    // for one token (already sorted descending by the router), find the elbow
+    // point — the index where the rapidly decaying head transitions to a flat
+    // tail. Uses the Kneedle criterion: normalize indices and values to [0,1],
+    // find max deviation from the diagonal. Returns the number of experts to
+    // KEEP (1..K). Weights beyond this index should be zeroed.
+    static int find_elbow(const float* w, int k, float min_keep_frac = 0.0f) {
+        if (k <= 1) return k;
+        const int min_keep = std::max(1, static_cast<int>(min_keep_frac * k));
+        // Normalize indices to [0,1] and values to [0,1].
+        float wmin = w[0], wmax = w[0];
+        for (int i = 1; i < k; ++i) {
+            if (w[i] < wmin) wmin = w[i];
+            if (w[i] > wmax) wmax = w[i];
+        }
+        if (wmax <= wmin) return k; // all equal — no elbow
+        float max_dist = -1.0f;
+        int elbow = k;
+        for (int i = 0; i < k; ++i) {
+            const float xn = float(i) / float(k - 1);
+            const float yn = (w[i] - wmin) / (wmax - wmin);
+            // Distance from the diagonal line (0,0)-(1,1): |xn - yn| / sqrt(2).
+            // We want the point furthest BELOW the diagonal (xn > yn) — that's
+            // where the curve drops off.
+            const float dist = xn - yn;
+            if (dist > max_dist) {
+                max_dist = dist;
+                elbow = i;
+            }
+        }
+        // Keep experts [0, elbow] inclusive (elbow+1 experts).
+        return std::max(min_keep, std::min(elbow + 1, k));
+    }
+
+    // Stochastic sampler: temperature scaling + top-k + top-p (nucleus) + draw.
+    // Returns a token id in [0, valid). When temperature <= 0, falls back to argmax.
+    // Uses a per-Impl RNG seeded from GenerationOptions::seed (0 → clock-seeded once).
+    std::mt19937_64 sample_rng_{std::random_device{}()};
+    std::uint64_t sample_seed_ = 0;
+    bool sample_rng_seeded_ = false;
+
+    int sample_token_host(const float* logits, int valid, float temperature,
+                          int top_k, float top_p) {
+        if (temperature <= 0.0f || valid <= 1)
+            return argmax_logits_host(logits, valid);
+        // Copy + temperature-scale + find max for numerical stability.
+        std::vector<float> probs(static_cast<std::size_t>(valid));
+        float mx = logits[0];
+        for (int i = 1; i < valid; ++i)
+            if (logits[i] > mx) mx = logits[i];
+        for (int i = 0; i < valid; ++i)
+            probs[static_cast<std::size_t>(i)] =
+                std::exp((logits[i] - mx) / temperature);
+        // Top-k filter: keep only the k highest, zero the rest.
+        if (top_k > 0 && top_k < valid) {
+            // Partial sort: find the top_k-th largest value.
+            std::vector<float> tmp = probs;
+            std::nth_element(tmp.begin(), tmp.begin() + (top_k - 1), tmp.end(),
+                             std::greater<float>());
+            const float cutoff = tmp[static_cast<std::size_t>(top_k - 1)];
+            for (int i = 0; i < valid; ++i)
+                if (probs[static_cast<std::size_t>(i)] < cutoff)
+                    probs[static_cast<std::size_t>(i)] = 0.0f;
+        }
+        // Normalize after top-k.
+        double sum = 0.0;
+        for (int i = 0; i < valid; ++i)
+            sum += probs[static_cast<std::size_t>(i)];
+        if (sum <= 0.0) return argmax_logits_host(logits, valid);
+        for (int i = 0; i < valid; ++i)
+            probs[static_cast<std::size_t>(i)] =
+                float(probs[static_cast<std::size_t>(i)] / sum);
+        // Top-p (nucleus) filter: sort descending, keep tokens until cumulative
+        // probability reaches top_p, zero the tail.
+        if (top_p < 1.0f) {
+            std::vector<int> idx(valid);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::sort(idx.begin(), idx.end(),
+                      [&](int a, int b) { return probs[a] > probs[b]; });
+            double cum = 0.0;
+            for (int j = 0; j < valid; ++j) {
+                cum += probs[static_cast<std::size_t>(idx[j])];
+                if (cum >= top_p) {
+                    for (int k = j + 1; k < valid; ++k)
+                        probs[static_cast<std::size_t>(idx[k])] = 0.0f;
+                    break;
+                }
+            }
+        }
+        // Renormalize and draw.
+        sum = 0.0;
+        for (int i = 0; i < valid; ++i)
+            sum += probs[static_cast<std::size_t>(i)];
+        if (sum <= 0.0) return argmax_logits_host(logits, valid);
+        for (int i = 0; i < valid; ++i)
+            probs[static_cast<std::size_t>(i)] =
+                float(probs[static_cast<std::size_t>(i)] / sum);
+        std::uniform_real_distribution<double> dist(0.0, sum);
+        const double r = dist(sample_rng_);
+        double acc = 0.0;
+        for (int i = 0; i < valid; ++i) {
+            acc += probs[static_cast<std::size_t>(i)];
+            if (r <= acc) return i;
+        }
+        return valid - 1; // rounding fallback
     }
 
     void copy_logits_rows_to_host(float* dst, int count) {

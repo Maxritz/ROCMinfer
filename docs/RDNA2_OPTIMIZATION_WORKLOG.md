@@ -2085,3 +2085,41 @@ per candidate (MoE routing divergence). API: engine.recursive_self_aggregation()
 convergence check in both loops), src/runtime/gguf_runtime.{h,cpp} (total_layers
 public accessor), src/runtime/engine.cpp (RSA method + saved autotune restore),
 include/engine/engine.h (RSA public API).
+
+---
+
+### §44.20 Temperature sampling + Neutrino-2 support + Elbow MoE routing (2026-12-27)
+
+Three features from the arxiv-ML-Techs repo deep-dive + Neutrino-2 support request.
+
+**1. Temperature/top-k/top-p sampling — IMPLEMENTED:**
+The engine was greedy-only (argmax). Added stochastic sampling to GenerationOptions:
+- temperature (0=greedy default, >0=sample), top_k, top_p (nucleus), seed
+- sample_token_host(): temperature scaling + top-k partial sort + top-p nucleus
+  filter + multinomial draw via std::mt19937_64
+- Wired into run_head lambda and per-token loop gate in the decode loop
+- RSA now uses temperature for diversity (0.7/0.9) instead of only loop configs
+
+**2. Neutrino-2 model support — DOCUMENTED (works today):**
+Neutrino-2 is an Inkling-2-Mini variant using the inkling2_loop architecture,
+which RocmInfer already natively supports (24 layers, loop 6-17×3, 128 experts/8
+active). The dense GGUF (18.6 GB, Q5/Q8) loads directly via inkling2_loop. The
+draft head (3-layer transformer, predicts next 3 tokens from 4 loop-pass states)
+uses the existing DSpark multi-tap mechanism (InkDs::tap_after/tap_ptrs at line
+~17482). Full support doc in docs/research/NEUTRINO2_SUPPORT.md. The packed
+trellis format (1.34 bpw, 5.2 GB) needs a HIP trellis decoder kernel — designed
+but not yet coded.
+
+**3. Elbow-based MoE routing (arXiv:2608.04401) — IMPLEMENTED:**
+Training-free per-token dynamic top-k. Sorts router weights, finds the elbow
+(Kneedle criterion: max deviation from diagonal), zeros weights beyond it.
+Zeroed routes contribute nothing to the scatter-add. 5.3% latency reduction per
+paper. ROCMINFER_RDNA2_ELBOW_ROUTING=1, ROCMINFER_RDNA2_ELBOW_DEBUG=1. Full
+compute savings (skipping zero-weight matmuls) needs kernel-level grouped dispatch
+change — documented as future work.
+
+**Files:** include/engine/engine.h (sampling fields + RSA API),
+src/runtime/gguf_runtime_impl.h (sample_token_host, find_elbow, elbow_routing_
+fields + env parsing + q3 grouping filter), src/runtime/gguf_runtime.cpp
+(run_head sampling + per-token loop gate), src/runtime/engine.cpp (RSA temperature),
+docs/research/NEUTRINO2_SUPPORT.md, docs/research/ARXIV_ML_TECHS_EVALUATION.md.

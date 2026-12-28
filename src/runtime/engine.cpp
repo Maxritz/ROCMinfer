@@ -1479,7 +1479,9 @@ GenerationResult Rdna2Engine::recursive_self_aggregation(
     const int L = impl_->generic ? impl_->generic->total_layers() : 0;
 
     // Diverse loop configs for the population. Falls back to R=0 (no loop) if
-    // the model has too few layers or the loop isn't supported.
+    // the model has too few layers or the loop isn't supported. With
+    // temperature > 0, diversity also comes from stochastic sampling — the loop
+    // configs add structural diversity on top.
     struct LoopCfg { int r, s, e; };
     std::vector<LoopCfg> cfgs;
     if (L >= 8) {
@@ -1497,6 +1499,12 @@ GenerationResult Rdna2Engine::recursive_self_aggregation(
         if (impl_->generic) impl_->generic->set_inner_loop(cfg.r, cfg.s, cfg.e);
         auto go = options;
         go.on_token = nullptr; // no streaming during population generation
+        // If temperature is 0, use a moderate temperature for population diversity.
+        if (go.temperature <= 0.0f) {
+            go.temperature = 0.7f;
+            go.top_p = 0.9f;
+            go.seed = 0; // clock-seeded → different per call
+        }
         return impl_->generate_tokens(
             tok.encode(tok.render_chat(p, options.system_prompt, options.enable_thinking)),
             go);

@@ -374,7 +374,21 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     };
     int pos = 0;
     const bool logit_debug = std::getenv("ROCMINFER_RDNA2_LOGIT_LOG") != nullptr;
+    // Sampling: when temperature > 0, use stochastic sampling instead of argmax.
+    // Seed the RNG once from GenerationOptions::seed (0 → already clock-seeded).
+    const bool use_sampling = go.temperature > 0.0f;
+    if (use_sampling && !im.sample_rng_seeded_) {
+        if (go.seed != 0) im.sample_rng_.seed(go.seed);
+        im.sample_rng_seeded_ = true;
+    }
     const auto run_head = [&](const float* hidden_row) -> int {
+        if (use_sampling) {
+            im.logits_for_hidden(hidden_row);
+            im.copy_logits_to_host(logits.data(), im.vocab_size());
+            if (logit_debug) logit_top5("head", pos, logits.data(), valid_tokens);
+            return im.sample_token_host(logits.data(), valid_tokens,
+                                        go.temperature, go.top_k, go.top_p);
+        }
         im.logits_for_hidden(hidden_row);
         if (logit_debug) {
             im.copy_logits_to_host(logits.data(), im.vocab_size());
@@ -669,10 +683,13 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             im.dflash_process_captured(1, pos);
             ++pos;
             if (im.per_token_loop_ && im.per_token_base_r_ > 0) {
-                // Single D2H copy gives us argmax + confidence for the gate.
+                // Single D2H copy gives us the token + confidence for the gate.
                 im.logits_for_hidden(im.x_buf.as<float>());
                 im.copy_logits_to_host(logits.data(), im.vocab_size());
-                next = im.argmax_logits_host(logits.data(), valid_tokens);
+                next = use_sampling
+                    ? im.sample_token_host(logits.data(), valid_tokens,
+                                           go.temperature, go.top_k, go.top_p)
+                    : im.argmax_logits_host(logits.data(), valid_tokens);
                 const float conf =
                     im.max_softmax_confidence(logits.data(), valid_tokens);
                 im.inner_loop_r_ = (conf < im.loop_confidence_threshold_)

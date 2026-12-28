@@ -113,6 +113,16 @@ struct GenerationOptions {
     // Called with each token id as it is committed (streaming output). Runs on the
     // generating thread; empty disables it.
     std::function<void(int)> on_token;
+    // Sampling parameters. temperature=0 (default) = greedy/argmax, the
+    // original behavior. temperature>0 enables stochastic sampling: logits are
+    // divided by temperature, then top_k and top_p (nucleus) filtering apply,
+    // then a token is drawn from the resulting distribution. top_k=0 means no
+    // top-k limit; top_p=1.0 means no nucleus cutoff.
+    float temperature = 0.0f;
+    int top_k = 0;
+    float top_p = 1.0f;
+    // RNG seed for reproducible sampling. 0 = nondeterministic (seeded from clock).
+    std::uint64_t seed = 0;
 };
 
 struct GenerationResult {
