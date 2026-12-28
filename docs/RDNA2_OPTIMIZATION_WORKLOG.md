@@ -1715,3 +1715,51 @@ prefill device routing (expert-grouped weight reuse).
   bandwidth efficiency vs our ~21%. This is the O1 kernel rewrite (LDS staging, coalesced
   loads, software pipelining) that requires compile/test.
 - Turbo (speculative decoding) is explicitly deferred per user instruction.
+
+#### 44.10 Configurable warm-start budget + full reference doc implementation map
+
+**Warm-start budget** (`ROCMINFER_RDNA2_WARM_START_MIB=N`): the expert host-tier
+warm-start budget was hardcoded at 256 MiB. Now env-tunable: a larger warm-start
+seeds more hot experts into the host tier before the first token, reducing
+cold-start disk reads. Veltra uses up to 2048 MiB for prompt cache; 256 MiB
+default stays conservative, 512-1024 MiB is a good A/B range for chat workloads.
+
+**Full reference doc implementation map** (from `rdna2ref/` directory):
+
+The `rdna2ref/` directory contains 28 reference documents with a comprehensive
+literature review (`ARXIV_RDNA2_OPTIMIZATION_PLAN.md`, 12 annotated bibliography
+sections covering 60+ papers), adversarial kernel debates, and ISA coverage
+analysis. Key findings and their implementation status:
+
+| Finding | Source | Status |
+| --- | --- | --- |
+| FreeToken q* + async overlap | arXiv:2608.16157 | ✅ §44.6 |
+| N-gram expert prefetch | arXiv:2612.13265 | ✅ §44.7 |
+| NINFER env typos | code audit | ✅ §44.7 |
+| amdgpu_waves_per_eu hints | AMD HIP Guide | ✅ §44.7 |
+| Ring/IO threads/NT cap | worklog priority #1 | ✅ §44.8 |
+| CpuPool padding + thread count | veltra APEX | ✅ §44.9 |
+| Warm-start budget | veltra prompt cache | ✅ §44.10 |
+| LLRU cross-layer eviction | arXiv:2509.02408 | ⏳ needs shared-pool refactor |
+| SpecMD Least-Stale | arXiv:2602.03921 | ⏳ needs cross-layer pool |
+| V_DOT8_I32_I4 (8.59x) | ISA coverage | ⏳ kernel work, compile/test |
+| V_DOT2_F32_F16 (2.06x) | ISA coverage | ⏳ kernel work, compile/test |
+| Packed FP16 math (2.44x) | ISA coverage | ⏳ kernel work, compile/test |
+| 64/128-token prefill tile | EXTENSION §4.3 | ⏳ kernel work, compile/test |
+| global_load_lds + LDS DB | EXTENSION §4.3 | ⏳ kernel work, compile/test |
+| Fused MoE per layer (3→40+) | EXTENSION §5.3 | ⏳ kernel work, compile/test |
+| Fused GDN layer | EXTENSION §5.4 | ⏳ kernel work, compile/test |
+| Transposed GDN state | EXTENSION §4.4 | ⏳ kernel work, compile/test |
+| GPU-resident token loop | EXTENSION §5.2 | ⏳ device argmax, compile/test |
+| Native packed weight ABI | EXTENSION §5.1 | ⏳ conversion + kernel work |
+| Expert Deferral | KTransformers | ❌ rejected (lossy) |
+| Pre-gated MoE | arXiv:2308.12066 | ❌ rejected (model mod) |
+| Low-precision substitution | HOBBIT/ZipMoE | ❌ rejected (changes numerics) |
+| Token reordering | ExpertFlow | ❌ rejected (changes batching) |
+
+**Bandwidth gap analysis** (the core metric, from §44.9):
+- LocalMaxxer: 78% bandwidth efficiency (100 tok/s on 224 GB/s)
+- RocmInfer: 21% bandwidth efficiency (47 tok/s on 384 GB/s)
+- qwen35_35b decode: 66% H2D staging, 14% sync overhead, 20% kernel compute
+- The 3.7x efficiency gap is kernel/staging overhead; the V_DOT8/DOT2/LDS pipeline
+  items above are the path to closing it, all requiring compile/test.

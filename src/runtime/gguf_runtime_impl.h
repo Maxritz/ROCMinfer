@@ -1244,9 +1244,17 @@ public:
         // This is an expert-map warm start, not a full RAM residency preload. Seed only a
         // small hot subset and let the bounded host tier fill lazily from streaming demand
         // and the prefetch workers. Loading every host slot here was both a startup stall
-        // and a violation of the streaming MoE design.
-        const std::uint64_t warm_budget =
-            std::min<std::uint64_t>(host_capacity_bytes_, 256ull << 20);
+        // and a violation of the streaming MoE design. The budget is env-tunable: a larger
+        // warm-start seeds more hot experts into the host tier before the first token,
+        // reducing cold-start disk reads. Veltra uses up to 2048 MiB for prompt cache;
+        // 256 MiB is conservative, 512-1024 MiB is a good A/B range for chat workloads.
+        const std::uint64_t warm_budget = [] {
+            const char* env = std::getenv("ROCMINFER_RDNA2_WARM_START_MIB");
+            const std::uint64_t cap =
+                env ? static_cast<std::uint64_t>(std::atoll(env)) << 20
+                    : (256ull << 20);
+            return std::min<std::uint64_t>(host_capacity_bytes_, cap);
+        }();
         if (tiered_) {
             std::vector<std::vector<int>> ranked(static_cast<std::size_t>(layers_));
             for (std::size_t li = 0; li < layers_; ++li) {
