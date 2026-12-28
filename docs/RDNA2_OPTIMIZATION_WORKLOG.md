@@ -1098,7 +1098,7 @@ as future architecture work only.
 | 2508.01261v1 MoE-MLA-RoPE | Future only (architecture) | Trains 17M-202M models combining 64-expert MoE, MLA and RoPE; reports 68% KV reduction and 3.2x inference speedup on tiny models. Architecture/training result, no reusable inference kernel. |
 | 2603.02188v1 Multi-Head Low-Rank Attention (MLRA) | Future only (multi-GPU TP) | Makes MLA latent states partitionable for 4-way tensor-parallel decoding; 2.8x decode speedup vs MLA in TP serving. We target single-GPU RDNA2; the single-GPU analogue of this idea is our split-KV/head-shared MLA decode, which keeps exact MLA math. |
 | 2607.05147v1 DSpark | Partly relevant (decode) | Confidence-scheduled speculative verification + semi-autoregressive drafter. Our engine already has DSpark/DFlash2 support; the confidence-scheduled verify length is a future decode tuning item after current prefetch/attention costs. |
-| 2608.16157v1 FreeToken | Partly relevant (edge MoE prefill/decode) | Full-layer double-buffered expert prefill, one shared global LRU expert cache, bandwidth-adaptive `q* = m * B_PCIe / B_Host` split between PCIe fill and in-place CPU expert execution, semantic-anchor recurrent-state checkpoints. Applicable to DeepSeek4/4.1 streaming and shared cache; WDDM serializes copy/compute so transfer overlap must be re-probed (copy-stream experiment was slower). Details in `docs/KERNEL_OPTIMIZATION_DEBATE.md`. |
+| 2608.16157v1 FreeToken | **IMPLEMENTED** (q* split + async overlap) | Bandwidth-adaptive `q* = round(m * B_Host / (B_PCIe + B_Host))` CPU/GPU split + async `std::async` dispatch so CPU computes concurrently with GPU MoE. Behind `ROCMINFER_RDNA2_FREE_TOKEN=1` (see §44.6). Remaining: full-layer double-buffered preload (WDDM-gated), shared global LRU (needs shared-pool refactor), semantic-anchor checkpoints (future). |
 | 2601.07372v2 Conditional Memory via Scalable Lookup (Engram) | Family reference | Architecture primitive (N-gram conditional memory) already represented in the Qwen3.5/Qwen4 Engram/PLE code; not a generic speedup. |
 | 2603.05451v1 FlashAttention-4 | Mostly not applicable (Blackwell-specific); 2 ideas worth measuring | Targets B200/B100: TMEM accumulators, fully asynchronous MMA, 2-CTA MMA, TMA pipelines, warpgroup ping-pong, CuTe-DSL. None exist on gfx1031 (no matrix cores, no TMEM/TMA, no clusters/cooperative launch). Transferable ideas: (1) LPT / reverse-mblock causal scheduling for load balance (reported 4-8% MHA, 7-14% MQA), relevant to `mla_attention_shared_kernel` where token `t` attends to `t+1` positions; (2) software-emulated exponential on FMA + conditional softmax rescaling to relieve the SFU. Our online-softmax kernels already rescale only when the max increases (`if (scaled > m)`), so only the exp emulation and scheduling are new candidates. The backward-pass, 2-CTA, determinism and CuTe-DSL parts (20-30x compile speed) are not runtime-relevant to this inference engine. |
 | 2410.07499v1 Dense Optimizer | Not applicable | Convolutional-network architecture search on CIFAR; unrelated to LLM inference. |
@@ -1545,3 +1545,51 @@ Top components (device ms and effective read+write GB/s; full tables in
 - Flint/DeepSeek4 smoke IDs differ from the older worklog §40 table; Flint's IDs are identical
   with and without grouped MoE (`958 1285`), and DeepSeek4 is IQ2_XXS/Q2_K (not MXFP4), so
   neither is explained by P2.
+
+#### 44.6 FreeToken (arXiv:2608.16157) — bandwidth-adaptive split + async overlap
+
+Implemented in `gguf_runtime_impl.h` qwen35moe MoE path. Two changes, both host-side,
+both behind opt-in env flags (default behavior unchanged):
+
+1. **Bandwidth-adaptive `q*` split** (`ROCMINFER_RDNA2_FREE_TOKEN=1`): replaces the
+   fixed `ROCMINFER_RDNA2_CPU_SHARE=P` percent with `q* = round(m * B_Host / (B_PCIe +
+   B_Host))` where `m` = count of active experts missing from VRAM. Bandwidths are
+   configurable via `ROCMINFER_RDNA2_FREE_TOKEN_BPCIE` (default 27.6 GB/s) and
+   `ROCMINFER_RDNA2_FREE_TOKEN_BHOST` (default 12.0 GB/s, measured from the prior
+   fixed-percent regression: ~8 ms per Q4_K expert at ~87 MB). The formula balances
+   CPU compute time against GPU staging time so the async dispatch overlaps without
+   the CPU overrunning the GPU.
+
+2. **Async CPU/GPU overlap**: `run_cpu_moe_share` is dispatched via `std::async` AFTER
+   the norm D2H copy + event record, BEFORE the GPU routed/shared expert work. The async
+   thread waits on the norm event (`q35m_cpu_norm_event->synchronize()`) then computes
+   the CPU experts while the host thread feeds the GPU MoE batch loop. The result is
+   merged into `ffn_out` after the GPU shared expert (`cpu_share_future.get()` → upload
+   → `add_inplace_f32`). The merge order (GPU routed → GPU shared → CPU add) is
+   unchanged from the synchronous path, so greedy IDs are identical.
+
+**Why the prior fixed-percent mode was a net loss** (decode 39.5→24.4 at 25%): the CPU
+sync + compute ran AFTER all GPU MoE work completed — the GPU sat idle during CPU
+computation. The async dispatch fixes this: the CPU computes concurrently with the GPU.
+The `q*` formula ensures the CPU workload doesn't exceed the GPU workload, maximizing
+overlap efficiency.
+
+**A/B test:**
+```
+# Baseline (no CPU share):
+ROCMinfer --tokens 100 --context 512 --warmup 1 --vram-mib 8000 --host-mib 30000 --ids
+# FreeToken mode:
+ROCMINFER_RDNA2_FREE_TOKEN=1 ROCMinfer --tokens 100 --context 512 --warmup 1 --vram-mib 8000 --host-mib 30000 --ids
+# Fixed-percent (for comparison):
+ROCMINFER_RDNA2_CPU_SHARE=25 ROCMinfer --tokens 100 --context 512 --warmup 1 --vram-mib 8000 --host-mib 30000 --ids
+```
+Expect: identical greedy IDs across all three. FreeToken tok/s ≥ baseline on
+staging-bound models (DeepSeek4/4.1, large-context Qwen3.5-35B with cold cache);
+neutral on warm-cache decode (no missing experts → no CPU share dispatched).
+
+**Remaining FreeToken items (not implemented):**
+- Full-layer double-buffered expert preload (WDDM-gated — copy/compute overlap must be
+  re-probed; the worklog measured `ROCMINFER_RDNA2_COPY_STREAM=1` slower at 20.8 vs 29.7).
+- Shared global LRU expert cache (needs `ExpertResidency` shared-pool refactor — see
+  LLRU below).
+- Semantic-anchor recurrent-state checkpoints (future serving feature, not a speed gate).

@@ -71,6 +71,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -18883,6 +18884,7 @@ struct GenericRuntime::Impl {
             std::uint32_t cpu_gate_type = 0;
             std::uint32_t cpu_down_type = 0;
             std::vector<CpuMoeRoute> cpu_routes;
+            std::future<void> cpu_share_future;
             if (!device_moe_done) {
             const std::size_t bytes = routes * 4;
             const bool trace_on = trace.enabled();
@@ -18911,24 +18913,36 @@ struct GenericRuntime::Impl {
                                              " tokens=" + std::to_string(T));
                 ++counts[static_cast<std::size_t>(e)];
             }
-            // CPU expert share (ROCMINFER_RDNA2_CPU_SHARE = percent of the host-resident misses):
-            // these experts are computed on the CPU from their pinned host copies while the GPU
-            // runs the rest, so their VRAM copies are skipped.
+            // CPU expert share: active experts missing from VRAM are computed on the CPU from
+            // their pinned host copies while the GPU runs the rest, so their VRAM copies are
+            // skipped.
+            //   ROCMINFER_RDNA2_CPU_SHARE=P  — fixed P% of host-resident misses go to CPU.
+            //   ROCMINFER_RDNA2_FREE_TOKEN=1 — FreeToken (arXiv:2608.16157) bandwidth-adaptive
+            //       split: q* = m * B_Host / (B_PCIe + B_Host) missing experts go to CPU, chosen
+            //       hot-first, and the CPU computation is dispatched asynchronously so it
+            //       overlaps with the GPU routed/shared expert work instead of stalling it.
+            //       Overrides the fixed-percent mode when both are set.
+            //   ROCMINFER_RDNA2_FREE_TOKEN_BPCIE=GB/s — PCIe H2D bandwidth (default 27.6).
+            //   ROCMINFER_RDNA2_FREE_TOKEN_BHOST=GB/s — CPU expert compute bandwidth (default 12.0,
+            //       measured from the prior regression: ~8 ms per expert at Q4_K ~87 MB).
             cpu_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
             const std::uint32_t cpu_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
             cpu_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
+            const char* ft_env = std::getenv("ROCMINFER_RDNA2_FREE_TOKEN");
+            const bool free_token_mode = ft_env && std::atoi(ft_env) != 0;
             const char* cpu_share_env = std::getenv("ROCMINFER_RDNA2_CPU_SHARE");
             const int cpu_share_pct =
                 cpu_share_env ? std::clamp(std::atoi(cpu_share_env), 0, 100) : 0;
+            const bool cpu_share_enabled = free_token_mode || cpu_share_pct > 0;
             std::vector<char> on_cpu(static_cast<std::size_t>(E), 0);
             cpu_routes.clear();
             const int cpu_gu_be = ops::host::stored_block_elems(cpu_gate_type);
             const int cpu_d_be = ops::host::stored_block_elems(cpu_down_type);
             const bool cpu_share_ok =
-                cpu_share_pct > 0 && cache->host_slot_count() > 0 &&
+                cpu_share_enabled && cache->host_slot_count() > 0 &&
                 cpu_gate_type == cpu_up_type && cpu_gu_be != 0 && cpu_d_be != 0 &&
                 (H % cpu_gu_be) == 0 && (EF % cpu_gu_be) == 0 && (EF % cpu_d_be) == 0;
-            if (cpu_share_pct > 0 && !cpu_share_ok && std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+            if (cpu_share_enabled && !cpu_share_ok && std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
                 std::fprintf(stderr,
                              "[cpu-share-off] layer=%d host_slots=%zu gate_type=%u up_type=%u "
                              "down_type=%u H=%d EF=%d\n",
@@ -18941,18 +18955,39 @@ struct GenericRuntime::Impl {
                     // Active expert missing from VRAM is a CPU-share candidate. The host
                     // copy is pulled only for the selected share below (prefetch_host_expert
                     // is a synchronous positioned read), and only if the host tier has room.
-                    // Measured 2026-12-26 on qwen35moe: now the share is non-empty
-                    // (e.g. layer 0: 32 experts / 56 routes at 50%), but it is a net LOSS:
-                    // decode 39.5 -> 24.4 tok/s at 25% (warm host cache, warmup 3) and
-                    // -> 21.0 at 50%. The host tier read is on the hot path and the per-layer
-                    // normalisation sync + CPU expert math run while the GPU waits. Keep the
-                    // path functional for explicit experiments; do not enable by default.
+                    // Prior measurement (2026-12-26, fixed-percent mode without async overlap):
+                    // decode 39.5 -> 24.4 tok/s at 25% — a net loss because the CPU sync +
+                    // compute ran AFTER all GPU MoE work, leaving the GPU idle. The FreeToken
+                    // async overlap (ROCMINFER_RDNA2_FREE_TOKEN=1) dispatches the CPU compute
+                    // before the GPU MoE so they overlap; the q* formula picks the split that
+                    // balances CPU time against GPU staging time. Re-measure with FreeToken
+                    // enabled before drawing conclusions. Keep off by default until verified.
                     if (cache->host_has_expert(l, e) || cache->host_slot_count() > 0)
                         cand.push_back(e);
                 }
-                const std::size_t take = std::min(
-                    cand.size(),
-                    (cand.size() * static_cast<std::size_t>(cpu_share_pct) + 99) / 100);
+                // Select how many of the m missing experts go to the CPU.
+                // Fixed-percent mode: take = ceil(m * pct / 100).
+                // FreeToken mode: q* = round(m * B_Host / (B_PCIe + B_Host)) — balance CPU
+                // compute time against GPU staging time so the async dispatch (below) overlaps
+                // without the CPU overrunning the GPU.
+                std::size_t take;
+                if (free_token_mode) {
+                    const char* bpc_env = std::getenv("ROCMINFER_RDNA2_FREE_TOKEN_BPCIE");
+                    const char* bhs_env = std::getenv("ROCMINFER_RDNA2_FREE_TOKEN_BHOST");
+                    const double b_pcie = bpc_env ? std::atof(bpc_env) : 27.6;
+                    const double b_host = bhs_env ? std::atof(bhs_env) : 12.0;
+                    const double denom = b_pcie + b_host;
+                    const double q_star =
+                        denom > 0.0
+                            ? std::round(static_cast<double>(cand.size()) * b_host / denom)
+                            : 0.0;
+                    take = std::min(cand.size(),
+                                    static_cast<std::size_t>(std::max<double>(q_star, 0.0)));
+                } else {
+                    take = std::min(
+                        cand.size(),
+                        (cand.size() * static_cast<std::size_t>(cpu_share_pct) + 99) / 100);
+                }
                 std::partial_sort(
                     cand.begin(), cand.begin() + std::ptrdiff_t(take), cand.end(),
                     [&](int a, int b) {
@@ -18985,10 +19020,32 @@ struct GenericRuntime::Impl {
                     if (!q35m_cpu_norm_event)
                         q35m_cpu_norm_event = std::make_unique<Event>(device);
                     q35m_cpu_norm_event->record(stream_h);
+                    // FreeToken overlap (arXiv:2608.16157): dispatch the CPU expert
+                    // computation now — before the GPU routed/shared expert work — so the
+                    // CPU pool runs concurrently with the GPU instead of stalling it. The
+                    // async thread waits on the norm event (D2H copy) before reading
+                    // norm_host. The result is merged into ffn_out after the GPU work
+                    // finishes; the merge order is unchanged so greedy IDs are identical to
+                    // the synchronous path. cpu_routes is captured by value so the lambda
+                    // is safe even if an exception unwinds the local before merge.
+                    const std::size_t ft_elems = std::size_t(T) * std::size_t(H);
+                    q35m_cpu_out_host.assign(ft_elems, 0.0f);
+                    cpu_share_future = std::async(
+                        std::launch::async,
+                        [this, l, T, H, EF, cpu_gate_type, cpu_down_type,
+                         routes_copy = cpu_routes]() {
+                            q35m_cpu_norm_event->synchronize();
+                            run_cpu_moe_share(l, T, H, EF, cpu_gate_type, cpu_down_type,
+                                              routes_copy,
+                                              static_cast<const float*>(
+                                                  q35m_cpu_norm_pin.data()),
+                                              q35m_cpu_out_host.data());
+                        });
                 }
                 if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-                    std::fprintf(stderr, "[cpu-share] layer=%d experts=%zu routes=%zu\n", l,
-                                 take, cpu_routes.size());
+                    std::fprintf(stderr, "[cpu-share] layer=%d experts=%zu routes=%zu%s\n",
+                                 l, take, cpu_routes.size(),
+                                 free_token_mode ? " (freetoken)" : "");
             }
             std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
             for (int e = 0; e < E; ++e)
@@ -19114,15 +19171,14 @@ struct GenericRuntime::Impl {
                 ops::qwen4::scale_add_rows_f32(ffn_out, q35m_shexp_out.as<float>(),
                                                q35m_shexp_gate.as<float>(), T, H, stream_h),
                 "qwen35.shared_scale_add", T, H, 0);
-            // CPU share results: merge into ffn_out before the residual add. The GPU has
-            // been running the routed and shared experts while the host computed these.
-            if (!cpu_routes.empty()) {
-                q35m_cpu_norm_event->synchronize();
+            // CPU share results: merge into ffn_out before the residual add. The CPU
+            // computation was dispatched asynchronously (FreeToken overlap) before the GPU
+            // routed/shared expert work — here we just wait for it to finish, upload, and
+            // add. The merge order (GPU routed → GPU shared → CPU add) is unchanged, so
+            // greedy IDs match the synchronous path.
+            if (cpu_share_future.valid()) {
+                cpu_share_future.get();
                 const std::size_t elems = std::size_t(T) * std::size_t(H);
-                q35m_cpu_out_host.assign(elems, 0.0f);
-                run_cpu_moe_share(l, T, H, EF, cpu_gate_type, cpu_down_type, cpu_routes,
-                                  static_cast<const float*>(q35m_cpu_norm_pin.data()),
-                                  q35m_cpu_out_host.data());
                 if (q35m_cpu_out_cap < elems) {
                     q35m_cpu_out_dev = DeviceBuffer::allocate(elems * 4, "q35m_cpu_share_out");
                     q35m_cpu_out_cap = elems;
