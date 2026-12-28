@@ -5413,6 +5413,55 @@ __launch_bounds__(256) __global__ void lerp_inplace_kernel(
     if (i < n) x[i] = alpha * x[i] + beta * src[i];
 }
 
+// InfiLoop-inspired convergence check (arXiv:2610.11570): computes the relative
+// L1 change ||x - prev||_1 / ||prev||_1 between two hidden-state buffers and
+// writes the result to *out. Used for loop early-exit: if the state barely
+// changes between loops, further looping is "latent overthinking" and should
+// stop. Two-pass: pass 0 computes partial sums into a scratch buffer (one
+// partial per block), pass 1 reduces them. The host wrapper handles the
+// two-launch orchestration.
+__launch_bounds__(256) __global__ void rel_l1_change_pass0_kernel(
+    const float* __restrict__ x, const float* __restrict__ prev, std::int64_t n,
+    float* __restrict__ partial) {
+    __shared__ float smem_num[256];
+    __shared__ float smem_den[256];
+    float num = 0.0f, den = 0.0f;
+    for (std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x; i < n;
+         i += std::int64_t(gridDim.x) * 256) {
+        const float d = x[i] - prev[i];
+        num += fabsf(d);
+        den += fabsf(prev[i]);
+    }
+    smem_num[threadIdx.x] = num;
+    smem_den[threadIdx.x] = den;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float rn = 0.0f, rd = 0.0f;
+        for (int k = 0; k < 256; ++k) { rn += smem_num[k]; rd += smem_den[k]; }
+        partial[blockIdx.x * 2]     = rn;
+        partial[blockIdx.x * 2 + 1] = rd;
+    }
+}
+
+__launch_bounds__(256) __global__ void rel_l1_change_pass1_kernel(
+    const float* __restrict__ partial, int n_blocks, float* __restrict__ out) {
+    __shared__ float smem_num[256];
+    __shared__ float smem_den[256];
+    float num = 0.0f, den = 0.0f;
+    for (int i = threadIdx.x; i < n_blocks; i += 256) {
+        num += partial[i * 2];
+        den += partial[i * 2 + 1];
+    }
+    smem_num[threadIdx.x] = num;
+    smem_den[threadIdx.x] = den;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float rn = 0.0f, rd = 0.0f;
+        for (int k = 0; k < 256; ++k) { rn += smem_num[k]; rd += smem_den[k]; }
+        *out = (rd > 0.0f) ? (rn / rd) : 0.0f;
+    }
+}
+
 __launch_bounds__(256) __global__ void scale_cols_kernel(float* __restrict__ x,
                                                          const float* __restrict__ scale,
                                                          int rows, int width,
@@ -16939,6 +16988,22 @@ void lerp_inplace_f32(float* x, const float* src, int n, float alpha, float beta
     lerp_inplace_kernel<<<blocks, 256, 0, stream>>>(x, src, n, alpha, beta, ts.slot,
                                                       ts.block_end);
     ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+// Computes ||x - prev||_1 / ||prev||_1 (relative L1 change) for the InfiLoop
+// early-exit convergence check. `scratch` must hold at least 2*blocks floats
+// where blocks = ceil(n/256). `out` is a single device float. The host copies
+// `out` back and checks against the convergence threshold.
+void rel_l1_change_f32(const float* x, const float* prev, std::int64_t n,
+                       float* scratch, float* out, hipStream_t stream) {
+    if (n <= 0) { ROCMINFER_HIP_CHECK(hipMemsetAsync(out, 0, 4, stream)); return; }
+    const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+    rel_l1_change_pass0_kernel<<<blocks, 256, 0, stream>>>(x, prev, n, scratch);
+    // pass1: single block, up to 256 partials (handles n up to 256*256 = 65k elements
+    // per block → n up to ~16M with 256 blocks; for larger, chain more passes).
+    const int p1_blocks = std::min(blocks, 256u);
+    rel_l1_change_pass1_kernel<<<1, 256, 0, stream>>>(scratch, p1_blocks, out);
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 

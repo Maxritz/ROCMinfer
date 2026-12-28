@@ -5186,6 +5186,14 @@ struct GenericRuntime::Impl {
     bool per_token_loop_ = false;            // ROCMINFER_RDNA2_LOOP_PER_TOKEN=1
     float loop_confidence_threshold_ = 0.5f; // ROCMINFER_RDNA2_LOOP_CONFIDENCE
     int per_token_base_r_ = -1;  // R applied to hard tokens; -1 = not yet initialized
+    // InfiLoop early-exit (arXiv:2610.11570): stop looping when the hidden-state
+    // change between loops falls below loop_early_exit_eps_. Prevents "latent
+    // overthinking" where deeper loops undo earlier progress. Saves compute.
+    bool loop_early_exit_ = false;           // ROCMINFER_RDNA2_LOOP_EARLY_EXIT=1
+    float loop_early_exit_eps_ = 0.01f;      // ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS
+    DeviceBuffer loop_prev_buf;              // previous loop's post-block state
+    DeviceBuffer loop_change_scratch_;       // reduction scratch (2*blocks floats)
+    DeviceBuffer loop_change_out_;           // single device float (relative change)
     DeviceBuffer pos_dev, inv_freq_dev;
     DeviceBuffer argmax_ids_dev;
     PinnedBuffer logits_pin, argmax_ids_pin;
@@ -18653,6 +18661,10 @@ struct GenericRuntime::Impl {
             per_token_loop_ = (ptl && *ptl && ptl[0] != '0');
             const char* lct = std::getenv("ROCMINFER_RDNA2_LOOP_CONFIDENCE");
             loop_confidence_threshold_ = (lct && *lct) ? std::max(0.05f, std::min(0.95f, float(std::atof(lct)))) : 0.5f;
+            const char* lee = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT");
+            loop_early_exit_ = (lee && *lee && lee[0] != '0');
+            const char* leep = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS");
+            loop_early_exit_eps_ = (leep && *leep) ? std::max(1e-5f, std::min(0.5f, float(std::atof(leep)))) : 0.01f;
         }
         const bool q3_inner_loop = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_ &&
                                    inner_loop_end_ <= q3_layers_total;
@@ -18896,7 +18908,40 @@ struct GenericRuntime::Impl {
             // Inner-loop: at end of loop range, regularize and jump back.
             if (q3_inner_loop && l == inner_loop_end_ - 1 &&
                 q3_loop_count < inner_loop_r_) {
+                // InfiLoop early-exit (arXiv:2610.11570): if the state barely
+                // changed since the previous loop, stop — further looping is
+                // "latent overthinking" that can undo earlier progress.
+                if (loop_early_exit_ && q3_loop_count > 0) {
+                    if (loop_prev_buf.bytes() < std::size_t(T) * H * 4u)
+                        loop_prev_buf = DeviceBuffer::allocate(std::size_t(T) * H * 4u, "loop_prev");
+                    if (loop_change_scratch_.bytes() < std::size_t(T) * H * 8u)
+                        loop_change_scratch_ = DeviceBuffer::allocate(std::size_t(T) * H * 8u, "loop_chg_scratch");
+                    if (loop_change_out_.bytes() < 4u)
+                        loop_change_out_ = DeviceBuffer::allocate(4u, "loop_chg_out");
+                    ops::ggml::rel_l1_change_f32(x, loop_prev_buf.as<float>(),
+                        std::int64_t(T) * H, loop_change_scratch_.as<float>(),
+                        loop_change_out_.as<float>(), stream.handle());
+                    float change = 1.0f;
+                    ROCMINFER_HIP_CHECK(hipMemcpyDtoHAsync(&change,
+                        loop_change_out_.as<float>(), 4u, stream.handle()));
+                    stream.synchronize();
+                    if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                        std::fprintf(stderr, "[loop-early-exit] loop %d/%d change=%.6f eps=%.6f %s\n",
+                                     q3_loop_count, inner_loop_r_, change, loop_early_exit_eps_,
+                                     change < loop_early_exit_eps_ ? "→ STOP" : "→ continue");
+                    if (change < loop_early_exit_eps_) {
+                        if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                            std::fprintf(stderr, "[loop-early-exit] converged at loop %d (saved %d loops)\n",
+                                         q3_loop_count, inner_loop_r_ - q3_loop_count);
+                        ++l;
+                        continue; // state converged — exit the loop
+                    }
+                }
                 ++q3_loop_count;
+                // Save current state for the next early-exit comparison.
+                if (loop_early_exit_)
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(loop_prev_buf.as<float>(), x,
+                        std::size_t(T) * H * 4u, hipMemcpyDeviceToDevice, stream.handle()));
                 if (inner_loop_reg_ == 0) {
                     const float a = float(q3_loop_count) / float(q3_loop_count + 1);
                     const float b = 1.0f / float(q3_loop_count + 1);
@@ -19023,6 +19068,10 @@ struct GenericRuntime::Impl {
             per_token_loop_ = (ptl && *ptl && ptl[0] != '0');
             const char* lct = std::getenv("ROCMINFER_RDNA2_LOOP_CONFIDENCE");
             loop_confidence_threshold_ = (lct && *lct) ? std::max(0.05f, std::min(0.95f, float(std::atof(lct)))) : 0.5f;
+            const char* lee = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT");
+            loop_early_exit_ = (lee && *lee && lee[0] != '0');
+            const char* leep = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS");
+            loop_early_exit_eps_ = (leep && *leep) ? std::max(1e-5f, std::min(0.5f, float(std::atof(leep)))) : 0.01f;
         }
         const bool inner_loop_active = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_;
         if (inner_loop_active && loop_baseline_buf.bytes() < std::size_t(T) * H * 4u)
@@ -19542,7 +19591,34 @@ struct GenericRuntime::Impl {
             // overwritten naturally (ELR last-loop KV, arXiv:2610.12582).
             if (inner_loop_active && l == inner_loop_end_ - 1 &&
                 inner_loop_count < inner_loop_r_) {
+                // InfiLoop early-exit (arXiv:2610.11570): stop when converged.
+                if (loop_early_exit_ && inner_loop_count > 0) {
+                    if (loop_prev_buf.bytes() < std::size_t(T) * H * 4u)
+                        loop_prev_buf = DeviceBuffer::allocate(std::size_t(T) * H * 4u, "loop_prev");
+                    if (loop_change_scratch_.bytes() < std::size_t(T) * H * 8u)
+                        loop_change_scratch_ = DeviceBuffer::allocate(std::size_t(T) * H * 8u, "loop_chg_scratch");
+                    if (loop_change_out_.bytes() < 4u)
+                        loop_change_out_ = DeviceBuffer::allocate(4u, "loop_chg_out");
+                    ops::ggml::rel_l1_change_f32(x, loop_prev_buf.as<float>(),
+                        std::int64_t(T) * H, loop_change_scratch_.as<float>(),
+                        loop_change_out_.as<float>(), stream_h);
+                    float change = 1.0f;
+                    ROCMINFER_HIP_CHECK(hipMemcpyDtoHAsync(&change,
+                        loop_change_out_.as<float>(), 4u, stream_h));
+                    ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream_h));
+                    if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                        std::fprintf(stderr, "[loop-early-exit] loop %d/%d change=%.6f eps=%.6f %s\n",
+                                     inner_loop_count, inner_loop_r_, change, loop_early_exit_eps_,
+                                     change < loop_early_exit_eps_ ? "→ STOP" : "→ continue");
+                    if (change < loop_early_exit_eps_) {
+                        ++l;
+                        continue; // state converged — exit the loop
+                    }
+                }
                 ++inner_loop_count;
+                if (loop_early_exit_)
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(loop_prev_buf.as<float>(), x,
+                        std::size_t(T) * H * 4u, hipMemcpyDeviceToDevice, stream_h));
                 // Regularization: blend current state with baseline h(0).
                 // Uniform (paper's best): h_hat = t/(t+1) * h(t) + 1/(t+1) * h(0)
                 // Moving average: h_hat = (1-eta)*h(t) + eta*h(0)

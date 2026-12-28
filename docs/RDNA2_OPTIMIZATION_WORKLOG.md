@@ -2041,3 +2041,47 @@ TaH2 needs a trained decider; we approximate it with max-softmax confidence.
 loop_confidence_threshold_ fields + max_softmax_confidence() helper + env parsing
 in both forward_chunk blocks), src/runtime/gguf_runtime.cpp (decode-loop hook:
 probe init + confidence gate after each decode token).
+
+---
+
+### §44.19 InfiLoop early-exit + RSA + 7-paper survey (2026-12-27)
+
+Deep-dived 7 remaining loop/test-time-scaling papers. Implemented two features,
+documented the rest. Full survey in `docs/research/INFERENCE_LOOP_FULL_SURVEY.md`.
+
+**1. InfiLoop early-exit (arXiv:2610.11570) — IMPLEMENTED:**
+Paper diagnoses "latent overthinking": carry-last looping UNDOES earlier progress
+(TRM turns 20.9% of correct predictions wrong in later loops). Their solution
+needs training (learned attention over recurrent outputs). We implement the
+training-free core insight: stop looping when the state converges.
+
+- New HIP kernel `rel_l1_change_f32`: two-pass reduction computing
+  ||x-prev||_1/||prev||_1 into a single device float.
+- At each loop boundary, compute relative change vs previous loop's state.
+- If below eps (default 0.01), break — saves remaining R-K loops.
+- Wired into both qwen3moe and qwen35moe loop-back paths.
+- Env: ROCMINFER_RDNA2_LOOP_EARLY_EXIT=1, ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS=0.01
+
+**2. Recursive Self-Aggregation (arXiv:2509.26626) — IMPLEMENTED:**
+Token-space test-time scaling. Maintains a population of N candidate completions,
+iteratively recombines subsets via aggregation prompts. No training needed.
+Since the engine is greedy, diversity comes from different inner-loop configs
+per candidate (MoE routing divergence). API: engine.recursive_self_aggregation().
+
+**3. Papers documented but not coded (need training/complex infra):**
+- PLT (2510.24824): cross-loop parallelism needs trained model. KV-sharing insight
+  already reflected in our last-loop-KV design.
+- LowRAM (2611.07025): value amortisation + low-rank keys. Implementation plan
+  written — per-head least-squares predictor during prefill, residual storage
+  for worst tokens. High effort, critical for 12GB VRAM. Next priority.
+- GRAM (2605.19376): stochastic multi-trajectory needs training. Latent-ensemble
+  approximation (Gaussian perturbation at loop boundary) designed for future.
+- Looped MoE Scaling (2609.40316): validates R cap at 3-4, MoE > dense. Applied
+  to autotune design.
+- Survey (2611.35712): taxonomy reference.
+
+**Files:** src/ops/ggml_ops.hip (rel_l1_change kernel), src/ops/ggml_kernels.h
+(declaration), src/runtime/gguf_runtime_impl.h (early-exit fields + env parsing +
+convergence check in both loops), src/runtime/gguf_runtime.{h,cpp} (total_layers
+public accessor), src/runtime/engine.cpp (RSA method + saved autotune restore),
+include/engine/engine.h (RSA public API).

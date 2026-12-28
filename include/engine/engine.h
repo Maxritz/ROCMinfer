@@ -192,6 +192,14 @@ public:
     // Set the inner-loop config programmatically (R=0 disables, start/end are
     // layer indices, default regularization is uniform).
     void set_inner_loop(int r, int start, int end);
+    // Recursive Self-Aggregation (arXiv:2509.26626): test-time scaling that
+    // generates a population of N candidate completions, then iteratively
+    // recombines subsets by prompting the model to aggregate them into improved
+    // solutions. Needs no training — pure engine-layer orchestration. Returns
+    // the best solution after K aggregation rounds.
+    GenerationResult recursive_self_aggregation(
+        std::string_view prompt, const GenerationOptions& options,
+        int population_n = 4, int rounds = 2);
 
 private:
     struct Impl;

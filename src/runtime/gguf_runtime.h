@@ -68,6 +68,8 @@ public:
     AutotuneResult autotune_inner_loop(const std::vector<int>& calib_ids);
     // Set the inner-loop config programmatically (R=0 disables).
     void set_inner_loop(int r, int start, int end);
+    // Total layer count for the active model family (for loop config planning).
+    int total_layers() const;
     // Push device-side routing histograms to the counts sink (finalize time only).
     void flush_adaptive_route_counts();
 

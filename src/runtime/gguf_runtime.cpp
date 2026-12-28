@@ -109,6 +109,9 @@ GenericRuntime::AutotuneResult GenericRuntime::autotune_inner_loop(
 void GenericRuntime::set_inner_loop(int r, int start, int end) {
     impl_->set_inner_loop(r, start, end);
 }
+int GenericRuntime::total_layers() const {
+    return impl_->total_layers();
+}
 void GenericRuntime::flush_adaptive_route_counts() {
     impl_->flush_adaptive_route_hist();
 }

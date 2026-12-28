@@ -121,6 +121,8 @@ struct Rdna2Engine::Impl {
     std::size_t ws_used = 0;
     bool initialized = false;
     bool loop_autotuned_ = false; // inner-loop autotune runs once on first generate
+    // Stored autotune result for restoring loop config after RSA/temporary overrides.
+    int saved_loop_r_ = -1, saved_loop_start_ = -1, saved_loop_end_ = -1;
 
     std::uint64_t h2d_bytes = 0, d2h_bytes = 0;
 
@@ -1161,6 +1163,11 @@ struct Rdna2Engine::Impl {
             std::vector<int> calib(prompt_ids.begin(),
                 prompt_ids.begin() + std::min<std::size_t>(prompt_ids.size(), 64));
             auto result = generic->autotune_inner_loop(calib);
+            if (result.r > 0) {
+                saved_loop_r_ = result.r;
+                saved_loop_start_ = result.start;
+                saved_loop_end_ = result.end;
+            }
             if (result.r > 0 && adaptive) {
                 adaptive->publish_event("LoopAutotuneCompleted",
                     "{\"R\":" + std::to_string(result.r) +
@@ -1447,6 +1454,119 @@ Rdna2Engine::AutotuneResult Rdna2Engine::autotune_inner_loop(
 }
 void Rdna2Engine::set_inner_loop(int r, int start, int end) {
     if (impl_->generic) impl_->generic->set_inner_loop(r, start, end);
+}
+
+GenerationResult Rdna2Engine::recursive_self_aggregation(
+    std::string_view prompt, const GenerationOptions& options,
+    int population_n, int rounds) {
+    // Recursive Self-Aggregation (arXiv:2509.26626): test-time scaling via
+    // population generation + iterative recombination. No training needed.
+    //
+    // Since the engine is greedy (no temperature sampling), diversity comes
+    // from varying the inner-loop config per candidate: different (R, start,
+    // end) produce different hidden states → different tokens. This is the
+    // MoE-routing-divergence insight (arXiv:2605.09165, 2609.40316) applied
+    // for test-time diversity.
+    //
+    // Algorithm:
+    //   1. Generate N candidates with different loop configs.
+    //   2. Build an aggregation prompt: question + all candidates → "combine".
+    //   3. Generate the aggregated answer.
+    //   4. For rounds 2..K: replace the weakest candidate with the previous
+    //      aggregate, re-aggregate.
+    //   5. Return the final aggregate.
+    const auto& tok = impl_->tokenizer_ref();
+    const int L = impl_->generic ? impl_->generic->total_layers() : 0;
+
+    // Diverse loop configs for the population. Falls back to R=0 (no loop) if
+    // the model has too few layers or the loop isn't supported.
+    struct LoopCfg { int r, s, e; };
+    std::vector<LoopCfg> cfgs;
+    if (L >= 8) {
+        cfgs.push_back({0, 0, 0});                              // baseline, no loop
+        cfgs.push_back({2, L * 3 / 10, L * 4 / 10});           // early-mid, R=2
+        cfgs.push_back({2, L * 4 / 10, L * 5 / 10});           // mid, R=2
+        cfgs.push_back({3, L * 5 / 10, L * 6 / 10});           // late-mid, R=3
+    } else {
+        for (int i = 0; i < population_n; ++i) cfgs.push_back({0, 0, 0});
+    }
+    while (static_cast<int>(cfgs.size()) < population_n)
+        cfgs.push_back(cfgs.back());
+
+    auto run_with_cfg = [&](const LoopCfg& cfg, std::string_view p) -> GenerationResult {
+        if (impl_->generic) impl_->generic->set_inner_loop(cfg.r, cfg.s, cfg.e);
+        auto go = options;
+        go.on_token = nullptr; // no streaming during population generation
+        return impl_->generate_tokens(
+            tok.encode(tok.render_chat(p, options.system_prompt, options.enable_thinking)),
+            go);
+    };
+
+    // Step 1: generate the population.
+    std::vector<GenerationResult> population;
+    population.reserve(static_cast<std::size_t>(population_n));
+    for (int i = 0; i < population_n; ++i)
+        population.push_back(run_with_cfg(cfgs[static_cast<std::size_t>(i)], prompt));
+
+    // Reset loop to off for aggregation rounds (the aggregate itself doesn't loop).
+    if (impl_->generic) impl_->generic->set_inner_loop(0, 0, 0);
+
+    GenerationResult best = population[0];
+    auto build_agg_prompt = [&](const std::vector<GenerationResult>& pop) -> std::string {
+        std::string s = "Below is a question with ";
+        s += std::to_string(pop.size());
+        s += " candidate answers. Combine the correct parts of all candidates ";
+        s += "into a single improved answer. Discard any incorrect reasoning.\n\n";
+        s += "Question: ";
+        s += prompt;
+        s += "\n\n";
+        for (std::size_t i = 0; i < pop.size(); ++i) {
+            s += "Candidate ";
+            s += std::to_string(i + 1);
+            s += ": ";
+            s += pop[i].text.empty() ? tok.decode(pop[i].output_token_ids) : pop[i].text;
+            s += "\n\n";
+        }
+        s += "Combined answer:";
+        return s;
+    };
+
+    // Steps 2-4: iterative aggregation.
+    for (int round = 0; round < rounds; ++round) {
+        const std::string agg_prompt = build_agg_prompt(population);
+        auto go = options;
+        go.on_token = nullptr;
+        auto agg = impl_->generate_tokens(
+            tok.encode(tok.render_chat(agg_prompt, options.system_prompt, options.enable_thinking)),
+            go);
+        if (std::getenv("ROCMINFER_RDNA2_RSA_DEBUG"))
+            std::fprintf(stderr, "[rsa] round %d aggregate: %.80s...\n",
+                         round, agg.text.c_str());
+        // Replace the weakest candidate (shortest output = likely worst) with
+        // the aggregate, keeping diversity in the population.
+        std::size_t weakest = 0;
+        for (std::size_t i = 1; i < population.size(); ++i)
+            if (population[i].output_token_ids.size() < population[weakest].output_token_ids.size())
+                weakest = i;
+        population[weakest] = std::move(agg);
+        best = population[weakest];
+    }
+
+    // Step 5: final aggregation over the evolved population.
+    if (rounds > 0) {
+        const std::string final_prompt = build_agg_prompt(population);
+        auto go = options;
+        best = impl_->generate_tokens(
+            tok.encode(tok.render_chat(final_prompt, options.system_prompt, options.enable_thinking)),
+            go);
+    }
+
+    // Restore loop to autotuned/env config.
+    if (impl_->saved_loop_r_ > 0)
+        impl_->generic->set_inner_loop(impl_->saved_loop_r_,
+                                       impl_->saved_loop_start_,
+                                       impl_->saved_loop_end_);
+    return best;
 }
 
 void Rdna2Engine::write_adaptive(const std::string& path) {

@@ -116,6 +116,10 @@ void scale_inplace_f32(float* x, int n, float s, hipStream_t stream);
 // Inner-loop regularization (arXiv:2602.14759): x = alpha * x + beta * src.
 void lerp_inplace_f32(float* x, const float* src, int n, float alpha, float beta,
                       hipStream_t stream);
+// Relative L1 change ||x-prev||_1/||prev||_1 for InfiLoop early-exit (arXiv:2610.11570).
+// scratch must hold >= 2*ceil(n/256) floats; out is a single device float.
+void rel_l1_change_f32(const float* x, const float* prev, std::int64_t n,
+                       float* scratch, float* out, hipStream_t stream);
 void scale_cols_f32(float* x, const float* scale, int rows, int width, hipStream_t stream);
 // Logit soft cap (Gemma 4): x[i] = cap * tanh(x[i] / cap) in place.
 void softcap_f32(float* x, int n, float cap, hipStream_t stream);
