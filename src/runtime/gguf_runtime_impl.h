@@ -3374,6 +3374,17 @@ struct RotHostKv {
     std::uint64_t attention_calls = 0;
     DeviceBuffer stage_k, stage_v;
     DeviceBuffer state_m, state_l, state_acc;
+    // HorizonKV-style double-buffered async prefetch (arXiv:2560x memory claim,
+    // github.com/ashhart/HKV): a second stage buffer + dedicated non-blocking copy
+    // stream lets the H2D copy of chunk N+1 overlap the attention compute of chunk N.
+    // Without this, hipMemcpyAsync and the attention kernel serialize on one stream,
+    // so the GPU idles during every host→device KV transfer. The "1-step-ahead"
+    // prefetch is bounded: only one extra stage buffer (O(stage_rows) VRAM), and
+    // every launched copy is waited on before its chunk's attention runs, so the
+    // online-softmax accumulation order is identical to the serial path.
+    DeviceBuffer stage_k2, stage_v2;
+    hipStream_t copy_stream = nullptr;
+    hipEvent_t copy_ev[2] = {nullptr, nullptr};
 
     static std::size_t data_head_bytes(int head_dim, int bits) {
         return std::size_t(head_dim) * std::size_t(bits) / 8u;
@@ -3420,12 +3431,18 @@ struct RotHostKv {
         stage_v = DeviceBuffer::allocate(
             ops::ggml::kv_rot_bytes(stage_rows, kv_heads, head_dim, v_bits),
             "kv_host_stage_v");
-        stage_bytes = stage_k.bytes() + stage_v.bytes();
+        stage_bytes = stage_k.bytes() + stage_v.bytes() + stage_k2.bytes() + stage_v2.bytes();
         const std::size_t warp_state = std::size_t(token_cap) * std::size_t(q_heads) * 4u;
         state_m = DeviceBuffer::allocate(warp_state * sizeof(float), "kv_host_state_m");
         state_l = DeviceBuffer::allocate(warp_state * sizeof(float), "kv_host_state_l");
         state_acc = DeviceBuffer::allocate(warp_state * std::size_t(head_dim) * sizeof(float),
                                            "kv_host_state_acc");
+        // Double-buffered async prefetch: second stage + dedicated copy stream.
+        stage_k2 = DeviceBuffer::allocate(stage_k.bytes(), "kv_host_stage_k2");
+        stage_v2 = DeviceBuffer::allocate(stage_v.bytes(), "kv_host_stage_v2");
+        ROCMINFER_HIP_CHECK(hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking));
+        ROCMINFER_HIP_CHECK(hipEventCreateWithFlags(&copy_ev[0], hipEventDisableTiming));
+        ROCMINFER_HIP_CHECK(hipEventCreateWithFlags(&copy_ev[1], hipEventDisableTiming));
         h2d_bytes = 0;
         d2h_bytes = 0;
         store_calls = 0;
@@ -3439,6 +3456,14 @@ struct RotHostKv {
     }
 
     bool kivi() const { return k_bits == 130 && (v_bits == 131 || v_bits == 132); }
+
+    // Tear down the async-prefetch copy stream and events. Called from ~Impl.
+    void release_kv_prefetch() noexcept {
+        if (copy_stream) { (void)hipStreamDestroy(copy_stream); copy_stream = nullptr; }
+        for (int i = 0; i < 2; ++i) {
+            if (copy_ev[i]) { (void)hipEventDestroy(copy_ev[i]); copy_ev[i] = nullptr; }
+        }
+    }
 
     void store_layer(int layer, const float* k, const float* v, int tokens, int pos0,
                      int q_heads, const float* q, Stream& stream, Trace* trace) {
@@ -3498,43 +3523,77 @@ struct RotHostKv {
                          float* out, Stream& stream, Trace* trace) {
         if (tokens <= 0) return;
         if (layer < 0 || layer >= layers) throw std::runtime_error("KV_HOST: layer out of range");
-        auto* stg_k = stage_k.as<std::uint8_t>();
-        auto* stg_v = stage_v.as<std::uint8_t>();
+        // Double-buffered stage: alternate between (stage_k, stage_v) and (stage_k2, stage_v2)
+        // so the copy stream can fill one while the compute stream reads the other.
+        std::uint8_t* stg_k_arr[2] = {stage_k.as<std::uint8_t>(), stage_k2.as<std::uint8_t>()};
+        std::uint8_t* stg_v_arr[2] = {stage_v.as<std::uint8_t>(), stage_v2.as<std::uint8_t>()};
         const auto* hk = host.get() + std::size_t(layer) * (k_layer_bytes + v_layer_bytes);
         const auto* hv = hk + k_layer_bytes;
         const std::size_t stg_k_data = std::size_t(stage_rows) * kv_heads * k_data_head;
         const std::size_t stg_v_data = std::size_t(stage_rows) * kv_heads * v_data_head;
-        const hipStream_t sh = stream.handle();
+        const hipStream_t sh = stream.handle();       // compute stream
+        const hipStream_t cs = copy_stream;            // dedicated copy stream
         const int history = pos0 + tokens;
         std::uint64_t h2d = 0;
-        for (int s0 = 0; s0 < history; s0 += stage_rows) {
-            const int nrows = std::min(stage_rows, history - s0);
+
+        // Lambda: launch one chunk's H2D copy onto the copy stream (cs).
+        const auto copy_chunk = [&](int s0, int nrows, std::uint8_t* sk, std::uint8_t* sv) {
             const std::size_t src = std::size_t(s0) * std::size_t(kv_heads);
             if (kivi()) {
-                ops::ggml::kv_kivi_stage_host(stg_k, stg_v, hk, hv, stage_rows, max_context,
+                ops::ggml::kv_kivi_stage_host(sk, sv, hk, hv, stage_rows, max_context,
                                               kv_heads, head_dim, s0, nrows,
-                                              v_bits == 132 ? 1 : 2, sh);
+                                              v_bits == 132 ? 1 : 2, cs);
             } else {
                 const std::size_t kd = std::size_t(nrows) * kv_heads * k_data_head;
                 const std::size_t ks = std::size_t(nrows) * kv_heads * k_scale_head;
                 const std::size_t vd = std::size_t(nrows) * kv_heads * v_data_head;
                 const std::size_t vs = std::size_t(nrows) * kv_heads * v_scale_head;
-                ROCMINFER_HIP_CHECK(hipMemcpyAsync(stg_k, hk + src * k_data_head, kd,
-                                                hipMemcpyHostToDevice, sh));
-                ROCMINFER_HIP_CHECK(hipMemcpyAsync(stg_k + stg_k_data,
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(sk, hk + src * k_data_head, kd,
+                                                hipMemcpyHostToDevice, cs));
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(sk + stg_k_data,
                                                 hk + k_data_full + src * k_scale_head, ks,
-                                                hipMemcpyHostToDevice, sh));
-                ROCMINFER_HIP_CHECK(hipMemcpyAsync(stg_v, hv + src * v_data_head, vd,
-                                                hipMemcpyHostToDevice, sh));
-                ROCMINFER_HIP_CHECK(hipMemcpyAsync(stg_v + stg_v_data,
+                                                hipMemcpyHostToDevice, cs));
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(sv, hv + src * v_data_head, vd,
+                                                hipMemcpyHostToDevice, cs));
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(sv + stg_v_data,
                                                 hv + v_data_full + src * v_scale_head, vs,
-                                                hipMemcpyHostToDevice, sh));
+                                                hipMemcpyHostToDevice, cs));
                 h2d += kd + ks + vd + vs;
             }
+        };
+
+        // Pipelined loop: prefetch chunk N+1 on the copy stream while computing
+        // chunk N on the compute stream. The two stage buffers alternate, so the
+        // copy never overwrites data the compute kernel is still reading.
+        // Barrier: store_layer (called just before us on sh) writes stage_k/stage_v
+        // then D2Hs from them. The copy stream must wait for that to finish before
+        // it writes the stage buffers, or we get a write-after-read hazard.
+        ROCMINFER_HIP_CHECK(hipEventRecord(copy_ev[0], sh));
+        ROCMINFER_HIP_CHECK(hipStreamWaitEvent(cs, copy_ev[0], 0));
+        int buf = 0;  // current stage buffer index
+        if (history > 0) {
+            const int nrows0 = std::min(stage_rows, history);
+            copy_chunk(0, nrows0, stg_k_arr[buf], stg_v_arr[buf]);
+            ROCMINFER_HIP_CHECK(hipEventRecord(copy_ev[buf], cs));
+        }
+        for (int s0 = 0; s0 < history; s0 += stage_rows) {
+            const int nrows = std::min(stage_rows, history - s0);
+            const int cur = buf;
+            // Launch next chunk's prefetch into the OTHER buffer (overlaps with compute).
+            const int next_s0 = s0 + stage_rows;
+            if (next_s0 < history) {
+                const int next = cur ^ 1;
+                const int next_nrows = std::min(stage_rows, history - next_s0);
+                copy_chunk(next_s0, next_nrows, stg_k_arr[next], stg_v_arr[next]);
+                ROCMINFER_HIP_CHECK(hipEventRecord(copy_ev[next], cs));
+                buf = next;
+            }
+            // Order: wait for this chunk's copy to land before the attention reads it.
+            ROCMINFER_HIP_CHECK(hipStreamWaitEvent(sh, copy_ev[cur], 0));
             ops::ggml::attention_gqa_rot_stream_chunk_f32(
-                k_bits, v_bits, q, stg_k, stg_v, stage_rows, tokens, pos0, s0, nrows, q_heads,
-                kv_heads, head_dim, state_m.as<float>(), state_l.as<float>(),
-                state_acc.as<float>(), s0 == 0, sh);
+                k_bits, v_bits, q, stg_k_arr[cur], stg_v_arr[cur], stage_rows, tokens,
+                pos0, s0, nrows, q_heads, kv_heads, head_dim, state_m.as<float>(),
+                state_l.as<float>(), state_acc.as<float>(), s0 == 0, sh);
         }
         ops::ggml::attention_gqa_rot_stream_finalize_f32(
             state_m.as<float>(), state_l.as<float>(), state_acc.as<float>(), tokens, q_heads,
@@ -3563,10 +3622,22 @@ struct Bf16HostKv {
     std::size_t total_host_bytes = 0;
     std::unique_ptr<std::uint8_t[]> host;
     DeviceBuffer stage_k, stage_v, state_m, state_l, state_acc;
+    // Double-buffered async prefetch (HorizonKV): second stage + copy stream so
+    // H2D of chunk N+1 overlaps attention compute of chunk N.
+    DeviceBuffer stage_k2, stage_v2;
+    hipStream_t copy_stream = nullptr;
+    hipEvent_t copy_ev[2] = {nullptr, nullptr};
     std::uint64_t h2d_bytes = 0;
     std::uint64_t d2h_bytes = 0;
     std::uint64_t store_calls = 0;
     std::uint64_t attention_calls = 0;
+
+    void release_kv_prefetch() noexcept {
+        if (copy_stream) { (void)hipStreamDestroy(copy_stream); copy_stream = nullptr; }
+        for (int i = 0; i < 2; ++i) {
+            if (copy_ev[i]) { (void)hipEventDestroy(copy_ev[i]); copy_ev[i] = nullptr; }
+        }
+    }
 
     void init(const Device&, Stream&, const std::vector<int>& kv_heads_, const std::vector<int>& dims_,
               int max_context_, int stage_rows_, int token_cap_, int q_heads_) {
@@ -3620,11 +3691,17 @@ struct Bf16HostKv {
         state_l = DeviceBuffer::allocate(warp_state * 4u, "gemma4_host_state_l");
         state_acc = DeviceBuffer::allocate(warp_state * std::size_t(max_head_dim) * 4u,
                                            "gemma4_host_state_acc");
+        // Double-buffered async prefetch: second stage + dedicated copy stream.
+        stage_k2 = DeviceBuffer::allocate(stage_bytes, "gemma4_host_stage_k2");
+        stage_v2 = DeviceBuffer::allocate(stage_bytes, "gemma4_host_stage_v2");
+        ROCMINFER_HIP_CHECK(hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking));
+        ROCMINFER_HIP_CHECK(hipEventCreateWithFlags(&copy_ev[0], hipEventDisableTiming));
+        ROCMINFER_HIP_CHECK(hipEventCreateWithFlags(&copy_ev[1], hipEventDisableTiming));
     }
 
     [[nodiscard]] std::size_t vram_bytes() const noexcept {
-        return stage_k.bytes() + stage_v.bytes() + state_m.bytes() + state_l.bytes() +
-               state_acc.bytes();
+        return stage_k.bytes() + stage_v.bytes() + stage_k2.bytes() + stage_v2.bytes() +
+               state_m.bytes() + state_l.bytes() + state_acc.bytes();
     }
 
     void store_layer(int layer, const float* k, const float* v, int tokens, int pos0,
@@ -3667,24 +3744,52 @@ struct Bf16HostKv {
             throw std::runtime_error("Gemma4 KV_HOST: position exceeds max_context");
         const int kh = kv_heads[static_cast<std::size_t>(layer)];
         const int d = head_dim[static_cast<std::size_t>(layer)];
-        const hipStream_t sh = stream.handle();
+        const hipStream_t sh = stream.handle();   // compute stream
+        const hipStream_t cs = copy_stream;        // dedicated copy stream
         const int history = pos0 + tokens;
         std::uint64_t h2d = 0;
         const std::uint8_t* hk = host.get() + k_off[static_cast<std::size_t>(layer)];
         const std::uint8_t* hv = host.get() + v_off[static_cast<std::size_t>(layer)];
-        for (int s0 = 0; s0 < history; s0 += stage_rows) {
-            const int nrows = std::min(stage_rows, history - s0);
+        // Double-buffered stage: alternate between stage_k/stage_v and stage_k2/stage_v2.
+        std::uint16_t* sk_arr[2] = {stage_k.as<std::uint16_t>(), stage_k2.as<std::uint16_t>()};
+        std::uint16_t* sv_arr[2] = {stage_v.as<std::uint16_t>(), stage_v2.as<std::uint16_t>()};
+        // Lambda: launch one chunk's H2D copy onto the copy stream (cs).
+        const auto copy_chunk = [&](int s0, int nrows, void* sk, void* sv) {
             const std::size_t copy_bytes =
                 std::size_t(nrows) * std::size_t(kh) * std::size_t(d) * 2u;
             const std::size_t src_off =
                 std::size_t(s0) * std::size_t(kh) * std::size_t(d) * 2u;
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(stage_k.data(), hk + src_off, copy_bytes,
-                                            hipMemcpyHostToDevice, sh));
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(stage_v.data(), hv + src_off, copy_bytes,
-                                            hipMemcpyHostToDevice, sh));
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(sk, hk + src_off, copy_bytes,
+                                            hipMemcpyHostToDevice, cs));
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(sv, hv + src_off, copy_bytes,
+                                            hipMemcpyHostToDevice, cs));
             h2d += 2u * copy_bytes;
+        };
+        // Pipelined loop: prefetch chunk N+1 on copy stream while computing chunk N.
+        // Barrier: store_layer (called just before us on sh) writes stage_k/stage_v.
+        // The copy stream must wait for that before writing the stage buffers.
+        ROCMINFER_HIP_CHECK(hipEventRecord(copy_ev[0], sh));
+        ROCMINFER_HIP_CHECK(hipStreamWaitEvent(cs, copy_ev[0], 0));
+        int buf = 0;
+        if (history > 0) {
+            const int nrows0 = std::min(stage_rows, history);
+            copy_chunk(0, nrows0, sk_arr[buf], sv_arr[buf]);
+            ROCMINFER_HIP_CHECK(hipEventRecord(copy_ev[buf], cs));
+        }
+        for (int s0 = 0; s0 < history; s0 += stage_rows) {
+            const int nrows = std::min(stage_rows, history - s0);
+            const int cur = buf;
+            const int next_s0 = s0 + stage_rows;
+            if (next_s0 < history) {
+                const int next = cur ^ 1;
+                const int next_nrows = std::min(stage_rows, history - next_s0);
+                copy_chunk(next_s0, next_nrows, sk_arr[next], sv_arr[next]);
+                ROCMINFER_HIP_CHECK(hipEventRecord(copy_ev[next], cs));
+                buf = next;
+            }
+            ROCMINFER_HIP_CHECK(hipStreamWaitEvent(sh, copy_ev[cur], 0));
             ops::ggml::attention_gqa_bf16_stream_chunk_f32(
-                q, stage_k.as<std::uint16_t>(), stage_v.as<std::uint16_t>(), tokens, pos0, s0,
+                q, sk_arr[cur], sv_arr[cur], tokens, pos0, s0,
                 nrows, q_heads, kh, d, state_m.as<float>(), state_l.as<float>(),
                 state_acc.as<float>(), s0 == 0, sh, 1.0f);
         }
@@ -7404,6 +7509,10 @@ struct GenericRuntime::Impl {
             route_log = nullptr;
         }
         try { stream.synchronize(); } catch (...) {}
+        // Tear down the HorizonKV double-buffered async-prefetch copy streams/events.
+        k2_host_kv.release_kv_prefetch();
+        q3_host_kv.release_kv_prefetch();
+        gemma4_host_kv.release_kv_prefetch();
     }
 
     const GgufTensor& tensor(const std::string& name) const { return gguf.tensor(name); }
