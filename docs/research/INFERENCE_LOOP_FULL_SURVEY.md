@@ -62,10 +62,11 @@ LiveCodeBench-v6, SuperGPQA. Works zero-shot (optional aggregation-aware RL).
 
 ### What we implemented
 Engine-layer orchestration using the existing `generate_tokens` + chat template:
-1. **Population generation:** N candidates with different inner-loop configs
-   (R=0 baseline, R=2 early-mid, R=2 mid, R=3 late-mid). Since the engine is
-   greedy (no temperature), diversity comes from MoE routing divergence under
-   different loop configs — the arXiv:2609.40316 insight.
+1. **Population generation:** N candidates, each with a different inner-loop
+   config (R=0 baseline, R=2 early-mid, R=2 mid, R=3 late-mid) for structural
+   diversity. Diversity comes primarily from stochastic sampling (temperature
+   0.7 / top_p 0.9, clock-seeded RNG), with the loop configs adding MoE routing
+   divergence on top (arXiv:2605.09165, 2609.40316).
 2. **Aggregation prompt:** "Here is a question with N candidate answers.
    Combine the correct parts into a single improved answer."
 3. **Iterative recombination:** For K rounds, replace the weakest candidate

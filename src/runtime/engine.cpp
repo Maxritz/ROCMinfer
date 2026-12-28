@@ -1462,11 +1462,14 @@ GenerationResult Rdna2Engine::recursive_self_aggregation(
     // Recursive Self-Aggregation (arXiv:2509.26626): test-time scaling via
     // population generation + iterative recombination. No training needed.
     //
-    // Since the engine is greedy (no temperature sampling), diversity comes
-    // from varying the inner-loop config per candidate: different (R, start,
-    // end) produce different hidden states → different tokens. This is the
-    // MoE-routing-divergence insight (arXiv:2605.09165, 2609.40316) applied
-    // for test-time diversity.
+    // Diversity comes from two sources:
+    // 1. Temperature sampling (primary): each candidate runs with temperature
+    //    0.7 / top_p 0.9 (or the caller's temperature if set). The RNG is
+    //    clock-seeded, so each candidate draws different tokens.
+    // 2. Different inner-loop configs (structural): R=0 baseline, R=2/R=3 at
+    //    different layer ranges produce different hidden states via MoE routing
+    //    divergence (arXiv:2605.09165, 2609.40316). This adds structural
+    //    diversity on top of the stochastic diversity.
     //
     // Algorithm:
     //   1. Generate N candidates with different loop configs.
