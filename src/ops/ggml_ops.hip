@@ -20142,6 +20142,13 @@ void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
     const int b_stride_token = n_b * n_cols;
     const int n_tiles = n_cols / 576;
     const int y_stride = n_tiles + n_cols / 4;
+    // Trace: input = x (n_b*n_tokens*n_cols*4) + sign (n_cols*4) + q (n_q*n_q*4)
+    //        output = y (total * y_stride * 4)
+    const std::uint64_t in_bytes = std::uint64_t(total) * n_cols * 4ull +
+        std::uint64_t(n_cols) * 4ull + std::uint64_t(n_q) * n_q * 4ull;
+    const std::uint64_t out_bytes = std::uint64_t(total) * y_stride * 4ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "trellis_rotate_quant", total, 1, 1, 256, 1, 1, 0, in_bytes, out_bytes);
     if (n_cols == 2304 && n_q == 9)
         trellis_rotate_quant_kernel<2304, 9><<<total, 256, 0, stream>>>(
             x, sign, q, y, n_b, n_tokens, b_stride_used, b_stride_token, y_stride);
@@ -20154,6 +20161,7 @@ void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
     else
         throw std::invalid_argument("trellis_rotate_quant_f32: unsupported n_cols=" +
                                     std::to_string(n_cols) + " n_q=" + std::to_string(n_q));
+    ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 
@@ -20268,6 +20276,16 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
     const int y_stride_token = shared_input ? y_per_token : (n_b * y_per_token);
     const int d_stride_used = n_rows;
     const int d_stride_token = n_used * n_rows;
+    // Trace: input = y (quantized input, shared or per-route) + tile data (decoded on-the-fly)
+    //        output = dst or scatter_dst (n_tokens * n_used * n_rows * 4)
+    const std::uint64_t y_bytes = shared_input
+        ? std::uint64_t(n_tokens) * y_per_token * 4ull
+        : std::uint64_t(n_tokens) * n_b * y_per_token * 4ull;
+    const std::uint64_t out_bytes = scatter_dst
+        ? std::uint64_t(n_tokens) * scatter_stride * 4ull
+        : std::uint64_t(n_tokens) * n_used * n_rows * 4ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "trellis_mul_mat_id_tb", n_rows, n_groups, 1, 64, 1, 1, 0, y_bytes, out_bytes);
     dim3 grid(n_rows, n_groups, 1);
     trellis_mul_mat_id_tb_kernel<<<grid, 64, 0, stream>>>(
         data, y, ids, index, scale, codebook, map, dst,
@@ -20275,6 +20293,7 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
         n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token,
         grouped && map ? static_cast<int>(map[0]) : 0,
         route_w, scatter_dst, scatter_stride);
+    ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 

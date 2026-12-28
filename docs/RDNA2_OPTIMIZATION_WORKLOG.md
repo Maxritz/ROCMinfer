@@ -2375,3 +2375,79 @@ src/ops/ggml_host.h (CPU output stride + ids layout fix),
 docs/research/NEUTRINO2_SUPPORT.md (integration status → implemented),
 docs/research/LLM_COMPONENT_MAP_REVIEW.md (new),
 docs/research/LLM_COMPONENT_MAP.md (user-attached, copied to workspace).
+
+### §44.26 V3 architecture review + trellis correctness fixes + trace instrumentation (2026-12-27)
+
+Reviewed the user-attached RDNA2-REIMAGINED-STATE-DATAFLOW-GRAPH-V3.md (268 lines)
+against the current codebase using the goli-mat-de audit framework. Also reviewed
+audit-matrix.md, ponytail-diag.md, sherlock-it.md, and demoscene.md as diagnostic
+tooling references.
+
+**V3 audit results — items already implemented:**
+- §3 Native Q4_K/Q6_K packed GEMV/GEMM (no F16 expansion): ✅ every K-quant has
+  native `launch_matmul_type<Type>` dispatch. No dequant-to-F16 fallback.
+- §4 Attention online softmax split/combine: ✅ `attention_gqa_rot_split_finalize`
+  uses correct merge math (m=max, l=sum(exp(m-m_g)*l), a=sum(exp(m-m_g)*acc),
+  out=a/l). Matches V3 §4.1 exactly.
+- §5 Qwen3.5 GDN recurrent state: ✅ `qwen35_ops.hip` (3101 lines) implements
+  conv+state update, decode stripes, chunkwise prefill.
+- §10.1 FP16 gate: ✅ matmul oracle uses `tol=1e-5+1e-5*peak` (tight, scale-aware).
+- §6 Prefix cache state bundle: ✅ `PromptPrefixSnapshot` stores per-layer KV +
+  recurrent/conv state with refcounted 4KiB block sharing.
+- §7 Expert bounded work: ✅ grouped MoE with counts/offsets, no capacity-sized
+  dispatch. "Silently dropped routes > 48" was already fixed (LoopTiles=true).
+- §3 Combined Q/K/V sharing normalised input: ✅ `ffn_normed` shared across
+  attention projections and MoE expert matmul.
+
+**V3 items implemented in this session:**
+
+1. **Fused trellis down+scatter epilogue (V3 §3 "Combine epilogues")**:
+   Modified `trellis_mul_mat_id_tb_kernel` to support fused scatter via atomicAdd.
+   When `scatter_dst != nullptr`, accumulates `route_w * sum * scale` directly into
+   `moe_out`, eliminating the separate `moe_scatter_add_f32` kernel launch and
+   intermediate buffer read. Pipeline reduced from 6 → 5 kernel launches.
+
+2. **P1 fix: Separate tb_data/tb_index for gate_up and down**:
+   gate_up [2*EF, H] and down [H, EF] are different matrices with different trellis
+   codes. They MUST have separate tb_data/tb_index. Previously the down matmul
+   reused gate_up's tile data — would decode wrong weights. Added `tb_data_dn`/
+   `tb_index_dn` fields, loaded `ffn_down_exps.tb_data/tb_index`, pinned separately,
+   used in both GPU and CPU paths.
+
+3. **P1 fix: Trellis int8 scaling (127x error)**:
+   The rotate_quant kernel quantizes input as `y_int8 = round(x * 127/sc)` but the
+   matmul scaled by `sc` (raw peak) without compensating for the 127 factor.
+   Result was 127x too large vs the CPU float reference. Fix: store `sc/127`
+   instead of `sc` in the rotate_quant scale output. The matmul kernel reads the
+   normalized scale automatically. CPU path was already correct (float dots).
+
+4. **Trellis correctness validation test (V3 §10 stop/go gate)**:
+   Added `tests/ops/test_trellis_decode.cpp` — CPU-only oracle validating:
+   - Decode determinism (same tile → same output)
+   - Decode output range (int8-derived values in [-127, 127]) for rates 4-8
+   - Rotation identity (Hadamard transform with identity Q/sign)
+   - End-to-end MoE matmul consistency (trellis_moe_matmul_host vs independent
+     decode+rotate+dot+scale computation)
+   Registered as CTest 'ops_trellis_decode'. No HIP dependency.
+
+5. **Trace instrumentation for trellis kernels (V3 §11)**:
+   Added `trace_begin_kernel`/`trace_end_kernel` calls to `trellis_rotate_quant_f32`
+   and `trellis_mul_mat_id_tb` host wrappers. Kernels now visible in the profiler
+   with input/output byte estimates for logical effective bandwidth calculation.
+
+**V3 items not yet implemented (future work):**
+- §1.1 Device parameter block (consolidates H2D transfers for graph capture)
+- §4/§9 HIP graph capture (declared but stub — `decode_graph` never used)
+- §3 Fused SiLU into gate_up matmul (requires 2-row-per-WG kernel restructuring)
+- §3 Offline lossless retiling
+
+**Diagnostic tools reviewed:**
+- goli-mat-de: forensic integrity audit framework — used for P1 bug discovery
+- ponytail-diag: root-cause diagnostics — used for tracing trellis data flow
+- sherlock-it: profiling methodology — trace instrumentation follows its pattern
+- demoscene: optimization principles — "eliminate, reuse, fuse" applied (scatter fusion)
+
+Files: src/ops/ggml_ops.hip (fused scatter + scale fix + trace), src/ops/ggml_kernels.h
+(declaration), src/runtime/gguf_runtime_impl.h (dispatch), src/families/inkling2/
+{layers.h,forward.cpp} (struct + loader), tests/ops/test_trellis_decode.cpp (new),
+CMakeLists.txt (test registration).
