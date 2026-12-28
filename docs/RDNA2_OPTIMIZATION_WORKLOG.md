@@ -1763,3 +1763,94 @@ analysis. Key findings and their implementation status:
 - qwen35_35b decode: 66% H2D staging, 14% sync overhead, 20% kernel compute
 - The 3.7x efficiency gap is kernel/staging overhead; the V_DOT8/DOT2/LDS pipeline
   items above are the path to closing it, all requiring compile/test.
+
+#### 44.11 Configurable eviction policy + batch invariance test
+
+Two changes from `rdna2ref/ARXIV_RDNA2_OPTIMIZATION_PLAN.md` §D (MoE caching) and §3
+(test matrix):
+
+**1. Configurable VRAM eviction policy** (SpecMD arXiv:2602.03921, LFU arXiv:2511.05814):
+
+`ExpertResidency` (the production tiered cache path) previously used only decayed-heat +
+LRU stamp for victim selection. Now supports three policies via
+`ROCMINFER_RDNA2_TIERED_POLICY`:
+
+| Policy | Env value | Victim selection | Decay | Source |
+| --- | --- | --- | --- | --- |
+| Heat (default) | `heat` | decayed heat first, then LRU stamp | 0.95 every 1024 notes | current |
+| LRU | `lru` | pure LRU stamp (heat ignored) | none | SpecMD baseline |
+| LFU | `lfu` | raw frequency (no decay) | none | arXiv:2511.05814 |
+
+The plan §D says "implement deterministic baselines first: LRU, LFU, decayed-LFU with
+per-layer quotas, and Least-Stale." This provides the LRU and LFU baselines for A/B
+replay. The WeightCache shared-pool path already had `ROCMINFER_RDNA2_EXPERT_POLICY=lru`;
+this extends the same capability to the TieredWeightCache path used by qwen35moe.
+
+Also added periodic heat decay (0.95 every 1024 `note_use` calls) to the tiered path —
+previously `expert_heat_` grew monotonically without decay, making the Heat policy
+behave like LFU over long runs. LFU intentionally skips decay; LRU ignores heat entirely.
+
+**2. Batch invariance test** (arXiv:2610.36623 "God Does Not Play Dice"):
+
+New test `tests/ops/test_batch_invariance.cpp` (CMake target
+`rocminfer_test_batch_invariance`, ctest name `ops_batch_invariance`). The paper finds
+19/83 batch-applicable kernels violate batch invariance (same input produces different
+output depending on batch context). The test verifies `matmul_f32` produces **bitwise
+identical** per-token output rows regardless of batch size (T=1 vs T=4 vs T=8) for:
+
+- Q8_0 (dense decode format): shapes (64,256), (2048,256), (64,2048), (512,2048)
+- Q4_K (MoE expert format): shapes (64,256), (512,256), (64,2048), (512,2048)
+- MXFP4 (grouped MoE V_PERM path): shapes (64,256), (512,256), (64,2048)
+
+Protocol: run T=1 for token 0, then T=4 and T=8 in one call, compare row 0 across all
+three, then compare all 4 rows of T=4 against T=8. Uses `memcmp` (bitwise, not
+tolerance-based) because batch invariance requires exact equality.
+
+A/B: `ctest -R ops_batch_invariance` — expect PASS (all kernels currently produce
+identical output across batch sizes; this test guards against future regressions when
+tile kernels are rewritten with different token-tile widths).
+
+#### 44.12 SpecMD Least-Stale, Sarathi-Serve chunk override, Fiddler CPU/GPU split
+
+Three more papers from `rdna2ref/ARXIV_RDNA2_OPTIMIZATION_PLAN.md` §D and §F:
+
+**1. SpecMD Least-Stale** (arXiv:2602.03921) — WeightCache shared-pool victim selection:
+
+The WeightCache shared pool (`vram_shared_=true`) previously supported only Heat (default)
+and pure LRU (`ROCMINFER_RDNA2_EXPERT_POLICY=lru`). Now also supports SpecMD Least-Stale
+via `ROCMINFER_RDNA2_EXPERT_POLICY=specmd`:
+
+- **R = (t - tau) / layers** — last-round index (how many full forward passes since last use)
+- **D = (tau - t) mod layers** — relative layer distance (how far ahead this layer will be re-visited)
+- Evict the slot with the **largest R**, then **largest D**
+
+SpecMD exploits layer-sequential structure: when processing layer L, experts from layer L-1
+won't be needed again until the next full pass, so they're "staler" than layer L+1's. The
+paper reports up to 85× fewer collision misses vs LRU and 88% hit rate at ~5% cache.
+
+This uses the same R/D formulas as the LLRU policy (`src/moe/llru_policy.{h,cpp}`), computed
+inline in `alloc_vram_slot` for the shared pool. The per-layer tiered path
+(`ExpertResidency`) gets the LRU/LFU options via `ROCMINFER_RDNA2_TIERED_POLICY` (§44.11);
+the shared pool gets SpecMD via `ROCMINFER_RDNA2_EXPERT_POLICY`.
+
+**2. Sarathi-Serve chunked prefill** (arXiv:2403.02310) — `ROCMINFER_RDNA2_PREFILL_CHUNK=N`:
+
+The prefill chunk size was only configurable via `EngineOptions::prefill_chunk` (set by the
+CLI `--prefill-chunk` flag) or the compiled `default_prefill_chunk()`. Now also
+env-overridable at runtime. The plan §F says "expose chunk size and evaluate prefill+decode
+jointly" — this enables A/B without recompiling or changing CLI args.
+
+**3. Fiddler arithmetic-intensity CPU/GPU split** (arXiv:2402.07033) —
+`ROCMINFER_RDNA2_FREE_TOKEN_FIDDLER=1`:
+
+Fiddler decides CPU vs GPU execution per expert from arithmetic intensity (token counts).
+The FreeToken q* formula (§44.6) sends the **hottest** missing experts to CPU (to save the
+most H2D bandwidth). Fiddler's insight is the opposite: send the **coldest** experts
+(lowest route count) to CPU, because:
+- Low-route-count experts (1-2 routes) have H2D overhead that dominates GPU compute time
+- High-route-count experts have high arithmetic intensity → GPU dot4/dot2 throughput wins
+- CPU skips H2D entirely for host-resident experts
+
+When `ROCMINFER_RDNA2_FREE_TOKEN_FIDDLER=1` is set alongside `ROCMINFER_RDNA2_FREE_TOKEN=1`,
+the partial_sort switches from hottest-first to coldest-first. The q* count is unchanged;
+only the selection order changes.

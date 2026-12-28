@@ -450,6 +450,11 @@ void TieredWeightCache::note_use(int layer, int expert, double amount) {
         !layer_active_[static_cast<std::size_t>(layer)])
         return;
     residency_.note_use(layer, expert, amount);
+    // Periodic heat decay for the Heat policy (matches WeightCache's 0.95 every 1024 notes).
+    // LFU intentionally skips decay (raw frequency); LRU ignores heat entirely.
+    if (residency_.eviction_policy() == moe::ExpertResidency::EvictionPolicy::Heat &&
+        (++heat_notes_ & 1023) == 0)
+        residency_.decay(0.95);
     if (layer < 0 || static_cast<std::size_t>(layer) >= host_map_.size()) return;
     const int hs = host_find(layer, expert);
     if (hs >= 0)

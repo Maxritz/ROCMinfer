@@ -1144,8 +1144,11 @@ public:
                              host_quota_[li], host_map_[li].size());
             }
         }
-        if (const char* pol = std::getenv("ROCMINFER_RDNA2_EXPERT_POLICY"))
-            expert_lru_ = std::string(pol) == "lru";
+        if (const char* pol = std::getenv("ROCMINFER_RDNA2_EXPERT_POLICY")) {
+            const std::string s(pol);
+            expert_lru_ = s == "lru";
+            expert_specmd_ = s == "specmd";
+        }
         copy_stream_enabled_ = std::getenv("ROCMINFER_RDNA2_COPY_STREAM") != nullptr;
         // §8.8 tiered expert cache: when the stored layout is used verbatim (no requant or
         // native Q4_K conversion) and every layer owns its own VRAM arena, the routed-expert
@@ -1204,10 +1207,20 @@ public:
                 vram_slots[l] = vram_quota_[l];
                 host_slots[l] = host_quota_[l];
             }
-            tiered_ =
-                std::make_unique<moe::TieredWeightCache>(std::move(store), *device_, stream_,
+            tiered_ = std::make_unique<moe::TieredWeightCache>(std::move(store), *device_, stream_,
                                                           tcfg, nullptr, trace_);
             tiered_->configure(vram_slots, host_slots);
+            // Configurable VRAM eviction policy (arXiv:2511.05814, SpecMD arXiv:2602.03921):
+            //   ROCMINFER_RDNA2_TIERED_POLICY=heat (default) — decayed heat + LRU stamp
+            //   ROCMINFER_RDNA2_TIERED_POLICY=lru           — pure LRU stamp (SpecMD baseline)
+            //   ROCMINFER_RDNA2_TIERED_POLICY=lfu           — least-frequently-used (no decay)
+            if (const char* pol = std::getenv("ROCMINFER_RDNA2_TIERED_POLICY")) {
+                const std::string s(pol);
+                if (s == "lru")
+                    tiered_->set_eviction_policy(moe::ExpertResidency::EvictionPolicy::LRU);
+                else if (s == "lfu")
+                    tiered_->set_eviction_policy(moe::ExpertResidency::EvictionPolicy::LFU);
+            }
             for (std::size_t l = 0; l < layers_; ++l) {
                 for (std::size_t e = 0; e < protected_expert_[l].size(); ++e) {
                     if (protected_expert_[l][e])
@@ -2818,18 +2831,41 @@ private:
             std::size_t victim = kNoSlot;
             float best_heat = std::numeric_limits<float>::infinity();
             std::uint64_t best_stamp = std::numeric_limits<std::uint64_t>::max();
+            // SpecMD Least-Stale (arXiv:2602.03921): evict the page with the largest
+            // last-round index R = (t - tau) / layers, then largest relative layer
+            // distance D = (tau - t) mod layers. Pages from layers farthest ahead in
+            // the cyclic layer order are evicted first. This exploits the layer-sequential
+            // structure: when processing layer L, layer L-1 won't be needed again until
+            // the next full pass, so its experts are "staler" than layer L+1's.
+            std::uint64_t best_R = 0;
+            int best_D = -1;
+            const int n_layers = std::max(1, static_cast<int>(layers_));
             for (std::size_t s = 0; s < expert_slots_; ++s) {
                 if (vram_pin_[s] > 0) continue;
                 const int ol = vram_layer_[s];
                 const int oe = vram_expert_[s];
-                // Least-Stale eviction (SpecMD) when selected: constant heat makes the
-                // stamp tie-break a pure LRU over the slots.
-                const float h = expert_lru_ ? 0.0f : heat_of(ol >= 0 && oe >= 0 ? ((ol << 10) | oe) : -1);
-                if (victim == kNoSlot || h < best_heat ||
-                    (h == best_heat && vram_stamp_[s] < best_stamp)) {
-                    victim = s;
-                    best_heat = h;
-                    best_stamp = vram_stamp_[s];
+                if (expert_specmd_ && ol >= 0) {
+                    const std::uint64_t t = clock_;
+                    const std::uint64_t tau = vram_stamp_[s];
+                    const std::uint64_t R = (t >= tau) ? (t - tau) / std::uint64_t(n_layers) : 0;
+                    const int D = static_cast<int>(
+                        (static_cast<std::int64_t>(tau % std::uint64_t(n_layers)) -
+                         static_cast<std::int64_t>(t % std::uint64_t(n_layers)) +
+                         std::int64_t(n_layers)) % n_layers);
+                    if (victim == kNoSlot || R > best_R ||
+                        (R == best_R && D > best_D)) {
+                        victim = s;
+                        best_R = R;
+                        best_D = D;
+                    }
+                } else {
+                    const float h = expert_lru_ ? 0.0f : heat_of(ol >= 0 && oe >= 0 ? ((ol << 10) | oe) : -1);
+                    if (victim == kNoSlot || h < best_heat ||
+                        (h == best_heat && vram_stamp_[s] < best_stamp)) {
+                        victim = s;
+                        best_heat = h;
+                        best_stamp = vram_stamp_[s];
+                    }
                 }
             }
             if (victim == kNoSlot) return kNoSlot;
@@ -3078,7 +3114,8 @@ private:
     RouteCounts profile_counts_;
     RouteCounts decode_profile_counts_;
     bool configured_ = false;
-    bool expert_lru_ = false; // ROCMINFER_RDNA2_EXPERT_POLICY=lru evicts least-stale
+    bool expert_lru_ = false;       // ROCMINFER_RDNA2_EXPERT_POLICY=lru: pure LRU
+    bool expert_specmd_ = false;    // ROCMINFER_RDNA2_EXPERT_POLICY=specmd: Least-Stale (arXiv:2602.03921)
     bool dense_pin_failed_ = false;
 
     std::uint64_t budget_bytes_ = 0;
@@ -6064,8 +6101,15 @@ struct GenericRuntime::Impl {
             options.prefill_chunk > 0
                 ? options.prefill_chunk
                 : default_prefill_chunk(families::family_kind(arch));
-        chunk_capacity = std::min(options.max_context, requested_chunk);
-        options.prefill_chunk = requested_chunk;
+        // Sarathi-Serve (arXiv:2403.02310) chunked prefill: the chunk size is a tunable
+        // knob that trades prefill throughput against MoE expert cache refill cost.
+        // ROCMINFER_RDNA2_PREFILL_CHUNK=N overrides the default for A/B experiments.
+        const int effective_chunk = [requested_chunk] {
+            const char* env = std::getenv("ROCMINFER_RDNA2_PREFILL_CHUNK");
+            return env ? std::max(1, std::atoi(env)) : requested_chunk;
+        }();
+        chunk_capacity = std::min(options.max_context, effective_chunk);
+        options.prefill_chunk = effective_chunk;
         max_context = options.max_context;
         if (const char* lv = std::getenv("ROCMINFER_RDNA2_INK_LOOM"))
             ink_loom = *lv && std::string(lv) != "0";
@@ -19059,11 +19103,24 @@ struct GenericRuntime::Impl {
                         cand.size(),
                         (cand.size() * static_cast<std::size_t>(cpu_share_pct) + 99) / 100);
                 }
+                // Fiddler (arXiv:2402.07033) refinement: instead of sending the hottest
+                // missing experts to CPU, send the COLDEST. High-route-count experts have
+                // high arithmetic intensity and benefit from the GPU's dot4/dot2 throughput;
+                // low-route-count experts (1-2 routes) have H2D overhead that dominates GPU
+                // compute time, so they're cheaper on CPU (which skips the H2D entirely for
+                // host-resident experts). Behind ROCMINFER_RDNA2_FREE_TOKEN_FIDDLER=1.
+                const bool fiddler_mode =
+                    std::getenv("ROCMINFER_RDNA2_FREE_TOKEN_FIDDLER") != nullptr;
                 std::partial_sort(
                     cand.begin(), cand.begin() + std::ptrdiff_t(take), cand.end(),
                     [&](int a, int b) {
-                        return counts[static_cast<std::size_t>(a)] >
-                               counts[static_cast<std::size_t>(b)];
+                        // Fiddler: coldest-first (low arithmetic intensity → CPU).
+                        // Default FreeToken: hottest-first (save most H2D bandwidth).
+                        return fiddler_mode
+                                   ? counts[static_cast<std::size_t>(a)] <
+                                         counts[static_cast<std::size_t>(b)]
+                                   : counts[static_cast<std::size_t>(a)] >
+                                         counts[static_cast<std::size_t>(b)];
                     });
                 for (std::size_t i = 0; i < take; ++i) {
                     const int e = cand[i];

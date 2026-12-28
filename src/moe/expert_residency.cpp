@@ -121,7 +121,14 @@ int ExpertResidency::acquire(int layer, int expert) {
                 ++stats_.active_set_protected_skips;
                 continue;
             }
-            const double heat = expert_heat_[expert_index(layer, e)];
+            // Victim score depends on the eviction policy:
+            //   Heat: decayed heat (lower = colder = evict first), then LRU stamp.
+            //   LRU:  ignore heat; pure LRU by stamp (SpecMD baseline).
+            //   LFU:  raw frequency (no decay; lower = less used = evict first), then LRU stamp.
+            const double heat =
+                policy_ == EvictionPolicy::LRU
+                    ? 0.0
+                    : expert_heat_[expert_index(layer, e)];
             if (slot < 0 || heat < best_heat ||
                 (heat == best_heat && slot_stamp_[si] < best_stamp)) {
                 slot = s;
