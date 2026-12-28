@@ -8587,16 +8587,18 @@ struct GenericRuntime::Impl {
     //
     // Enqueues the per-route device job table, grouped gate/up and grouped down kernels
     // directly after route_topk, with the route readback ordered BEFORE the MoE kernels and
-    // gated by its own event. When every selected expert is already resident in VRAM the
-    // host only waits for that event, which completes while the MoE kernels run, so the GPU
-    // pipeline never idles waiting for host grouping or metadata uploads between layers.
+    // §8.6 / P1 optimistic device-routed grouped MoE. Routes, grouping, grouped
+    // gate/up/down and reduce stay on the device; the route readback is gated by its own
+    // event and overlaps the MoE kernels. When every selected expert is already resident in
+    // VRAM the host only waits for that event, which completes while the MoE kernels run, so
+    // the GPU pipeline never idles waiting for host grouping or metadata uploads between
+    // layers.
     //
-    // When any selected expert is not resident the optimistic work is drained and the
-    // function returns false; the caller then runs the host-routed path, which stages the
-    // missing experts and overwrites ffn_out.
-    //
-    // Only for small batches (tokens <= 8), where one compact job per route is the active
-    // expert list (grid.y = routes) and each route's slot is `slot_table[route_ids[j]]`.
+    // When any selected expert is not resident the optimistic work is drained, the missing
+    // experts are staged into VRAM, and a second pass computes only their routes,
+    // accumulating into the optimistic partial (§8.6 6b). The function returns false only if
+    // the tail capacity is exceeded, in which case the caller's host-routed path redoes the
+    // layer.
     bool run_grouped_moe_device_resident(
         int layer, int tokens, int E, int H, int EF, int topk, const GgufTensor& gate_t,
         const GgufTensor& up_t, const GgufTensor& down_t, std::uint32_t gate_type,
@@ -8605,7 +8607,22 @@ struct GenericRuntime::Impl {
         float* gate_grouped_dev, float* down_partial_dev, float* ffn_out_dev,
         const char* trace_gate_op, const char* trace_down_op, void* route_ids_host,
         float* route_weights_host, int route_capacity) {
-        if (layer < 0 || layer >= moe_dev_layers || tokens <= 0 || tokens > 8 || topk <= 0 ||
+        // Device-routed grouped MoE is safe for any token count whose route table fits
+        // `moe_dev_max_routes`; the miss-accumulate second pass (§8.6 6b) handles residency
+        // misses without discarding the optimistic partial. The default threshold stays at 8
+        // because the device-resident job table is currently per-route (one block per route,
+        // max_count=1, no weight reuse across routes sharing an expert). For decode (T<=8,
+        // ~1 route/expert) that is optimal and sync-free; for prefill (T>8, several routes per
+        // expert) the per-route layout re-decodes each expert's weight once per route, which
+        // costs more than the per-layer sync it saves. `ROCMINFER_RDNA2_DEV_ROUTE_MAX_TOKENS`
+        // raises the cap for A/B once the device path switches to expert-major grouping
+        // (`moe_group_routes_window_f32`, already implemented) with NT>1 weight reuse.
+        const int dev_route_max_tokens = [] {
+            const char* env = std::getenv("ROCMINFER_RDNA2_DEV_ROUTE_MAX_TOKENS");
+            return env ? std::atoi(env) : 8;
+        }();
+        if (layer < 0 || layer >= moe_dev_layers || tokens <= 0 ||
+            tokens > dev_route_max_tokens || topk <= 0 ||
             E <= 0 || E > moe_dev_experts || E > kMaxExpertsForRoute)
             return false;
         if (!route_ids_dev || !route_w_dev || !x_dev || !gate_grouped_dev ||
