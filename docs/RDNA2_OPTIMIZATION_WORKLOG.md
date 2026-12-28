@@ -1079,7 +1079,7 @@ as future architecture work only.
 | 2611.09722v1 FOSCAR | Useful guidance (low-bit KV future) | Decode attention over 2/4-bit KV caches using affine folding: instead of applying per-value scale/offset to every KV value before the dot, fold them into the query or the matmul output (token-wise vs channel-wise schemes), preserving the dequantized result in exact arithmetic; plus bit-manipulation to feed tensor cores and Hopper/Blackwell warp-specialized pipelines. The affine-folding identity is arch-independent and relevant if we add 2/4-bit KV caches, but our cache is BF16 by default and RDNA2 has no wgmma/tcgen05; the kernel library itself is not portable. |
 | 2406.16858v2 EAGLE-2 | Future only (speculative decoding) | Dynamic context-aware draft trees for EAGLE speculative decoding; lossless distribution but requires the trained EAGLE draft head, which is not part of existing GGUF checkpoints. Our engine already supports its own DSpark/DFlash2 speculation; for dense Qwen we are targeting non-MTP speedups. |
 | 2601.07372v2 Conditional Memory via Scalable Lookup (Engram) | Family reference | Architecture primitive (N-gram conditional memory) already represented in the Qwen3.5/Qwen4 Engram/PLE code; not a generic speedup. |
-| 2612.13265v3 How Predictable Is Expert Routing in MoE Models? | Useful guidance | Measures predictability: ~90% next-token activation predictable, ~17% after 64 steps; trained predictor recovers about half of next-step predictability; 12–14% modeled decode saving on edge. Supports bounded lookahead prefetch and cache design; any trained predictor would need weights not present in current GGUF. |
+| 2612.13265v3 How Predictable Is Expert Routing in MoE Models? | **IMPLEMENTED** (n-gram prefetch) | Measures ~90% next-token activation predictability. Implemented temporal-locality host-tier prefetch in qwen35moe decode behind `ROCMINFER_RDNA2_MOE_PREFETCH=1` (see §44.7): records per-layer active experts each decode step, prefetches them into the host tier on the next step with disk read overlapping GPU attention. Host-tier only, never speculative VRAM copies. |
 | 2509.02408v1 Cache Management for MoE LLMs | Useful guidance | Formalizes layered MoE expert paging; shows LRU-like policies have good competitive ratios and proposes a layer-based LRU extension. Applicable to WeightCache host/VRAM eviction policy without model changes. |
 | 2511.10676v1 Pre-Attention Expert Prediction and Prefetching | Future only | Lightweight trained linear pre-attention routers (93–98% accuracy on cited models). Requires training and extra predictor weights not in GGUF; relevant only if predictor weights are admitted into the artifact format. |
 | 2412.14219v2 Survey on MoE Inference Optimization | Reference | Taxonomy of model/system/hardware MoE optimizations; useful checklist, no new kernel to implement directly. |
@@ -1593,3 +1593,54 @@ neutral on warm-cache decode (no missing experts → no CPU share dispatched).
 - Shared global LRU expert cache (needs `ExpertResidency` shared-pool refactor — see
   LLRU below).
 - Semantic-anchor recurrent-state checkpoints (future serving feature, not a speed gate).
+
+#### 44.7 N-gram expert prefetch (arXiv:2612.13265), env var typo fix, and occupancy hints
+
+Three changes in this pass:
+
+**1. N-gram expert prefetch (arXiv:2612.13265 — "How Predictable Is Expert Routing in MoE
+Models?"):** The paper measures ~90% next-token expert activation predictability. Implemented
+a temporal-locality prefetch in the qwen35moe decode path behind
+`ROCMINFER_RDNA2_MOE_PREFETCH=1`:
+
+- After each decode token's MoE routing is computed (the `counts` array in the host fallback
+  path), the active expert set per layer is recorded into `moe_last_active_`.
+- On the next decode step, after the attention GPU commands are queued (so the disk read
+  overlaps with GPU execution), the previously-active experts are prefetched into the host
+  tier via `cache->prefetch_host(l, e)`.
+- Only prefetches experts NOT already in VRAM (`cache->vram_has` check).
+- Safe by design: host-tier prefetch only (never speculative VRAM copies), `prefetch_host` is
+  a no-op if already host-resident, routing/output unchanged.
+- Initialized in `configure_device_moe` (called for qwen35moe at `forward.cpp:210`).
+
+```
+ROCMINFER_RDNA2_MOE_PREFETCH=1 ROCMinfer --tokens 100 --context 512 --warmup 1 --ids
+```
+Expect: identical greedy IDs; reduced host_misses / disk reads on decode (especially
+cold-cache or VRAM-constrained runs where the device path falls back to host staging).
+
+**2. Env var typo fix (`NINFER` → `ROCMINFER`):** 12 occurrences of `NINFER_RDNA2_*` in
+`src/ops/ggml_ops.hip` were missing the `ROCM` prefix, silently breaking the env var
+overrides for tiled MoE (`ROCMINFER_RDNA2_MOE_NT`, `ROCMINFER_RDNA2_NO_TILED_MOE`), tile64
+(`ROCMINFER_RDNA2_NO_TILE64`), tile32 (`ROCMINFER_RDNA2_TILE32`), and tile attention
+(`ROCMINFER_RDNA2_NO_TILE_ATTN`, `ROCMINFER_RDNA2_NO_FLASH_ATTN`,
+`ROCMINFER_RDNA2_TILE_ATTN_MODE`). The IQ2_XS/IQ3_XXS/IQ4_NL tiled MoE NT override was
+completely non-functional — the env var could never be set. Fixed all 12.
+
+**3. `amdgpu_waves_per_eu` occupancy hints (AMD HIP Programming Guide):** The verdict in
+`docs/KERNEL_OPTIMIZATION_DEBATE.md` noted "grouped MoE uses only `__launch_bounds__(256)`"
+and "the NT=32 run regressed from register pressure." Added the second-parameter occupancy
+hint to three grouped MoE kernels that were missing it:
+
+- `grouped_gate_up_geglu_i8_tiled_kernel` (IQ2_XS/IQ3_XXS tiled): added
+  `amdgpu_waves_per_eu(4, 8)` — this was the clear asymmetry (its paired
+  `grouped_down_i8_tiled_kernel` already had `amdgpu_waves_per_eu(6, 8)`). Uses 4 waves
+  minimum (matching the `A8Tiled64Waves` pattern for 2-bit types that need more registers).
+- `grouped_gate_up_r2_kernel` (MXFP4 R2): added `amdgpu_waves_per_eu(6, 8)` — this is the
+  dominant prefill cost (42.4% at 74.3 GB/s post-V_PERM LUT).
+- `grouped_down_r2_kernel` (MXFP4 R2): added `amdgpu_waves_per_eu(6, 8)` — paired down
+  kernel, 4-bit MXFP4 matches the down tiled kernel's IQ4_NL pattern.
+
+These are compiler hints that cap register usage to guarantee wave occupancy. They don't
+change the kernel algorithm or numerics. A/B gate: ctest 22/22 pass, MXFP4 oracle PASS,
+identical IDs, median kernel time unchanged or improved.

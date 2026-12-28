@@ -5346,6 +5346,12 @@ struct GenericRuntime::Impl {
     std::size_t q35m_cpu_worker_out_elems = 0;
     std::size_t q35m_cpu_worker_act_elems = 0;
     std::unique_ptr<Event> q35m_cpu_norm_event;
+    // N-gram expert prefetch (arXiv:2612.13265): records which experts were active per layer
+    // in the last decode step, then prefetches them into the host tier before the next step's
+    // MoE so disk reads overlap with GPU attention/MoE. Host-tier only — never speculative
+    // VRAM copies. Behind ROCMINFER_RDNA2_MOE_PREFETCH=1.
+    std::vector<std::vector<int>> moe_last_active_;
+    bool moe_prefetch_enabled_ = false;
     // Standalone qwen35moe-mtp.gguf head (resident drafter, opt-in with ROCMINFER_RDNA2_MTP_FILE).
     struct Q35MtPTensor {
         GgufTensor meta;
@@ -8083,6 +8089,10 @@ struct GenericRuntime::Impl {
         moe_dev_experts = experts;
         moe_dev_topk = topk;
         moe_dev_max_routes = std::max(topk, max_routes);
+        // N-gram expert prefetch state (arXiv:2612.13265): one active-expert list per layer.
+        moe_last_active_.assign(static_cast<std::size_t>(layers), {});
+        moe_prefetch_enabled_ =
+            std::getenv("ROCMINFER_RDNA2_MOE_PREFETCH") != nullptr;
         const std::size_t table_bytes =
             std::size_t(layers) * std::size_t(experts) * 8ull;
         moe_slot_table_dev = DeviceBuffer::allocate(table_bytes, "moe_slot_table");
@@ -18841,6 +18851,20 @@ struct GenericRuntime::Impl {
                                   "qwen35.attn_residual", T, H, 0);
             if (l == 0) moe_dbg(l, "x_after_attn", x, static_cast<std::size_t>(T) * H);
 
+            // N-gram expert prefetch (arXiv:2612.13265): now that all attention GPU commands
+            // are queued, prefetch the experts that were active in the previous decode step
+            // into the host tier. The synchronous disk read overlaps with the GPU executing
+            // the attention/residual kernels above. Only prefetch experts not already in VRAM.
+            // Safe: prefetch_host is a no-op if the expert is already host-resident, and this
+            // never touches VRAM or changes routing/output. Behind ROCMINFER_RDNA2_MOE_PREFETCH.
+            if (moe_prefetch_enabled_ && T == 1 &&
+                static_cast<std::size_t>(l) < moe_last_active_.size()) {
+                for (int e : moe_last_active_[static_cast<std::size_t>(l)]) {
+                    if (!cache->vram_has(l, e))
+                        (void)cache->prefetch_host(l, e);
+                }
+            }
+
             // MoE block.
             ROCMINFER_TRACE_CALL(
                 ops::ggml::rmsnorm_f32(x, w.post_norm_dev.as<float>(), c.eps, T, H, norm,
@@ -18912,6 +18936,15 @@ struct GenericRuntime::Impl {
                                              " experts=" + std::to_string(E) +
                                              " tokens=" + std::to_string(T));
                 ++counts[static_cast<std::size_t>(e)];
+            }
+            // Record the active expert set for n-gram prefetch (arXiv:2612.13265). The next
+            // decode step will prefetch these into the host tier before this layer's MoE.
+            if (moe_prefetch_enabled_ && T == 1 &&
+                static_cast<std::size_t>(l) < moe_last_active_.size()) {
+                auto& active = moe_last_active_[static_cast<std::size_t>(l)];
+                active.clear();
+                for (int e = 0; e < E; ++e)
+                    if (counts[static_cast<std::size_t>(e)] > 0) active.push_back(e);
             }
             // CPU expert share: active experts missing from VRAM are computed on the CPU from
             // their pinned host copies while the GPU runs the rest, so their VRAM copies are
