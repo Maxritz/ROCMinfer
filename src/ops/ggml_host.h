@@ -686,6 +686,7 @@ inline int stored_block_elems(std::uint32_t type) {
     switch (type) {
     case 2: case 6: case 7: case 8: case 20: return 32; // Q4_0 / Q5_0 / Q5_1 / Q8_0 / IQ4_NL
     case 11: case 12: case 13: case 14: return 256;     // Q3_K / Q4_K / Q5_K / Q6_K
+    case 34: case 35: return 256;                       // TQ1_0 / TQ2_0
     case 39: return 32;                                // MXFP4
     default: return 0;
     }
@@ -703,6 +704,8 @@ inline int stored_block_bytes(std::uint32_t type) {
     case 13: return 176; // Q5_K
     case 14: return 210; // Q6_K
     case 20: return 18;  // IQ4_NL
+    case 34: return 54;  // TQ1_0
+    case 35: return 66;  // TQ2_0
     case 39: return 17;  // MXFP4
     default: return 0;
     }
@@ -900,6 +903,49 @@ inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float
     case 0: // F32
         std::memcpy(out, blk, 4);
         return 1;
+    case 34: // TQ1_0 (256 ternary weights, 54 bytes)
+        {   // Block layout: d(f16, 2 bytes) + qs[48] + qh[4] = 54 bytes.
+            // 5 trits packed per byte (base-3), interleaved: trit j maps to
+            // byte j%32 (or j%16, j%4), trit position j/32 (or j/16, j/4).
+            static constexpr int pow3[5] = {1, 3, 9, 27, 81};
+            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const std::uint8_t* qs = blk + 2;   // 48 bytes (first 32 + next 16)
+            const std::uint8_t* qh = blk + 50;  // 4 bytes (last 16 trits)
+            for (int j = 0; j < 256; ++j) {
+                int byte_val, trit_pos;
+                if (j < 160) {
+                    trit_pos = j / 32;
+                    byte_val = qs[j % 32];
+                } else if (j < 240) {
+                    const int jj = j - 160;
+                    trit_pos = jj / 16;
+                    byte_val = qs[32 + (jj % 16)];
+                } else {
+                    const int jj = j - 240;
+                    trit_pos = jj / 4;
+                    byte_val = qh[jj % 4];
+                }
+                const int trit = (byte_val / pow3[trit_pos]) % 3;
+                out[j] = d * float(trit - 1); // {0,1,2} → {-1,0,+1}
+            }
+        }
+        return 256;
+    case 35: // TQ2_0 (256 ternary weights, 66 bytes)
+        {   // Block layout: d(f16, 2 bytes) + qs[64] = 66 bytes.
+            // 2 bits per trit, 4 per byte, interleaved: trit j maps to
+            // byte chunk*32 + j%32, shift 2*(j%128/32).
+            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const std::uint8_t* qs = blk + 2;  // 64 bytes
+            for (int j = 0; j < 256; ++j) {
+                const int chunk  = j / 128;
+                const int within = j % 128;
+                const int shift  = 2 * (within / 32);
+                const int byte_idx = chunk * 32 + (within % 32);
+                const int code = (qs[byte_idx] >> shift) & 3;
+                out[j] = d * float(code - 1); // {0,1,2} → {-1,0,+1}
+            }
+        }
+        return 256;
     default:
         // For unsupported types, zero-fill (caller should check return).
         return 0;
@@ -967,6 +1013,137 @@ inline void linear_host(std::uint32_t weight_type, const std::uint8_t* weight,
             }
         }
         output[static_cast<std::size_t>(r)] = dot_val;
+    }
+}
+
+// =========================================================================
+// Trellis-coded quantization (Fermion / Neutrino-2 packed format)
+//
+// Experts are stored as trellis-coded tiles: 576 consecutive weights per tile,
+// packed into 18*r 32-bit words for rate r=4..8 (1.34 bits/weight average).
+// Each tile step produces 4 weights via a scramble + 1024-entry codebook lookup.
+// Matrices are stored as W*R where R = diag(s)(Q^T ⊗ H), so the input must be
+// rotated (R^T*x) before the matmul. See FORMAT.md in neutrino2-vulkan.
+// =========================================================================
+
+// Decode one tile: 576 weights from 18*rate 32-bit words (32 interleaved rows).
+// `tile` points to the words for ONE row (stride 32 within the interleaved block).
+// `codebook` is 1024 entries of 4 packed int8 values (as one uint32 per entry).
+// Output: 576 floats (unscaled — multiply by alpha[row] afterwards).
+inline void trellis_decode_tile_host(const std::uint32_t* tile, int rate,
+                                      const std::uint32_t* codebook, float* out) {
+    const int n_words = (144 * rate + 31) / 32;
+    const int lead    = (rate & 1) ? 16 : 0;
+    std::uint64_t window = (std::uint64_t(tile[32 * (n_words - 1)]) << 32) | tile[0];
+    int k = 0;
+    for (int t = 0; t < 144; ++t) {
+        const int end = lead + (t + 1) * rate;
+        if (end > 32 * (k + 1)) {
+            window = (window << 32) | tile[32 * (++k)];
+        }
+        std::uint32_t m = static_cast<std::uint32_t>(window >> (32 * (k + 1) - end)) & 0xFFFF;
+        m ^= m >> 8;
+        m  = (m * 0x88B5) & 0xFFFF;
+        m ^= m >> 7;
+        m  = (m * 0xDB2D) & 0xFFFF;
+        m ^= m >> 9;
+        const std::uint32_t entry = codebook[m & 1023];
+        const int8_t* entry8 = reinterpret_cast<const int8_t*>(&entry);
+        const int rotate = (m >> 14) & 3;
+        for (int i = 0; i < 4; ++i) {
+            const float v = static_cast<float>(entry8[(i + rotate) & 3]);
+            out[4 * t + i] = ((m >> (10 + i)) & 1) ? -v : v;
+        }
+    }
+}
+
+// Apply the rotation R^T = (Q^T ⊗ H)(sign ⊙ x) to a vector.
+// H is the normalized Sylvester-Hadamard matrix of size n_h,
+// Q is a small n_q×n_q orthogonal matrix. n = n_q * n_h.
+inline void trellis_rotate_host(const float* x, const float* sign,
+                                 const float* q, int n_q, int n_h, float* y) {
+    const int n = n_q * n_h;
+    for (int i = 0; i < n; ++i) y[i] = sign[i] * x[i];
+    for (int len = 1; len < n_h; len *= 2) {
+        for (int i = 0; i < n; i += 2 * len) {
+            for (int j = i; j < i + len; ++j) {
+                const float a = y[j];
+                const float b = y[j + len];
+                y[j]       = a + b;
+                y[j + len] = a - b;
+            }
+        }
+    }
+    const float norm = 1.0f / std::sqrt(static_cast<float>(n_h));
+    std::vector<float> col(static_cast<std::size_t>(n_q));
+    for (int j = 0; j < n_h; ++j) {
+        for (int i = 0; i < n_q; ++i)
+            col[static_cast<std::size_t>(i)] = norm * y[static_cast<std::size_t>(i) * n_h + j];
+        for (int i = 0; i < n_q; ++i) {
+            float s = 0.0f;
+            for (int k = 0; k < n_q; ++k)
+                s += q[static_cast<std::size_t>(i) * n_q + k] * col[static_cast<std::size_t>(k)];
+            y[static_cast<std::size_t>(i) * n_h + j] = s;
+        }
+    }
+}
+
+// Full trellis-coded MoE matmul on host.
+// For each routed expert, decode its tile rows and compute dot products with
+// the rotated input vectors. Tokens are grouped by expert so a decoded row
+// serves multiple tokens.
+inline void trellis_moe_matmul_host(
+    const std::uint32_t* tb_data, const std::int32_t* tb_index,
+    const float* tb_scale, const std::uint32_t* codebook,
+    const float* rot_sign, const float* rot_q,
+    const std::int32_t* ids, const float* x,
+    int n_cols, int n_b, int n_tokens, int n_used,
+    int n_rows, int n_as, int n_tiles, int n_q, int n_h,
+    float* out) {
+    std::vector<float> rotated(static_cast<std::size_t>(n_b) * n_tokens * n_cols);
+    for (int64_t i = 0; i < int64_t(n_b) * n_tokens; ++i) {
+        trellis_rotate_host(x + i * n_cols, rot_sign, rot_q, n_q, n_h,
+                            rotated.data() + i * n_cols);
+    }
+    std::vector<std::vector<std::pair<int, int>>> uses(static_cast<std::size_t>(n_as));
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int u = 0; u < n_used; ++u) {
+            const int id = ids[static_cast<std::size_t>(u) * n_tokens + t];
+            if (id >= 0 && id < n_as)
+                uses[static_cast<std::size_t>(id)].emplace_back(t, u);
+        }
+    }
+    float w[576];
+    for (int a = 0; a < n_as; ++a) {
+        if (uses[static_cast<std::size_t>(a)].empty()) continue;
+        const std::int32_t first = tb_index[2 * a];
+        const std::int32_t rate  = tb_index[2 * a + 1];
+        if (rate < 4 || rate > 8) continue;
+        const int n_words = (144 * rate + 31) / 32;
+        const std::uint32_t* words = tb_data + first;
+        const float* scales = tb_scale + a * n_rows;
+        std::vector<float> sums(uses[static_cast<std::size_t>(a)].size());
+        for (int r = 0; r < n_rows; ++r) {
+            std::fill(sums.begin(), sums.end(), 0.0f);
+            for (int j = 0; j < n_tiles; ++j) {
+                trellis_decode_tile_host(
+                    words + (r / 32 * n_tiles + j) * n_words * 32 + r % 32,
+                    rate, codebook, w);
+                for (std::size_t i = 0; i < uses[static_cast<std::size_t>(a)].size(); ++i) {
+                    const auto [t, u] = uses[static_cast<std::size_t>(a)][i];
+                    const float* xr = rotated.data() + (t * n_b + (n_b == 1 ? 0 : u)) * n_cols;
+                    float s = 0.0f;
+                    for (int d = 0; d < 576; ++d) s += w[d] * xr[576 * j + d];
+                    sums[i] += s;
+                }
+            }
+            for (std::size_t i = 0; i < uses[static_cast<std::size_t>(a)].size(); ++i) {
+                const auto [t, u] = uses[static_cast<std::size_t>(a)][i];
+                out[static_cast<std::size_t>(t) * n_b * n_rows +
+                    static_cast<std::size_t>(n_b == 1 ? 0 : u) * n_rows + r] =
+                    sums[i] * scales[r];
+            }
+        }
     }
 }
 

@@ -553,3 +553,23 @@ bool grouped_moe_down_i8_x2_f32(
     hipStream_t stream);
 
 } // namespace rocminfer::ops::ggml
+
+// Trellis-coded quantization kernels (Fermion / Neutrino-2 packed format).
+// Port of neutrino2-vulkan Vulkan shaders to HIP.
+namespace rocminfer::ops::ggml {
+
+// Rotate input vectors and quantize to int8 with one scale per tile.
+void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
+                               std::uint32_t* y, int n_cols, int n_q, int n_b,
+                               int n_tokens, hipStream_t stream);
+
+// Trellis-coded MoE matmul: decode expert tiles on-the-fly and multiply.
+void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
+                            const std::int32_t* ids, const std::int32_t* index,
+                            const float* scale, const std::uint32_t* codebook,
+                            const std::uint32_t* map, float* dst,
+                            int n_rows, int n_tiles, int n_used, int n_b,
+                            int n_tokens, int n_as, bool grouped,
+                            hipStream_t stream);
+
+} // namespace rocminfer::ops::ggml

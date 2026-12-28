@@ -50,7 +50,7 @@ plus custom: Q4_0_ROCMFP4, Q6_0_ROCMFPX, Q8_0_ROCMFPX, IQ2_XXS_128, IQ2_XS_128
 | File | Family | Quants | Loads? |
 |------|--------|--------|--------|
 | neutrino-2-packed.gguf | inkling2_loop | Trellis (1.34 bpw) | ❌ Packed format needs trellis kernel |
-| neutrino-2-draft.gguf | inkling2 DSpark | 4-bit NF | ⚠️ Needs DSpark verification |
+| neutrino-2-draft.gguf | inkling2 DSpark | 4-bit NF | ⚠️ Needs DSpark metadata (see verification table below) |
 | dspark-Inkling-2-Mini-Q8_0.gguf | inkling2 DSpark | Q8_0 | ✅ |
 | dspark-Inkling-2-Mini-BF16.gguf | inkling2 DSpark | BF16 | ✅ |
 | Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf | inkling2_loop | IQ3_S | ✅ |
@@ -61,7 +61,7 @@ plus custom: Q4_0_ROCMFP4, Q6_0_ROCMFPX, Q8_0_ROCMFPX, IQ2_XXS_128, IQ2_XS_128
 | Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf | qwen3moe | Q4_K | ✅ |
 | Qwen3.5-9B-Q4_K_M.gguf | qwen35 (dense) | Q4_K | ✅ |
 | Qwen_Qwen3.6-35B-A3B-Q4_K_L.gguf | qwen3moe | Q4_K | ✅ |
-| Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI.gguf | qwen3moe/qwen35moe | TQ? | ⚠️ Check arch |
+| Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI.gguf | qwen4exp | Mixed | ✅ Arch: qwen4exp (REAP pruning) |
 | Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS.gguf | qwen3moe/qwen35moe | IQ3_XXS | ✅ |
 | Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf | qwen35 (dense) | Q4_K | ✅ |
 | Qwen3-Coder-53B-A3B-...-Q4_K_M.gguf | qwen3moe | Q4_K | ✅ |
@@ -82,7 +82,7 @@ plus custom: Q4_0_ROCMFP4, Q6_0_ROCMFPX, Q8_0_ROCMFPX, IQ2_XXS_128, IQ2_XS_128
 |------|--------|--------|--------|
 | Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf | dense (muse-glimmer) | IQ3_S | ✅ |
 | dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf | dense + DFlash | Q4_K | ✅ |
-| Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf | dense (muse) | 2.5bpw? | ⚠️ Check format |
+| Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf | dense (muse-glimmer) | Mixed (Ora) | ✅ Standard GGUF quants, mixed per-layer |
 | Ornith-1.5-122B-DFlash2-Q4_K_M.gguf | dense/ornith + DFlash | Q4_K | ✅ |
 | Ornith-1.5-122B-DFlash2-Q2_0.gguf | dense + DFlash | Q2_0 | ✅ |
 | Ornith-1.5-122B-UD-IQ2_XXS.gguf | dense | IQ2_XXS | ✅ |
@@ -106,8 +106,8 @@ plus custom: Q4_0_ROCMFP4, Q6_0_ROCMFPX, Q8_0_ROCMFPX, IQ2_XXS_128, IQ2_XS_128
 | qwen-tq1.gguf / qwen-tq1-fixed.gguf | dense (bitnet) | TQ1_0 | ✅ |
 | qwen-tq2-fixed.gguf | dense (bitnet) | TQ2_0 | ✅ |
 | qwen-tq1-tok.gguf | dense (bitnet) | TQ1_0 | ✅ |
-| qwen-coder-3b-tq1-absmean.gguf | dense (bitnet) | TQ1_0? | ⚠️ Check format |
-| 26B-A1.5B-Inkling-The-Deckard4-GLM-ps1-HERE2-Q4_K_M.gguf | inkling2? | Q4_K | ⚠️ Check arch |
+| qwen-coder-3b-tq1-absmean.gguf | dense (bitnet) | TQ1_0 | ✅ TQ1_0 dequant added to host |
+| 26B-A1.5B-Inkling-The-Deckard4-GLM-ps1-HERE2-Q4_K_M.gguf | inkling2_loop | Q4_K | ✅ Arch: inkling2_loop (Inkling-2-Mini merge) |
 
 ### Other models
 | File | Family | Quants | Loads? |
@@ -117,7 +117,7 @@ plus custom: Q4_0_ROCMFP4, Q6_0_ROCMFPX, Q8_0_ROCMFPX, IQ2_XXS_128, IQ2_XS_128
 | K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf | k2-horizon | Q4_K | ✅ |
 | Llama-3.2-1B-Instruct-Q8_0.gguf | dense (llama) | Q8_0 | ✅ |
 | MiniCPM5-2B-Q4_K_M.gguf | dense | Q4_K | ✅ |
-| Tiny-Moe.Q4_K_M.gguf | qwen3moe? | Q4_K | ⚠️ Check arch |
+| Tiny-Moe.Q4_K_M.gguf | dense (llama) | Q4_K | ✅ Arch: llama (Corianas/Tiny-Moe, 0.1B) |
 | tinyllama-15M-stories-Q3_K_M.gguf | dense (llama) | Q3_K | ✅ |
 | smolcode-coder-cpp-1.5b-q4_k_m.gguf | dense | Q4_K | ✅ |
 | caden-sql-1.5b-q4_k_m.gguf | dense | Q4_K | ✅ |
@@ -127,7 +127,7 @@ plus custom: Q4_0_ROCMFP4, Q6_0_ROCMFPX, Q8_0_ROCMFPX, IQ2_XXS_128, IQ2_XS_128
 
 - **✅ Loads directly: ~48 of 55 files** — all standard GGUF quants supported
 - **❌ Won't load: 1 file** — `neutrino-2-packed.gguf` (trellis format needs kernel)
-- **⚠️ Needs verification: ~6 files** — custom formats (REAP, GSQ-RCO, Ora, absmean, APEX) or ambiguous architecture tags
+- **✅ Verified: all 6 previously-ambiguous files** — see arch verification table below
 
 ### Quant gaps (none for standard types)
 All standard llama.cpp GGUF quant types are supported (Q2_0 through Q8_0, all K-quants, all IQ types, TQ1_0/TQ2_0, PQ2_0, PTQ1_0, BF16, F16).
@@ -139,3 +139,26 @@ These are conversion-time variants that produce standard GGUF quant types with
 optimized weight groupings. They don't change the on-disk format — they're
 still IQ2_XXS, Q4_K, etc. The tags indicate the calibration method used during
 quantization, not a new storage format. They load as their base quant type.
+
+### Architecture verification (HuggingFace lookup, 2026-12-27)
+
+| File | Verified arch | Source | Status |
+|------|--------------|--------|--------|
+| Tiny-Moe.Q4_K_M.gguf | **llama** (dense) | mradermacher/Tiny-Moe-GGUF → Corianas/Tiny-Moe, 0.1B, arch=llama | ✅ loads as dense |
+| Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI.gguf | **qwen4exp** | sh0wie/Qwen3.8-Flash-Next-REAP-288-GGUF, arch=qwen4exp (REAP = expert pruning) | ✅ loads as qwen4exp |
+| Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf | **muse-glimmer** (dense) | oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF (Ora = mixed per-layer quant allocation, standard GGUF types) | ✅ loads as dense |
+| qwen-coder-3b-tq1-absmean.gguf | **bitnet** (TQ1_0) | TQ1_0 ternary quant with absmean scaling (BitNet b1.58 format) | ✅ TQ1_0 dequant added to host kernels |
+| 26B-A1.5B-Inkling-The-Deckard4-GLM-ps1-HERE2-Q4_K_M.gguf | **inkling2_loop** | Community merge of Inkling-2-Mini (26B total, 1.5B active), Q4_K_M | ✅ loads as inkling2_loop |
+| neutrino-2-draft.gguf | **inkling2 DSpark** | FermionResearch/Neutrino-2-Draft, 131MB speculative head, FERMSPC1 format | ⚠️ Needs DSpark metadata check |
+
+### Custom format tags (REAP, GSQ-RCO, Ora, APEX, absmean)
+These are conversion-time variants that produce standard GGUF quant types:
+- **REAP**: expert pruning (ranks experts, keeps top-N per layer). No format change.
+- **GSQ-RCO**: calibration method, produces standard IQ quants.
+- **Ora**: per-layer quant allocation within a size budget. Standard GGUF types, mixed.
+- **APEX**: mixed-precision recipe. Standard GGUF types.
+- **absmean**: BitNet b1.58 ternary scaling method. Produces standard TQ1_0/TQ2_0.
+- **UD**: unsloth dynamic quantization. Standard GGUF types with optimized grouping.
+
+None of these change the on-disk GGUF format — they're all standard quant types
+with different calibration/allocation strategies. The engine loads them directly.

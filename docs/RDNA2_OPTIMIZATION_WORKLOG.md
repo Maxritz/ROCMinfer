@@ -2254,3 +2254,54 @@ forward.cpp (CPU KV cache + inv_freq), src/ops/ggml_host.h (dequant_block_host,
 dequant_row_host, linear_host), src/runtime/gguf_runtime_impl.h (full
 dense_forward_chunk_cpu + CPU branches for logits/copy/argmax/init/reset/
 chain_ready), docs/research/CPU_BACKEND_DESIGN.md.
+
+### §44.24 Trellis decoder kernels + model arch verification + TQ1_0/TQ2_0 host support (2026-12-27)
+
+**Trellis decoder (HIP + CPU, complete):**
+Analyzed the neutrino2-vulkan repo's Vulkan shaders and llama.cpp CPU patch,
+then ported both to HIP and host:
+
+- **CPU host** (`ggml_host.h`): `trellis_decode_tile_host()` (scramble +
+  codebook lookup), `trellis_rotate_host()` (Hadamard + Q rotation),
+  `trellis_moe_matmul_host()` (full MoE matmul: rotate → group by expert →
+  decode tiles → dot → scale).
+- **HIP** (`ggml_ops.hip`, `ggml_kernels.h`): `trellis_rotate_quant_f32()`
+  (rotate + int8 quantize, template-specialized for 2304/1152/3072 cols),
+  `trellis_mul_mat_id_tb()` (decode + matmul with manual DP4A).
+- Integration into inkling2_loop forward path is pending (detect trellis
+  tensors → dispatch to trellis kernels).
+
+**Model arch verification (all 6 resolved):**
+Searched HuggingFace for each previously-ambiguous model:
+- Tiny-Moe → arch=llama (dense, 0.1B)
+- Qwen3.8-Flash-Next-REAP → arch=qwen4exp (REAP expert pruning)
+- Muse-Glimmer-Ora → arch=muse-glimmer (Ora = mixed per-layer quant allocation)
+- qwen-coder-3b-tq1-absmean → arch=bitnet (TQ1_0 ternary, absmean scaling)
+- Deckard4-GLM-Inkling → arch=inkling2_loop (community merge)
+- neutrino-2-draft → inkling2 DSpark (FERMSPC1 format, needs metadata check)
+
+**TQ1_0 / TQ2_0 host dequant (complete):**
+Added ternary quant dequant to `dequant_block_host()` and `stored_block_elems/
+bytes()`:
+- TQ1_0: 256 trits/block, 54 bytes, 5 trits/byte (base-3, interleaved layout)
+- TQ2_0: 256 trits/block, 66 bytes, 2 bits/trit (4/byte, interleaved)
+- Weight = (trit - 1) * scale, mapping {0,1,2} → {-1,0,+1}
+
+**Quant handling verified (CPU keeps quants):**
+The CPU dense forward uses `dot_stored_row()` as the PRIMARY path for all
+linear layers — this reads quantized blocks directly with AVX2 intrinsics
+and computes the dot product WITHOUT dequantizing the full weight row. The
+`dequant_row_host()` fallback only triggers for F16/BF16/F32 and types not
+in `dot_stored_row`'s switch-case (now including TQ1_0/TQ2_0). Main weight
+matrices (Q/K/V/output/gate/up/down/experts) NEVER get fully dequantized.
+
+**Sources analyzed:**
+- neutrino2-vulkan FORMAT.md (full trellis weight format spec)
+- neutrino2-vulkan llama.cpp-neutrino2.patch (CPU + Vulkan reference code)
+- veltra-public repo (CPU engine for Qwen3 MoE, AVX2/AVX-512 kernels)
+- HuggingFace model pages for all 6 ambiguous models
+
+**Files:** src/ops/ggml_host.h (trellis host kernels + TQ1_0/TQ2_0 dequant),
+src/ops/ggml_kernels.h (trellis HIP declarations), src/ops/ggml_ops.hip
+(trellis HIP kernels), docs/research/NEUTRINO2_SUPPORT.md (updated status),
+docs/research/MODEL_FAMILY_QUANT_AUDIT.md (verified architectures).

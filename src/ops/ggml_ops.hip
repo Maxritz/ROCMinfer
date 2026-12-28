@@ -20036,4 +20036,218 @@ void gather_dequant_rows_f32(std::uint32_t type, const void* src_dev, const int*
     }
 }
 
+// =========================================================================
+// Trellis-coded quantization kernels (Fermion / Neutrino-2 packed format)
+// Port of the neutrino2-vulkan Vulkan shaders to HIP.
+// =========================================================================
+
+// --- Rotation + quantization kernel ---
+template <int N_COLS, int N_Q>
+__launch_bounds__(256) __global__
+void trellis_rotate_quant_kernel(const float* __restrict__ x,
+                                  const float* __restrict__ sign,
+                                  const float* __restrict__ q,
+                                  std::uint32_t* __restrict__ y,
+                                  int n_b, int n_tokens,
+                                  int b_stride_used, int b_stride_token,
+                                  int y_stride) {
+    constexpr int NH = N_COLS / N_Q;
+    constexpr int N_TILES = N_COLS / 576;
+    constexpr int WG = 256;
+    const int id    = static_cast<int>(threadIdx.x);
+    const int token = static_cast<int>(blockIdx.x) / n_b;
+    const int b_off = token * b_stride_token +
+                     (static_cast<int>(blockIdx.x) - token * n_b) * b_stride_used;
+    const int y_off = static_cast<int>(blockIdx.x) * y_stride;
+
+    __shared__ float sx[N_COLS];
+    __shared__ float peak[N_TILES];
+
+    for (int i = id; i < N_COLS; i += WG)
+        sx[i] = x[b_off + i] * sign[i];
+    if (id < N_TILES) peak[id] = 0.0f;
+    __syncthreads();
+
+    // Hadamard transform (radix-2 step for odd log2, then radix-4)
+    int len = 1;
+    if ((31 - __clz(NH)) & 1) {
+        for (int i = id; i < N_COLS / 2; i += WG) {
+            const float a = sx[2 * i]; const float b = sx[2 * i + 1];
+            sx[2 * i] = a + b; sx[2 * i + 1] = a - b;
+        }
+        __syncthreads(); len = 2;
+    }
+    for (; len < NH; len *= 4) {
+        for (int i = id; i < N_COLS / 4; i += WG) {
+            const int j = ((i & ~(len - 1)) << 2) | (i & (len - 1));
+            const float a = sx[j], b = sx[j + len], c = sx[j + 2*len], d = sx[j + 3*len];
+            const float s0 = a+b, d0 = a-b, s1 = c+d, d1 = c-d;
+            sx[j] = s0+s1; sx[j+len] = d0+d1; sx[j+2*len] = s0-s1; sx[j+3*len] = d0-d1;
+        }
+        __syncthreads();
+    }
+
+    // Apply Q^T and quantize
+    const float norm = 1.0f / sqrtf(static_cast<float>(NH));
+    for (int j = id; j < NH; j += WG) {
+        float col[N_Q];
+        #pragma unroll
+        for (int k = 0; k < N_Q; ++k) col[k] = norm * sx[k * NH + j];
+        #pragma unroll
+        for (int i = 0; i < N_Q; ++i) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < N_Q; ++k) s += q[i * N_Q + k] * col[k];
+            sx[i * NH + j] = s;
+        }
+    }
+    __syncthreads();
+
+    for (int i = id; i < N_COLS; i += WG) {
+        const int tile = i / 576;
+        const float v = fabsf(sx[i]);
+        atomicMax(reinterpret_cast<int*>(&peak[tile]), __float_as_int(v));
+    }
+    __syncthreads();
+
+    for (int t = id; t < N_TILES; t += WG) {
+        float sc = peak[t]; if (sc == 0.0f) sc = 1.0f;
+        const float inv = 127.0f / sc;
+        y[y_off + t] = __float_as_uint(sc);
+        for (int w = 0; w < 144; ++w) {
+            if (w * 4 >= 576) break;
+            std::uint32_t packed = 0;
+            for (int b = 0; b < 4; ++b) {
+                const int idx = t * 576 + w * 4 + b;
+                if (idx < N_COLS) {
+                    int qv = static_cast<int>(roundf(sx[idx] * inv));
+                    qv = max(-128, min(127, qv));
+                    packed |= (static_cast<std::uint32_t>(static_cast<std::uint8_t>(qv)) << (b * 8));
+                }
+            }
+            y[y_off + N_TILES + t * 144 + w] = packed;
+        }
+    }
+}
+
+void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
+                               std::uint32_t* y, int n_cols, int n_q, int n_b,
+                               int n_tokens, hipStream_t stream) {
+    const int total = n_b * n_tokens;
+    if (total <= 0) return;
+    const int b_stride_used = n_cols;
+    const int b_stride_token = n_b * n_cols;
+    const int n_tiles = n_cols / 576;
+    const int y_stride = n_tiles + n_cols / 4;
+    if (n_cols == 2304 && n_q == 9)
+        trellis_rotate_quant_kernel<2304, 9><<<total, 256, 0, stream>>>(
+            x, sign, q, y, n_b, n_tokens, b_stride_used, b_stride_token, y_stride);
+    else if (n_cols == 1152 && n_q == 9)
+        trellis_rotate_quant_kernel<1152, 9><<<total, 256, 0, stream>>>(
+            x, sign, q, y, n_b, n_tokens, b_stride_used, b_stride_token, y_stride);
+    else if (n_cols == 3072 && n_q == 3)
+        trellis_rotate_quant_kernel<3072, 3><<<total, 256, 0, stream>>>(
+            x, sign, q, y, n_b, n_tokens, b_stride_used, b_stride_token, y_stride);
+    else
+        throw std::invalid_argument("trellis_rotate_quant_f32: unsupported n_cols=" +
+                                    std::to_string(n_cols) + " n_q=" + std::to_string(n_q));
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+// --- Decode + matmul kernel ---
+__launch_bounds__(64) __global__
+void trellis_mul_mat_id_tb_kernel(
+    const std::uint32_t* __restrict__ data,
+    const std::uint32_t* __restrict__ y,
+    const std::int32_t* __restrict__ ids,
+    const std::int32_t* __restrict__ index,
+    const float* __restrict__ scale,
+    const std::uint32_t* __restrict__ codebook,
+    const std::uint32_t* __restrict__ map,
+    float* __restrict__ dst,
+    int n_rows, int n_tiles, int n_used, int n_b,
+    int n_tokens, int n_as, bool grouped,
+    int ids_stride, int y_stride_used, int y_stride_token,
+    int d_stride_used, int d_stride_token, int map_rows) {
+    const int row   = static_cast<int>(blockIdx.x);
+    const int group = static_cast<int>(blockIdx.y);
+    if (row >= n_rows) return;
+
+    int a, y_off, d_off;
+    if (grouped) {
+        if (group >= static_cast<int>(map[0])) return;
+        a = static_cast<int>(map[1 + 2 * group]);
+        const int id = static_cast<int>(map[map_rows + group]);
+        const int used = id & 0xFFFF, token = id >> 16;
+        y_off = token * y_stride_token + used * y_stride_used;
+        d_off = token * d_stride_token + used * d_stride_used;
+    } else {
+        const int token = group / n_used, used = group - token * n_used;
+        if (token >= n_tokens) return;
+        a = ids[token * ids_stride + used];
+        y_off = token * y_stride_token + used * y_stride_used;
+        d_off = token * d_stride_token + used * d_stride_used;
+    }
+
+    const int rate    = index[2 * a + 1];
+    const int n_words = (144 * rate + 31) / 32;
+    const int lead    = (rate & 1) * 16;
+    int base = index[2 * a] + (row / 32) * 32 * n_tiles * n_words + row % 32;
+    float sum = 0.0f;
+
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        std::uint32_t w2 = data[base + 32 * (n_words - 2)];
+        std::uint32_t w1 = data[base + 32 * (n_words - 1)];
+        std::uint32_t w0 = data[base];
+        int k = 0, end = lead, isum = 0;
+        for (int t = 0; t < 144; t += 4) {
+            end += 4 * rate;
+            if (end > 32 * (k + 1)) { ++k; w2 = w1; w1 = w0; w0 = data[base + 32 * k]; }
+            for (int i = 0; i < 4; ++i) {
+                const int shift = 32 * (k + 1) - end - i * rate;
+                std::uint32_t lo = (shift <= 0) ? w0 : ((shift >= 32) ? 0 : ((w1 << (32 - shift)) | (w0 >> shift)));
+                std::uint32_t hi = (shift <= 0) ? w1 : ((shift >= 32) ? w0 : ((w2 << (32 - shift)) | (w1 >> shift)));
+                const int es = (3 - i) * rate;
+                std::uint32_t m = (es == 0) ? (lo & 0xFFFF) : (((hi << (32 - es)) | (lo >> es)) & 0xFFFF);
+                m ^= m >> 8; m = (m * 0x88B5) & 0xFFFF; m ^= m >> 7;
+                m = (m * 0xDB2D) & 0xFFFF; m ^= m >> 9;
+                const std::uint32_t c = codebook[m & 1023];
+                const std::uint32_t neg = ((m >> 10) & 0xF) * 0x00204081u & 0x01010101u;
+                const int rot = (m >> 14) & 3;
+                std::uint32_t rotated = (rot == 0) ? c : ((c >> (rot * 8)) | (c << (32 - rot * 8)));
+                const int w = static_cast<int>(rotated ^ (neg * 255));
+                const std::uint32_t yval = y[y_off + n_tiles + tile * 144 + t + i];
+                const int8_t* wp = reinterpret_cast<const int8_t*>(&w);
+                const int8_t* yp = reinterpret_cast<const int8_t*>(&yval);
+                for (int b = 0; b < 4; ++b) isum += wp[b] * yp[b];
+                const int8_t* np = reinterpret_cast<const int8_t*>(&neg);
+                for (int b = 0; b < 4; ++b) isum -= np[b] * yp[b];
+            }
+        }
+        sum += static_cast<float>(isum) * __uint_as_float(y[y_off + tile]);
+        base += 32 * n_words;
+    }
+    dst[d_off + row] = sum * scale[a * n_rows + row];
+}
+
+void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
+                            const std::int32_t* ids, const std::int32_t* index,
+                            const float* scale, const std::uint32_t* codebook,
+                            const std::uint32_t* map, float* dst,
+                            int n_rows, int n_tiles, int n_used, int n_b,
+                            int n_tokens, int n_as, bool grouped,
+                            hipStream_t stream) {
+    if (n_tokens <= 0 || n_rows <= 0) return;
+    const int n_groups = grouped ? (map ? static_cast<int>(map[0]) : 0) : n_tokens * n_used;
+    if (n_groups <= 0) return;
+    const int y_stride_used = n_tiles + (576 * n_tiles) / 4;
+    dim3 grid(n_rows, n_groups, 1);
+    trellis_mul_mat_id_tb_kernel<<<grid, 64, 0, stream>>>(
+        data, y, ids, index, scale, codebook, map, dst,
+        n_rows, n_tiles, n_used, n_b, n_tokens, n_as, grouped,
+        n_used, y_stride_used, n_b * y_stride_used, n_rows, n_b * n_rows,
+        grouped && map ? static_cast<int>(map[0]) : 0);
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
 } // namespace rocminfer::ops::ggml

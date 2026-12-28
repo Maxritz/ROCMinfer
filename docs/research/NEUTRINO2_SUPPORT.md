@@ -15,7 +15,7 @@ architecture code needed.
 | Hybrid full + SWA attention | `full` / `sliding` per layer | ✅ |
 | Loop control gates | `ctrl_down/gain/forget[4]` | ✅ |
 | Relative position bias | `attn_rel`, `rel_clip` | ✅ |
-| Trellis-coded experts (1.34 bpw) | — | ❌ Packed format needs trellis kernel |
+| Trellis-coded experts (1.34 bpw) | `trellis_decode_tile_host` / `trellis_mul_mat_id_tb` | ✅ Kernels implemented (integration pending) |
 
 ## Loading the model
 
@@ -38,15 +38,16 @@ ROCMINFER_RDNA2_MODEL=neutrino-2-dense.gguf
 No code changes required — the `inkling2_loop` architecture is auto-detected
 from the GGUF metadata.
 
-### Packed version (trellis code, 1.34 bpw — not yet supported)
+### Packed version (trellis code, 1.34 bpw — kernels implemented, integration pending)
 
 The packed format (5.2 GB) uses Fermion's trellis codebook compression:
 - Experts stored as 4–8 bit tiles decoded via a 65536×4 codebook
 - Rotation: W = stored × R^T where R = diag(s)(Q^T ⊗ H)
 - Custom `ggml_mul_mat_id_tb` operation in llama.cpp
 
-This requires a HIP trellis decoder kernel (`trellis_decode_f32`) + rotated-input
-quantization. **Future work** — see §Trellis kernel design below.
+The trellis decode + matmul kernels are now implemented for both HIP and CPU
+(see §Trellis kernel design below). Integration into the inkling2_loop forward
+path is pending.
 
 ## Draft head (speculative decoding) — likely works, needs verification
 
@@ -109,33 +110,43 @@ go.max_new_tokens = 512;
 auto result = engine.generate_text("Hello!", go);
 ```
 
-## Trellis kernel design (future — packed format)
+## Trellis kernel design
 
-To support the 5.2 GB packed model, implement:
+To support the 5.2 GB packed model, the trellis decode kernels are now
+**implemented** (both HIP and CPU/host). They are ported from the
+neutrino2-vulkan Vulkan shaders and llama.cpp CPU reference.
 
-1. **`trellis_decode_f32`** HIP kernel: given a tile (18·r bytes for rate r=4..8),
-   decode 576 weights using the scramble + 1024-entry codebook lookup:
-   ```
-   m = state; m ^= m>>8; m *= 0x88B5; m ^= m>>7; m *= 0xDB2D; m ^= m>>9;
-   entry = lut[m & 0x3FF]; rotate = (m>>14)&3; signflip = (m>>10)&0xF;
-   weights = rotate_signflip(entry / 36);
-   ```
-   Output: 576 floats per tile, × alpha[row] scale.
+### Implementation (complete)
 
-2. **`hadamard_rotate_input`** kernel: apply R^T to the input vector before the
-   trellis matmul (W·x = stored·(R^T·x)). R = diag(s)(Q^T ⊗ H) where H is the
-   normalized Sylvester-Hadamard matrix, Q a small 9×9 orthogonal matrix.
+**CPU/host kernels** (`src/ops/ggml_host.h`):
+- `trellis_decode_tile_host()` — decodes 576 weights from a tile using the
+  scramble (`m ^= m>>8; m *= 0x88B5; m ^= m>>7; m *= 0xDB2D; m ^= m>>9`) +
+  1024-entry codebook lookup (4 int8 values per entry, with rotation and
+  sign flip). Matches `ggml_tb_decode_tile` from the reference.
+- `trellis_rotate_host()` — applies R^T = (Q^T ⊗ H)(sign ⊙ x) rotation.
+  Hadamard transform (radix-2 butterflies) + Q matrix multiply.
+- `trellis_moe_matmul_host()` — full MoE matmul: rotate all inputs → group
+  tokens by expert → decode tile rows → dot product → scale by alpha.
 
-3. **GGUF tensor loading**: read `tb_data` (I32 tiles), `tb_index` (I32[128,2]
-   per-expert offset+rate), `tb_scale` (F32[128,2304] alpha/36), `tb_rot_sign`
-   and `tb_rot_q` (F32 rotation params), `trellis_codebook` (I32[1024]).
+**HIP kernels** (`src/ops/ggml_ops.hip`, declarations in `src/ops/ggml_kernels.h`):
+- `trellis_rotate_quant_f32()` — rotates input and quantizes to int8 with
+  one scale per 576-element tile. Template-specialized for (2304,9),
+  (1152,9), (3072,3) column/Q combinations.
+- `trellis_mul_mat_id_tb()` — decodes expert tiles on-the-fly and multiplies
+  with pre-rotated int8 inputs. One workgroup per (row, expert-group).
+  Uses manual DP4A (4×int8 dot product).
 
-4. **Fused expert matmul**: `trellis_moe_matmul_f32` — for each routed token,
-   look up its expert's tiles, decode on-the-fly, and multiply. Group tokens by
-   expert (as the Vulkan shader does) so a decoded row serves up to 32 tokens.
+### Integration (pending)
 
-This is substantial (the neutrino2-vulkan repo's patches total ~14 files) but
-would cut VRAM from 18.6 GB → 5.2 GB, making Neutrino-2 fit comfortably in 12 GB.
+The kernels are implemented but not yet wired into the inkling2_loop forward
+path. To integrate:
+1. Detect trellis-coded expert tensors during GGUF loading (check for
+   `tb_data`/`tb_index`/`tb_scale`/`trellis_codebook` tensors).
+2. In the inkling2 expert matmul, dispatch to `trellis_mul_mat_id_tb` (HIP)
+   or `trellis_moe_matmul_host` (CPU) when trellis tensors are present.
+3. Load the rotation params (`tb_rot_sign`, `tb_rot_q`) per layer.
+
+This would cut VRAM from 18.6 GB → 5.2 GB, making Neutrino-2 fit in 12 GB.
 
 ## References
 
@@ -143,3 +154,4 @@ would cut VRAM from 18.6 GB → 5.2 GB, making Neutrino-2 fit comfortably in 12 
 - [FORMAT.md](https://github.com/danslo/neutrino2-vulkan/blob/main/FORMAT.md) — weight format spec
 - [Neutrino-2 research](https://www.fermionresearch.com/research/neutrino-2/) — model page
 - Fermion draft head: [HuggingFace](https://huggingface.co/FermionResearch/Neutrino-2-Draft)
+- [veltra-public](https://github.com/MrRetslav/veltra-public) — CPU engine for Qwen3 MoE (AVX2 kernels)
