@@ -15,19 +15,89 @@ AMD Zen 3 (Family 19h) using the Software Optimization Guide.
 - `Device::Device` populates a virtual "CPU (Zen3 AVX2)" device with facts
   (48 GB virtual VRAM = system RAM, warp_size=64).
 - `cpu_backend_enabled()` is the global check used throughout.
+- `Event` class is CPU-safe (constructor, record, synchronize, ready, elapsed_ms
+  all no-op when `cpu_backend_enabled()`).
 
-### Host compute kernels (already exist, Zen3-tuned)
-`src/ops/ggml_host.h` (800 lines) has:
+### Host compute kernels (complete, Zen3-tuned)
+`src/ops/ggml_host.h` has:
 - `dot_stored_row()` — dot product for every GGUF quant type (Q4_0, Q4_K, Q5_K,
   Q6_K, Q8_0, IQ2_XXS, IQ3_XXS, IQ4_XS, TQ2_0, BF16, F16, etc.) with AVX2
   intrinsics behind runtime dispatch (4.8-10.6x over scalar).
 - `moe_swiglu_host()` / `moe_swiglu_host_expert()` — SwiGLU FFN on host.
 - `host_has_avx2()` — runtime CPU feature detection.
+- `dequant_block_host()` — per-block dequantization for Q4_0, Q8_0, Q5_0, Q4_K,
+  Q6_K, Q5_K, F16, BF16, F32 (returns element count written).
+- `dequant_row_host()` — full-row dequantization using `dequant_block_host`,
+  handles all supported types including F16/BF16/F32 direct paths.
+- `linear_host()` — host linear layer using `dot_stored_row` with
+  `dequant_row_host` fallback for types not in `dot_stored_row`.
 
-## What's needed (implementation plan)
+### Dense forward path (complete)
+`dense_forward_chunk_cpu()` implements the full transformer forward pass on host:
+- Embedding lookup via `dequant_row_host` (all quant types).
+- Muse embedding RMSNorm (weightless).
+- Per-layer: RMSNorm → Q/K/V linear → Q/K biases (Qwen2) → Muse per-head QK
+  norm → RoPE (using precomputed `inv_freq_dev` with scaling/rope_freqs) →
+  KV cache store (F32) → GQA attention (causal, with sliding window for Muse
+  SWA layers) → Muse attention gate (sigmoid) → attn_sub_norm → output
+  projection → Muse post-attn norm / residual → FFN RMSNorm → FFN
+  (SiLU or ReLU² for BitNet, with sub_norm) or MoE FFN (softmax routing,
+  top-k, renormalize, per-expert SwiGLU) → Muse post-FFN norm / residual.
+- Handles both prefill (T>1) and decode (T=1).
+- MoE routing matches GPU `route_topk_kernel` (softmax over all experts,
+  top-k selection, renormalize selected).
 
-### 1. Dense forward path (in progress)
-The `dense_forward_chunk_cpu()` method is stubbed. It needs:
+### CPU logits path (complete)
+- `dense_logits_rows()` has CPU branch: host RMSNorm + linear projection +
+  optional Muse logit_scale and tanh softcap.
+- `copy_logits_rows_to_host()` uses `std::memcpy` in CPU mode.
+- `argmax_logits_rows_to_host()` does host argmax in CPU mode.
+
+### CPU KV cache (complete)
+- `init_dense()` allocates F32 KV caches (`max_context * KV * 4` bytes) when
+  `cpu_backend_enabled()`, vs bf16 (`* 2`) for GPU.
+- `reset_state()` uses `std::memset` for dense KV cache in CPU mode.
+
+### CPU-safe init (complete)
+- `copy_tensor_f32_to_device()` uses `std::memcpy` in CPU mode.
+- `fill_ones_to_device()` uses `std::memcpy` in CPU mode.
+- `WeightCache::pin_tensor()` uses `std::memcpy` in CPU mode.
+- `inv_freq_dev` fill in `init_dense()` uses `std::memcpy` in CPU mode.
+- `dense_chain_ready()` returns false in CPU mode (device chain requires GPU).
+
+## Prefill/decode analysis
+
+The prefill→decode transition in `generate_tokens()` (gguf_runtime.cpp) was
+audited for both HIP and CPU paths:
+
+**Prefill:** chunks of `chunk_capacity` tokens; `pos` advances by T each chunk;
+`last_row = T-1` from the final chunk; `next = run_head(x_buf[last_row])`.
+
+**Decode:** `forward({token}, pos)` with T=1; `++pos`; `next = run_head(x_buf[0])`.
+
+**Findings:**
+- Position tracking is correct: prefill fills KV cache at positions 0..prompt_len-1;
+  decode stores at position prompt_len, prompt_len+1, etc.
+- KV cache `pos0` indexing matches between `kv_store_bf16` (GPU) and `std::memcpy`
+  (CPU): both use `pos = pos0 + token_index`.
+- `token_dev_override`/`pos_dev_override` null checks are correct: eager decode
+  (T=1, both null) uses host-provided `pos0`; device-chained decode uses device
+  position.
+- `decode_phase_active` flag timing is correct: set before decode loop, cleared
+  after.
+- Chunk boundary at prefill→decode is correct: `last_row` always refers to the
+  last row of the final prefill chunk.
+- Attention scale matches: GPU uses `1/sqrt(head_dim)` when `score_scale <= 0`;
+  CPU uses `1/sqrt(head_dim)` explicitly.
+
+No correctness bugs found in the prefill/decode flow for either path.
+
+## What's needed (future work)
+
+### Other architecture families
+Only the dense family (llama, qwen2, bitnet, muse-glimmer) has a CPU forward
+path. Other families (qwen3moe, qwen35moe, laguna, etc.) throw in CPU mode.
+Implementing them requires porting their family-specific forward functions.
 
 1. **Embedding dequant**: dequant token embedding rows from mapped file → F32
    buffer. Need a `dequant_row()` host function (the dot functions take a query
@@ -109,7 +179,7 @@ From the AMD Software Optimization Guide for Family 19h:
 
 | Family | CPU forward status | Quant support (host kernels) |
 |--------|-------------------|------------------------------|
-| dense (llama, qwen2, bitnet, muse) | In progress | All K-quants, IQ, TQ, BF16, F16 |
+| dense (llama, qwen2, bitnet, muse-glimmer, MoE) | **Complete** | All K-quants, F16, BF16, F32 |
 | qwen3moe | Needs host MoE path | All (dot_stored_row covers experts) |
 | qwen35moe | Needs GDN host kernels | All (GDN kernels don't exist on host) |
 | inkling2_loop | Needs loop host path | All |

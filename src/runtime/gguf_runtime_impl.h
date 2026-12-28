@@ -608,9 +608,13 @@ public:
         while (done < t.nbytes) {
             const std::uint64_t chunk = std::min(stage_bytes, t.nbytes - done);
             files_.read_at(t.part, t.file_offset + done, stage.data(), chunk);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst + done, stage.data(), static_cast<std::size_t>(chunk),
-                                            hipMemcpyHostToDevice, stream_.handle()));
-            stream_.synchronize();
+            if (cpu_backend_enabled()) {
+                std::memcpy(dst + done, stage.data(), static_cast<std::size_t>(chunk));
+            } else {
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst + done, stage.data(), static_cast<std::size_t>(chunk),
+                                                hipMemcpyHostToDevice, stream_.handle()));
+                stream_.synchronize();
+            }
             done += chunk;
         }
         pinned_tensors_.emplace(tkey, PinnedEntry{t.nbytes, dst});
@@ -7501,6 +7505,10 @@ struct GenericRuntime::Impl {
                                         std::to_string(t.type));
         }
         dst = DeviceBuffer::allocate(host.size() * sizeof(float), t.name.c_str());
+        if (cpu_backend_enabled()) {
+            std::memcpy(dst.data(), host.data(), host.size() * sizeof(float));
+            return;
+        }
         PinnedBuffer pin = PinnedBuffer::allocate(host.size() * sizeof(float), 0);
         std::memcpy(pin.data(), host.data(), host.size() * sizeof(float));
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), pin.data(), host.size() * sizeof(float),
@@ -7537,6 +7545,11 @@ struct GenericRuntime::Impl {
         if (n <= 0) throw std::invalid_argument("invalid norm length");
         const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(float);
         dst = DeviceBuffer::allocate(bytes, "norm_ones");
+        if (cpu_backend_enabled()) {
+            std::vector<float> ones(static_cast<std::size_t>(n), 1.0f);
+            std::memcpy(dst.data(), ones.data(), bytes);
+            return;
+        }
         PinnedBuffer pin = PinnedBuffer::allocate(bytes, 0);
         std::vector<float> ones(static_cast<std::size_t>(n), 1.0f);
         std::memcpy(pin.data(), ones.data(), bytes);
@@ -11415,9 +11428,7 @@ struct GenericRuntime::Impl {
 
     // CPU-only dense forward (ROCMINFER_CPU_BACKEND=1): runs the entire forward
     // pass on the host using the Zen3 AVX2 dot-product kernels in ggml_host.h.
-    // Supports all stored GGUF quant types via dot_stored_row(). No HIP calls.
-    // This is for CPU-only machines; the GPU path (dense_forward_chunk) is used
-    // when a gfx1031 device is present.
+    // No HIP calls. Handles both prefill (T>1) and decode (T=1).
     void dense_forward_chunk_cpu(const std::vector<int>& ids, int pos0) {
         const auto& c = dense;
         const int T = static_cast<int>(ids.size());
@@ -11428,53 +11439,487 @@ struct GenericRuntime::Impl {
         const int Q = c.heads * c.head_dim;
         const int KV = c.kv_heads * c.head_dim;
         const int FF = c.inter;
+        const int E = c.experts;
+        const int topk = c.top_k;
         auto* x = x_buf.as<float>();
         auto* norm = norm_buf.as<float>();
-        // Embedding lookup: dequant the token embedding rows directly from
-        // the mapped file into the host x buffer.
-        const std::uint32_t emb_type = gemm_type_id(dense_tok_embd->type);
-        const int emb_row_elems = static_cast<int>(dense_tok_embd->dims[0]);
-        for (int t = 0; t < T; ++t) {
-            const int id = ids[static_cast<std::size_t>(t)];
-            if (id < 0 || static_cast<std::uint64_t>(id) >=
-                (dense_tok_embd->nbytes /
-                 (std::uint64_t(emb_row_elems) *
-                  artifact::gguf_type_info(dense_tok_embd->type).block_bytes /
-                  artifact::gguf_type_info(dense_tok_embd->type).block_elems)))
-                throw std::out_of_range("dense_cpu: token id out of range");
-            const std::uint64_t row_bytes =
-                std::uint64_t(emb_row_elems) *
-                artifact::gguf_type_info(dense_tok_embd->type).block_bytes /
-                artifact::gguf_type_info(dense_tok_embd->type).block_elems;
-            const auto* row = files.at(dense_tok_embd->part,
-                                       dense_tok_embd->file_offset +
-                                           std::uint64_t(id) * row_bytes, row_bytes);
-            float* xt = x + std::size_t(t) * H;
-            const int nblocks = emb_row_elems /
-                artifact::gguf_type_info(dense_tok_embd->type).block_elems;
-            for (int b = 0; b < nblocks; ++b) {
-                float tmp[32];
-                ops::host::dot_stored_row(emb_type,
-                    row + std::size_t(b) * artifact::gguf_type_info(dense_tok_embd->type).block_bytes,
-                    nullptr, 0, tmp[0]); // can't use dot for embedding — need dequant
-                // Actually for embedding we need dequant, not dot. Use the
-                // gather path: for each block, extract the values.
-                // Simplified: for Q4_0/Q8_0/etc. we dequant inline.
+        auto* q = dense_q_buf.as<float>();
+        auto* k = dense_k_buf.as<float>();
+        auto* v = dense_v_buf.as<float>();
+        auto* attn_out = dense_attn_out_buf.as<float>();
+        auto* proj = proj_buf.as<float>();
+        auto* gate = dense_gate_buf.as<float>();
+        auto* up = dense_up_buf.as<float>();
+        auto* ffn_out = ffn_out_buf.as<float>();
+
+        // --- Helper: get raw weight pointer from a GgufTensor via mapped file ---
+        auto weight_ptr = [&](const GgufTensor* t) -> const std::uint8_t* {
+            if (!t) return nullptr;
+            return files.at(t->part, t->file_offset, t->nbytes);
+        };
+        auto weight_type = [&](const GgufTensor* t) -> std::uint32_t {
+            return t ? gemm_type_id(t->type) : 0;
+        };
+        // --- Helper: dequant a small 1-D weight (norm weights, biases) to F32 ---
+        auto dequant_weight = [&](const GgufTensor* t, int n_elems) -> std::vector<float> {
+            std::vector<float> out(static_cast<std::size_t>(n_elems), 1.0f);
+            if (!t) return out;
+            const auto* ptr = weight_ptr(t);
+            const auto wtype = weight_type(t);
+            if (!ops::host::dequant_row_host(wtype, ptr, n_elems, out.data()))
+                throw std::runtime_error("CPU backend: unsupported weight quant " +
+                                         std::to_string(wtype) + " for tensor '" + t->name + "'");
+            return out;
+        };
+        // --- Helper: host RMSNorm ---
+        // norm[i] = x[i] / sqrt(mean(x²) + eps) * weight[i]
+        auto rmsnorm_host = [&](const float* xin, const float* wgt, float eps,
+                                int hidden, float* out) {
+            double ss = 0.0;
+            for (int i = 0; i < hidden; ++i) ss += double(xin[i]) * double(xin[i]);
+            const float rinv = 1.0f / std::sqrt(float(ss / hidden) + eps);
+            for (int i = 0; i < hidden; ++i) out[i] = xin[i] * rinv * wgt[i];
+        };
+        // --- Helper: host per-head RMSNorm (Muse QK norm) ---
+        // Each head is normalized independently: weight is [head_dim], shared across heads.
+        auto rmsnorm_heads_host = [&](float* xqk, const float* wgt, float eps,
+                                       int tokens, int n_heads, int head_dim) {
+            for (int t = 0; t < tokens; ++t) {
+                for (int h = 0; h < n_heads; ++h) {
+                    float* head = xqk + std::size_t(t * n_heads + h) * head_dim;
+                    double ss = 0.0;
+                    for (int d = 0; d < head_dim; ++d) ss += double(head[d]) * double(head[d]);
+                    const float rinv = 1.0f / std::sqrt(float(ss / head_dim) + eps);
+                    for (int d = 0; d < head_dim; ++d) head[d] = head[d] * rinv * wgt[d];
+                }
             }
-            (void)xt;
+        };
+        // --- Helper: host linear (weight[rows][in_dim] × input[in_dim] → output[rows]) ---
+        auto linear_host_fn = [&](const std::uint8_t* wgt, std::uint32_t wtype,
+                                   int rows, int in_dim, const float* input, float* output) {
+            for (int r = 0; r < rows; ++r) {
+                const auto info = artifact::gguf_type_info(wtype);
+                std::uint64_t row_bytes;
+                if (info.block_elems > 0)
+                    row_bytes = std::uint64_t(in_dim / info.block_elems) * info.block_bytes;
+                else if (wtype == 1) row_bytes = std::uint64_t(in_dim) * 2; // F16
+                else if (wtype == 30) row_bytes = std::uint64_t(in_dim) * 2; // BF16
+                else row_bytes = std::uint64_t(in_dim) * 4; // F32
+                float val = 0.0f;
+                if (!ops::host::dot_stored_row(wtype, wgt + std::uint64_t(r) * row_bytes,
+                                               input, in_dim, val)) {
+                    // Fallback: dequant + dot (handles F16/BF16/F32 and types not in dot_stored_row)
+                    std::vector<float> wvals(static_cast<std::size_t>(in_dim));
+                    if (ops::host::dequant_row_host(wtype,
+                            wgt + std::uint64_t(r) * row_bytes, in_dim, wvals.data())) {
+                        for (int i = 0; i < in_dim; ++i)
+                            val += wvals[static_cast<std::size_t>(i)] * input[i];
+                    } else {
+                        throw std::runtime_error("CPU backend: unsupported weight quant type " +
+                                                 std::to_string(wtype) + " in linear layer");
+                    }
+                }
+                output[static_cast<std::size_t>(r)] = val;
+            }
+        };
+        // --- Helper: add bias to a row vector ---
+        auto add_bias = [&](float* data, const float* bias, int n) {
+            if (bias) for (int i = 0; i < n; ++i) data[i] += bias[i];
+        };
+        // --- Helper: RoPE (Rotary Position Embedding) ---
+        // Uses the precomputed inv_freq_dev (which includes linear scaling and
+        // rope_freqs factors) to match the GPU kernel exactly.
+        auto rope_host = [&](float* qk, int pos, int n_heads, int head_dim,
+                             int rope_dim, bool interleaved) {
+            const float* inv_freq = inv_freq_dev.as<float>();
+            if (!inv_freq) return;
+            const int half = rope_dim / 2;
+            for (int h = 0; h < n_heads; ++h) {
+                float* head = qk + std::size_t(h) * head_dim;
+                for (int i = 0; i < half; ++i) {
+                    const float angle = float(pos) * inv_freq[i];
+                    const float ct = std::cos(angle);
+                    const float st = std::sin(angle);
+                    if (interleaved) {
+                        const float q0 = head[2 * i];
+                        const float q1 = head[2 * i + 1];
+                        head[2 * i]     = q0 * ct - q1 * st;
+                        head[2 * i + 1] = q0 * st + q1 * ct;
+                    } else {
+                        const float q0 = head[i];
+                        const float q1 = head[i + head_dim / 2];
+                        head[i]                    = q0 * ct - q1 * st;
+                        head[i + head_dim / 2]     = q0 * st + q1 * ct;
+                    }
+                }
+            }
+        };
+        // --- Helper: host attention (GQA) with optional sliding window ---
+        auto attention_host = [&](const float* q_in, const float* kc, const float* vc,
+                                  int T_tokens, int pos_start, int n_heads, int kv_heads,
+                                  int head_dim, float* out, int window = 0) {
+            const int kv_group = n_heads / kv_heads;
+            for (int t = 0; t < T_tokens; ++t) {
+                for (int h = 0; h < n_heads; ++h) {
+                    const int kv_h = h / kv_group;
+                    const float* qt = q_in + std::size_t(t * n_heads + h) * head_dim;
+                    float* out_head = out + std::size_t(t * n_heads + h) * head_dim;
+                    const int max_pos = pos_start + t;
+                    // Sliding window: only attend to positions within [max_pos - window + 1, max_pos]
+                    const int min_pos = (window > 0) ? std::max(0, max_pos - window + 1) : 0;
+                    const int n_scores = max_pos - min_pos + 1;
+                    std::vector<float> scores(static_cast<std::size_t>(n_scores));
+                    float max_score = -INFINITY;
+                    for (int p = min_pos; p <= max_pos; ++p) {
+                        const float* kt = kc + std::size_t(p * kv_heads + kv_h) * head_dim;
+                        float s = 0.0f;
+                        for (int d = 0; d < head_dim; ++d)
+                            s += qt[d] * kt[d];
+                        s /= std::sqrt(float(head_dim));
+                        scores[static_cast<std::size_t>(p - min_pos)] = s;
+                        if (s > max_score) max_score = s;
+                    }
+                    float sum = 0.0f;
+                    for (int p = 0; p < n_scores; ++p) {
+                        scores[static_cast<std::size_t>(p)] =
+                            std::exp(scores[static_cast<std::size_t>(p)] - max_score);
+                        sum += scores[static_cast<std::size_t>(p)];
+                    }
+                    const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+                    for (int d = 0; d < head_dim; ++d) out_head[d] = 0.0f;
+                    for (int p = min_pos; p <= max_pos; ++p) {
+                        const float w = scores[static_cast<std::size_t>(p - min_pos)] * inv_sum;
+                        const float* vt = vc + std::size_t(p * kv_heads + kv_h) * head_dim;
+                        for (int d = 0; d < head_dim; ++d)
+                            out_head[d] += w * vt[d];
+                    }
+                }
+            }
+        };
+
+        // --- Embedding lookup ---
+        {
+            const std::uint32_t emb_type = gemm_type_id(dense_tok_embd->type);
+            const int emb_elems = static_cast<int>(dense_tok_embd->dims[0]);
+            const auto info = artifact::gguf_type_info(dense_tok_embd->type);
+            std::uint64_t row_bytes;
+            if (info.block_elems > 0)
+                row_bytes = std::uint64_t(emb_elems / info.block_elems) * info.block_bytes;
+            else
+                row_bytes = std::uint64_t(emb_elems) * (emb_type == 1 ? 2 : (emb_type == 30 ? 2 : 4));
+            for (int t = 0; t < T; ++t) {
+                const int id = ids[static_cast<std::size_t>(t)];
+                if (id < 0) throw std::out_of_range("dense_cpu: token id < 0");
+                const auto* row = files.at(dense_tok_embd->part,
+                    dense_tok_embd->file_offset + std::uint64_t(id) * row_bytes, row_bytes);
+                float* xt = x + std::size_t(t) * H;
+                if (!ops::host::dequant_row_host(emb_type, row, emb_elems, xt))
+                    throw std::runtime_error("CPU backend: unsupported embedding quant type " +
+                                             std::to_string(emb_type));
+            }
         }
-        // NOTE: This CPU dense forward is a scaffolding stub. The embedding
-        // dequant + layer loop + attention + FFN all need full host
-        // implementations. The host kernels (dot_stored_row, moe_swiglu_host)
-        // exist and support all quant types — what's needed is the orchestration
-        // (RMSNorm, RoPE, attention scores, softmax, FFN SwiGLU) in host code.
-        // This is left as a documented in-progress feature.
-        throw std::runtime_error(
-            "CPU backend: dense forward is not yet fully implemented. The host "
-            "compute kernels (dot_stored_row, moe_swiglu_host) exist for all "
-            "quant types, but the orchestration layer (RMSNorm, RoPE, attention, "
-            "softmax, FFN) needs host implementations. See "
-            "docs/research/CPU_BACKEND_DESIGN.md for the implementation plan.");
+        // Muse embedding RMSNorm (weightless, uses ones)
+        if (c.muse) {
+            for (int t = 0; t < T; ++t) {
+                float* xt = x + std::size_t(t) * H;
+                double ss = 0.0;
+                for (int i = 0; i < H; ++i) ss += double(xt[i]) * double(xt[i]);
+                const float rinv = 1.0f / std::sqrt(float(ss / H) + c.eps);
+                for (int i = 0; i < H; ++i) xt[i] *= rinv;
+            }
+        }
+
+        // --- Layer loop ---
+        for (int l = 0; l < c.layers; ++l) {
+            const auto& w = dense_layers[static_cast<std::size_t>(l)];
+
+            // Attention RMSNorm
+            auto attn_norm_w = dequant_weight(w.attn_norm, H);
+            for (int t = 0; t < T; ++t) {
+                rmsnorm_host(x + std::size_t(t) * H, attn_norm_w.data(), c.eps, H,
+                             norm + std::size_t(t) * H);
+            }
+
+            // Q/K/V projection
+            for (int t = 0; t < T; ++t) {
+                const float* nt = norm + std::size_t(t) * H;
+                linear_host_fn(weight_ptr(w.attn_q), weight_type(w.attn_q), Q, H, nt,
+                               q + std::size_t(t) * Q);
+                linear_host_fn(weight_ptr(w.attn_k), weight_type(w.attn_k), KV, H, nt,
+                               k + std::size_t(t) * KV);
+                linear_host_fn(weight_ptr(w.attn_v), weight_type(w.attn_v), KV, H, nt,
+                               v + std::size_t(t) * KV);
+            }
+            // Q/K biases (Qwen2)
+            if (c.has_q_bias && w.attn_q_bias) {
+                auto qb = dequant_weight(w.attn_q_bias, Q);
+                for (int t = 0; t < T; ++t)
+                    add_bias(q + std::size_t(t) * Q, qb.data(), Q);
+            }
+            if (c.has_k_bias && w.attn_k_bias) {
+                auto kb = dequant_weight(w.attn_k_bias, KV);
+                for (int t = 0; t < T; ++t)
+                    add_bias(k + std::size_t(t) * KV, kb.data(), KV);
+            }
+            if (c.has_v_bias && w.attn_v_bias) {
+                auto vb = dequant_weight(w.attn_v_bias, KV);
+                for (int t = 0; t < T; ++t)
+                    add_bias(v + std::size_t(t) * KV, vb.data(), KV);
+            }
+            // Muse per-head QK norm (before RoPE)
+            if (c.muse && w.attn_q_norm && w.attn_k_norm) {
+                auto qn = dequant_weight(w.attn_q_norm, c.head_dim);
+                auto kn = dequant_weight(w.attn_k_norm, c.head_dim);
+                rmsnorm_heads_host(q, qn.data(), c.eps, T, c.heads, c.head_dim);
+                rmsnorm_heads_host(k, kn.data(), c.eps, T, c.kv_heads, c.head_dim);
+            }
+
+            // RoPE
+            const bool rope_interleaved = !(c.qwen2 || c.bitnet);
+            const bool muse_rope = !c.muse || w.swa;
+            if (muse_rope) {
+                for (int t = 0; t < T; ++t) {
+                    rope_host(q + std::size_t(t) * Q, pos0 + t, c.heads, c.head_dim,
+                              c.rope_dim, rope_interleaved);
+                    rope_host(k + std::size_t(t) * KV, pos0 + t, c.kv_heads, c.head_dim,
+                              c.rope_dim, rope_interleaved);
+                }
+            }
+
+            // KV cache store (F32, pre-allocated in init_dense as cpu_kv mode)
+            {
+                float* kc = w.k_cache.as<float>();
+                float* vc = w.v_cache.as<float>();
+                for (int t = 0; t < T; ++t) {
+                    const int pos = pos0 + t;
+                    std::memcpy(kc + std::size_t(pos) * KV, k + std::size_t(t) * KV, std::size_t(KV) * 4);
+                    std::memcpy(vc + std::size_t(pos) * KV, v + std::size_t(t) * KV, std::size_t(KV) * 4);
+                }
+                // Attention with optional sliding window for Muse SWA layers
+                const int window = (c.muse && w.swa) ? c.window : 0;
+                attention_host(q, kc, vc, T, pos0, c.heads, c.kv_heads, c.head_dim, attn_out, window);
+            }
+
+            // Muse attention gate: sigmoid(attn_gate @ norm) * attn_out
+            if (c.muse && w.attn_gate) {
+                for (int t = 0; t < T; ++t) {
+                    const float* nt = norm + std::size_t(t) * H;
+                    float* gate_buf = gate + std::size_t(t) * Q; // reuse gate buf for attn_gate output
+                    linear_host_fn(weight_ptr(w.attn_gate), weight_type(w.attn_gate), Q, H, nt, gate_buf);
+                    float* aot = attn_out + std::size_t(t) * Q;
+                    for (int i = 0; i < Q; ++i)
+                        aot[i] *= 1.0f / (1.0f + std::exp(-gate_buf[i]));
+                }
+            }
+
+            // attn_sub_norm (optional): RMSNorm of attn_out before output projection
+            const float* attn_in = attn_out;
+            if (w.attn_sub_norm) {
+                auto sn = dequant_weight(w.attn_sub_norm, Q);
+                for (int t = 0; t < T; ++t)
+                    rmsnorm_host(attn_out + std::size_t(t) * Q, sn.data(), c.eps, Q,
+                                 norm + std::size_t(t) * Q);
+                attn_in = norm; // reuse norm buffer
+            }
+
+            // Output projection
+            for (int t = 0; t < T; ++t) {
+                const float* aot = attn_in + std::size_t(t) * Q;
+                linear_host_fn(weight_ptr(w.attn_output), weight_type(w.attn_output), H, Q, aot,
+                               proj + std::size_t(t) * H);
+            }
+
+            // Residual add
+            if (c.muse && w.attn_post_norm) {
+                // Muse post-attention RMSNorm then add to x
+                auto pn = dequant_weight(w.attn_post_norm, H);
+                for (int t = 0; t < T; ++t) {
+                    float* pt = proj + std::size_t(t) * H;
+                    double ss = 0.0;
+                    for (int i = 0; i < H; ++i) ss += double(pt[i]) * double(pt[i]);
+                    const float rinv = 1.0f / std::sqrt(float(ss / H) + c.post_eps);
+                    for (int i = 0; i < H; ++i)
+                        x[std::size_t(t) * H + i] += pt[i] * rinv * pn[i];
+                }
+            } else {
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < H; ++i)
+                        x[std::size_t(t) * H + i] += proj[std::size_t(t) * H + i];
+            }
+
+            // FFN RMSNorm
+            auto ffn_norm_w = dequant_weight(w.ffn_norm, H);
+            for (int t = 0; t < T; ++t) {
+                rmsnorm_host(x + std::size_t(t) * H, ffn_norm_w.data(), c.eps, H,
+                             norm + std::size_t(t) * H);
+            }
+
+            if (!c.moe) {
+                // Gate + Up projection
+                for (int t = 0; t < T; ++t) {
+                    const float* nt = norm + std::size_t(t) * H;
+                    linear_host_fn(weight_ptr(w.ffn_gate), weight_type(w.ffn_gate), FF, H, nt,
+                                   gate + std::size_t(t) * FF);
+                    linear_host_fn(weight_ptr(w.ffn_up), weight_type(w.ffn_up), FF, H, nt,
+                                   up + std::size_t(t) * FF);
+                }
+                // Activation: SiLU for standard, ReLU² for BitNet
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < FF; ++i) {
+                        const std::size_t idx = std::size_t(t) * FF + i;
+                        const float g = gate[idx];
+                        if (c.bitnet) {
+                            const float r = g > 0.0f ? g : 0.0f;
+                            ffn_out[idx] = r * r * up[idx];
+                        } else {
+                            ffn_out[idx] = (g / (1.0f + std::exp(-g))) * up[idx];
+                        }
+                    }
+                // ffn_sub_norm (optional): RMSNorm of activation before down projection
+                const float* down_in = ffn_out;
+                if (w.ffn_sub_norm) {
+                    auto sn = dequant_weight(w.ffn_sub_norm, FF);
+                    // norm buffer may be too small for FF; use up buffer as scratch
+                    for (int t = 0; t < T; ++t)
+                        rmsnorm_host(ffn_out + std::size_t(t) * FF, sn.data(), c.eps, FF,
+                                     up + std::size_t(t) * FF);
+                    down_in = up;
+                }
+                // Down projection
+                for (int t = 0; t < T; ++t) {
+                    const float* ft = down_in + std::size_t(t) * FF;
+                    linear_host_fn(weight_ptr(w.ffn_down), weight_type(w.ffn_down), H, FF, ft,
+                                   proj + std::size_t(t) * H);
+                }
+            } else {
+                // MoE FFN: route → topk → expert SwiGLU
+                // Route logits: E outputs per token
+                std::vector<float> route_logits(static_cast<std::size_t>(T) * E);
+                for (int t = 0; t < T; ++t) {
+                    linear_host_fn(weight_ptr(w.ffn_gate_inp), weight_type(w.ffn_gate_inp), E, H,
+                                   norm + std::size_t(t) * H,
+                                   route_logits.data() + std::size_t(t) * E);
+                }
+                // Top-k selection: softmax over ALL experts, pick top-k, renormalize.
+                // This matches the GPU route_topk_kernel with normalize=true.
+                std::vector<std::int32_t> route_ids(static_cast<std::size_t>(topk) * T);
+                std::vector<float> route_weights(static_cast<std::size_t>(topk) * T);
+                for (int t = 0; t < T; ++t) {
+                    const float* rl = route_logits.data() + std::size_t(t) * E;
+                    // Softmax over all experts
+                    float max_v = rl[0];
+                    for (int e = 1; e < E; ++e) if (rl[e] > max_v) max_v = rl[e];
+                    std::vector<float> probs(static_cast<std::size_t>(E));
+                    float sum = 0.0f;
+                    for (int e = 0; e < E; ++e) {
+                        probs[static_cast<std::size_t>(e)] = std::exp(rl[e] - max_v);
+                        sum += probs[static_cast<std::size_t>(e)];
+                    }
+                    const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+                    for (int e = 0; e < E; ++e) probs[static_cast<std::size_t>(e)] *= inv_sum;
+                    // Select top-k by softmax probability
+                    std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(E));
+                    for (int e = 0; e < E; ++e)
+                        scored[static_cast<std::size_t>(e)] = {probs[static_cast<std::size_t>(e)], e};
+                    std::partial_sort(scored.begin(), scored.begin() + topk, scored.end(),
+                                      std::greater<std::pair<float, int>>());
+                    // Renormalize selected weights
+                    float sel_sum = 0.0f;
+                    for (int j = 0; j < topk; ++j) sel_sum += scored[j].first;
+                    const float inv_sel = sel_sum > 0.0f ? 1.0f / sel_sum : 0.0f;
+                    for (int j = 0; j < topk; ++j) {
+                        route_ids[static_cast<std::size_t>(j) * T + t] =
+                            static_cast<std::int32_t>(scored[j].second);
+                        route_weights[static_cast<std::size_t>(j) * T + t] =
+                            scored[j].first * inv_sel;
+                    }
+                }
+                // Expert computation: for each token, for each selected expert,
+                // compute gate/up/down and accumulate weighted.
+                const auto* gu_ptr = weight_ptr(w.ffn_gate_exps);
+                const auto* up_ptr = weight_ptr(w.ffn_up_exps);
+                const auto* dn_ptr = weight_ptr(w.ffn_down_exps);
+                const auto gu_type = weight_type(w.ffn_gate_exps);
+                const auto up_type = weight_type(w.ffn_up_exps);
+                const auto dn_type = weight_type(w.ffn_down_exps);
+                const auto gu_info = artifact::gguf_type_info(gu_type);
+                const auto dn_info = artifact::gguf_type_info(dn_type);
+                const std::uint64_t gu_row = gu_info.block_elems > 0
+                    ? std::uint64_t(H / gu_info.block_elems) * gu_info.block_bytes
+                    : std::uint64_t(H) * (gu_type == 1 ? 2 : (gu_type == 30 ? 2 : 4));
+                const std::uint64_t up_row = gu_row; // same geometry
+                const std::uint64_t dn_row = dn_info.block_elems > 0
+                    ? std::uint64_t(FF / dn_info.block_elems) * dn_info.block_bytes
+                    : std::uint64_t(FF) * (dn_type == 1 ? 2 : (dn_type == 30 ? 2 : 4));
+                const std::uint64_t gu_stride = std::uint64_t(FF) * gu_row;
+                const std::uint64_t up_stride = std::uint64_t(FF) * up_row;
+                const std::uint64_t dn_stride = std::uint64_t(H) * dn_row;
+                std::vector<float> act(static_cast<std::size_t>(FF));
+                for (int t = 0; t < T; ++t) {
+                    float* dst = proj + std::size_t(t) * H;
+                    for (int h = 0; h < H; ++h) dst[h] = 0.0f;
+                    const float* xt = norm + std::size_t(t) * H;
+                    for (int j = 0; j < topk; ++j) {
+                        const int e = route_ids[static_cast<std::size_t>(j) * T + t];
+                        const float coeff = route_weights[static_cast<std::size_t>(j) * T + t];
+                        if (e < 0) continue;
+                        const std::uint8_t* gp = gu_ptr + std::uint64_t(e) * gu_stride;
+                        const std::uint8_t* up_e = up_ptr + std::uint64_t(e) * up_stride;
+                        const std::uint8_t* dp = dn_ptr + std::uint64_t(e) * dn_stride;
+                        // gate/up → silu(gate)*up → act
+                        for (int i = 0; i < FF; ++i) {
+                            float gv = 0.0f, uv = 0.0f;
+                            if (!ops::host::dot_stored_row(gu_type, gp + std::uint64_t(i) * gu_row,
+                                                           xt, H, gv)) {
+                                std::vector<float> wv(static_cast<std::size_t>(H));
+                                ops::host::dequant_row_host(gu_type,
+                                    gp + std::uint64_t(i) * gu_row, H, wv.data());
+                                for (int d = 0; d < H; ++d) gv += wv[d] * xt[d];
+                            }
+                            if (!ops::host::dot_stored_row(up_type, up_e + std::uint64_t(i) * up_row,
+                                                           xt, H, uv)) {
+                                std::vector<float> wv(static_cast<std::size_t>(H));
+                                ops::host::dequant_row_host(up_type,
+                                    up_e + std::uint64_t(i) * up_row, H, wv.data());
+                                for (int d = 0; d < H; ++d) uv += wv[d] * xt[d];
+                            }
+                            act[static_cast<std::size_t>(i)] =
+                                (gv / (1.0f + std::exp(-gv))) * uv;
+                        }
+                        // down: H outputs from FF inputs
+                        for (int h = 0; h < H; ++h) {
+                            float y = 0.0f;
+                            if (!ops::host::dot_stored_row(dn_type, dp + std::uint64_t(h) * dn_row,
+                                                           act.data(), FF, y)) {
+                                std::vector<float> wv(static_cast<std::size_t>(FF));
+                                ops::host::dequant_row_host(dn_type,
+                                    dp + std::uint64_t(h) * dn_row, FF, wv.data());
+                                for (int d = 0; d < FF; ++d) y += wv[d] * act[d];
+                            }
+                            dst[h] += coeff * y;
+                        }
+                    }
+                }
+            }
+
+            // Residual add (FFN)
+            if (c.muse && w.ffn_post_norm) {
+                // Muse post-FFN RMSNorm then add to x
+                auto pn = dequant_weight(w.ffn_post_norm, H);
+                for (int t = 0; t < T; ++t) {
+                    float* pt = proj + std::size_t(t) * H;
+                    double ss = 0.0;
+                    for (int i = 0; i < H; ++i) ss += double(pt[i]) * double(pt[i]);
+                    const float rinv = 1.0f / std::sqrt(float(ss / H) + c.post_eps);
+                    for (int i = 0; i < H; ++i)
+                        x[std::size_t(t) * H + i] += pt[i] * rinv * pn[i];
+                }
+            } else {
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < H; ++i)
+                        x[std::size_t(t) * H + i] += proj[std::size_t(t) * H + i];
+            }
+        }
     }
 
     void dense_forward_chunk(const std::vector<int>& ids, int pos0,
@@ -11805,6 +12250,74 @@ struct GenericRuntime::Impl {
         if (rows <= 0) return;
         const rocminfer::families::dense::DenseConfig& c = dense;
         auto* norm = norm_buf.as<float>();
+        if (cpu_backend_enabled()) {
+            // Host RMSNorm + linear projection + optional muse scaling.
+            std::vector<float> nwgt(static_cast<std::size_t>(c.hidden), 1.0f);
+            if (dense_output_norm) {
+                const auto* nw = files.at(dense_output_norm->part, dense_output_norm->file_offset,
+                                          dense_output_norm->nbytes);
+                const std::uint32_t nwt = gemm_type_id(dense_output_norm->type);
+                if (!ops::host::dequant_row_host(nwt, nw, c.hidden, nwgt.data()))
+                    throw std::runtime_error("CPU backend: output norm dequant failed");
+            }
+            const float eps = c.eps;
+            for (int r = 0; r < rows; ++r) {
+                const float* hr = hidden_rows + std::size_t(r) * c.hidden;
+                float* nr = norm + std::size_t(r) * c.hidden;
+                double ss = 0.0;
+                for (int i = 0; i < c.hidden; ++i) ss += double(hr[i]) * double(hr[i]);
+                const float rinv = 1.0f / std::sqrt(float(ss / c.hidden) + eps);
+                for (int i = 0; i < c.hidden; ++i)
+                    nr[i] = hr[i] * rinv * (nwgt.empty() ? 1.0f : nwgt[static_cast<std::size_t>(i)]);
+            }
+            // Linear projection: vocab × hidden
+            const std::uint8_t* wp = files.at(dense_output->part, dense_output->file_offset,
+                                              dense_output->nbytes);
+            const std::uint32_t wpt = gemm_type_id(dense_output->type);
+            float* logits = logits_buf.as<float>();
+            for (int r = 0; r < rows; ++r) {
+                const float* nr = norm + std::size_t(r) * c.hidden;
+                float* lr = logits + std::size_t(r) * c.vocab;
+                for (int v = 0; v < c.vocab; ++v) {
+                    const auto info = artifact::gguf_type_info(wpt);
+                    std::uint64_t row_bytes;
+                    if (info.block_elems > 0)
+                        row_bytes = std::uint64_t(c.hidden / info.block_elems) * info.block_bytes;
+                    else
+                        row_bytes = std::uint64_t(c.hidden) * (wpt == 1 ? 2 : (wpt == 30 ? 2 : 4));
+                    float val = 0.0f;
+                    if (!ops::host::dot_stored_row(wpt, wp + std::uint64_t(v) * row_bytes,
+                                                   nr, c.hidden, val)) {
+                        std::vector<float> wvals(static_cast<std::size_t>(c.hidden));
+                        if (ops::host::dequant_row_host(wpt,
+                                wp + std::uint64_t(v) * row_bytes, c.hidden, wvals.data())) {
+                            for (int i = 0; i < c.hidden; ++i)
+                                val += wvals[static_cast<std::size_t>(i)] * nr[i];
+                        } else {
+                            throw std::runtime_error("CPU backend: unsupported output quant " +
+                                                     std::to_string(wpt));
+                        }
+                    }
+                    lr[v] = val;
+                }
+            }
+            if (c.muse) {
+                if (c.logit_scale != 1.0f) {
+                    for (int r = 0; r < rows; ++r)
+                        for (int v = 0; v < c.vocab; ++v)
+                            logits[std::size_t(r) * c.vocab + v] *= c.logit_scale;
+                }
+                if (c.logit_softcap > 0.0f) {
+                    const float cap = c.logit_softcap;
+                    for (int r = 0; r < rows; ++r)
+                        for (int v = 0; v < c.vocab; ++v) {
+                            float& x = logits[std::size_t(r) * c.vocab + v];
+                            x = cap * std::tanh(x / cap);
+                        }
+                }
+            }
+            return;
+        }
         ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(hidden_rows, dense_output_norm_dev.as<float>(),
                                                  c.eps, rows, c.hidden, norm, stream.handle()),
                           "ggml.rmsnorm", rows, c.hidden, c.hidden);
@@ -11885,6 +12398,7 @@ struct GenericRuntime::Impl {
     // True when the token embedding can be gathered from a device-resident source,
     // which is what the device-chained decode requires.
     bool dense_chain_ready() {
+        if (cpu_backend_enabled()) return false; // device chain requires GPU
         if (!cache || !dense_tok_embd) return false;
         if (cache->pinned_tensor_ptr(*dense_tok_embd) != nullptr) return true;
         return gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
@@ -21489,6 +22003,10 @@ struct GenericRuntime::Impl {
     void copy_logits_rows_to_host(float* dst, int count) {
         const std::size_t bytes = std::size_t(count) * 4;
         if (bytes > logits_pin.bytes()) logits_pin = PinnedBuffer::allocate(bytes, 0);
+        if (cpu_backend_enabled()) {
+            std::memcpy(dst, logits_buf.data(), bytes);
+            return;
+        }
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(logits_pin.data(), logits_buf.data(), bytes,
                                         hipMemcpyDeviceToHost, stream.handle()));
         stream.synchronize();
@@ -21505,6 +22023,19 @@ struct GenericRuntime::Impl {
     void argmax_logits_rows_to_host(std::int32_t* dst, int rows, int valid) {
         if (rows <= 0) return;
         const int V = vocab_size();
+        if (cpu_backend_enabled()) {
+            const float* src = logits_buf.as<float>();
+            for (int r = 0; r < rows; ++r) {
+                const float* row = src + std::size_t(r) * V;
+                int best = 0;
+                float bv = row[0];
+                for (int v = 1; v < valid; ++v) {
+                    if (row[v] > bv) { bv = row[v]; best = v; }
+                }
+                dst[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(best);
+            }
+            return;
+        }
         ops::ggml::argmax_rows_f32(logits_buf.as<float>(), rows, V, valid,
                                    argmax_ids_dev.as<std::int32_t>(), stream.handle());
         const std::size_t bytes = std::size_t(rows) * 4;
@@ -22786,12 +23317,16 @@ struct GenericRuntime::Impl {
         } else if (families::family_kind(arch) == families::FamilyKind::dense || families::family_kind(arch) == families::FamilyKind::dense || families::family_kind(arch) == families::FamilyKind::dense) {
             for (int l = 0; l < dense.layers; ++l) {
                 rocminfer::families::dense::DenseLayer& w = dense_layers[static_cast<std::size_t>(l)];
-                if (w.k_cache.data())
-                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
-                                                    stream.handle()));
-                if (w.v_cache.data())
-                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.v_cache.data(), 0, w.v_cache.bytes(),
-                                                    stream.handle()));
+                if (w.k_cache.data()) {
+                    if (cpu_backend_enabled()) std::memset(w.k_cache.data(), 0, w.k_cache.bytes());
+                    else ROCMINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
+                                                            stream.handle()));
+                }
+                if (w.v_cache.data()) {
+                    if (cpu_backend_enabled()) std::memset(w.v_cache.data(), 0, w.v_cache.bytes());
+                    else ROCMINFER_HIP_CHECK(hipMemsetAsync(w.v_cache.data(), 0, w.v_cache.bytes(),
+                                                            stream.handle()));
+                }
             }
         } else if (families::family_kind(arch) == families::FamilyKind::qwen4exp) {
             if (multi_seq_kv) {

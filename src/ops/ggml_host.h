@@ -797,4 +797,177 @@ inline bool moe_swiglu_host_expert(std::uint32_t gu_type, const std::uint8_t* ga
     return true;
 }
 
+// Dequantize one stored block into a float array (up to 32 values).
+// Returns the number of values written (block_elems), or 0 if unsupported.
+inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float* out) {
+    switch (type) {
+    case 1: // F16
+        out[0] = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+        return 1;
+    case 30: // BF16
+        {   std::uint32_t bits = std::uint32_t(blk[1]) << 24 | std::uint32_t(blk[0]) << 16;
+            std::memcpy(out, &bits, 4); // bf16 → f32 by zero-extending mantissa
+            out[0] *= 1.0f; // normalize denormals
+            // Actually need proper bf16→f32: the bits are sign(1) exp(8) man(7) → f32 sign(1) exp(8) man(23)
+            // BF16 is just the top 16 bits of F32, so: f32_bits = bf16 << 16
+            std::uint32_t f32_bits = (std::uint32_t(blk[1]) << 24) | (std::uint32_t(blk[0]) << 16);
+            std::memcpy(&out[0], &f32_bits, 4);
+        }
+        return 1;
+    case 2: // Q4_0 (32 values, 18 bytes)
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < 16; ++j) {
+                out[j]      = d * float(int(blk[2 + j] & 0xF) - 8);
+                out[j + 16] = d * float(int(blk[2 + j] >> 4) - 8);
+            }
+        }
+        return 32;
+    case 8: // Q8_0 (32 values, 34 bytes)
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < 32; ++j) {
+                const int v = blk[2 + j] < 128 ? int(blk[2 + j]) : int(blk[2 + j]) - 256;
+                out[j] = d * float(v);
+            }
+        }
+        return 32;
+    case 6: // Q5_0 (32 values, 22 bytes)
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const std::uint8_t* qh = blk + 2;
+            const std::uint8_t* ql = blk + 6;
+            for (int j = 0; j < 32; ++j) {
+                const int nib = j < 16 ? (ql[j] & 0xF) : (ql[j - 16] >> 4);
+                const int hi = (qh[j >> 3] >> (j & 7)) & 1;
+                out[j] = d * float((nib | (hi << 4)) - 16);
+            }
+        }
+        return 32;
+    case 12: // Q4_K (256 values, 144 bytes)
+        {   // Q4_K layout: 2 scales (f16 d,dmin) + 12 bytes scale/min nibbles + 128 packed nibbles
+            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const float dmin = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
+            const std::uint8_t* scales = blk + 4;
+            const std::uint8_t* qs = blk + 16; // 128 bytes of packed 4-bit weights
+            for (int j = 0; j < 256; ++j) {
+                const int block_idx = j / 32;
+                int sc, mn;
+                scale_min_k4(scales, block_idx, sc, mn);
+                const float block_d = d * sc;
+                const float block_m = dmin * mn;
+                const int q_idx = (j % 32);
+                const int byte_idx = block_idx * 16 + (q_idx / 2);
+                const int nib = (q_idx & 1) ? (qs[byte_idx] >> 4) : (qs[byte_idx] & 0xF);
+                out[j] = block_d * float(nib - 8) + block_m;
+            }
+        }
+        return 256;
+    case 14: // Q6_K (256 values, 210 bytes)
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const std::uint8_t* ql = blk + 2;    // 128 bytes low nibbles
+            const std::uint8_t* qh = blk + 130;  // 64 bytes high nibbles
+            const std::int8_t* scales = reinterpret_cast<const std::int8_t*>(blk + 194); // 16 bytes
+            for (int j = 0; j < 256; ++j) {
+                const int block_idx = j / 32;
+                const int q_idx = j % 32;
+                const int byte_idx = block_idx * 16 + (q_idx / 2);
+                int low = (q_idx & 1) ? (ql[byte_idx] >> 4) : (ql[byte_idx] & 0xF);
+                int hi = (qh[block_idx * 16 + (q_idx / 2)] >> ((q_idx & 1) ? 4 : 0)) & 0xF;
+                int val = (hi << 4) | low;
+                val -= 32;
+                out[j] = d * float(scales[block_idx]) * float(val);
+            }
+        }
+        return 256;
+    case 13: // Q5_K (256 values, 176 bytes)
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const float dmin = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
+            const std::uint8_t* scales = blk + 4;
+            const std::uint8_t* qh = blk + 16;   // 32 bytes high bits
+            const std::uint8_t* qs = blk + 48;  // 128 bytes packed nibbles
+            for (int j = 0; j < 256; ++j) {
+                const int block_idx = j / 32;
+                int sc, mn;
+                scale_min_k4(scales, block_idx, sc, mn);
+                const float block_d = d * sc;
+                const float block_m = dmin * mn;
+                const int q_idx = j % 32;
+                const int byte_idx = block_idx * 16 + (q_idx / 2);
+                const int nib = (q_idx & 1) ? (qs[byte_idx] >> 4) : (qs[byte_idx] & 0xF);
+                const int hi = (qh[block_idx * 4 + (q_idx / 8)] >> (q_idx & 7)) & 1;
+                out[j] = block_d * float((nib | (hi << 4)) - 16) + block_m;
+            }
+        }
+        return 256;
+    case 0: // F32
+        std::memcpy(out, blk, 4);
+        return 1;
+    default:
+        // For unsupported types, zero-fill (caller should check return).
+        return 0;
+    }
+}
+
+// Dequantize a full row (dims[0] elements) from stored format to F32.
+// `out` must hold at least dims[0] floats. Returns true on success.
+inline bool dequant_row_host(std::uint32_t type, const std::uint8_t* row,
+                             int row_elems, float* out) {
+    const int be = stored_block_elems(type);
+    const int bb = stored_block_bytes(type);
+    if (be == 0 || bb == 0) {
+        // Try F16/BF16/F32 directly
+        if (type == 1) { // F16
+            for (int i = 0; i < row_elems; ++i)
+                out[i] = fp16_to_f32(std::uint16_t(row[i*2] | (row[i*2+1] << 8)));
+            return true;
+        }
+        if (type == 30) { // BF16
+            for (int i = 0; i < row_elems; ++i) {
+                std::uint32_t bits = (std::uint32_t(row[i*2+1]) << 24) | (std::uint32_t(row[i*2]) << 16);
+                std::memcpy(&out[i], &bits, 4);
+            }
+            return true;
+        }
+        if (type == 0) { // F32
+            std::memcpy(out, row, std::size_t(row_elems) * 4);
+            return true;
+        }
+        return false;
+    }
+    const int nblocks = row_elems / be;
+    for (int b = 0; b < nblocks; ++b) {
+        float tmp[256];
+        const int n = dequant_block_host(type, row + std::size_t(b) * bb, tmp);
+        if (n <= 0) return false;
+        for (int j = 0; j < n && b * be + j < row_elems; ++j)
+            out[b * be + j] = tmp[j];
+    }
+    return true;
+}
+
+// Host linear layer: output[rows][out_dim] = weight[rows][in_dim] × input[in_dim].
+// Uses dot_stored_row for AVX2-accelerated quantized dot products.
+// weight is the stored (quantized) tensor data, accessed via files.at().
+inline void linear_host(std::uint32_t weight_type, const std::uint8_t* weight,
+                        int rows, int in_dim, const float* input, float* output) {
+    const int be = stored_block_elems(weight_type);
+    const int bb = stored_block_bytes(weight_type);
+    std::uint64_t row_bytes;
+    if (be > 0) row_bytes = std::uint64_t(in_dim / be) * bb;
+    else if (weight_type == 1) row_bytes = std::uint64_t(in_dim) * 2; // F16
+    else if (weight_type == 30) row_bytes = std::uint64_t(in_dim) * 2; // BF16
+    else row_bytes = std::uint64_t(in_dim) * 4; // F32 fallback
+    for (int r = 0; r < rows; ++r) {
+        const std::uint8_t* wrow = weight + std::uint64_t(r) * row_bytes;
+        float dot_val = 0.0f;
+        // dot_stored_row handles all quant types with AVX2
+        if (!dot_stored_row(weight_type, wrow, input, in_dim, dot_val)) {
+            // Fallback: dequant + dot
+            std::vector<float> wvals(static_cast<std::size_t>(in_dim));
+            if (dequant_row_host(weight_type, wrow, in_dim, wvals.data())) {
+                for (int i = 0; i < in_dim; ++i) dot_val += wvals[static_cast<std::size_t>(i)] * input[i];
+            }
+        }
+        output[static_cast<std::size_t>(r)] = dot_val;
+    }
+}
+
 } // namespace rocminfer::ops::host

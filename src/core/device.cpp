@@ -119,20 +119,25 @@ void Stream::synchronize() const {
     ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream_));
 }
 void Stream::wait_event(const Event& event) const {
+    if (cpu_backend_enabled()) return; // no-op
     ROCMINFER_HIP_CHECK(hipStreamWaitEvent(stream_, event.event_, 0));
 }
 
 Event::Event() {
-    ROCMINFER_HIP_CHECK(hipEventCreateWithFlags(&event_, hipEventDefault));
+    if (cpu_backend_enabled()) {
+        event_ = nullptr; // CPU mode: events are no-ops (everything is synchronous)
+    } else {
+        ROCMINFER_HIP_CHECK(hipEventCreateWithFlags(&event_, hipEventDefault));
+    }
 }
 Event::Event(const Device&) : Event() {}
 Event::~Event() {
-    if (event_) (void)hipEventDestroy(event_);
+    if (event_ && !cpu_backend_enabled()) (void)hipEventDestroy(event_);
 }
 Event::Event(Event&& other) noexcept : event_(other.event_) { other.event_ = nullptr; }
 Event& Event::operator=(Event&& other) noexcept {
     if (this != &other) {
-        if (event_) (void)hipEventDestroy(event_);
+        if (event_ && !cpu_backend_enabled()) (void)hipEventDestroy(event_);
         event_ = other.event_;
         other.event_ = nullptr;
     }
@@ -140,16 +145,22 @@ Event& Event::operator=(Event&& other) noexcept {
 }
 void Event::record(const Stream& stream) const { record(stream.handle()); }
 void Event::record(hipStream_t stream) const {
+    if (cpu_backend_enabled()) return; // no-op
     ROCMINFER_HIP_CHECK(hipEventRecord(event_, stream));
 }
-void Event::synchronize() const { ROCMINFER_HIP_CHECK(hipEventSynchronize(event_)); }
+void Event::synchronize() const {
+    if (cpu_backend_enabled()) return;
+    ROCMINFER_HIP_CHECK(hipEventSynchronize(event_));
+}
 bool Event::ready() const {
+    if (cpu_backend_enabled()) return true;
     hipError_t e = hipEventQuery(event_);
     if (e == hipSuccess) return true;
     if (e == hipErrorNotReady) return false;
     throw_hip(e, "hipEventQuery", __FILE__, __LINE__);
 }
 float Event::elapsed_ms(const Event& start) const {
+    if (cpu_backend_enabled()) return 0.0f;
     float ms = 0.0f;
     ROCMINFER_HIP_CHECK(hipEventElapsedTime(&ms, start.event_, event_));
     return ms;

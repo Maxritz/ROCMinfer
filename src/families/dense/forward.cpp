@@ -170,7 +170,9 @@ void GenericRuntime::Impl::init_dense() {
                 inv[static_cast<std::size_t>(p)] /= factors[static_cast<std::size_t>(p)];
         }
         inv_freq_dev = DeviceBuffer::allocate(static_cast<std::size_t>(half) * 4, "inv_freq");
-        {
+        if (cpu_backend_enabled()) {
+            std::memcpy(inv_freq_dev.data(), inv.data(), inv.size() * 4);
+        } else {
             PinnedBuffer pin = PinnedBuffer::allocate(inv.size() * 4, 0);
             std::memcpy(pin.data(), inv.data(), inv.size() * 4);
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(inv_freq_dev.data(), pin.data(), inv.size() * 4,
@@ -207,16 +209,20 @@ void GenericRuntime::Impl::init_dense() {
             dense_gather_w_dev = DeviceBuffer::allocate(routes * 4, "dense_gather_w");
         }
         std::uint64_t kv_bytes = 0;
+        const bool cpu_kv = cpu_backend_enabled();
         for (int l = 0; l < c.layers; ++l) {
             rocminfer::families::dense::DenseLayer& w = dense_layers[static_cast<std::size_t>(l)];
-            std::size_t kb = std::size_t(max_context) * KV * 2;
+            // CPU backend stores KV cache in F32 (4 bytes/elem) for accuracy and
+            // simplicity; GPU path uses bf16 (2 bytes/elem) or rot4 quantization.
+            std::size_t kb = cpu_kv ? std::size_t(max_context) * KV * 4
+                                    : std::size_t(max_context) * KV * 2;
             std::size_t vb = kb;
-            if (generic_kv_rot4) {
+            if (!cpu_kv && generic_kv_rot4) {
                 kb = ops::ggml::kv_rot_bytes(max_context, c.kv_heads, c.head_dim, generic_rot_k_bits);
                 vb = ops::ggml::kv_rot_bytes(max_context, c.kv_heads, c.head_dim, generic_rot_v_bits);
             }
-            w.k_cache = DeviceBuffer::allocate(kb, "dense_k_cache");
-            w.v_cache = DeviceBuffer::allocate(vb, "dense_v_cache");
+            w.k_cache = DeviceBuffer::allocate(kb, cpu_kv ? "dense_cpu_k_cache" : "dense_k_cache");
+            w.v_cache = DeviceBuffer::allocate(vb, cpu_kv ? "dense_cpu_v_cache" : "dense_v_cache");
             w.k_cache.zero(stream);
             w.v_cache.zero(stream);
             kv_bytes += kb + vb;
