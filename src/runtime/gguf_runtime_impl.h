@@ -18665,18 +18665,22 @@ struct GenericRuntime::Impl {
             inner_loop_reg_ = (!lr || !*lr || lr[0] == 'u') ? 0 : (lr[0] == 'm') ? 1 : 2;
             const char* eta = std::getenv("ROCMINFER_RDNA2_LOOP_ETA");
             inner_loop_eta_ = (eta && *eta) ? std::max(0.01f, std::min(0.99f, float(std::atof(eta)))) : 0.3f;
+        }
+        // Independent feature flags — parsed every call (not gated by inner_loop_r_ < 0)
+        // so they work even when autotune has set inner_loop_r_ >= 0.
+        {
             const char* ptl = std::getenv("ROCMINFER_RDNA2_LOOP_PER_TOKEN");
-            per_token_loop_ = (ptl && *ptl && ptl[0] != '0');
+            if (ptl && *ptl) per_token_loop_ = ptl[0] != '0';
             const char* lct = std::getenv("ROCMINFER_RDNA2_LOOP_CONFIDENCE");
-            loop_confidence_threshold_ = (lct && *lct) ? std::max(0.05f, std::min(0.95f, float(std::atof(lct)))) : 0.5f;
+            if (lct && *lct) loop_confidence_threshold_ = std::max(0.05f, std::min(0.95f, float(std::atof(lct))));
             const char* lee = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT");
-            loop_early_exit_ = (lee && *lee && lee[0] != '0');
+            if (lee && *lee) loop_early_exit_ = lee[0] != '0';
             const char* leep = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS");
-            loop_early_exit_eps_ = (leep && *leep) ? std::max(1e-5f, std::min(0.5f, float(std::atof(leep)))) : 0.01f;
+            if (leep && *leep) loop_early_exit_eps_ = std::max(1e-5f, std::min(0.5f, float(std::atof(leep))));
             const char* erb = std::getenv("ROCMINFER_RDNA2_ELBOW_ROUTING");
-            elbow_routing_ = (erb && *erb && erb[0] != '0');
+            if (erb && *erb) elbow_routing_ = erb[0] != '0';
             const char* emk = std::getenv("ROCMINFER_RDNA2_ELBOW_MIN_KEEP");
-            elbow_min_keep_ = (emk && *emk) ? std::max(0.0f, std::min(1.0f, float(std::atof(emk)))) : 1.0f;
+            if (emk && *emk) elbow_min_keep_ = std::max(0.0f, std::min(1.0f, float(std::atof(emk))));
         }
         const bool q3_inner_loop = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_ &&
                                    inner_loop_end_ <= q3_layers_total;
@@ -19098,14 +19102,17 @@ struct GenericRuntime::Impl {
                              : (lr[0] == 'm') ? 1 : 2;
             const char* eta = std::getenv("ROCMINFER_RDNA2_LOOP_ETA");
             inner_loop_eta_ = (eta && *eta) ? std::max(0.01f, std::min(0.99f, float(std::atof(eta)))) : 0.3f;
+        }
+        // Independent feature flags — parsed every call (not gated by inner_loop_r_ < 0).
+        {
             const char* ptl = std::getenv("ROCMINFER_RDNA2_LOOP_PER_TOKEN");
-            per_token_loop_ = (ptl && *ptl && ptl[0] != '0');
+            if (ptl && *ptl) per_token_loop_ = ptl[0] != '0';
             const char* lct = std::getenv("ROCMINFER_RDNA2_LOOP_CONFIDENCE");
-            loop_confidence_threshold_ = (lct && *lct) ? std::max(0.05f, std::min(0.95f, float(std::atof(lct)))) : 0.5f;
+            if (lct && *lct) loop_confidence_threshold_ = std::max(0.05f, std::min(0.95f, float(std::atof(lct))));
             const char* lee = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT");
-            loop_early_exit_ = (lee && *lee && lee[0] != '0');
+            if (lee && *lee) loop_early_exit_ = lee[0] != '0';
             const char* leep = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS");
-            loop_early_exit_eps_ = (leep && *leep) ? std::max(1e-5f, std::min(0.5f, float(std::atof(leep)))) : 0.01f;
+            if (leep && *leep) loop_early_exit_eps_ = std::max(1e-5f, std::min(0.5f, float(std::atof(leep))));
         }
         const bool inner_loop_active = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_;
         if (inner_loop_active && loop_baseline_buf.bytes() < std::size_t(T) * H * 4u)

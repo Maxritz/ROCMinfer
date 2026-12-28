@@ -48,21 +48,33 @@ The packed format (5.2 GB) uses Fermion's trellis codebook compression:
 This requires a HIP trellis decoder kernel (`trellis_decode_f32`) + rotated-input
 quantization. **Future work** — see §Trellis kernel design below.
 
-## Draft head (speculative decoding) — works today
+## Draft head (speculative decoding) — likely works, needs verification
 
 Neutrino-2's draft head is a 3-layer transformer that reads **4 states per
 token**: the output after each of the 3 loop passes + the final output. It
 predicts the next 3 tokens, which the target verifies in one batched forward.
 
-RocmInfer's DSpark infrastructure **already implements this exact mechanism**:
+RocmInfer's DSpark infrastructure implements this exact tap mechanism:
 - `InkDs::target_visits` — which visits (loop passes) to tap
 - `InkDs::tap_after` — maps each visit to a tap slot
 - `InkDs::tap_ptrs[8]` — device pointers to the captured states
 - At line ~17482 of `gguf_runtime_impl.h`, the inkling2 forward path captures
   each loop pass's output into `tap_ptrs[]` for the drafter to read
 
-The converted draft head GGUF (`just convert-draft` in neutrino2-vulkan, produces
-a `dflash`-architecture drafter) loads via the existing DSpark path:
+**However**, RocmInfer's DSpark loader (`prepare_inkling_dspark()`) has specific
+requirements that the converted draft head GGUF must meet:
+- `general.architecture` must be `dflash`
+- No `dspark_fuse.weight` tensor (old layout)
+- No `sample_from_anchor`, no confidence heads
+- `markov_rank` must be 256
+- Drafter geometry must match the target's visits
+
+The neutrino2-vulkan converter (`convert-draft`) produces a llama.cpp-compatible
+GGUF. If it sets `general.architecture=dflash` and the required metadata, it loads
+directly. **This needs verification** — test by loading the converted draft GGUF
+and checking for the DSpark validation errors above.
+
+To load (if compatible):
 
 ```cpp
 EngineOptions opts;

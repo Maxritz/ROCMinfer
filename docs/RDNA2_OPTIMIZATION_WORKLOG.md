@@ -2123,3 +2123,57 @@ src/runtime/gguf_runtime_impl.h (sample_token_host, find_elbow, elbow_routing_
 fields + env parsing + q3 grouping filter), src/runtime/gguf_runtime.cpp
 (run_head sampling + per-token loop gate), src/runtime/engine.cpp (RSA temperature),
 docs/research/NEUTRINO2_SUPPORT.md, docs/research/ARXIV_ML_TECHS_EVALUATION.md.
+
+---
+
+### §44.21 Full implementation audit + env parsing bug fix (2026-12-27)
+
+Comprehensive audit of all 11 features across 11 commits. Found and fixed one
+critical bug; documented two known limitations.
+
+**BUG FIXED — env parsing gating (critical):**
+`elbow_routing_`, `per_token_loop_`, `loop_early_exit_`, `loop_confidence_threshold_`,
+`loop_early_exit_eps_` were parsed INSIDE the `if (inner_loop_r_ < 0)` guard in
+both qwen3moe and qwen35moe forward paths. When `autotune_inner_loop()` calls
+`set_inner_loop()`, it sets `inner_loop_r_ >= 0`, so the entire env block was
+skipped on subsequent calls — these features silently didn't work if autotune
+ran first.
+
+Fix: split the env parsing. Loop-specific vars (inner_loop_r_, start, end, reg,
+eta) stay gated by `inner_loop_r_ < 0` (so autotune can override). Independent
+feature flags (per_token_loop_, confidence, early_exit, elbow_routing) are parsed
+unconditionally in a separate block. Applied to both qwen3moe and qwen35moe paths.
+
+**KNOWN LIMITATION 1 — elbow routing is qwen3moe-only:**
+The elbow routing filter (zeroing low-confidence expert weights) is implemented
+only in the qwen3moe MoE grouping path. The qwen35moe path has a different
+routing mechanism (GDN-based) and doesn't have the elbow filter. This is a
+partial implementation — extending to qwen35moe requires understanding its
+specific routing path.
+
+**KNOWN LIMITATION 2 — elbow routing has no compute savings yet:**
+Elbow routing zeros weights but doesn't skip the expert matmul (counts include
+zeroed routes, so the expert is still dispatched). The scatter-add correctly
+produces zero contribution (weight=0), so output is correct. The 5.3% latency
+savings from the paper requires a kernel-level change to skip zero-weight routes
+in the grouped dispatch. Documented as future work.
+
+**KNOWN LIMITATION 3 — Neutrino-2 draft head needs verification:**
+The dense model loads via inkling2_loop (verified architecture match). The draft
+head loads via DSpark, but DSpark has specific requirements (dflash architecture,
+markov_rank=256, no confidence heads, etc.). The neutrino2-vulkan converter may
+or may not produce a compatible GGUF. Updated NEUTRINO2_SUPPORT.md to say "needs
+verification" instead of "works today."
+
+**Audit results — all features verified end-to-end:**
+1. lerp_inplace kernel: ✅ complete
+2. rel_l1_change kernel: ✅ complete (two-pass reduction)
+3. Inner loop qwen3moe: ✅ complete (while-loop, baseline save, lerp, loop-back)
+4. Inner loop qwen35moe: ✅ complete (same pattern, uses stream_h correctly)
+5. Autotune: ✅ complete (baseline + candidate sweep + NaN check + L1 scoring)
+6. Per-token loop: ✅ complete (probe + confidence gate + 1-step lag)
+7. InfiLoop early-exit: ✅ complete (both q3 and q35m paths)
+8. RSA: ✅ complete (population + aggregation + temperature diversity)
+9. Temperature sampling: ✅ complete (temp/top_k/top_p/seed + sampler)
+10. Elbow routing: ⚠️ qwen3moe only, no compute savings (correct output)
+11. Neutrino-2 dense: ✅ loads via inkling2_loop; draft head: ⚠️ needs verification
