@@ -189,24 +189,38 @@ __device__ __forceinline__ __half mxfp4_e8m0_half(unsigned e) {
 }
 
 // E2M1 code -> FP16 bit pattern. The codebook is the 16-entry table
-// {0, .5, 1, 1.5, 2, 3, 4, 6} with sign in bit 3. This is written as register
-// arithmetic rather than __constant__ because divergent constant loads serialize
-// on AMD GPUs.
+// {0, .5, 1, 1.5, 2, 3, 4, 6} with sign in bit 3.
+//
+// Every E2M1 magnitude has low byte 0x00 as FP16; only the high byte varies:
+//   mag 0..7 -> high byte {0x00, 0x38, 0x3C, 0x3E, 0x40, 0x42, 0x44, 0x46}
+// and the sign is bit 15. The two 32-bit tables below hold those eight high bytes, so
+// V_PERM_B32 (__builtin_amdgcn_perm) performs the lookup in one instruction:
+// byte 0 of the result is always table[0] = 0x00 (the half's low byte), bytes 1/3 are the
+// high bytes of the two codes. This mirrors the IQ4_NL nibble lookup (iq4nl_lookup4).
+namespace mxfp4_lut {
+constexpr std::uint32_t kHigh03 = 0x3E3C3800u; // high bytes of magnitudes 0..3
+constexpr std::uint32_t kHigh47 = 0x46444240u; // high bytes of magnitudes 4..7
+} // namespace mxfp4_lut
+
 __device__ __forceinline__ unsigned short mxfp4_e2m1_half_bits(unsigned n) {
-    const unsigned mag = n & 7u;
-    if (mag == 0u) return static_cast<unsigned short>((n & 8u) << 12);
-    const unsigned exp = 14u + (mag >> 1); // half biased exponent: .5 -> 14, 1 -> 15, ...
-    const unsigned mant = (mag > 1u && (mag & 1u)) ? 0x200u : 0u;
-    return static_cast<unsigned short>(((n & 8u) << 12) | (exp << 10) | mant);
+    const std::uint32_t hi =
+        __builtin_amdgcn_perm(mxfp4_lut::kHigh47, mxfp4_lut::kHigh03, n & 7u) & 0xFFu;
+    return static_cast<unsigned short>((hi << 8) | ((n & 8u) << 12));
 }
 
 __device__ __forceinline__ __half mxfp4_e2m1_half(unsigned n) {
     return __ushort_as_half(mxfp4_e2m1_half_bits(n));
 }
 
-// Decode two E2M1 codes directly into a __half2 for V_DOT2_F32_F16.
+// Decode two E2M1 codes directly into a __half2 for V_DOT2_F32_F16 with one V_PERM_B32.
 __device__ __forceinline__ __half2 mxfp4_e2m1_half2(unsigned a, unsigned b) {
-    return __halves2half2(mxfp4_e2m1_half(a), mxfp4_e2m1_half(b));
+    const std::uint32_t sel = ((a & 7u) << 8) | ((b & 7u) << 24);
+    std::uint32_t bits =
+        __builtin_amdgcn_perm(mxfp4_lut::kHigh47, mxfp4_lut::kHigh03, sel);
+    bits |= ((a & 8u) << 12) | ((b & 8u) << 28);
+    __half2 out;
+    __builtin_memcpy(&out, &bits, sizeof(out));
+    return out;
 }
 
 // True when `v` is representable as a finite FP16 value (max 65504). Used by the grouped

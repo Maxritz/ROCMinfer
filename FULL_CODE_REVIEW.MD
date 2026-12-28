@@ -481,6 +481,56 @@ deterministic and ID-identical between the device-routed default (`47.73 / 47.12
 the host-routed `ROCMINFER_RDNA2_NO_DEV_ROUTE=1` reference (`30.61 tok/s`), and automatic budgets
 (`57.60 / 50.55 tok/s`, `cache_slots=5100`, `host_slots=4459/4417`).
 
+### 4.7 V_PERM_B32 MXFP4 LUT and multi-family prefill/decode benchmark (2026-12-28)
+
+- `mxfp4_e2m1_half_bits` / `mxfp4_e2m1_half2` in `src/ops/ggml_quant.cuh` now use one
+  `V_PERM_B32` (`__builtin_amdgcn_perm`) over two high-byte tables
+  (`0x3E3C3800`, `0x46444240`), with sign ORed into bits 15/31, mirroring `iq4nl_lookup4`.
+  MXFP4 grouped gate/up, grouped down and the 64x128 FP16 tile consume it
+  (`decode32_sub8_mxfp4_half`, `decode32_lane_mxfp4_half`).
+- Evidence: MXFP4 oracle `max_abs=2.539e-07` PASS; dispatch matrix 120 rows median ratio 0.996
+  vs pre-LUT (MXFP4 median 0.987); traced Qwen3.5-35B grouped gate/up 52.7 -> 63.2-74.3 GB/s
+  prefill and 101.7 -> 116-118 GB/s decode, identical IDs.
+- `73bab35d` amends the guard-lift commit `bbb47938` back to default `ROCMINFER_RDNA2_DEV_ROUTE_MAX_TOKENS=8`
+  because the resident path is per-route (no NT weight reuse); prefill device routing needs the
+  expert-grouped dispatch (`moe_group_routes_window_f32`).
+- Multi-family 100-token benchmark (context 512, warmup 1, `--vram-mib 8000 --host-mib 30000`,
+  prompt `What is 2+2? Answer with one number.`):
+
+| Model | Family | Prefill tok/s | Decode tok/s | Generated |
+| --- | --- | ---: | ---: | ---: |
+| Llama-3.2-1B-Instruct Q8_0 | dense/llama | 1739.5 | 228.87 | 100 |
+| Qwen3.5-9B-Q4_K_M | qwen35 | 139.3 | 44.80 | 11 (stop) |
+| Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | 73.7 | 42.89 | 100 |
+| Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI | qwen4exp | 29.4 | 18.01 | 39 (stop) |
+| DeepSeek-Coder-V2-Lite-Instruct Q4_K_M | deepseek2 | 150.5 | 41.81 | 9 (stop) |
+| DeepSeek-V4-Flash-0731 IQ2XXS | deepseek4 | 10.3 | 1.29 | 100 |
+
+- Component traces for all six models (`build/logs/trace_<name>_analysis.txt`, all
+  `trace_overflow=false`) are summarized in worklog §44.4. Headline kernel results:
+  - llama prefill `matmul_q8_0_i8_prepacked_dense_kernel` 16.44 ms at **379.5 GB/s** (96.7% of
+    prefill kernels); decode `matmul_decode_kernel` Q8_0 111.51 ms at 165.3 GB/s (97.4%).
+  - qwen35_9b prefill A8 tiled64 Q4_K/Q6_K/Q5_K at 54/61/52 GB/s; decode Q4_K/Q6_K/Q5_K
+    decode at 155/163/160 GB/s.
+  - qwen35_35b prefill grouped gate/up MXFP4 74.3 GB/s (42.4%), dense MXFP4 decode 69.1 GB/s
+    (22.3%), grouped down 116.5 GB/s (15.8%); decode dense MXFP4 decode 107.8 GB/s (29.1%),
+    grouped gate/up 116.1 GB/s (19.8%), Q6_K 159.9 GB/s (18.8%), grouped down 139.7 GB/s
+    (9.6%). `linear.ggml` host time and staging dominate the gap between kernel sum and wall.
+  - qwen_flash prefill dominated by Q5_K decode 92.6 GB/s (31.5%), grouped IQ2_XS gate/up
+    79.5 GB/s (13.8%), F32 tile64x128 13.1 GB/s (10.4%), smallrow F32 6.8 GB/s (9.7%), grouped
+    IQ4_NL 168.7 GB/s, grouped Q6_K 274.8 GB/s; decode Q5_K decode 155.4 GB/s (47.3%).
+  - deepseek2 prefill grouped Q4_K gate/up 82.8 GB/s (53.5%), down 148.0 GB/s (22.8%), dense A8
+    tiled64 Q4_K 42.6 GB/s (13.4%); decode grouped Q4_K gate/up 132.4 GB/s (29.6%), down
+    166.3 GB/s (18.0%), dense Q4_K decode 130.0 GB/s (12.1%), MLA absorb 28.1 GB/s (4.7%).
+  - deepseek4 prefill F16 tile64x128 338.70 ms (37.7%) at 6.7 GB/s (tiny grids),
+    grouped gate/up clamped IQ2_XXS 74.5 GB/s (19.9%), dense Q8_0 decode 122.0 GB/s (19.4%);
+    decode dense Q8_0 decode 523.20 ms at 178.1 GB/s (60.2%), F16 decode 95.3 GB/s (18.9%),
+    grouped gate/up clamped IQ2_XXS 129.5 GB/s (13.9%), grouped down 168.0 GB/s (6.8%);
+    98 GB H2D, 13760 host syncs, `cache_slots=7`.
+- Open anomalies recorded, not hidden: qwen_flash traced run generated `271 19` and stopped
+  after 2 tokens while the untraced run generated 39; deepseek4 IDs varied across
+  configuration/determinism checks.
+
 ---
 
 ## 5. Measured results from this session

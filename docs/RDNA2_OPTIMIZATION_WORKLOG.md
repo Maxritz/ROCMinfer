@@ -1420,3 +1420,128 @@ explained by P2; both need a baseline-build comparison before their ID change is
   the host-routed path — prefill is 90% kernel-bound per the trace above).
 - Attribution of the Flint / DeepSeek4 smoke ID changes against a build of commit `7cd524b9`'s
   predecessor (`4000fe4`).
+
+### 44. V_PERM_B32 MXFP4 decode LUT and multi-family prefill/decode benchmarks (2026-12-28)
+
+#### 44.1 V_PERM_B32 E2M1 -> FP16 LUT (`src/ops/ggml_quant.cuh`)
+
+Every E2M1 magnitude has FP16 low byte `0x00`; the high byte is
+`{0x00, 0x38, 0x3C, 0x3E, 0x40, 0x42, 0x44, 0x46}` for magnitudes 0..7 and the sign is bit 15.
+`mxfp4_e2m1_half_bits` / `mxfp4_e2m1_half2` now use one `__builtin_amdgcn_perm`
+(`V_PERM_B32`) against the two 32-bit tables `mxfp4_lut::kHigh03 = 0x3E3C3800u` and
+`mxfp4_lut::kHigh47 = 0x46444240u` instead of branching exponent/mantissa construction, mirroring
+`iq4nl_lookup4`. Byte 0/2 of the selector are 0 (table byte 0 = `0x00`, the half low byte);
+bytes 1/3 select the magnitudes; sign bits are ORed into bits 15/31. This feeds
+`decode32_sub8_mxfp4_half` (grouped gate/up and down) and `decode32_lane_mxfp4_half` (64x128
+FP16 tile).
+
+- `ops_grouped_moe_oracles`: MXFP4 gate/up `max_abs=2.539e-07 peak=2.215`, down
+  `max_abs=1.192e-07 peak=2.546` PASS; all IQ2_XS/IQ3_XXS cases and `window jobs PASS`.
+- `rocminfer_bench_matmul_dispatch.exe --quick` before vs after the LUT change:
+  120 rows, median runtime ratio **0.996**, MXFP4 median **0.987** (no regression);
+  `build/logs/bench_dispatch_final.log` vs `build/logs/bench_dispatch_vperm.log`.
+- `ctest`: **22/22 passed** (`build/logs/ctest_vperm.log`).
+- Traced Qwen3.5-35B (device-routed decode, `--tokens 16 --vram-mib 8000 --host-mib 30000`):
+  grouped gate/up MXFP4 prefill **52.7 -> 63.2-74.3 GB/s**, grouped down prefill
+  **91.9 -> 100.1-116.5 GB/s**, grouped gate/up decode **101.7 -> 116-118 GB/s**; IDs identical
+  on every run (`53983 279 5952 64700 ... 13 220 17 13`). Note: the post-LUT traced runs also
+  showed all non-MXFP4 decode kernels running ~1.5-2x slower than the earlier pre-LUT traced run
+  (e.g. Q6_K 334.6 -> 158.9 GB/s, F32 rowblock 263.0 -> 130.9 GB/s), so absolute GB/s across
+  those traces is affected by GPU clock/state variance; the controlled dispatch bench and the
+  GEMV probe (`effective_GBps=744.87`) show no card-level bandwidth change.
+
+#### 44.2 Guard-lift commit `bbb47938` -> amended `73bab35d`
+
+`bbb47938` lifted the `tokens > 8` guard on `run_grouped_moe_device_resident` to
+`ROCMINFER_RDNA2_DEV_ROUTE_MAX_TOKENS` default 64. A/B on the built binary showed the prefill
+win was not reliable and the 100-token ID parity could break, because the resident path uses a
+per-route job table (`counts[j]=1`, `max_count=1`, no NT weight reuse across routes of the same
+expert). `73bab35d` amended the default back to 8 (env override kept) with the comment explaining
+that expert-grouped dispatch (`moe_group_routes_window_f32`) is needed for prefill.
+
+#### 44.3 Requested benchmarks (plain, 100 generated tokens)
+
+Command shape (one GPU process at a time, 15 s spacing):
+
+```powershell
+.\build\rocminfer_run.exe <model> 'What is 2+2? Answer with one number.' `
+  --tokens 100 --context 512 --warmup 1 --vram-mib 8000 --host-mib 30000 --ids
+```
+
+| Model | Family | Prefill tok/s | Decode tok/s | Tokens | IDs prefix |
+| --- | --- | ---: | ---: | --- | --- |
+| Llama-3.2-1B-Instruct Q8_0 | dense/llama | **1739.5** | **228.87** | 12 + 100 | `220 19 13 3639 374 220 17 10 17 30 220` |
+| Qwen3.5-9B-Q4_K_M | qwen35 | **139.3** | **44.80** | 12 + 11 | `271 19 248044 248045 198 248045 198` |
+| Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | **73.7** | **42.89** | 12 + 100 | `271 248068 198 90700 8340 25 271 16 13 220 2972` |
+| Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI | qwen4exp | **29.4** | **18.01** | 12 + 39 | `271 248068 198 760 1156 16561 328 3710 369 220 17` |
+| DeepSeek-Coder-V2-Lite-Instruct Q4_K_M | deepseek2 | **150.5** | **41.81** | 13 + 9 | `185 185 17 10 17 317 207 19 13` |
+| DeepSeek-V4-Flash-0731 IQ2XXS | deepseek4 | **10.3** | **1.29** | 17 + 100 | `10177 22 13747 106672 19995 3362 10931 22 45390 4 12066` |
+
+All six returned `rc=0`. Logs: `build/logs/bench_<name>_plain.log`,
+summary `build/logs/bench_components_plain.log`.
+
+#### 44.4 Component traces (`--trace`, warmup + 8 tokens, same budgets)
+
+All six traces have `trace_overflow=false`. Summary:
+
+| Model | ops | launches | host_syncs | H2D MB | D2H MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llama | 4258 | 4258 | 47 | 0.1 | 0.00 |
+| qwen35_9b | 4000 | 4400 | 47 | 0.1 | 0.00 |
+| qwen35_35b | 16218 | 16838 | 687 | 4354.7 | 0.10 |
+| qwen_flash | 9532 | 10830 | 311 | 10448.0 | 0.11 |
+| deepseek2 | 10068 | 11634 | 463 | 6953.2 | 0.05 |
+| deepseek4 | 17910 | 71362 | 13760 | 98077.4 | 0.11 |
+
+Top components (device ms and effective read+write GB/s; full tables in
+`build/logs/trace_<name>_analysis.txt`):
+
+- **llama** (prefill 17.01 ms, decode 114.44 ms): prefill `matmul_q8_0_i8_prepacked_dense_kernel`
+  Q8_0 16.44 ms (96.7%) at **379.5 GB/s**; decode `matmul_decode_kernel` Q8_0 111.51 ms (97.4%)
+  at 165.3 GB/s; `attention_gqa_kernel` 1.39 ms (1.2%).
+- **qwen35_9b** (prefill 171.88 ms, decode 455.40 ms): prefill `matmul_i8_tiled64_kernel` Q4_K
+  112.47 ms (65.4%) at 53.9 GB/s, Q6_K 33.50 ms (19.5%) at 60.5, F32 tile64x128 14.67 ms (8.5%);
+  decode `matmul_decode_kernel` Q4_K 269.93 ms (59.3%) at 154.6, Q6_K 158.58 ms (34.8%) at
+  162.6, Q5_K 24.30 ms (5.3%) at 159.9.
+- **qwen35_35b** (prefill 144.09 ms, decode 238.43 ms): prefill grouped gate/up MXFP4 61.06 ms
+  (42.4%) at 74.3 GB/s, dense MXFP4 decode 32.09 ms (22.3%) at 69.1, grouped down MXFP4
+  22.78 ms (15.8%) at 116.5; decode dense MXFP4 decode 69.32 ms (29.1%) at 107.8, grouped
+  gate/up MXFP4 47.25 ms (19.8%) at 116.1, Q6_K 44.80 ms (18.8%) at 159.9, grouped down MXFP4
+  22.85 ms (9.6%) at 139.7, Q5_K 17.92 ms (7.5%) at 142.5, GDN recurrent 7.26 ms (3.0%),
+  route_topk 3.58 ms (1.5%), attention 2.63 ms (1.1%).
+- **qwen_flash** (prefill 285.76 ms, decode 135.14 ms): prefill `matmul_decode_kernel` Q5_K
+  89.96 ms (31.5%) at 92.6, grouped gate/up IQ2_XS 39.30 ms (13.8%) at 79.5, F32 tile64x128
+  29.80 ms (10.4%), `matmul_smallrow_kernel` F32 27.79 ms (9.7%), grouped down IQ2_XS 24.73 ms
+  (8.7%) at 122.2, grouped gate/up IQ4_NL 8.94 ms at 168.7, grouped gate/up Q6_K 5.83 ms at
+  **274.8**; decode Q5_K decode 63.86 ms (47.3%) at 155.4, grouped gate/up IQ2_XS 12.13 ms
+  (9.0%) at 100.1, Q5_1 8.49 ms (6.3%), grouped down IQ2_XS 8.36 ms (6.2%) at 141.3, F32
+  rowblock 6.87 ms (5.1%), `fused_gate_up_silu_kernel` Q8_0 4.88 ms (3.6%).
+- **deepseek2** (prefill 152.25 ms, decode 180.97 ms): prefill grouped gate/up Q4_K 81.42 ms
+  (53.5%) at 82.8, grouped down Q4_K 34.79 ms (22.8%) at 148.0, dense A8 tiled64 Q4_K 20.40 ms
+  (13.4%) at 42.6, MLA absorb 1.51 ms at 290.9, MLA attention shared 1.03 ms; decode grouped
+  gate/up Q4_K 53.55 ms (29.6%) at 132.4, grouped down Q4_K 32.61 ms (18.0%) at 166.3, Q4_K
+  decode 21.95 ms (12.1%) at 130.0, fused gate/up Q4_K 17.73 ms (9.8%), Q6_K 14.39 ms at
+  167.8, fused down Q4_K 12.66 ms (7.0%), MLA absorb 8.42 ms (4.7%) at 28.1, MLA decode split
+  5.60 ms (3.1%), MLA V 4.59 ms (2.5%).
+- **deepseek4** (prefill 898.73 ms, decode 869.04 ms): prefill F16 tile64x128 338.70 ms (37.7%)
+  at 6.7 GB/s (tiny grid per launch: 2216 launches, grid_sum=8168), grouped gate/up clamped
+  IQ2_XXS 178.92 ms (19.9%) at 74.5, dense Q8_0 decode 174.74 ms (19.4%) at 122.0, Q8_0 tile
+  111.34 ms (12.4%) at 48.3, grouped down IQ2_XXS 93.44 ms (10.4%) at 90.1; decode dense Q8_0
+  decode 523.20 ms (60.2%) at 178.1, F16 decode 163.82 ms (18.9%) at 95.3, grouped gate/up
+  clamped IQ2_XXS 120.75 ms (13.9%) at 129.5, grouped down IQ2_XXS 59.23 ms (6.8%) at 168.0.
+  `linear.ggml` host time was 10.6 s decode / 3.8 s prefill: this model is staging/sync-bound
+  (98 GB H2D, 13760 host syncs, `cache_slots=7`).
+
+#### 44.5 Anomalies observed (not hidden)
+
+- `qwen_flash` trace run generated `271 19` and stopped after 2 tokens, whereas the untraced
+  100-token run generated 39 tokens (`271 248068 198 760 ...`). The 3rd token in the traced
+  run was a stop token. Needs a dedicated determinism check.
+- `deepseek4` IDs depend on run configuration: `--context 256 --vram-mib 9000 --warmup 0`
+  produced `128822 5809`, while `--context 512 --vram-mib 8000 --warmup 1 --tokens 100/8`
+  produced `10177 22 13747 106672 19995 ...` and `128822 5809 ...` respectively across traced
+  and untraced runs. DeepSeek4 has `cache_slots=7` and is staging-bound; this needs a
+  dedicated determinism investigation.
+- Flint/DeepSeek4 smoke IDs differ from the older worklog §40 table; Flint's IDs are identical
+  with and without grouped MoE (`958 1285`), and DeepSeek4 is IQ2_XXS/Q2_K (not MXFP4), so
+  neither is explained by P2.

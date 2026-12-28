@@ -117,12 +117,31 @@ Qwen3.5-35B-A3B on this RX 6700 XT, prompt = 12 seeded token ids
   **131.3–132.6 / 57.60–50.55 tok/s**; all 100 IDs identical to the fixed-budget
   runs.
 
-Per-kernel trace evidence (`build/logs/qwen35_final_trace.jsonl`): dense Q6_K/Q5_K
-decode kernels run at 288–335 GB/s (75–87% of the 384 GB/s card), while the
-shared grouped MoE MXFP4 gate/up kernel runs at 52.7 GB/s in prefill and 101.7
-GB/s in decode (59.6% of prefill and 40.4% of decode kernel time with grouped
-down). The machine-readable dispatch matrix tool is
+Per-kernel trace evidence (see `docs/RDNA2_OPTIMIZATION_WORKLOG.md` §43–44 for the full
+tables): dense Q8_0 prefill reaches 379.5 GB/s (Llama-3.2-1B, 96.7% of prefill kernel time),
+dense Q6_K/Q5_K decode 155–335 GB/s, while the shared MXFP4 grouped gate/up kernel runs at
+52.7 GB/s (pre-P2 trace) / 63–74 GB/s (with the V_PERM_B32 E2M1 LUT) in prefill and
+101.7 / 116–118 GB/s in decode. The machine-readable dispatch matrix tool is
 `build/rocminfer_bench_matmul_dispatch.exe`.
+
+Multi-family 100-token benchmark (prompt `What is 2+2? Answer with one number.`,
+`--tokens 100 --context 512 --warmup 1 --vram-mib 8000 --host-mib 30000 --ids`):
+
+| Model | Family | Prefill tok/s | Decode tok/s |
+| --- | --- | ---: | ---: |
+| Llama-3.2-1B-Instruct Q8_0 | dense/llama | 1739.5 | 228.87 |
+| Qwen3.5-9B-Q4_K_M | qwen35 | 139.3 | 44.80 (11 tokens) |
+| Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | 73.7 | 42.89 |
+| Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI | qwen4exp | 29.4 | 18.01 (39 tokens) |
+| DeepSeek-Coder-V2-Lite-Instruct Q4_K_M | deepseek2 | 150.5 | 41.81 (9 tokens) |
+| DeepSeek-V4-Flash-0731 IQ2XXS | deepseek4 | 10.3 | 1.29 |
+
+The late V_PERM LUT comparison on the same traced Qwen3.5-35B workload: grouped gate/up MXFP4
+improved from 52.7 to 63.2–74.3 GB/s in prefill and from 101.7 to 116–118 GB/s in decode, with
+identical IDs. Absolute kernel GB/s in the later traced runs was affected by GPU clock/state
+variance (all non-MXFP4 decode kernels also slowed ~1.5–2× in those runs while the GEMV probe
+stayed at 744.87 GB/s); the controlled dispatch matrix showed no regression (median ratio 0.996
+over 120 rows).
 
 Example smoke run:
 
@@ -137,12 +156,18 @@ Latest measured results on this RX 6700 XT (one GPU process at a time, 15-second
 spacing between benchmark requests):
 
 - **Llama-3.2-1B Q8_0, p28/tg16:** 2424.3 tok/s prefill / 227.96 tok/s decode.
+- **Llama-3.2-1B Q8_0, 12-token prompt/tg100:** 1739.5 tok/s prefill / 228.87 tok/s decode.
 - **Qwen3.5-9B Q4_K_M, p28/tg16:** 312.1 tok/s prefill / 48.51 tok/s decode.
+- **Qwen3.5-9B Q4_K_M, 12-token prompt/tg100:** 139.3 tok/s prefill / 44.80 tok/s decode
+  (stopped after 11 generated tokens).
 - **Muse-Glimmer-1.5-30B Ora 2.5bpw:** 41.4 tok/s prefill / 18.81 tok/s decode.
 - **Qwen3.5-35B-A3B Q4_K_XL, p12/tg100:** 82.4 / 27.96 tok/s baseline;
-  91.3 / 34.14 tok/s with the stream-ordered grouped-MoE handoff (identical
-  100 greedy IDs). The final default build measured 76.7 / 31.50 tok/s on the
-  same case, showing run-to-run WDDM variance.
+  91.3 / 34.14 tok/s with the stream-ordered grouped-MoE handoff; **device-routed decode
+  default 47.73 / 47.12 tok/s** (fixed budgets) and **57.60 / 50.55 tok/s** (automatic
+  budgets), with 100 greedy IDs identical to the host-routed reference.
+- **Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI, p12/tg100:** 29.4 / 18.01 tok/s (39 generated).
+- **DeepSeek-Coder-V2-Lite-Instruct Q4_K_M, p12/tg100:** 150.5 / 41.81 tok/s (9 generated).
+- **DeepSeek-V4-Flash-0731 IQ2XXS, p17/tg100:** 10.3 / 1.29 tok/s.
 - **Ornith-1.5-35B-A3B Q4_K_XL:** supported as `qwen35moe`; 60.9 tok/s prefill
   / 29.86 tok/s decode on the 100-token request (stopped after 36 tokens).
 
