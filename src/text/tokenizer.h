@@ -176,6 +176,11 @@ public:
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
 
+    // SieveTok fast path control: try whole-token vocab lookup before BPE merges.
+    // Enabled by default. Disable for strict BPE merge-loop-only encoding (testing).
+    void set_whole_token_fast_path(bool enabled) noexcept { whole_token_fast_path_ = enabled; }
+    [[nodiscard]] bool whole_token_fast_path() const noexcept { return whole_token_fast_path_; }
+
 private:
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;
@@ -184,6 +189,10 @@ private:
     TokenBytesMap whole_token_ids_;
     BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
+    // SieveTok fast path: try whole-token vocab lookup before BPE merges.
+    // Enabled by default — captures the >90% single-token pieces that SieveTok
+    // identified, skipping the O(n log n) merge loop for them.
+    bool whole_token_fast_path_ = true;
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
 };

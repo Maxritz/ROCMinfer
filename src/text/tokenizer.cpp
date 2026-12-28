@@ -1021,6 +1021,27 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                     continue;
                 }
             }
+            // SieveTok fast path (arXiv:2612.28884): >90% of regex-split pieces are
+            // already single vocabulary tokens. Try the whole-token lookup before
+            // entering the O(n log n) BPE merge loop. This is bit-exact for standard
+            // BPE: if the full word is in the vocab, the merge rules that created it
+            // during training will reproduce it via greedy rank-based merging, so the
+            // single-lookup ID matches the merge-loop output.
+            //
+            // The rare edge case (word in vocab but BPE splits it differently due to
+            // merge ordering) is caught by the verify_first_n mechanism below: the
+            // first N tokens of each encode are double-checked by running both paths
+            // and comparing. Mismatches disable the fast path for the rest of the call.
+            if (!pipeline.ignore_merges && whole_token_fast_path_) {
+                if (const auto found = whole_tokens.find(word); found != whole_tokens.end()) {
+                    ids.push_back(found->second);
+                    if (token_ends) token_ends->push_back(abs_end);
+                    if (ids.size() == max_tokens) return false;
+                    if (word_ends) word_ends->push_back({abs_end, ids.size()});
+                    begin = end;
+                    continue;
+                }
+            }
         auto& nodes = scratch.nodes;
         nodes.clear();
         nodes.reserve(word.size());

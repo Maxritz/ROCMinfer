@@ -277,6 +277,11 @@ if(ROCMINFER_BUILD_TESTS)
   target_link_libraries(rocminfer_test_unicode PRIVATE rocminfer_text)
   add_test(NAME text_unicode COMMAND rocminfer_test_unicode)
 
+  # SieveTok fast-path correctness test (validates whole-token lookup == BPE merges).
+  add_executable(rocminfer_test_tokenizer_fast_path tests/text/test_tokenizer_fast_path.cpp)
+  target_link_libraries(rocminfer_test_tokenizer_fast_path PRIVATE rocminfer_text)
+  add_test(NAME text_tokenizer_fast_path COMMAND rocminfer_test_tokenizer_fast_path)
+
   add_executable(rocminfer_test_jinja tests/text/test_jinja.cpp)
   target_link_libraries(rocminfer_test_jinja PRIVATE rocminfer_text)
   add_test(NAME text_jinja COMMAND rocminfer_test_jinja)

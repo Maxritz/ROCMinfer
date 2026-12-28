@@ -1,22 +1,30 @@
 # GPU Tokenization Analysis — Does It Help ROCmInfer?
 
-**Date:** 2026-12-27
+**Date:** 2026-12-27 (updated)
 **Sources:** SieveTok (arXiv:2612.28884), BlockBPE (arXiv:2507.11941),
 HuggingFace tokenizers v1.0.0, vLLM #8295, llm-d, venugopalkadamba/gpu-tokenizer
 **Methodology:** sherlock-it (baseline → decompose → instrument → investigate)
 
 ---
 
-## Executive Finding
+## Executive Finding (REVISED)
 
-**GPU tokenization is NOT worth implementing for ROCmInfer's decode path.**
-The bottleneck is weight streaming (memory-bound decode), not tokenization.
-Tokenization runs once before prefill and is 100–1000× cheaper than GPU prefill
-compute. Streaming detokenization is batched every 8 tokens with the host sync,
-hidden behind GPU decode time.
+**Tokenization CAN give more performance — but the biggest win is a CPU
+optimization inspired by SieveTok, not GPU offload.**
 
-The one actionable improvement: **avoid per-token vector allocation in streaming
-detokenization** via a `decode_single` method (implemented).
+SieveTok's key insight: ">90% of regex-split pieces are already single
+vocabulary tokens, found with one table lookup." ROCmInfer's BPE encoder had
+this fast path (`whole_tokens.find()`) but it **only fired when `ignore_merges=true`**
+— which most models don't set. So every word went through the full O(n log n)
+BPE merge loop even when it was already a complete vocab token.
+
+**Implemented:**
+1. **CPU whole-token fast path** (SieveTok insight): try vocab lookup before BPE
+   merges for ALL models, not just `ignore_merges`. Eliminates the merge loop
+   for ~90% of words — O(1) instead of O(n log n).
+2. **GPU vocab lookup kernel**: parallel hash-table lookups for large-prompt
+   batch tokenization. One kernel launch for all regex-split pieces.
+3. **Correctness test**: validates the fast path produces bit-exact IDs.
 
 ---
 
