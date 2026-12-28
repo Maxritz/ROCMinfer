@@ -48,6 +48,16 @@ int main() {
         trace.note_sync(25.0);
         trace.note_span("test.span", 12.5, 64);
     }
+    {
+        // Deferred-accounting op: launched with placeholders, metrics patched after the
+        // route readback (the device-routed MoE path uses this).
+        auto scope = trace.op(stream->handle(), "test.deferred", "rdna2", 2, 4, 8, 1, 0, 0, 0,
+                               0.0);
+        detail::trace_begin_kernel("test_kernel_deferred", 1, 1, 1, 32, 1, 1, 0, 10, 20);
+        detail::trace_end_kernel();
+    }
+    const bool updated = trace.update_op_metrics(1, 111, 222, 333, 4.5);
+    const bool updated_bad = trace.update_op_metrics(99, 1, 1, 1, 1.0);
     trace.finish();
 
     std::ifstream in(path);
@@ -95,7 +105,14 @@ int main() {
     require(text.find("\"host_spans\":1") != std::string::npos, "summary host span count");
     require(text.find("\"measured_sync_us\":25") != std::string::npos,
             "summary measured sync us");
+    require(updated, "deferred op metrics update accepted");
+    require(!updated_bad, "deferred op metrics update rejects out-of-range index");
     require(text.find("\"step\":7") != std::string::npos, "step id");
+    require(text.find("\"op\":\"test.deferred\"") != std::string::npos, "deferred op row");
+    require(text.find("\"launches\":1,\"weight_bytes\":111,\"read_bytes\":222,\"write_bytes\":333")
+                != std::string::npos,
+            "deferred op metrics patched");
+    require(text.find("\"flops\":4.5") != std::string::npos, "deferred op flops patched");
 
     if (failures == 0) std::printf("trace schema PASS\n");
     return failures == 0 ? 0 : 1;

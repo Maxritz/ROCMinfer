@@ -166,7 +166,8 @@ private:
             const auto ref = own["$ref"].get<std::string>();
             if (!refs.insert(ref).second)
                 fail(part.path, "reference cycle does not descend into a value");
-            expand({source_.at(Json::json_pointer(ref.substr(1))), ref.substr(1)}, output, refs);
+            const Json::json_pointer ref_ptr(ref.substr(1));
+            expand({source_.at(ref_ptr), ref.substr(1)}, output, refs);
             own.erase("$ref");
         }
         if (own.contains("allOf")) {
@@ -203,10 +204,13 @@ private:
     bool matches(const Json& schema, const Json& value, std::size_t depth = 0) {
         if (depth > 256) fail({}, "finite-value validation exceeds schema depth limit");
         if (schema.is_boolean()) return schema.get<bool>();
-        if (schema.contains("$ref") &&
-            !matches(source_.at(Json::json_pointer(schema["$ref"].get<std::string>().substr(1))),
-                     value, depth + 1))
-            return false;
+        if (schema.contains("$ref")) {
+            // const lvalue selects the non-template at(const json_pointer&) overload (see
+            // json_schema.cpp).
+            const Json::json_pointer ref_ptr(
+                schema["$ref"].get<std::string>().substr(1));
+            if (!matches(source_.at(ref_ptr), value, depth + 1)) return false;
+        }
         if (!(types(schema) & value_type(value))) return false;
         if (schema.contains("const") && !equal_value(schema["const"], value)) return false;
         if (schema.contains("enum") &&

@@ -72,8 +72,8 @@ int main() {
     expect(row_bytes(GgmlType::Q4_K, 2048) == 8ull * 144ull, "Q4_K row of 2048");
     expect(row_bytes(GgmlType::Q8_0, 2048) == 64ull * 34ull, "Q8_0 row of 2048");
     expect(row_bytes(GgmlType::F32, 100) == 400ull, "F32 row of 100");
-    expect_throw([] { row_bytes(GgmlType::Q4_K, 100); }, "unaligned element count");
-    expect_throw([] { row_bytes(static_cast<GgmlType>(9u), 32); }, "unknown type");
+    expect_throw([] { (void)row_bytes(GgmlType::Q4_K, 100); }, "unaligned element count");
+    expect_throw([] { (void)row_bytes(static_cast<GgmlType>(9u), 32); }, "unknown type");
 
     if (failures == 0) std::printf("type registry PASS\n");
     return failures == 0 ? 0 : 1;

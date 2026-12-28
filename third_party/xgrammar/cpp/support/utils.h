@@ -358,10 +358,14 @@ class Result {
 
 // Sometimes GCC fails to detect some branches will not return, such as when we use LOG(FATAL)
 // to raise an error. This macro manually mark them as unreachable to avoid warnings.
-#ifdef __GNUC__
+// clang-cl/clang on Windows define _MSC_VER and __clang__ but not __GNUC__, so the original
+// `#ifdef __GNUC__` left the macro empty there (warning + fallthrough UB).
+#if defined(__GNUC__) || defined(__clang__)
 #define XGRAMMAR_UNREACHABLE() __builtin_unreachable()
+#elif defined(_MSC_VER)
+#define XGRAMMAR_UNREACHABLE() __assume(false)
 #else
-#define XGRAMMAR_UNREACHABLE()
+#define XGRAMMAR_UNREACHABLE() ((void)0)
 #endif
 
 /*!

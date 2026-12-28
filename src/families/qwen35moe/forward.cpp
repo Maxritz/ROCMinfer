@@ -203,6 +203,10 @@ void GenericRuntime::Impl::init_qwen35moe() {
         route_ids_pin = PinnedBuffer::allocate(routes * 4, 0);
         route_weights_pin = PinnedBuffer::allocate(routes * 4, 0);
         configure_grouped_moe(routes);
+        // Device-routed grouped MoE buffers (§8.6): the optimistic resident-only path
+        // resolves `slot_table[route_ids[j]]` on the device and keeps the per-layer slot
+        // table / resident mask in GPU memory.
+        configure_device_moe(c.layers, c.experts, c.top_k, static_cast<int>(routes));
         // Size the A8 activation workspace for the widest dense reduction, not just
         // the hidden width: the attention output projection has k = heads * head_dim.
         const int dense_k = std::max({c.hidden, c.heads * c.head_dim,

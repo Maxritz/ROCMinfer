@@ -145,6 +145,10 @@ public:
         OpScope& operator=(const OpScope&) = delete;
         OpScope(OpScope&& other) noexcept;
         OpScope& operator=(OpScope&& other) noexcept;
+        // Update the accounting fields of an open op scope (used by paths whose active
+        // expert count is only known after the route readback that overlaps the kernels).
+        void set_metrics(std::uint64_t launches, std::uint64_t weight_bytes,
+                          std::uint64_t read_bytes, std::uint64_t write_bytes, double flops);
 
     private:
         void finish();
@@ -170,6 +174,12 @@ public:
     [[nodiscard]] std::uint64_t op_total() const noexcept { return op_total_; }
     [[nodiscard]] std::uint64_t host_syncs() const noexcept { return host_syncs_; }
     [[nodiscard]] const std::vector<OpRecord>& ops() const noexcept { return ops_; }
+    // Patch the accounting fields of an op record already appended by an OpScope (for
+    // launches whose active expert count/bytes are resolved after the kernels are queued).
+    // The launch count is derived from the actually launched kernels when the trace finishes.
+    [[nodiscard]] bool update_op_metrics(std::size_t op_index, std::uint64_t weight_bytes,
+                                          std::uint64_t read_bytes, std::uint64_t write_bytes,
+                                          double flops);
 
 private:
     friend detail::TraceLaunchHandle detail::trace_begin_kernel(

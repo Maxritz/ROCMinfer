@@ -172,6 +172,65 @@ __device__ __forceinline__ float mxfp4_e8m0(unsigned e) {
     return e == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(e << 23);
 }
 
+// E8M0 scale directly as FP16. Values outside the FP16 range underflow to zero
+// or overflow to +inf exactly as __float2half_rn(mxfp4_e8m0(e)) would.
+__device__ __forceinline__ __half mxfp4_e8m0_half(unsigned e) {
+    unsigned short bits;
+    if (e == 0u || e < 103u) {
+        bits = 0u; // below half minimum subnormal 2^-24
+    } else if (e <= 112u) {
+        bits = static_cast<unsigned short>(1u << (e - 103u)); // half subnormals
+    } else if (e <= 142u) {
+        bits = static_cast<unsigned short>((e - 112u) << 10u); // normal powers of two
+    } else {
+        bits = 0x7C00u; // +inf
+    }
+    return __ushort_as_half(bits);
+}
+
+// E2M1 code -> FP16 bit pattern. The codebook is the 16-entry table
+// {0, .5, 1, 1.5, 2, 3, 4, 6} with sign in bit 3. This is written as register
+// arithmetic rather than __constant__ because divergent constant loads serialize
+// on AMD GPUs.
+__device__ __forceinline__ unsigned short mxfp4_e2m1_half_bits(unsigned n) {
+    const unsigned mag = n & 7u;
+    if (mag == 0u) return static_cast<unsigned short>((n & 8u) << 12);
+    const unsigned exp = 14u + (mag >> 1); // half biased exponent: .5 -> 14, 1 -> 15, ...
+    const unsigned mant = (mag > 1u && (mag & 1u)) ? 0x200u : 0u;
+    return static_cast<unsigned short>(((n & 8u) << 12) | (exp << 10) | mant);
+}
+
+__device__ __forceinline__ __half mxfp4_e2m1_half(unsigned n) {
+    return __ushort_as_half(mxfp4_e2m1_half_bits(n));
+}
+
+// Decode two E2M1 codes directly into a __half2 for V_DOT2_F32_F16.
+__device__ __forceinline__ __half2 mxfp4_e2m1_half2(unsigned a, unsigned b) {
+    return __halves2half2(mxfp4_e2m1_half(a), mxfp4_e2m1_half(b));
+}
+
+// Decode 8 values of a MXFP4 block for one quarter-lane directly to half2 pairs.
+// The low nibbles are K positions 0..15, the high nibbles positions 16..31. The
+// returned pairs map to K positions {sub*4+0..3, sub*4+16..19} / 16..31 as expected
+// by grouped_gate_up_r2_kernel and grouped_down_r2_kernel.
+__device__ __forceinline__ void decode32_sub8_mxfp4_half(const std::uint8_t* blk, int sub,
+                                                         __half2 (&w)[4]) {
+    const std::uint32_t qw = detail::load_bytes<std::uint32_t>(blk + 1 + sub * 4);
+    const __half sc = mxfp4_e8m0_half(blk[0]);
+    const __half2 s2 = __halves2half2(sc, sc);
+    w[0] = __hmul2(mxfp4_e2m1_half2(qw & 15u, (qw >> 8) & 15u), s2);
+    w[1] = __hmul2(mxfp4_e2m1_half2((qw >> 16) & 15u, (qw >> 24) & 15u), s2);
+    w[2] = __hmul2(mxfp4_e2m1_half2((qw >> 4) & 15u, (qw >> 12) & 15u), s2);
+    w[3] = __hmul2(mxfp4_e2m1_half2((qw >> 20) & 15u, (qw >> 28) & 15u), s2);
+}
+
+// Decode one MXFP4 value for `lane` directly to half (used by the 64x128 FP16 tile).
+__device__ __forceinline__ __half decode32_lane_mxfp4_half(const std::uint8_t* blk, int lane) {
+    const std::uint8_t q = blk[1 + (lane & 15)];
+    const unsigned code = (lane < 16) ? (q & 15u) : (q >> 4);
+    return __hmul(mxfp4_e2m1_half(code), mxfp4_e8m0_half(blk[0]));
+}
+
 // NVFP4 / MXFP4 codecs. Exact E2M1 values (code 8 is -0), E4M3 / UE4M3 scales including
 // subnormals. Layout matches GGUF block_nvfp4 {d[4], qs[32]} (64 values) and block_mxfp4
 // {e, qs[16]} (32 values); each 16-value NVFP4 sub-block stores value j in the low nibble of

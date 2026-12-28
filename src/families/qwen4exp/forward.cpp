@@ -852,7 +852,8 @@ void GenericRuntime::Impl::init_qwen4() {
                 {"hist_idx_k", q4_hist_idx_k.bytes()},
                 {"i8_xq", i8_xq_dev.bytes()}, {"i8_gate_xq", i8_gate_xq_dev.bytes()}};
             std::fprintf(stderr, "[ws] total %.1f MB T=%d H=%d\n",
-                         double(workspace_bytes_total) / 1e6, T, H);
+                         double(workspace_bytes_total) / 1e6, static_cast<int>(T),
+                         static_cast<int>(H));
             for (const auto& e : ws)
                 if (e.second > (8u << 20))
                     std::fprintf(stderr, "[ws] %-14s %8.1f MB\n", e.first,

@@ -25,6 +25,11 @@ endif()
 
 project(rocminfer LANGUAGES C CXX)
 
+# The runtime uses std::getenv for its documented ROCMINFER_RDNA2_* policy switches.
+# MSVC/clang-cl deprecate getenv via _CRT_INSECURE_DEPRECATE; disable that non-standard
+# warning so the build is warning-clean without rewriting every policy lookup.
+add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+
 find_package(Threads REQUIRED)
 # Vendored xgrammar: grammar compilation for constrained decoding.
 add_subdirectory(third_party/xgrammar)
@@ -67,12 +72,18 @@ endif()
 add_library(rocminfer_utf8proc third_party/utf8proc/utf8proc.c)
 target_include_directories(rocminfer_utf8proc PUBLIC third_party/utf8proc)
 target_compile_definitions(rocminfer_utf8proc PUBLIC UTF8PROC_STATIC)
+# llama-jinja calls utf8proc_*; link it so the static library's `dllimport` declarations
+# resolve to the bundled utf8proc definitions instead of emitting LNK4217 warnings.
+target_link_libraries(rocminfer_jinja PUBLIC rocminfer_utf8proc)
 
 # libmdbx: embedded key-value store (LMDB successor) for the Model Intelligence
 # Profile and adaptive state. Vendored single-file amalgamation.
 add_library(rocminfer_mdbx third_party/libmdbx/mdbx.c)
 target_include_directories(rocminfer_mdbx PUBLIC third_party/libmdbx)
 target_compile_definitions(rocminfer_mdbx PUBLIC MDBX_BUILDING_LIBRARY=1)
+# libmdbx emits a #pragma message ("Build flags undefined. Please use correct build script")
+# unless a build-flags string literal is compiled in; provide the RocmInfer CMake build tag.
+target_compile_definitions(rocminfer_mdbx PRIVATE "MDBX_BUILD_FLAGS=\"rocminfer-cmake\"")
 if(WIN32)
   target_link_libraries(rocminfer_mdbx PUBLIC ws2_32 advapi32 ntdll)
 endif()
@@ -307,7 +318,7 @@ target_include_directories(rocminfer_moe PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   src
 )
-target_link_libraries(rocminfer_moe PUBLIC rocminfer_core rocminfer_artifact)
+target_link_libraries(rocminfer_moe PUBLIC rocminfer_core rocminfer_artifact rocminfer_ops)
 
 # Families: one directory per model family.
 file(GLOB ROCMINFER_FAMILIES_SOURCES CONFIGURE_DEPENDS
@@ -328,7 +339,7 @@ target_include_directories(rocminfer_runtime PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   src
 )
-target_link_libraries(rocminfer_runtime PUBLIC rocminfer_core rocminfer_artifact rocminfer_ops rocminfer_adaptive)
+target_link_libraries(rocminfer_runtime PUBLIC rocminfer_core rocminfer_artifact rocminfer_ops rocminfer_adaptive rocminfer_moe)
 
 # Ops: closed mathematical kernels over the type registry.
 file(GLOB ROCMINFER_OPS_SOURCES CONFIGURE_DEPENDS
@@ -409,6 +420,13 @@ if(ROCMINFER_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
   rocminfer_stage_runtime(rocminfer_test_moe_streaming)
   add_test(NAME moe_streaming COMMAND rocminfer_test_moe_streaming)
+
+  add_executable(rocminfer_test_tiered_cache tests/moe/test_tiered_cache.cpp)
+  target_link_libraries(rocminfer_test_tiered_cache PRIVATE rocminfer_moe)
+  target_include_directories(rocminfer_test_tiered_cache PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  rocminfer_stage_runtime(rocminfer_test_tiered_cache)
+  add_test(NAME moe_tiered_cache COMMAND rocminfer_test_tiered_cache)
   add_test(NAME pure_rocm COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_pure_rocm.cmake)
 endif()
 

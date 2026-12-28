@@ -332,6 +332,29 @@ void Trace::OpScope::finish() {
     trace_ = nullptr;
 }
 
+void Trace::OpScope::set_metrics(std::uint64_t launches, std::uint64_t weight_bytes,
+                                  std::uint64_t read_bytes, std::uint64_t write_bytes,
+                                  double flops) {
+    if (!record_) return;
+    record_->launches = launches;
+    record_->weight_bytes = weight_bytes;
+    record_->read_bytes = read_bytes;
+    record_->write_bytes = write_bytes;
+    record_->flops = flops;
+}
+
+bool Trace::update_op_metrics(std::size_t op_index, std::uint64_t weight_bytes,
+                               std::uint64_t read_bytes, std::uint64_t write_bytes,
+                               double flops) {
+    if (op_index >= ops_.size()) return false;
+    OpRecord& r = ops_[op_index];
+    r.weight_bytes = weight_bytes;
+    r.read_bytes = read_bytes;
+    r.write_bytes = write_bytes;
+    r.flops = flops;
+    return true;
+}
+
 Trace::OpScope Trace::op(hipStream_t stream, const char* op, const char* route, int tokens,
                          int n, int k, std::uint64_t launches, std::uint64_t weight_bytes,
                          std::uint64_t read_bytes, std::uint64_t write_bytes, double flops) {

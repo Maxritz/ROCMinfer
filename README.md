@@ -28,10 +28,12 @@ For the complete validation suite:
 ctest --test-dir build --output-on-failure
 ```
 
-The suite (21 CTest targets) includes quant dispatch coverage,
+The suite (22 CTest targets) includes quant dispatch coverage,
 matmul and attention oracles, grouped-MoE oracles, trace schema checks, the
 gfx1031 SDOT4 GEMV probe, the WGP-local SCMU diagnostic, kernel-policy tests,
-MoE streaming tests, and the pure-ROCm source check.
+MoE streaming tests (expert layout/residency/plan, §8.6 compact active set,
+§8.7 prefill driver), the §8.8 tiered weight cache test, and the pure-ROCm
+source check.
 
 ## Layout
 
@@ -66,13 +68,30 @@ The primary target is an AMD Radeon RX 6700 XT (`gfx1031`) using pure HIP/ROCm.
 GGUF weights remain the source of truth: the engine does not require CUDA,
 dequantized weight sidecars, or lossy routing changes.
 
-The current verified baseline is **21/21 CTest tests passing**. A sequential
+The current verified baseline is **22/22 CTest tests passing**. A sequential
 smoke matrix across 13 locally available representative artifacts also passes
 with finite greedy IDs and both prefill and decode measurements. The exact
 commands, IDs, traces, model-family table, and before/after measurements are
 maintained in [`docs/RDNA2_OPTIMIZATION_WORKLOG.md`](docs/RDNA2_OPTIMIZATION_WORKLOG.md);
 the complete module/function audit and open-defect list are in
 [`FULL_CODE_REVIEW.MD`](FULL_CODE_REVIEW.MD).
+
+The latest pass implements the designed shared MoE tier from
+`docs/MOE_STREAMING_REDESIGN.md` §8:
+- **§8.6 `src/moe/moe_grouped_exec.{h,cpp}`** — the single active-only grouped
+  MoE executor now used by both `run_grouped_moe_layer` and
+  `run_grouped_moe_device`.
+- **§8.8 `src/moe/tiered_weight_cache.{h,cpp}`** — three-tier whole-expert
+  cache (ExpertStore + ExpertResidency + bounded lazy pinned host tier +
+  optional PrefillStager) wired into `WeightCache` as its expert tier.
+- **§8.7 `src/moe/moe_prefill_driver.{h,cpp}`** — layer-major macro-chunk
+  orchestration (component + tests; not yet wired into the forward loop).
+- **P1 optimistic device-routed MoE for `qwen35moe`** decode/verify: routing,
+  grouping and grouped kernels stay on the device; the route readback is gated
+  by its own event and overlaps the MoE kernels, with a host-routed fallback on
+  a residency miss.
+- **P2 MXFP4 direct FP16 E2M1 decode** with half E8M0 scale in the grouped
+  gate/up, grouped down and 64x128 FP16 tile paths.
 
 The 2026-12-28 pass fixed all four correctness defects from the independent
 deep review (Inkling2 pair-scale ordering, DeepSeek4/4.1 per-layer and
@@ -85,10 +104,17 @@ Trace output now records host spans, HIP-event timed transfers, and measured
 route synchronization waits.
 
 Qwen3.5-35B-A3B p12/tg16 on this RX 6700 XT with `--vram-mib 8000 --host-mib
-30000 --warmup 1 --ids`: **prefill 122.0 tok/s / decode 32.62 tok/s** with
-`ROCMINFER_RDNA2_MXFP4_PREFILL=1` (identical 16 greedy IDs across routes), vs
-median prefill 92.9 tok/s at `--vram-mib 10000`. The machine-readable dispatch
-matrix tool is `build/rocminfer_bench_matmul_dispatch.exe`.
+30000 --warmup 1 --ids`:
+- device-routed default: **prefill 172.8 tok/s / decode 62.65 tok/s**
+- `ROCMINFER_RDNA2_NO_DEV_ROUTE=1`: prefill 172.0 tok/s / decode 32.58 tok/s
+- identical 16 greedy IDs on both routes.
+
+With automatic budgets (no `--vram-mib`/`--host-mib`): 178.6 tok/s prefill /
+64.94 tok/s decode (`cache_slots=5100`, `host_slots=4243`), same IDs. A
+100-token generation is identical between device and host routes on both the
+fixed (`--vram-mib 8000 --host-mib 30000`: 38.00 vs 32.12 tok/s decode) and
+automatic budget (49.45 tok/s decode) configurations. The machine-readable
+dispatch matrix tool is `build/rocminfer_bench_matmul_dispatch.exe`.
 
 Example smoke run:
 
@@ -117,6 +143,9 @@ diagnostic override via `ROCMINFER_RDNA2_F16_RG=32`. Multirow decode remains
 enabled because disabling it regressed the measured decode rate. Per-batch
 grouped-MoE synchronization is deferred by default on the same-stream path;
 `ROCMINFER_RDNA2_FORCE_GROUPED_SYNC=1` restores the old wait.
+`ROCMINFER_RDNA2_NO_DEV_ROUTE=1` disables the optimistic device-routed
+decode/verify path; `ROCMINFER_RDNA2_NO_TIERED_MOE=1` disables the §8.8 tiered
+expert cache and uses the legacy inline host/disk logic in `WeightCache`.
 `ROCMINFER_RDNA2_MXFP4_PREFILL=1` opts into the 64x128 FP16-operand MXFP4
 multi-token prefill tile; `ROCMINFER_RDNA2_PREFILL_TILE=decode|tile4s|64x128`
 is the diagnostic route selector used by the dispatch-matrix benchmark.

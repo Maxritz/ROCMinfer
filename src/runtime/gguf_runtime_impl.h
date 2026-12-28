@@ -32,6 +32,8 @@
 #include "runtime/kernel_policy.h"
 #include "kv/paged_kv_pool.h"
 #include "runtime/multi_seq_kv.h"
+#include "moe/moe_grouped_exec.h"
+#include "moe/tiered_weight_cache.h"
 
 #include "artifact/mapped_file.h"
 #include "adaptive/routing_store.h"
@@ -421,29 +423,45 @@ public:
     }
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return pinned_bytes_; }
     [[nodiscard]] std::uint64_t budget_bytes() const noexcept { return budget_bytes_; }
-    [[nodiscard]] std::uint64_t upload_bytes() const noexcept { return upload_bytes_; }
+    [[nodiscard]] std::uint64_t upload_bytes() const noexcept {
+        return tiered_ ? tiered_->stats().h2d_bytes : upload_bytes_;
+    }
     [[nodiscard]] bool copy_stream_enabled() const noexcept { return copy_stream_enabled_; }
-    [[nodiscard]] std::uint64_t hits() const noexcept { return hits_; }
-    [[nodiscard]] std::uint64_t misses() const noexcept { return misses_; }
+    [[nodiscard]] std::uint64_t hits() const noexcept {
+        return tiered_ ? tiered_->stats().vram_hits : hits_;
+    }
+    [[nodiscard]] std::uint64_t misses() const noexcept {
+        return tiered_ ? tiered_->stats().vram_misses : misses_;
+    }
     [[nodiscard]] std::size_t host_slot_count() const noexcept { return host_slots_; }
     [[nodiscard]] std::uint64_t host_budget_bytes() const noexcept {
         return host_capacity_bytes_;
     }
-    [[nodiscard]] std::uint64_t host_hits() const noexcept { return host_hits_; }
-    [[nodiscard]] std::uint64_t host_misses() const noexcept { return host_misses_; }
-    [[nodiscard]] std::uint64_t host_filled_slots() const noexcept { return host_filled_; }
-    [[nodiscard]] std::uint64_t host_read_bytes() const noexcept { return host_read_bytes_; }
+    [[nodiscard]] std::uint64_t host_hits() const noexcept {
+        return tiered_ ? tiered_->stats().host_hits : host_hits_;
+    }
+    [[nodiscard]] std::uint64_t host_misses() const noexcept {
+        return tiered_ ? tiered_->stats().host_misses : host_misses_;
+    }
+    [[nodiscard]] std::uint64_t host_filled_slots() const noexcept {
+        return tiered_ ? tiered_->stats().host_admissions : host_filled_;
+    }
+    [[nodiscard]] std::uint64_t host_read_bytes() const noexcept {
+        return tiered_ ? tiered_->stats().host_read_bytes : host_read_bytes_;
+    }
     [[nodiscard]] std::uint64_t warm_start_host_experts() const noexcept {
-        return warm_start_host_experts_;
+        return tiered_ ? tiered_->stats().warm_start_experts : warm_start_host_experts_;
     }
     [[nodiscard]] std::uint64_t warm_start_host_bytes() const noexcept {
-        return warm_start_host_bytes_;
+        return tiered_ ? tiered_->stats().warm_start_bytes : warm_start_host_bytes_;
     }
     [[nodiscard]] std::uint64_t host_slab_bytes_allocated() const {
+        if (tiered_) return tiered_->stats().host_slab_bytes;
         std::lock_guard<std::mutex> lk(host_slab_mu_);
         return host_slab_bytes_;
     }
     [[nodiscard]] std::uint64_t host_slab_allocations() const {
+        if (tiered_) return tiered_->stats().host_slab_allocations;
         std::lock_guard<std::mutex> lk(host_slab_mu_);
         return host_slab_allocs_;
     }
@@ -451,9 +469,17 @@ public:
     [[nodiscard]] std::uint64_t prefetch_consumed() const noexcept { return prefetch_consumed_; }
     [[nodiscard]] std::uint64_t prefetch_failed() const noexcept { return prefetch_failed_; }
     [[nodiscard]] std::uint64_t expert_stride() const noexcept { return expert_stride_; }
-    [[nodiscard]] std::size_t expert_misses() const noexcept { return expert_misses_; }
-    [[nodiscard]] std::size_t expert_hits() const noexcept { return expert_hits_; }
-    [[nodiscard]] std::size_t host_expert_hits() const noexcept { return host_expert_hits_; }
+    [[nodiscard]] std::size_t expert_misses() const noexcept {
+        return tiered_ ? static_cast<std::size_t>(tiered_->stats().vram_misses)
+                        : expert_misses_;
+    }
+    [[nodiscard]] std::size_t expert_hits() const noexcept {
+        return tiered_ ? static_cast<std::size_t>(tiered_->stats().vram_hits) : expert_hits_;
+    }
+    [[nodiscard]] std::size_t host_expert_hits() const noexcept {
+        return tiered_ ? static_cast<std::size_t>(tiered_->stats().host_hits)
+                        : host_expert_hits_;
+    }
     [[nodiscard]] bool vram_shared() const noexcept { return vram_shared_; }
     [[nodiscard]] bool host_shared() const noexcept { return host_shared_; }
     [[nodiscard]] int vram_quota(int layer) const {
@@ -475,6 +501,13 @@ public:
 
     void note_expert(std::int32_t key, float amount = 1.0f) {
         if (key < 0) return;
+        if (tiered_) {
+            const int layer = key >> 10;
+            const int expert = key & 1023;
+            if (layer >= 0 && static_cast<std::size_t>(layer) < layers_ && expert >= 0 &&
+                expert < layer_cfg_[static_cast<std::size_t>(layer)].experts)
+                tiered_->note_use(layer, expert, double(amount));
+        }
         heat_[key] += amount;
         if (++heat_notes_ >= 1024) {
             heat_notes_ = 0;
@@ -653,12 +686,25 @@ public:
         return pinned_cursor_ + align_up(bytes, 256) <= pinned_limit_;
     }
 
+    void sync_tiered_protection() {
+        if (!tiered_) return;
+        const std::size_t n_layers = std::min(layers_, protected_expert_.size());
+        for (std::size_t l = 0; l < n_layers; ++l) {
+            const std::size_t n_exp = protected_expert_[l].size();
+            for (std::size_t e = 0; e < n_exp; ++e)
+                tiered_->set_protected(static_cast<int>(l), static_cast<int>(e),
+                                        protected_expert_[l][e] != 0);
+        }
+    }
+
     void rebuild_protected_pins(bool prefer_combined) {
         protected_expert_.assign(layers_, {});
         pin_quota_.assign(layers_, 0);
         if (vram_shared_ || active_layers_.empty() ||
-            std::getenv("ROCMINFER_RDNA2_NO_EXPERT_PINS"))
+            std::getenv("ROCMINFER_RDNA2_NO_EXPERT_PINS")) {
+            sync_tiered_protection();
             return;
+        }
         bool all_fit = true;
         for (int l : active_layers_) {
             if (vram_quota_[static_cast<std::size_t>(l)] <
@@ -667,7 +713,10 @@ public:
                 break;
             }
         }
-        if (all_fit) return; // all experts fit in VRAM; no protected set needed
+        if (all_fit) { // all experts fit in VRAM; no protected set needed
+            sync_tiered_protection();
+            return;
+        }
         double frac = 0.85;
         if (const char* fs = std::getenv("ROCMINFER_RDNA2_PIN_FRACTION"))
             frac = std::atof(fs);
@@ -740,6 +789,7 @@ public:
             }
             pin_quota_[li] = picked;
         }
+        sync_tiered_protection();
     }
 
     // Configure routed-expert geometry, exact-byte whole-expert slices, per-layer quotas and
@@ -950,6 +1000,7 @@ public:
         vram_map_.assign(layers_, {});
         for (std::size_t l = 0; l < layers_; ++l)
             vram_map_[l].assign(std::size_t(std::max(0, layer_cfg_[l].experts)), -1);
+        layer_vram_version_.assign(layers_, 0);
         vram_start_.assign(layers_, 0);
         vram_quota_.assign(layers_, 0);
         vram_shared_ = false;
@@ -1089,6 +1140,77 @@ public:
         if (const char* pol = std::getenv("ROCMINFER_RDNA2_EXPERT_POLICY"))
             expert_lru_ = std::string(pol) == "lru";
         copy_stream_enabled_ = std::getenv("ROCMINFER_RDNA2_COPY_STREAM") != nullptr;
+        // §8.8 tiered expert cache: when the stored layout is used verbatim (no requant or
+        // native Q4_K conversion) and every layer owns its own VRAM arena, the routed-expert
+        // tier is managed by moe::TieredWeightCache (ExpertStore + ExpertResidency + bounded
+        // host tier over the expert region of `pool_`).
+        tiered_.reset();
+        bool tiered_quota_ok = expert_stride_ > 0 && layers_ > 0;
+        for (std::size_t l = 0; l < layers_ && tiered_quota_ok; ++l)
+            if (vram_quota_[l] <= 0) tiered_quota_ok = false;
+        if (std::getenv("ROCMINFER_RDNA2_NO_TIERED_MOE") == nullptr && requant_bits_ == 0 &&
+            !native_q4k && !vram_shared_ && !host_shared_ && tiered_quota_ok &&
+            active_layers_.size() == layers_) {
+            std::vector<moe::ExpertLayerLayout> layouts(layers_);
+            for (std::size_t l = 0; l < layers_; ++l) {
+                const LayerConfig& c = layer_cfg_[l];
+                const ExpertLayerSpec& sp = specs_[l];
+                moe::ExpertLayerLayout lay;
+                lay.layer = static_cast<int>(l);
+                lay.experts = c.experts;
+                lay.two_bank = c.two_bank;
+                lay.planes = c.two_bank ? 2 : 3;
+                for (int k2 = 0; k2 < lay.planes; ++k2) {
+                    const std::size_t ki = static_cast<std::size_t>(k2);
+                    lay.plane[ki].tensor =
+                        c.two_bank ? (k2 == 0 ? sp.gate_up : sp.down)
+                                    : (k2 == 0 ? sp.gate : (k2 == 1 ? sp.up : sp.down));
+                    lay.plane[ki].slice_bytes = c.sbpe[ki];
+                    lay.slot_offset[ki] = c.off[ki];
+                }
+                lay.slot_bytes = layer_slot_bytes_[l];
+                layouts[l] = lay;
+            }
+            moe::ExpertStore store(gguf_, files_, std::move(layouts));
+            moe::TieredWeightCache::Config tcfg;
+            tcfg.vram_base = static_cast<std::uint8_t*>(pool_.data()) + expert_region_start_;
+            tcfg.vram_base_bytes =
+                budget_bytes_ > expert_region_start_ ? budget_bytes_ - expert_region_start_ : 0;
+            tcfg.host_bytes = host_capacity_bytes_;
+            // When there is no bounded host tier and not every expert fits in VRAM, disk
+            // misses go through the injected event-gated PrefillStager ring instead of a
+            // direct read. (With all experts VRAM-resident the extra ring would be wasted.)
+            tcfg.ring_slots = (host_slots_ == 0 && !all_experts_fit_vram) ? 2 : 0;
+            tcfg.io_threads = 2;
+            std::vector<int> vram_slots(static_cast<std::size_t>(layers_), 0);
+            std::vector<int> host_slots(static_cast<std::size_t>(layers_), 0);
+            for (std::size_t l = 0; l < layers_; ++l) {
+                vram_slots[l] = vram_quota_[l];
+                host_slots[l] = host_quota_[l];
+            }
+            tiered_ =
+                std::make_unique<moe::TieredWeightCache>(std::move(store), *device_, stream_,
+                                                          tcfg, nullptr, trace_);
+            tiered_->configure(vram_slots, host_slots);
+            for (std::size_t l = 0; l < layers_; ++l) {
+                for (std::size_t e = 0; e < protected_expert_[l].size(); ++e) {
+                    if (protected_expert_[l][e])
+                        tiered_->set_protected(static_cast<int>(l), static_cast<int>(e), true);
+                }
+            }
+            for (const auto& kv : heat_) {
+                const int layer = kv.first >> 10;
+                const int expert = kv.first & 1023;
+                if (layer >= 0 && static_cast<std::size_t>(layer) < layers_ && expert >= 0 &&
+                    expert < layer_cfg_[static_cast<std::size_t>(layer)].experts)
+                    tiered_->note_use(layer, expert, double(kv.second));
+            }
+            if (std::getenv("ROCMINFER_RDNA2_CACHE_DEBUG"))
+                std::fprintf(stderr,
+                             "[cache] tiered=1 vram=%llu host=%llu layers=%zu\n",
+                             static_cast<unsigned long long>(tcfg.vram_base_bytes),
+                             static_cast<unsigned long long>(tcfg.host_bytes), layers_);
+        }
         configured_ = true;
         // The compact JSON/MDBX profile is an expert map, not a weight sidecar.
         // Admit its hottest experts into the bounded host tier now so the first
@@ -1109,6 +1231,47 @@ public:
         // and a violation of the streaming MoE design.
         const std::uint64_t warm_budget =
             std::min<std::uint64_t>(host_capacity_bytes_, 256ull << 20);
+        if (tiered_) {
+            std::vector<std::vector<int>> ranked(static_cast<std::size_t>(layers_));
+            for (std::size_t li = 0; li < layers_; ++li) {
+                const int experts = layer_cfg_[li].experts;
+                if (experts <= 0) continue;
+                std::vector<std::pair<std::uint64_t, int>> items;
+                std::vector<std::uint8_t> seen(static_cast<std::size_t>(experts), 0);
+                bool have_layer_decode = false;
+                if (have_decode &&
+                    decode_profile_counts_[li].size() == static_cast<std::size_t>(experts)) {
+                    for (int e = 0; e < experts; ++e) {
+                        const std::uint64_t c =
+                            decode_profile_counts_[li][static_cast<std::size_t>(e)];
+                        if (c == 0) continue;
+                        have_layer_decode = true;
+                        seen[static_cast<std::size_t>(e)] = 1;
+                        items.emplace_back(c, e);
+                    }
+                }
+                if (!have_layer_decode && have_profile &&
+                    profile_counts_[li].size() == static_cast<std::size_t>(experts)) {
+                    for (int e = 0; e < experts; ++e) {
+                        const std::uint64_t c =
+                            profile_counts_[li][static_cast<std::size_t>(e)];
+                        if (c == 0 || seen[static_cast<std::size_t>(e)]) continue;
+                        seen[static_cast<std::size_t>(e)] = 1;
+                        items.emplace_back(c, e);
+                    }
+                }
+                std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                ranked[li].reserve(items.size());
+                for (const auto& it : items) ranked[li].push_back(it.second);
+            }
+            tiered_->warm_start(ranked, warm_budget);
+            warm_start_host_experts_ = tiered_->stats().warm_start_experts;
+            warm_start_host_bytes_ = tiered_->stats().warm_start_bytes;
+            return;
+        }
         const std::uint64_t layer_budget = warm_budget / std::max<std::size_t>(1, layers_);
         for (std::size_t li = 0; li < layers_; ++li) {
             const int layer = static_cast<int>(li);
@@ -1169,6 +1332,7 @@ public:
     }
 
     [[nodiscard]] bool host_has_expert(int layer, int expert) const {
+        if (tiered_) return tiered_->host_resident(layer, expert);
         if (layer < 0 || expert < 0 || std::size_t(layer) >= host_map_.size()) return false;
         if (std::size_t(expert) >= host_map_[std::size_t(layer)].size()) return false;
         return host_map_[std::size_t(layer)][std::size_t(expert)] >= 0;
@@ -1176,6 +1340,7 @@ public:
 
     // True when the expert already occupies a VRAM slot (no copy needed).
     [[nodiscard]] bool vram_has(int layer, int expert) const {
+        if (tiered_) return tiered_->resident(layer, expert);
         if (layer < 0 || std::size_t(layer) >= vram_map_.size()) return false;
         const auto& m = vram_map_[std::size_t(layer)];
         return expert >= 0 && std::size_t(expert) < m.size() && m[std::size_t(expert)] >= 0;
@@ -1191,8 +1356,10 @@ public:
         if (layer < 0 || std::size_t(layer) >= layers_ || expert < 0) return nullptr;
         const LayerConfig& c = layer_cfg_[std::size_t(layer)];
         if (c.two_bank || expert >= c.experts) return nullptr;
-        const int hs = host_find(layer, expert);
-        if (hs < 0) return nullptr;
+        const std::uint8_t* tiered_host =
+            tiered_ ? tiered_->host_ptr(layer, expert) : nullptr;
+        const int hs = tiered_ ? 0 : host_find(layer, expert);
+        if (!tiered_host && hs < 0) return nullptr;
         gate_off = c.off[0];
         up_off = c.off[1];
         down_off = c.off[2];
@@ -1213,6 +1380,7 @@ public:
         gate_bytes = pb[0];
         up_bytes = pb[1];
         down_bytes = pb[2];
+        if (tiered_) return tiered_host;
         return host_slot_ptr(static_cast<std::size_t>(hs), layer);
     }
 
@@ -1242,6 +1410,7 @@ public:
                              layer, expert, (int)configured_, (int)layers_);
             return false;
         }
+        if (tiered_) return tiered_->acquire(layer, expert) != nullptr;
         const int existing = vram_map_[std::size_t(layer)][std::size_t(expert)];
         if (existing >= 0) {
             vram_stamp_[std::size_t(existing)] = ++clock_;
@@ -1275,9 +1444,42 @@ public:
         if (!configured_ || layer < 0 || layer >= static_cast<int>(layers_) ||
             expert < 0 || expert >= layer_cfg_[std::size_t(layer)].experts)
             return nullptr;
+        if (tiered_) return tiered_->slot_ptr(layer, expert);
         const int slot = vram_map_[std::size_t(layer)][std::size_t(expert)];
         if (slot < 0) return nullptr;
         return slot_ptr(layer, static_cast<std::size_t>(slot));
+    }
+
+    /**
+     * @brief Monotonic residency version of one layer's VRAM slot map.
+     *
+     * Incremented whenever an expert is mapped into or evicted from the layer's VRAM
+     * slots. Device-side slot tables cached by the runtime compare this version to know
+     * when their resident mask/pointer table must be re-uploaded, without reading back
+     * anything from the device.
+     */
+    [[nodiscard]] std::uint64_t layer_vram_version(int layer) const noexcept {
+        if (tiered_) return tiered_->layer_version(layer);
+        if (layer < 0 || static_cast<std::size_t>(layer) >= layer_vram_version_.size())
+            return 0;
+        return layer_vram_version_[static_cast<std::size_t>(layer)];
+    }
+
+    /**
+     * @brief Orders any pending async VRAM prefetch of `layer` before work on `stream`.
+     *
+     * `prefetch_vram_experts` enqueues H2D copies on a private copy stream and maps the
+     * experts before the copy completes. A device-routed launch that reads slots directly
+     * (bypassing `acquire`) must wait for that event on its compute stream first.
+     */
+    void wait_layer_vram_prefetch(int layer, Stream& stream) {
+        if (tiered_) return;
+        if (layer < 0 || static_cast<std::size_t>(layer) >= vram_prefetch_pending_.size())
+            return;
+        if (vram_prefetch_pending_[static_cast<std::size_t>(layer)] == 0) return;
+        auto& ev = vram_prefetch_events_[static_cast<std::size_t>(layer)];
+        if (ev) stream.wait_event(*ev);
+        vram_prefetch_pending_[static_cast<std::size_t>(layer)] = 0;
     }
 
     [[nodiscard]] std::uint64_t expert_slice_offset(int layer, int which) const {
@@ -1360,10 +1562,18 @@ public:
         if (!configured_ || layer < 0 || layer >= static_cast<int>(layers_) ||
             layer_cfg_[std::size_t(layer)].experts <= 0)
             return 0;
+        if (tiered_)
+            return static_cast<std::size_t>(std::max(0, tiered_->vram_quota(layer)));
         if (vram_shared_) return expert_slots_;
         return static_cast<std::size_t>(std::max(0, vram_quota_[std::size_t(layer)]));
     }
     [[nodiscard]] bool expert_protected(int layer, int expert) const noexcept {
+        if (tiered_) {
+            if (layer < 0 || layer >= static_cast<int>(layers_) || expert < 0 ||
+                expert >= layer_cfg_[std::size_t(layer)].experts)
+                return false;
+            return tiered_->residency().is_protected(layer, expert);
+        }
         return layer >= 0 && std::size_t(layer) < protected_expert_.size() && expert >= 0 &&
                std::size_t(expert) < protected_expert_[std::size_t(layer)].size() &&
                protected_expert_[std::size_t(layer)][std::size_t(expert)] != 0;
@@ -1383,6 +1593,10 @@ public:
         const int layer = key >> 10;
         const int expert = key & 1023;
         if (layer < 0 || std::size_t(layer) >= layers_) return;
+        if (tiered_) {
+            tiered_->pin(layer, expert);
+            return;
+        }
         if (expert < 0 || std::size_t(expert) >= vram_map_[std::size_t(layer)].size()) return;
         const int slot = vram_map_[std::size_t(layer)][std::size_t(expert)];
         if (slot >= 0 && std::size_t(slot) < vram_pin_.size()) ++vram_pin_[std::size_t(slot)];
@@ -1392,10 +1606,19 @@ public:
         const int layer = key >> 10;
         const int expert = key & 1023;
         if (layer < 0 || std::size_t(layer) >= layers_) return;
+        if (tiered_) {
+            tiered_->unpin(layer, expert);
+            return;
+        }
         if (expert < 0 || std::size_t(expert) >= vram_map_[std::size_t(layer)].size()) return;
         const int slot = vram_map_[std::size_t(layer)][std::size_t(expert)];
         if (slot >= 0 && std::size_t(slot) < vram_pin_.size() && vram_pin_[std::size_t(slot)] > 0)
             --vram_pin_[std::size_t(slot)];
+    }
+
+    /// Releases the active-set protection of one consumed expert (tiered cache path).
+    void consume_expert(int layer, int expert) {
+        if (tiered_) tiered_->consume(layer, expert);
     }
 
     [[nodiscard]] bool all_experts_fit_vram() const {
@@ -1428,6 +1651,11 @@ public:
         const std::size_t li = static_cast<std::size_t>(layer);
         const int n = layer_cfg_[li].experts;
         if (n <= 0 || vram_quota_[li] < n) return false;
+        if (tiered_) {
+            for (int e = 0; e < n; ++e)
+                if (!tiered_->resident(layer, e)) return false;
+            return true;
+        }
         for (int e = 0; e < n; ++e) {
             if (std::size_t(e) >= vram_map_[li].size() || vram_map_[li][std::size_t(e)] < 0)
                 return false;
@@ -1444,6 +1672,20 @@ public:
             return;
         const LayerConfig& lcfg = layer_cfg_[std::size_t(layer)];
         if (lcfg.experts <= 0) return;
+        if (tiered_) {
+            // The tiered cache reads exact bytes through ExpertStore into the bounded host
+            // tier. Warm the host tier in routed order; already-resident experts are skipped
+            // by prefetch_host, and demand acquire still handles any expert that does not
+            // fit (host slots full / protected).
+            for (int i = 0; i < count; ++i) {
+                const int e = experts[i];
+                if (e < 0 || e >= lcfg.experts) continue;
+                if (tiered_->resident(layer, e) || tiered_->host_resident(layer, e))
+                    continue;
+                (void)tiered_->prefetch_host(layer, e);
+            }
+            return;
+        }
         bool need = false;
         for (int i = 0; i < count; ++i) {
             const int e = experts[i];
@@ -1489,10 +1731,15 @@ public:
     }
 
     // Advance the current layer's prefetch plan as ring/host slots become available.
-    void prefetch_step() { submit_prefetch_plan(false); }
+    void prefetch_step() {
+        if (tiered_) return;
+        submit_prefetch_plan(false);
+    }
     // Layer the currently published prefetch plan belongs to (-1 when none), so a caller
     // can publish the next layer's plan early without superseding the current one.
-    [[nodiscard]] int prefetch_plan_layer() const noexcept { return prefetch_plan_layer_; }
+    [[nodiscard]] int prefetch_plan_layer() const noexcept {
+        return tiered_ ? -1 : prefetch_plan_layer_;
+    }
 
     // Read the three slices of one expert into the host tier if room exists (no VRAM touch).
     bool prefetch_host_expert(int layer, int expert) {
@@ -1500,6 +1747,7 @@ public:
             expert < 0 || expert >= layer_cfg_[std::size_t(layer)].experts)
             return false;
         if (host_slots_ == 0) return false;
+        if (tiered_) return tiered_->prefetch_host(layer, expert);
         const int existing = host_find(layer, expert);
         if (existing >= 0) {
             host_stamp_[std::size_t(existing)] = ++clock_;
@@ -1521,6 +1769,7 @@ public:
     // stream. The main stream waits only on the target layer's event when it actually
     // touches a prefetched slot, so the copy overlaps the preceding layer's attention/MoE.
     void reset_vram_prefetch_state() {
+        if (tiered_) return;
         for (auto& keys : vram_prefetch_keys_)
             std::fill(keys.begin(), keys.end(), 0);
     }
@@ -1531,6 +1780,7 @@ public:
         return vram_prefetch_count_;
     }
     void prefetch_vram_experts(int layer, const int* experts, int count) {
+        if (tiered_) return;
         if (!configured_ || layer < 0 || layer >= static_cast<int>(layers_) || count <= 0 ||
             vram_shared_ || host_slots_ == 0 || layer_cfg_[std::size_t(layer)].experts <= 0)
             return;
@@ -1573,6 +1823,7 @@ public:
             vram_stamp_[slot] = ++clock_;
             vram_map_[static_cast<std::size_t>(layer)][static_cast<std::size_t>(e)] =
                 static_cast<int>(slot);
+            bump_layer_vram_version(layer);
             keys[static_cast<std::size_t>(e)] = 1;
             any = true;
         }
@@ -1586,10 +1837,13 @@ public:
 
     // Clear streaming VRAM expert mappings (kept for compatibility with the planner).
     void drop_streaming_entries() {
+        if (tiered_) tiered_->drop_all();
         std::fill(vram_layer_.begin(), vram_layer_.end(), -1);
         std::fill(vram_expert_.begin(), vram_expert_.end(), -1);
         for (auto& m : vram_map_)
             for (auto& v : m) v = -1;
+        for (std::size_t l = 0; l < layer_vram_version_.size(); ++l)
+            bump_layer_vram_version(static_cast<int>(l));
         for (std::size_t i = 0; i < dense_ring_slots_; ++i) {
             dense_valid_[i] = false;
             dense_keys_[i] = 0;
@@ -1923,6 +2177,19 @@ public:
     // demand miss for another active expert in the same pass. Without this, sequential
     // admission in a full sweep evicts experts that have not been consumed yet.
     void begin_host_expert_pass(int layer, const int* counts, int experts) {
+        if (tiered_) {
+            std::vector<int> active;
+            if (counts && experts > 0) {
+                active.reserve(static_cast<std::size_t>(experts));
+                for (int e = 0; e < experts; ++e)
+                    if (counts[e] > 0) active.push_back(e);
+            }
+            // Host-routed batches pin each acquired expert and can have more active experts
+            // than VRAM slots, so protect only the host tier's active set here.
+            tiered_->begin_host_pass(layer, active.empty() ? nullptr : active.data(),
+                                      static_cast<int>(active.size()));
+            return;
+        }
         ++host_pass_epoch_;
         if (host_pass_epoch_ == 0) host_pass_epoch_ = 1;
         if (!counts || host_slots_ == 0) return;
@@ -1935,6 +2202,10 @@ public:
     }
 
     void begin_host_expert_pass_ids(int layer, const int* ids, int count) {
+        if (tiered_) {
+            tiered_->begin_host_pass(layer, ids, count);
+            return;
+        }
         ++host_pass_epoch_;
         if (host_pass_epoch_ == 0) host_pass_epoch_ = 1;
         if (!ids || host_slots_ == 0) return;
@@ -2510,6 +2781,11 @@ private:
         launch_staging_to_vram(layer, s, vram_slot);
     }
 
+    void bump_layer_vram_version(int layer) {
+        if (layer >= 0 && static_cast<std::size_t>(layer) < layer_vram_version_.size())
+            ++layer_vram_version_[static_cast<std::size_t>(layer)];
+    }
+
     std::size_t alloc_vram_slot(int layer, int expert) {
         (void)expert;
         if (vram_shared_) {
@@ -2536,8 +2812,10 @@ private:
             const int ol = vram_layer_[victim];
             const int oe = vram_expert_[victim];
             if (ol >= 0 && oe >= 0 && std::size_t(ol) < vram_map_.size() &&
-                std::size_t(oe) < vram_map_[std::size_t(ol)].size())
+                std::size_t(oe) < vram_map_[std::size_t(ol)].size()) {
                 vram_map_[std::size_t(ol)][std::size_t(oe)] = -1;
+                bump_layer_vram_version(ol);
+            }
             return victim;
         }
         const std::size_t start = static_cast<std::size_t>(vram_start_[std::size_t(layer)]);
@@ -2571,8 +2849,10 @@ private:
         }
         if (victim == kNoSlot) return kNoSlot;
         const int oe = vram_expert_[victim];
-        if (oe >= 0 && std::size_t(oe) < vram_map_[std::size_t(layer)].size())
+        if (oe >= 0 && std::size_t(oe) < vram_map_[std::size_t(layer)].size()) {
             vram_map_[std::size_t(layer)][std::size_t(oe)] = -1;
+            bump_layer_vram_version(layer);
+        }
         return victim;
     }
 
@@ -2650,6 +2930,7 @@ private:
         vram_expert_[slot] = expert;
         vram_stamp_[slot] = ++clock_;
         vram_map_[std::size_t(layer)][std::size_t(expert)] = static_cast<int>(slot);
+        bump_layer_vram_version(layer);
         prefetch_step();
         return slot;
     }
@@ -2679,6 +2960,14 @@ private:
         if (offset < base || offset - base + bytes > c.bpe[which])
             throw std::out_of_range("WeightCache: expert slice out of bounds");
         const std::uint64_t rel = offset - base;
+        if (tiered_) {
+            const void* expert_base = tiered_->acquire(layer, expert);
+            if (!expert_base)
+                throw std::runtime_error(
+                    "WeightCache: no expert slot layer=" + std::to_string(layer) +
+                    " expert=" + std::to_string(expert));
+            return static_cast<const std::uint8_t*>(expert_base) + c.off[which] + rel;
+        }
         int slot = vram_map_[std::size_t(layer)][std::size_t(expert)];
         if (slot >= 0) {
             if (std::size_t(layer) < vram_prefetch_pending_.size() &&
@@ -2783,6 +3072,10 @@ private:
     std::vector<std::uint64_t> layer_base_byte_;
     std::size_t expert_slots_ = 0;
     DeviceBuffer pool_;
+    // §8.8 tiered expert cache (ExpertStore + ExpertResidency + bounded host tier) over the
+    // expert region of `pool_`. Null when the model uses requantization/native conversion, a
+    // shared VRAM pool, or ROCMINFER_RDNA2_NO_TIERED_MOE.
+    std::unique_ptr<moe::TieredWeightCache> tiered_;
     std::unordered_map<std::uint64_t, PinnedEntry> pinned_tensors_;
     int requant_bits_ = 0;
     std::map<std::uint64_t, GgufTensor> requant_virtual_;
@@ -2797,6 +3090,9 @@ private:
     std::vector<std::uint64_t> vram_stamp_;
     std::vector<int> vram_pin_;
     std::vector<std::vector<int>> vram_map_;
+    // Per-layer residency version, bumped on every vram_map_ insert/evict (see
+    // layer_vram_version()).
+    std::vector<std::uint64_t> layer_vram_version_;
     std::vector<std::vector<std::uint8_t>> protected_expert_;
     std::vector<int> pin_quota_;
     bool vram_shared_ = false;
@@ -4815,6 +5111,14 @@ struct GenericRuntime::Impl {
         moe_job_w_dev, moe_dev_counts_dev, moe_dev_offsets_dev, moe_dev_token_routes_dev,
         moe_dev_row_ids_dev, moe_active_mask_dev;
     PinnedBuffer moe_slot_table_pin;
+    // Per-layer resident mask + slot table version cache for the optimistic device-routed
+    // grouped MoE path (§8.6): the slot table/mask for a layer are re-uploaded only when
+    // WeightCache's layer residency version changes.
+    DeviceBuffer moe_active_mask_table_dev;
+    PinnedBuffer moe_active_mask_table_pin;
+    std::vector<std::uint64_t> moe_layer_dev_version;
+    std::vector<unsigned char> moe_layer_dev_version_valid;
+    std::unique_ptr<Event> moe_resident_route_event;
     int moe_dev_layers = 0, moe_dev_experts = 0, moe_dev_topk = 0, moe_dev_max_routes = 0;
     std::vector<unsigned char> moe_layer_dev_ready;
     std::vector<std::int32_t> moe_active_pins_;
@@ -7086,7 +7390,7 @@ struct GenericRuntime::Impl {
                         (tokens > 8 || std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr) &&
                         (k & 31) == 0 && kernel_policy_.dense_a8_dot4 &&
                        std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") == nullptr &&
-                       ops::ggml::ggml_i8_type_supported(type);
+                       ops::ggml::ggml_i8_dense_type_supported(type, tokens, k);
                    if (dense_i8_candidate) {
                        if (activation_prequantized) {
                            // A shared activation has already been written into this exact
@@ -7640,7 +7944,7 @@ struct GenericRuntime::Impl {
             return false;
         const GgufTensor* virt = cache->requant_virtual_of(tensor);
         const GgufTensor& effective = virt ? *virt : tensor;
-        return ops::ggml::ggml_i8_type_supported(gemm_type_id(effective.type));
+        return ops::ggml::ggml_i8_dense_type_supported(gemm_type_id(effective.type), tokens, k);
     }
 
     // Lazily prepack a whole pinned Q8_0 tensor into padded qs rows + fp32 d rows
@@ -7741,6 +8045,13 @@ struct GenericRuntime::Impl {
         moe_dev_row_ids_dev = DeviceBuffer::allocate(n * 4, "moe_dev_row_ids");
         moe_active_mask_dev = DeviceBuffer::allocate(static_cast<std::size_t>(experts),
                                                      "moe_active_mask");
+        const std::size_t mask_table_bytes = table_bytes / 8ull;
+        moe_active_mask_table_dev =
+            DeviceBuffer::allocate(mask_table_bytes, "moe_active_mask_table");
+        moe_active_mask_table_pin = PinnedBuffer::allocate(mask_table_bytes, 0);
+        std::memset(moe_active_mask_table_pin.data(), 0, mask_table_bytes);
+        moe_layer_dev_version.assign(static_cast<std::size_t>(layers), 0);
+        moe_layer_dev_version_valid.assign(static_cast<std::size_t>(layers), 0);
         moe_layer_dev_ready.assign(static_cast<std::size_t>(layers), 0);
     }
 
@@ -7863,6 +8174,47 @@ struct GenericRuntime::Impl {
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(dp, hp, std::size_t(experts) * 8ull,
                                         hipMemcpyHostToDevice, stream.handle()));
         if (trace.enabled()) trace.note_transfer("H2D", std::size_t(experts) * 8ull);
+        return true;
+    }
+
+    // Refresh the per-layer device slot table and resident mask used by the optimistic
+    // device-routed grouped MoE path (§8.6). The table/mask are re-uploaded only when the
+    // layer's VRAM residency version changed. Returns false when the layer has no resident
+    // expert (the caller must use the host-routed path that stages experts).
+    bool moe_refresh_resident_table(int layer, int experts) {
+        if (layer < 0 || layer >= moe_dev_layers || experts <= 0 || experts > moe_dev_experts)
+            return false;
+        if (static_cast<std::size_t>(layer) >= moe_layer_dev_version.size()) return false;
+        const std::uint64_t ver = cache->layer_vram_version(layer);
+        const std::size_t li = static_cast<std::size_t>(layer);
+        if (moe_layer_dev_version_valid[li] && moe_layer_dev_version[li] == ver) return true;
+        cache->wait_layer_vram_prefetch(layer, stream);
+        const std::size_t stride = static_cast<std::size_t>(moe_dev_experts);
+        auto* hp = static_cast<std::uint64_t*>(moe_slot_table_pin.data()) + li * stride;
+        auto* mp = static_cast<std::uint8_t*>(moe_active_mask_table_pin.data()) + li * stride;
+        int resident = 0;
+        for (int e = 0; e < experts; ++e) {
+            const void* base = cache->expert_vram_base(layer, e);
+            hp[e] = base ? static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(base))
+                          : 0ull;
+            mp[e] = base ? 1u : 0u;
+            resident += base ? 1 : 0;
+        }
+        const std::size_t esz = static_cast<std::size_t>(experts);
+        for (std::size_t e = esz; e < stride; ++e) {
+            hp[e] = 0ull;
+            mp[e] = 0u;
+        }
+        moe_layer_dev_version[li] = ver;
+        moe_layer_dev_version_valid[li] = 1;
+        if (resident <= 0) return false;
+        auto* dp = static_cast<std::uint8_t*>(moe_slot_table_dev.data()) + li * stride * 8ull;
+        auto* dmp = static_cast<std::uint8_t*>(moe_active_mask_table_dev.data()) + li * stride;
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(dp, hp, stride * 8ull, hipMemcpyHostToDevice,
+                                            stream.handle()));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(dmp, mp, stride, hipMemcpyHostToDevice,
+                                            stream.handle()));
+        if (trace.enabled()) trace.note_transfer("H2D", stride * 8ull + stride);
         return true;
     }
 
@@ -7999,22 +8351,29 @@ struct GenericRuntime::Impl {
         } else {
             traced("moe.device_jobs", type_name, tokens, jobs, 0, 0ull,
                    std::uint64_t(jobs) * 24ull, std::uint64_t(jobs) * 36ull, 0.0, [&] {
-                       ops::ggml::moe_build_device_jobs_f32(
-                           route_ids_dev, route_w_dev, slot_table, off_gate, off_up, off_down,
-                           weight_scale, expert_scale_dev, jobs, topk, job_wg, job_wu, job_wd,
-                           job_w, dev_counts, dev_offsets, dev_token_routes, dev_row_ids,
-                           stream_h);
+                       ops::ggml::moe_build_device_jobs_window_f32(
+                           route_ids_dev, route_w_dev, active_mask_dev, slot_table, off_gate,
+                           off_up, off_down, weight_scale, expert_scale_dev, jobs, topk, job_wg,
+                           job_wu, job_wd, job_w, dev_counts, dev_offsets, dev_token_routes,
+                           dev_row_ids, stream_h);
                    });
         }
+        // Match the host-routed path's deterministic route-combine order (ascending expert
+        // id per token) so device and host routes produce identical greedy sampling.
+        traced("moe.sort_routes", type_name, tokens, topk, 0, 0ull,
+               std::uint64_t(jobs) * 12ull, std::uint64_t(jobs) * 4ull, 0.0, [&] {
+                   ops::ggml::moe_sort_token_routes_i32(route_ids_dev, dev_token_routes, tokens,
+                                                         topk, stream_h);
+               });
         const bool dot4_enabled = kernel_policy_.moe_a8_dot4 &&
                                   moe_i8_enabled_;
         const bool use_i8_up =
             (activation == 0 || activation == 2) &&
-            dot4_enabled && ops::ggml::ggml_i8_type_supported(gate_type) &&
+            dot4_enabled && ops::ggml::ggml_i8_grouped_type_supported(gate_type) &&
             i8_x_ok(tokens, H);
         const bool use_i8_down =
             (activation == 0 || activation == 2) &&
-            dot4_enabled && ops::ggml::ggml_i8_type_supported(down_type) &&
+            dot4_enabled && ops::ggml::ggml_i8_grouped_type_supported(down_type) &&
             i8_gate_ok(jobs, EF);
         if (use_i8_up && !x_prequantized) {
             traced("moe.quantize_x", type_name, tokens, H, 0, 0ull,
@@ -8038,63 +8397,55 @@ struct GenericRuntime::Impl {
         const auto* gate_ptrs = reinterpret_cast<const void* const*>(job_wg);
         const auto* up_ptrs = reinterpret_cast<const void* const*>(job_wu);
         const int* row_ids = tokens == 1 ? nullptr : dev_row_ids;
+        moe::MoeGroupedExecutor::Spec exec_spec;
+        exec_spec.hidden = H;
+        exec_spec.expert_ff = EF;
+        exec_spec.topk = topk;
+        exec_spec.experts = E;
+        exec_spec.gate_type = gate_type;
+        exec_spec.up_type = up_type;
+        exec_spec.down_type = down_type;
+        exec_spec.activation =
+            activation == 2 ? moe::MoeGroupedExecutor::Activation::Geglu
+            : activation == 3 ? moe::MoeGroupedExecutor::Activation::Situ
+                               : moe::MoeGroupedExecutor::Activation::Silu;
+        exec_spec.gate_up_combined = gate_up_combined;
+        exec_spec.gate_cap = gate_cap;
+        exec_spec.up_cap = up_cap;
+        moe::MoeGroupedExecutor exec(exec_spec);
         traced(trace_gate_op, type_name, tokens, EF, H, jobs * (gate_slice + up_slice),
                jobs * (gate_slice + up_slice), std::uint64_t(jobs) * EF * 4ull,
                4.0 * double(jobs) * EF * H, [&] {
-                   bool ok = false;
+                   moe::MoeGroupedExecutor::GateUpCall gu;
+                   gu.gate_ptrs = gate_ptrs;
+                   gu.up_ptrs = up_ptrs;
+                   gu.counts = dev_counts;
+                   gu.slot_offsets = dev_offsets;
+                   gu.active_experts = n_experts_launch;
+                   gu.max_count = max_count_launch;
+                   gu.x = x_dev;
+                   gu.x_tokens = tokens;
+                   gu.x_row_ids = row_ids;
+                   gu.out_stride = EF;
+                   gu.out = gate_grouped_dev;
+                   gu.pair_scale = pair_scale;
+                   gu.gate_slice_bytes = gate_slice;
+                   gu.up_slice_bytes = up_slice;
+                   gu.routes = static_cast<std::uint64_t>(jobs);
+                   gu.i8_loop_tiles = grouped_routes;
                    if (use_i8_up) {
-                       if (activation == 2) {
-                           if (a8_x2_enabled_) {
-                               ok = ops::ggml::grouped_moe_gate_up_geglu_i8_x2_f32(
-                                   gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
-                                   n_experts_launch, EF, H, i8_xq_dev.as<std::int8_t>(),
-                                   i8_xq2_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
-                                   i8_sx2_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(),
-                                   i8_sumq2_dev.as<std::int32_t>(), tokens, max_count_launch,
-                                   row_ids, EF, gate_grouped_dev, stream_h);
-                           } else {
-                               ok = ops::ggml::grouped_moe_gate_up_geglu_i8_f32(
-                                   gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
-                                   n_experts_launch, EF, H, i8_xq_dev.as<std::int8_t>(),
-                                   i8_sx_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(), tokens,
-                                   max_count_launch, row_ids, EF, gate_grouped_dev, stream_h,
-                                   grouped_routes);
-                           }
-                       } else if (a8_x2_enabled_) {
-                           ok = ops::ggml::grouped_moe_gate_up_silu_i8_x2_f32(
-                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
-                               n_experts_launch, EF, H, i8_xq_dev.as<std::int8_t>(),
-                               i8_xq2_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
-                               i8_sx2_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(),
-                               i8_sumq2_dev.as<std::int32_t>(), tokens, max_count_launch, row_ids,
-                               EF, gate_grouped_dev, stream_h);
-                       } else {
-                           ok = ops::ggml::grouped_moe_gate_up_silu_i8_f32(
-                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
-                               n_experts_launch, EF, H, i8_xq_dev.as<std::int8_t>(),
-                               i8_sx_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(), tokens,
-                               max_count_launch, row_ids, EF, gate_grouped_dev, stream_h);
+                       gu.i8.xq = i8_xq_dev.as<std::int8_t>();
+                       gu.i8.sx = i8_sx_dev.as<float>();
+                       gu.i8.sumq = i8_sumq_dev.as<std::int32_t>();
+                       gu.i8.x2 = a8_x2_enabled_;
+                       if (a8_x2_enabled_) {
+                           gu.i8.xq2 = i8_xq2_dev.as<std::int8_t>();
+                           gu.i8.sx2 = i8_sx2_dev.as<float>();
+                           gu.i8.sumq2 = i8_sumq2_dev.as<std::int32_t>();
                        }
                    }
-                   if (!ok) {
-                       if (activation == 2) {
-                           ok = ops::ggml::grouped_moe_gate_up_geglu_f32(
-                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
-                               n_experts_launch, EF, H, x_dev, tokens, max_count_launch, row_ids,
-                               EF, gate_grouped_dev, stream_h);
-                       } else if (activation == 3) {
-                           ok = ops::ggml::grouped_moe_gate_up_situ_f32(
-                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
-                               n_experts_launch, EF, H, x_dev, tokens, max_count_launch, row_ids,
-                               EF, gate_grouped_dev, pair_scale, gate_cap, up_cap, stream_h);
-                       } else {
-                           ok = ops::ggml::grouped_moe_gate_up_silu_f32(
-                               gate_type, gate_ptrs, up_ptrs, dev_counts, dev_offsets,
-                               n_experts_launch, EF, H, x_dev, tokens, max_count_launch, row_ids,
-                               EF, gate_grouped_dev, stream_h);
-                       }
-                   }
-                   if (!ok) throw std::runtime_error("grouped_moe_gate_up failed");
+                   if (!exec.launch_gate_up(gu, stream_h))
+                       throw std::runtime_error("grouped_moe_gate_up failed");
                });
         bool i8_down_used = false;
         if (use_i8_down) {
@@ -8124,46 +8475,281 @@ struct GenericRuntime::Impl {
         traced(trace_down_op, type_name, tokens, H, EF, jobs * down_slice,
                jobs * down_slice, std::uint64_t(jobs) * H * 4ull,
                2.0 * double(jobs) * H * EF, [&] {
-                   bool ok = false;
+                   moe::MoeGroupedExecutor::DownCall dc;
+                   dc.down_ptrs = down_ptrs;
+                   dc.counts = dev_counts;
+                   dc.slot_offsets = dev_offsets;
+                   dc.active_experts = n_experts_launch;
+                   dc.max_count = max_count_launch;
+                   dc.x = gate_grouped_dev;
+                   dc.x_stride = EF;
+                   dc.out = down_partial_dev;
+                   dc.out_stride = H;
+                   dc.down_slice_bytes = down_slice;
+                   dc.routes = static_cast<std::uint64_t>(jobs);
+                   dc.i8_loop_tiles = grouped_routes;
                    if (i8_down_used) {
+                       dc.i8.xq = i8_gate_xq_dev.as<std::int8_t>();
+                       dc.i8.sx = i8_gate_sx_dev.as<float>();
+                       dc.i8.sumq = i8_gate_sumq_dev.as<std::int32_t>();
+                       dc.i8.x2 = a8_x2_enabled_;
                        if (a8_x2_enabled_) {
-                           ok = ops::ggml::grouped_moe_down_i8_x2_f32(
-                               down_type, down_ptrs, dev_counts, dev_offsets,
-                               n_experts_launch, H, EF, i8_gate_xq_dev.as<std::int8_t>(),
-                               i8_gate_xq2_dev.as<std::int8_t>(),
-                               i8_gate_sx_dev.as<float>(), i8_gate_sx2_dev.as<float>(),
-                               i8_gate_sumq_dev.as<std::int32_t>(),
-                               i8_gate_sumq2_dev.as<std::int32_t>(), max_count_launch,
-                               down_partial_dev, H, stream_h);
-                       } else {
-                           ok = ops::ggml::grouped_moe_down_i8_f32(
-                               down_type, down_ptrs, dev_counts, dev_offsets,
-                               n_experts_launch, H, EF, i8_gate_xq_dev.as<std::int8_t>(),
-                               i8_gate_sx_dev.as<float>(),
-                               i8_gate_sumq_dev.as<std::int32_t>(), max_count_launch,
-                               down_partial_dev, H, stream_h, grouped_routes);
+                           dc.i8.xq2 = i8_gate_xq2_dev.as<std::int8_t>();
+                           dc.i8.sx2 = i8_gate_sx2_dev.as<float>();
+                           dc.i8.sumq2 = i8_gate_sumq2_dev.as<std::int32_t>();
                        }
                    }
-                   if (!ok) {
-                       ok = ops::ggml::grouped_moe_down_f32(
-                           down_type, down_ptrs, dev_counts, dev_offsets, n_experts_launch, H,
-                           EF, gate_grouped_dev, EF, down_partial_dev, H, max_count_launch,
-                           stream_h);
-                   }
-                   if (!ok) throw std::runtime_error("grouped_moe_down failed");
+                   if (!exec.launch_down(dc, stream_h))
+                       throw std::runtime_error("grouped_moe_down failed");
                });
         traced("moe.reduce_routes", type_name, tokens, H, 0, 0ull,
                std::uint64_t(jobs) * H * 4ull, std::uint64_t(tokens) * H * 4ull, 0.0, [&] {
-                   if (add_reduce) {
-                       ops::ggml::grouped_moe_reduce_add_window_f32(
-                           down_partial_dev, job_w, dev_token_routes, tokens, topk, H,
-                           ffn_out_dev, stream_h);
-                   } else {
-                       ops::ggml::grouped_moe_reduce_f32(
-                           down_partial_dev, job_w, dev_token_routes, tokens, topk, H,
-                           ffn_out_dev, stream_h);
-                   }
+                   moe::MoeGroupedExecutor::ReduceCall rc;
+                   rc.partial = down_partial_dev;
+                   rc.weights = job_w;
+                   rc.token_routes = dev_token_routes;
+                   rc.tokens = tokens;
+                   rc.topk = topk;
+                   rc.width = H;
+                   rc.out = ffn_out_dev;
+                   rc.add = add_reduce;
+                   exec.launch_reduce(rc, stream_h);
                });
+        return true;
+    }
+
+    // Optimistic device-routed grouped MoE (§8.6 / P1).
+    //
+    // Enqueues the per-route device job table, grouped gate/up and grouped down kernels
+    // directly after route_topk, with the route readback ordered BEFORE the MoE kernels and
+    // gated by its own event. When every selected expert is already resident in VRAM the
+    // host only waits for that event, which completes while the MoE kernels run, so the GPU
+    // pipeline never idles waiting for host grouping or metadata uploads between layers.
+    //
+    // When any selected expert is not resident the optimistic work is drained and the
+    // function returns false; the caller then runs the host-routed path, which stages the
+    // missing experts and overwrites ffn_out.
+    //
+    // Only for small batches (tokens <= 8), where one compact job per route is the active
+    // expert list (grid.y = routes) and each route's slot is `slot_table[route_ids[j]]`.
+    bool run_grouped_moe_device_resident(
+        int layer, int tokens, int E, int H, int EF, int topk, const GgufTensor& gate_t,
+        const GgufTensor& up_t, const GgufTensor& down_t, std::uint32_t gate_type,
+        std::uint32_t up_type, std::uint32_t down_type, const char* type_name,
+        const int* route_ids_dev, const float* route_w_dev, const float* x_dev,
+        float* gate_grouped_dev, float* down_partial_dev, float* ffn_out_dev,
+        const char* trace_gate_op, const char* trace_down_op, void* route_ids_host,
+        float* route_weights_host) {
+        if (layer < 0 || layer >= moe_dev_layers || tokens <= 0 || tokens > 8 || topk <= 0 ||
+            E <= 0 || E > moe_dev_experts)
+            return false;
+        if (!route_ids_dev || !route_w_dev || !x_dev || !gate_grouped_dev ||
+            !down_partial_dev || !ffn_out_dev || !route_ids_host || !route_weights_host)
+            return false;
+        const int jobs = tokens * topk;
+        if (jobs > moe_dev_max_routes) return false;
+        if (!grouped_moe_available(gate_t, down_t, gate_type, up_type, down_type, H, EF,
+                                    std::size_t(jobs)))
+            return false;
+        // Keep the numeric contract identical to the host-routed path: if the opt-in MoE A8
+        // route would select the int8 grouped kernels there, fall back instead of silently
+        // running the FP32 route here.
+        if (kernel_policy_.moe_a8_dot4 && moe_i8_enabled_ &&
+            ((ops::ggml::ggml_i8_grouped_type_supported(gate_type) && i8_x_ok(tokens, H)) ||
+             (ops::ggml::ggml_i8_grouped_type_supported(down_type) && i8_gate_ok(jobs, EF))))
+            return false;
+        const std::uint64_t gate_slice = gate_t.nbytes / std::uint64_t(E);
+        const std::uint64_t up_slice = up_t.nbytes / std::uint64_t(E);
+        const std::uint64_t down_slice = down_t.nbytes / std::uint64_t(E);
+        if (gate_slice == 0 || up_slice == 0 || down_slice == 0) return false;
+        if (!moe_refresh_resident_table(layer, E)) return false;
+
+        const std::size_t stride = static_cast<std::size_t>(moe_dev_experts);
+        const auto* slot_table =
+            reinterpret_cast<const std::uint64_t*>(moe_slot_table_dev.data()) +
+            static_cast<std::size_t>(layer) * stride;
+        const auto* active_mask =
+            static_cast<const std::uint8_t*>(moe_active_mask_table_dev.data()) +
+            static_cast<std::size_t>(layer) * stride;
+        const std::uint64_t off_gate = cache->expert_slice_offset(layer, 0);
+        const std::uint64_t off_up = cache->expert_slice_offset(layer, 1);
+        const std::uint64_t off_down = cache->expert_slice_offset(layer, 2);
+        auto* job_wg = reinterpret_cast<std::uint64_t*>(moe_job_wg_dev.data());
+        auto* job_wu = reinterpret_cast<std::uint64_t*>(moe_job_wu_dev.data());
+        auto* job_wd = reinterpret_cast<std::uint64_t*>(moe_job_wd_dev.data());
+        auto* job_w = moe_job_w_dev.as<float>();
+        auto* dev_counts = moe_dev_counts_dev.as<int>();
+        auto* dev_offsets = moe_dev_offsets_dev.as<int>();
+        auto* dev_token_routes = moe_dev_token_routes_dev.as<int>();
+        auto* dev_row_ids = moe_dev_row_ids_dev.as<int>();
+        const auto stream_h = stream.handle();
+        const std::size_t bytes = std::size_t(jobs) * 4;
+        const bool trace_on = trace.enabled();
+
+        // 1) Route readback ordered before the MoE kernels and gated by its own event.
+        const std::size_t route_tt =
+            trace_on ? trace.begin_transfer("D2H", 2 * bytes, stream_h)
+                      : Trace::kInvalidTransfer;
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(route_ids_host, route_ids_dev, bytes,
+                                            hipMemcpyDeviceToHost, stream_h));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(route_weights_host, route_w_dev, bytes,
+                                            hipMemcpyDeviceToHost, stream_h));
+        if (trace_on && route_tt != Trace::kInvalidTransfer)
+            trace.end_transfer(route_tt, stream_h);
+        if (!moe_resident_route_event) moe_resident_route_event = std::make_unique<Event>(device);
+        moe_resident_route_event->record(stream_h);
+
+        // 2) Per-route device job table: one compact job per route; a route whose expert
+        //    is not resident gets count 0 and token_routes -1, so its block exits before
+        //    dereferencing the weight table.
+        traced("moe.device_jobs", type_name, tokens, jobs, 0, 0ull,
+               std::uint64_t(jobs) * 24ull, std::uint64_t(jobs) * 36ull, 0.0, [&] {
+                   ops::ggml::moe_build_device_jobs_window_f32(
+                       route_ids_dev, route_w_dev, active_mask, slot_table, off_gate, off_up,
+                       off_down, 1.0f, nullptr, jobs, topk, job_wg, job_wu, job_wd, job_w,
+                       dev_counts, dev_offsets, dev_token_routes, dev_row_ids, stream_h);
+               });
+
+        // 3) Grouped gate/up and down over the compact route job table.
+        //    Sort each token's route slots by expert id so the deterministic reduce sums
+        //    the same terms in the same order as the host-routed path.
+        traced("moe.sort_routes", type_name, tokens, topk, 0, 0ull,
+               std::uint64_t(jobs) * 12ull, std::uint64_t(jobs) * 4ull, 0.0, [&] {
+                   ops::ggml::moe_sort_token_routes_i32(route_ids_dev, dev_token_routes, tokens,
+                                                         topk, stream_h);
+               });
+        moe::MoeGroupedExecutor::Spec spec;
+        spec.hidden = H;
+        spec.expert_ff = EF;
+        spec.topk = topk;
+        spec.experts = E;
+        spec.gate_type = gate_type;
+        spec.up_type = up_type;
+        spec.down_type = down_type;
+        spec.activation = moe::MoeGroupedExecutor::Activation::Silu;
+        moe::MoeGroupedExecutor exec(spec);
+        const int* row_ids = tokens == 1 ? nullptr : dev_row_ids;
+        const int max_count = 1;
+        const int active_bound = jobs;
+
+        const std::size_t gate_op_index = trace_on ? trace.ops().size() : 0;
+        const std::uint64_t launch_gate_bytes =
+            std::uint64_t(active_bound) * (gate_slice + up_slice);
+        traced(trace_gate_op, type_name, tokens, EF, H, launch_gate_bytes, launch_gate_bytes,
+               std::uint64_t(jobs) * EF * 4ull, 4.0 * double(jobs) * EF * H, [&] {
+                   moe::MoeGroupedExecutor::GateUpCall gu;
+                   gu.gate_ptrs = reinterpret_cast<const void* const*>(job_wg);
+                   gu.up_ptrs = reinterpret_cast<const void* const*>(job_wu);
+                   gu.counts = dev_counts;
+                   gu.slot_offsets = dev_offsets;
+                   gu.active_experts = active_bound;
+                   gu.max_count = max_count;
+                   gu.x = x_dev;
+                   gu.x_tokens = tokens;
+                   gu.x_row_ids = row_ids;
+                   gu.out_stride = EF;
+                   gu.out = gate_grouped_dev;
+                   gu.gate_slice_bytes = gate_slice;
+                   gu.up_slice_bytes = up_slice;
+                   gu.routes = static_cast<std::uint64_t>(jobs);
+                   if (!exec.launch_gate_up(gu, stream_h))
+                       throw std::runtime_error("grouped_moe_gate_up failed");
+               });
+
+        const std::size_t down_op_index = trace_on ? trace.ops().size() : 0;
+        const std::uint64_t launch_down_bytes = std::uint64_t(active_bound) * down_slice;
+        traced(trace_down_op, type_name, tokens, H, EF, launch_down_bytes, launch_down_bytes,
+               std::uint64_t(jobs) * H * 4ull, 2.0 * double(jobs) * H * EF, [&] {
+                   moe::MoeGroupedExecutor::DownCall dc;
+                   dc.down_ptrs = reinterpret_cast<const void* const*>(job_wd);
+                   dc.counts = dev_counts;
+                   dc.slot_offsets = dev_offsets;
+                   dc.active_experts = active_bound;
+                   dc.max_count = max_count;
+                   dc.x = gate_grouped_dev;
+                   dc.x_stride = EF;
+                   dc.out = down_partial_dev;
+                   dc.out_stride = H;
+                   dc.down_slice_bytes = down_slice;
+                   dc.routes = static_cast<std::uint64_t>(jobs);
+                   if (!exec.launch_down(dc, stream_h))
+                       throw std::runtime_error("grouped_moe_down failed");
+               });
+
+        const std::size_t reduce_op_index = trace_on ? trace.ops().size() : 0;
+        traced("moe.reduce_routes", type_name, tokens, H, 0, 0ull,
+               std::uint64_t(jobs) * H * 4ull, std::uint64_t(tokens) * H * 4ull, 0.0, [&] {
+                   moe::MoeGroupedExecutor::ReduceCall rc;
+                   rc.partial = down_partial_dev;
+                   rc.weights = job_w;
+                   rc.token_routes = dev_token_routes;
+                   rc.tokens = tokens;
+                   rc.topk = topk;
+                   rc.width = H;
+                   rc.out = ffn_out_dev;
+                   exec.launch_reduce(rc, stream_h);
+               });
+
+        // 4) Wait only for the route readback, which overlaps the MoE kernels.
+        const double wait_t0 = trace_on ? now_seconds() : 0.0;
+        moe_resident_route_event->synchronize();
+        if (trace_on) trace.note_sync((now_seconds() - wait_t0) * 1e6);
+
+        // 5) Verify residency. On a miss the optimistic result is discarded.
+        const auto* r_ids = static_cast<const std::int32_t*>(route_ids_host);
+        int counts_host[kMaxExpertsForRoute];
+        std::memset(counts_host, 0, sizeof(counts_host));
+        bool missing = false;
+        for (int i = 0; i < jobs; ++i) {
+            const int e = r_ids[i];
+            if (e < 0 || e >= E) {
+                missing = true;
+                break;
+            }
+            if (!cache->vram_has(layer, e)) missing = true;
+            if (e < kMaxExpertsForRoute) ++counts_host[e];
+        }
+        if (missing) {
+            stream.synchronize();
+            if (trace_on) trace.note_sync();
+            return false;
+        }
+
+        // 6) All active experts were resident. Record routing history and patch the trace
+        //    op records with the actual active expert count/routes/bytes now known.
+        int active_experts = 0;
+        for (int e = 0; e < E; ++e) {
+            if (counts_host[e] <= 0) continue;
+            ++active_experts;
+            const std::int32_t key = (layer << 10) | e;
+            cache->note_expert(key, static_cast<float>(counts_host[e]));
+            record_route_count(layer, e, static_cast<std::uint32_t>(counts_host[e]));
+        }
+        if (adaptive_moe_route_hook) {
+            int active_ids[kMaxExpertsForRoute];
+            int n = 0;
+            for (int e = 0; e < E && e < kMaxExpertsForRoute; ++e)
+                if (counts_host[e] > 0) active_ids[n++] = e;
+            adaptive_moe_route_hook(layer, active_ids, nullptr, n);
+        }
+        if (trace_on) {
+            const std::uint64_t gu_bytes =
+                std::uint64_t(active_experts) * (gate_slice + up_slice);
+            const std::uint64_t d_bytes = std::uint64_t(active_experts) * down_slice;
+            const auto patch_op = [&](std::size_t op_index, std::uint64_t weight_bytes,
+                                       std::uint64_t read_bytes, std::uint64_t write_bytes,
+                                       double flops) {
+                if (!trace.update_op_metrics(op_index, weight_bytes, read_bytes, write_bytes,
+                                              flops))
+                    throw std::runtime_error("moe trace op index out of range");
+            };
+            patch_op(gate_op_index, gu_bytes, gu_bytes, std::uint64_t(jobs) * EF * 4ull,
+                     4.0 * double(jobs) * EF * H);
+            patch_op(down_op_index, d_bytes, d_bytes, std::uint64_t(jobs) * H * 4ull,
+                     2.0 * double(jobs) * H * EF);
+            patch_op(reduce_op_index, 0, std::uint64_t(jobs) * H * 4ull,
+                     std::uint64_t(tokens) * H * 4ull, 0.0);
+        }
         return true;
     }
 
@@ -8310,17 +8896,18 @@ struct GenericRuntime::Impl {
         const std::size_t slot_used = meta_bytes + 3 * route_bytes4;
         if (slot_used > static_cast<std::size_t>(kMoeMetaSlotBytes)) return false;
 
+        // Compact active expert list (§8.6): one entry per expert with count > 0, in
+        // ascending expert order, carrying its grouped route span.
+        const moe::CompactActiveSet active =
+            moe::build_compact_active_set(counts, offsets, E, 512);
         int active_e[512];
         int active_off[512];
         int active_cnt[512];
-        int n_active = 0;
-        for (int e = 0; e < E; ++e) {
-            const int cnt = counts[e];
-            if (cnt <= 0) continue;
-            active_e[n_active] = e;
-            active_off[n_active] = offsets[e];
-            active_cnt[n_active] = cnt;
-            ++n_active;
+        const int n_active = static_cast<int>(active.expert_ids.size());
+        for (int i = 0; i < n_active; ++i) {
+            active_e[i] = active.expert_ids[static_cast<std::size_t>(i)];
+            active_off[i] = active.slot_offsets[static_cast<std::size_t>(i)];
+            active_cnt[i] = active.counts[static_cast<std::size_t>(i)];
         }
         if (n_active <= 0) return false;
         cache->begin_host_expert_pass(layer, counts, E);
@@ -8410,10 +8997,10 @@ struct GenericRuntime::Impl {
                                   moe_i8_enabled_;
         const bool use_i8_up =
             (activation == 0 || activation == 2) && swiglu_limit <= 0.0f && dot4_enabled &&
-            ops::ggml::ggml_i8_type_supported(gate_type) && i8_x_ok(x_tokens, H);
+            ops::ggml::ggml_i8_grouped_type_supported(gate_type) && i8_x_ok(x_tokens, H);
         const bool use_i8_down =
             (activation == 0 || activation == 2) && swiglu_limit <= 0.0f && dot4_enabled &&
-            ops::ggml::ggml_i8_type_supported(down_type) && i8_gate_ok(T * topk, EF);
+            ops::ggml::ggml_i8_grouped_type_supported(down_type) && i8_gate_ok(T * topk, EF);
         if (use_i8_up) {
             traced("moe.quantize_x", type_name, x_tokens, H, 0, 0ull,
                    std::uint64_t(x_tokens) * H * 4ull,
@@ -8492,71 +9079,57 @@ struct GenericRuntime::Impl {
                 reinterpret_cast<const int*>(dmeta + 3 * kStreamBatch * 8 + kStreamBatch * 4);
             const auto* offsets_p =
                 reinterpret_cast<const int*>(dmeta + 3 * kStreamBatch * 8);
+            moe::MoeGroupedExecutor::Spec exec_spec;
+            exec_spec.hidden = H;
+            exec_spec.expert_ff = EF;
+            exec_spec.topk = topk;
+            exec_spec.experts = E;
+            exec_spec.gate_type = gate_type;
+            exec_spec.up_type = up_type;
+            exec_spec.down_type = down_type;
+            exec_spec.activation =
+                activation == 2 ? moe::MoeGroupedExecutor::Activation::Geglu
+                : activation == 3 ? moe::MoeGroupedExecutor::Activation::Situ
+                : (activation == 1 || swiglu_limit > 0.0f)
+                    ? moe::MoeGroupedExecutor::Activation::ClampedSilu
+                    : moe::MoeGroupedExecutor::Activation::Silu;
+            exec_spec.gate_up_combined = gate_up_combined;
+            exec_spec.swiglu_limit = swiglu_limit;
+            exec_spec.gate_cap = gate_cap;
+            exec_spec.up_cap = up_cap;
+            moe::MoeGroupedExecutor exec(exec_spec);
             traced(trace_gate_op, type_name, T, EF, H, gate_weight_bytes,
                    gate_weight_bytes, std::uint64_t(batch_routes) * EF * 4ull,
                    4.0 * double(batch_routes) * EF * H, [&] {
-                       bool ok = false;
+                       moe::MoeGroupedExecutor::GateUpCall gu;
+                       gu.gate_ptrs = gate_ptrs;
+                       gu.up_ptrs = up_ptrs;
+                       gu.counts = counts_p;
+                       gu.slot_offsets = offsets_p;
+                       gu.active_experts = nb;
+                       gu.max_count = max_cnt;
+                       gu.x = x_dev;
+                       gu.x_tokens = x_tokens;
+                       gu.x_row_ids = x_row_ids_dev;
+                       gu.out_stride = EF;
+                       gu.out = gate_grouped_dev;
+                       gu.pair_scale = pair_scale;
+                       gu.gate_slice_bytes = gate_slice;
+                       gu.up_slice_bytes = up_slice;
+                       gu.routes = static_cast<std::uint64_t>(batch_routes);
                        if (use_i8_up) {
-                           if (activation == 2) {
-                               if (a8_x2_enabled_) {
-                                   ok = ops::ggml::grouped_moe_gate_up_geglu_i8_x2_f32(
-                                       gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb,
-                                       EF, H, i8_xq_dev.as<std::int8_t>(),
-                                       i8_xq2_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
-                                       i8_sx2_dev.as<float>(),
-                                       i8_sumq_dev.as<std::int32_t>(),
-                                       i8_sumq2_dev.as<std::int32_t>(), x_tokens, max_cnt,
-                                       x_row_ids_dev, EF, gate_grouped_dev, stream_h);
-                               } else {
-                                   ok = ops::ggml::grouped_moe_gate_up_geglu_i8_f32(
-                                       gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb,
-                                       EF, H, i8_xq_dev.as<std::int8_t>(),
-                                       i8_sx_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(),
-                                       x_tokens, max_cnt, x_row_ids_dev, EF,
-                                       gate_grouped_dev, stream_h);
-                               }
-                           } else if (a8_x2_enabled_) {
-                               ok = ops::ggml::grouped_moe_gate_up_silu_i8_x2_f32(
-                                   gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb,
-                                   EF, H, i8_xq_dev.as<std::int8_t>(),
-                                   i8_xq2_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
-                                   i8_sx2_dev.as<float>(),
-                                   i8_sumq_dev.as<std::int32_t>(),
-                                   i8_sumq2_dev.as<std::int32_t>(), x_tokens, max_cnt,
-                                   x_row_ids_dev, EF, gate_grouped_dev, stream_h);
-                           } else {
-                               ok = ops::ggml::grouped_moe_gate_up_silu_i8_f32(
-                                   gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb,
-                                   EF, H, i8_xq_dev.as<std::int8_t>(),
-                                   i8_sx_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(),
-                                   x_tokens, max_cnt, x_row_ids_dev, EF, gate_grouped_dev,
-                                   stream_h);
+                           gu.i8.xq = i8_xq_dev.as<std::int8_t>();
+                           gu.i8.sx = i8_sx_dev.as<float>();
+                           gu.i8.sumq = i8_sumq_dev.as<std::int32_t>();
+                           gu.i8.x2 = a8_x2_enabled_;
+                           if (a8_x2_enabled_) {
+                               gu.i8.xq2 = i8_xq2_dev.as<std::int8_t>();
+                               gu.i8.sx2 = i8_sx2_dev.as<float>();
+                               gu.i8.sumq2 = i8_sumq2_dev.as<std::int32_t>();
                            }
                        }
-                       if (!ok) {
-                           if (activation == 2) {
-                               ok = ops::ggml::grouped_moe_gate_up_geglu_f32(
-                                   gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb, EF,
-                                   H, x_dev, x_tokens, max_cnt, x_row_ids_dev, EF,
-                                   gate_grouped_dev, stream_h);
-                           } else if (swiglu_limit > 0.0f || activation == 1) {
-                               ok = ops::ggml::grouped_moe_gate_up_clamped_f32(
-                                   gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb, EF,
-                                   H, x_dev, x_tokens, max_cnt, x_row_ids_dev, EF,
-                                   gate_grouped_dev, swiglu_limit, stream_h);
-                           } else if (activation == 3) {
-                               ok = ops::ggml::grouped_moe_gate_up_situ_f32(
-                                   gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb, EF,
-                                   H, x_dev, x_tokens, max_cnt, x_row_ids_dev, EF,
-                                   gate_grouped_dev, pair_scale, gate_cap, up_cap, stream_h);
-                           } else {
-                               ok = ops::ggml::grouped_moe_gate_up_silu_f32(
-                                   gate_type, gate_ptrs, up_ptrs, counts_p, offsets_p, nb, EF,
-                                   H, x_dev, x_tokens, max_cnt, x_row_ids_dev, EF,
-                                   gate_grouped_dev, stream_h);
-                           }
-                       }
-                       if (!ok) throw std::runtime_error("grouped_moe_gate_up_silu failed");
+                       if (!exec.launch_gate_up(gu, stream_h))
+                           throw std::runtime_error("grouped_moe_gate_up_silu failed");
                    });
 
             bool i8_down_used = false;
@@ -8598,33 +9171,31 @@ struct GenericRuntime::Impl {
             traced(trace_down_op, type_name, T, H, EF, down_weight_bytes, down_weight_bytes,
                    std::uint64_t(batch_routes) * H * 4ull,
                    2.0 * double(batch_routes) * H * EF, [&] {
-                       bool ok = false;
+                       moe::MoeGroupedExecutor::DownCall dc;
+                       dc.down_ptrs = down_ptrs;
+                       dc.counts = counts_p;
+                       dc.slot_offsets = offsets_p;
+                       dc.active_experts = nb;
+                       dc.max_count = max_cnt;
+                       dc.x = gate_grouped_dev;
+                       dc.x_stride = EF;
+                       dc.out = down_partial_dev;
+                       dc.out_stride = H;
+                       dc.down_slice_bytes = down_slice;
+                       dc.routes = static_cast<std::uint64_t>(batch_routes);
                        if (i8_down_used) {
+                           dc.i8.xq = i8_gate_xq_dev.as<std::int8_t>();
+                           dc.i8.sx = i8_gate_sx_dev.as<float>();
+                           dc.i8.sumq = i8_gate_sumq_dev.as<std::int32_t>();
+                           dc.i8.x2 = a8_x2_enabled_;
                            if (a8_x2_enabled_) {
-                               ok = ops::ggml::grouped_moe_down_i8_x2_f32(
-                                   down_type, down_ptrs, counts_p, offsets_p, nb, H, EF,
-                                   i8_gate_xq_dev.as<std::int8_t>(),
-                                   i8_gate_xq2_dev.as<std::int8_t>(),
-                                   i8_gate_sx_dev.as<float>(),
-                                   i8_gate_sx2_dev.as<float>(),
-                                   i8_gate_sumq_dev.as<std::int32_t>(),
-                                   i8_gate_sumq2_dev.as<std::int32_t>(), max_cnt,
-                                   down_partial_dev, H, stream_h);
-                           } else {
-                               ok = ops::ggml::grouped_moe_down_i8_f32(
-                                   down_type, down_ptrs, counts_p, offsets_p, nb, H, EF,
-                                   i8_gate_xq_dev.as<std::int8_t>(),
-                                   i8_gate_sx_dev.as<float>(),
-                                   i8_gate_sumq_dev.as<std::int32_t>(), max_cnt,
-                                   down_partial_dev, H, stream_h);
+                               dc.i8.xq2 = i8_gate_xq2_dev.as<std::int8_t>();
+                               dc.i8.sx2 = i8_gate_sx2_dev.as<float>();
+                               dc.i8.sumq2 = i8_gate_sumq2_dev.as<std::int32_t>();
                            }
                        }
-                       if (!ok) {
-                           ok = ops::ggml::grouped_moe_down_f32(
-                               down_type, down_ptrs, counts_p, offsets_p, nb, H, EF,
-                               gate_grouped_dev, EF, down_partial_dev, H, max_cnt, stream_h);
-                       }
-                       if (!ok) throw std::runtime_error("grouped_moe_down failed");
+                       if (!exec.launch_down(dc, stream_h))
+                           throw std::runtime_error("grouped_moe_down failed");
                    });
             // The down kernel is still reading these expert slots asynchronously. With the
             // default same-stream H2D path, a later acquire that reuses a slot is ordered
@@ -8644,6 +9215,7 @@ struct GenericRuntime::Impl {
                 const int idx = b0 + i;
                 const int e = active_e[static_cast<std::size_t>(idx)];
                 cache->unpin_expert((layer << 10) | e);
+                cache->consume_expert(layer, e);
             }
         }
         if (!last_dmeta) return false;
@@ -8653,9 +9225,16 @@ struct GenericRuntime::Impl {
             reinterpret_cast<const int*>(route_base + 2 * route_bytes4);
         traced("moe.reduce_routes", type_name, T, H, 0, 0ull,
                std::uint64_t(routes) * H * 4ull, std::uint64_t(T) * H * 4ull, 0.0, [&] {
-                   ops::ggml::grouped_moe_reduce_f32(down_partial_dev, weights_dev,
-                                                     token_routes_dev, T, topk, H, ffn_out_dev,
-                                                     stream_h);
+                   moe::MoeGroupedExecutor::ReduceCall rc;
+                   rc.partial = down_partial_dev;
+                   rc.weights = weights_dev;
+                   rc.token_routes = token_routes_dev;
+                   rc.tokens = T;
+                   rc.topk = topk;
+                   rc.width = H;
+                   rc.out = ffn_out_dev;
+                   moe::MoeGroupedExecutor reduce_exec(moe::MoeGroupedExecutor::Spec{});
+                   reduce_exec.launch_reduce(rc, stream_h);
                });
         return true;
     }
@@ -11108,7 +11687,7 @@ struct GenericRuntime::Impl {
                     bool prequant = false;                    if (std::getenv("ROCMINFER_RDNA2_NO_FUSE_C") == nullptr &&
                         !a8_x2_enabled_ &&
                         kernel_policy_.moe_a8_dot4 && moe_i8_enabled_ &&
-                        ops::ggml::ggml_i8_type_supported(gu_type) && i8_x_ok(T, H)) {
+                        ops::ggml::ggml_i8_grouped_type_supported(gu_type) && i8_x_ok(T, H)) {
                         ROCMINFER_TRACE_CALL(
                             (prequant = ops::ggml::rmsnorm_quantize_i8_f32(
                                  x, w.pre_ffw_norm_2_dev.as<float>(), c.eps, T, H, norm,
@@ -13765,8 +14344,8 @@ struct GenericRuntime::Impl {
                     auto* db = da + 256;
                     const bool t1_i8 =
                         kernel_policy_.moe_a8_dot4 && moe_i8_enabled_ &&
-                        ops::ggml::ggml_i8_type_supported(moe_gate_type) &&
-                        ops::ggml::ggml_i8_type_supported(moe_down_type) &&
+                        ops::ggml::ggml_i8_grouped_type_supported(moe_gate_type) &&
+                        ops::ggml::ggml_i8_grouped_type_supported(moe_down_type) &&
                         i8_x_ok(1, H) && i8_gate_ok(TOPK, EF);
                     if (t1_i8) {
                         traced("qwen4.moe_quantize_x", moe_type_name, 1, H, 0, 0ull,
@@ -17893,6 +18472,36 @@ struct GenericRuntime::Impl {
                                           route_weights_dev.as<float>(), stream_h),
                 "qwen35.route_topk", T, E, 0);
             const std::size_t routes = std::size_t(T) * topk;
+            // §8.6 / P1 optimistic device-routed grouped MoE for small batches (decode and
+            // verify). Routes, grouping, grouped gate/up/down and reduce stay on the device;
+            // the route readback is gated by its own event and overlaps the MoE kernels.
+            // Returns false (after draining the optimistic kernels) on a residency miss, in
+            // which case the host-routed path below stages the missing experts and
+            // overwrites ffn_out.
+            bool device_moe_done = false;
+            if (!std::getenv("ROCMINFER_RDNA2_NO_DEV_ROUTE") &&
+                moe_dev_layers == c.layers && moe_dev_experts == E &&
+                static_cast<int>(routes) <= moe_dev_max_routes) {
+                const std::uint32_t dev_gate_type =
+                    gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+                const std::uint32_t dev_up_type =
+                    gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+                const std::uint32_t dev_down_type =
+                    gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
+                const char* dev_type_name =
+                    artifact::gguf_type_info(w.ffn_gate_exps->type).name;
+                device_moe_done = run_grouped_moe_device_resident(
+                    l, T, E, H, EF, topk, *w.ffn_gate_exps, *w.ffn_up_exps,
+                    *w.ffn_down_exps, dev_gate_type, dev_up_type, dev_down_type, dev_type_name,
+                    route_ids_dev.as<std::int32_t>(), route_weights_dev.as<float>(), norm,
+                    gate_buf, down_buf, ffn_out, "qwen35.moe_gate_up_silu",
+                    "qwen35.moe_down_scatter", route_ids_pin.data(),
+                    static_cast<float*>(route_weights_pin.data()));
+            }
+            std::uint32_t cpu_gate_type = 0;
+            std::uint32_t cpu_down_type = 0;
+            std::vector<CpuMoeRoute> cpu_routes;
+            if (!device_moe_done) {
             const std::size_t bytes = routes * 4;
             const bool trace_on = trace.enabled();
             const std::size_t route_tt =
@@ -17923,14 +18532,14 @@ struct GenericRuntime::Impl {
             // CPU expert share (ROCMINFER_RDNA2_CPU_SHARE = percent of the host-resident misses):
             // these experts are computed on the CPU from their pinned host copies while the GPU
             // runs the rest, so their VRAM copies are skipped.
-            const std::uint32_t cpu_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+            cpu_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
             const std::uint32_t cpu_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
-            const std::uint32_t cpu_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
+            cpu_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* cpu_share_env = std::getenv("ROCMINFER_RDNA2_CPU_SHARE");
             const int cpu_share_pct =
                 cpu_share_env ? std::clamp(std::atoi(cpu_share_env), 0, 100) : 0;
             std::vector<char> on_cpu(static_cast<std::size_t>(E), 0);
-            std::vector<CpuMoeRoute> cpu_routes;
+            cpu_routes.clear();
             const int cpu_gu_be = ops::host::stored_block_elems(cpu_gate_type);
             const int cpu_d_be = ops::host::stored_block_elems(cpu_down_type);
             const bool cpu_share_ok =
@@ -18106,6 +18715,7 @@ struct GenericRuntime::Impl {
                     }
                 }
             }
+            } // !device_moe_done
             // Shared expert, scaled by its scalar sigmoid gate.
             ROCMINFER_TRACE_CALL(
                 ops::qwen4::shared_gate_f32(norm, w.shexp_gate_dev.as<float>(), T, H,

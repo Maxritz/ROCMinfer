@@ -358,7 +358,12 @@ std::string prepare_json_schema(std::string_view source) {
     schema.check(schema.root, {});
     for (const auto& [pointer, path] : schema.references) {
         try {
-            const auto& target = schema.root.at(Json::json_pointer(pointer));
+            // Bind the pointer to a const lvalue so overload resolution picks the
+            // non-template basic_json::at(const json_pointer&) instead of the generic
+            // at(KeyType&&) template, whose SFINAE comparability check instantiates the
+            // deprecated json_pointer::operator==(const string_t&) (nlohmann 3.11.2).
+            const Json::json_pointer target_ptr(pointer);
+            const auto& target = schema.root.at(target_ptr);
             if (!schema.locations.contains(pointer) ||
                 (!target.is_object() && !target.is_boolean()))
                 fail(Kind::UnsupportedJsonSchema, path,

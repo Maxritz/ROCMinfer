@@ -469,6 +469,118 @@ bool run_route_tile_case(std::uint32_t type, const char* name, int count, bool g
     return pass;
 }
 
+// §8.6 device-routed compact job table: routes to non-resident experts must be skipped
+// (counts = 0, token_routes = -1, null weight pointers) while active routes resolve
+// `slot_table[route_ids[j]] + plane_offset` and scale the route weight. Passing a null
+// active mask must reproduce the full job table.
+bool run_window_jobs_case() {
+    const int experts = 4;
+    const int jobs = 6;
+    const int topk = 2;
+    const int route_ids_host[6] = {0, 1, 2, 1, 3, 1};
+    const float route_w_host[6] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    const std::uint8_t active_host[4] = {0, 1, 0, 1};
+    // Arbitrary 1 MiB-spaced fake base addresses: the kernel only does address arithmetic,
+    // the test never dereferences them.
+    const std::uint64_t slot_table_host[4] = {0x100000ull, 0x200000ull, 0x300000ull,
+                                               0x400000ull};
+    const std::uint64_t off_gate = 0x10ull, off_up = 0x20ull, off_down = 0x30ull;
+    const float weight_scale = 2.0f;
+
+    Device device;
+    auto stream = device.create_stream();
+    DeviceBuffer ids_d = DeviceBuffer::allocate(jobs * 4, "wj_ids");
+    DeviceBuffer w_d = DeviceBuffer::allocate(jobs * 4, "wj_w");
+    DeviceBuffer active_d = DeviceBuffer::allocate(experts, "wj_active");
+    DeviceBuffer table_d = DeviceBuffer::allocate(experts * 8, "wj_table");
+    DeviceBuffer wg_d = DeviceBuffer::allocate(jobs * 8, "wj_wg");
+    DeviceBuffer wu_d = DeviceBuffer::allocate(jobs * 8, "wj_wu");
+    DeviceBuffer wd_d = DeviceBuffer::allocate(jobs * 8, "wj_wd");
+    DeviceBuffer ww_d = DeviceBuffer::allocate(jobs * 4, "wj_ww");
+    DeviceBuffer counts_d = DeviceBuffer::allocate(jobs * 4, "wj_counts");
+    DeviceBuffer offsets_d = DeviceBuffer::allocate(jobs * 4, "wj_offsets");
+    DeviceBuffer tr_d = DeviceBuffer::allocate(jobs * 4, "wj_tr");
+    DeviceBuffer rows_d = DeviceBuffer::allocate(jobs * 4, "wj_rows");
+
+    ROCMINFER_HIP_CHECK(hipMemcpy(ids_d.data(), route_ids_host, sizeof(route_ids_host),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(w_d.data(), route_w_host, sizeof(route_w_host),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(active_d.data(), active_host, sizeof(active_host),
+                                    hipMemcpyHostToDevice));
+    ROCMINFER_HIP_CHECK(hipMemcpy(table_d.data(), slot_table_host, sizeof(slot_table_host),
+                                    hipMemcpyHostToDevice));
+
+    std::uint64_t wg[6] = {}, wu[6] = {}, wd[6] = {};
+    float ww[6] = {};
+    int counts[6] = {}, offsets[6] = {}, tr[6] = {}, rows[6] = {};
+
+    auto readback = [&]() {
+        stream->synchronize();
+        ROCMINFER_HIP_CHECK(hipMemcpy(wg, wg_d.data(), sizeof(wg), hipMemcpyDeviceToHost));
+        ROCMINFER_HIP_CHECK(hipMemcpy(wu, wu_d.data(), sizeof(wu), hipMemcpyDeviceToHost));
+        ROCMINFER_HIP_CHECK(hipMemcpy(wd, wd_d.data(), sizeof(wd), hipMemcpyDeviceToHost));
+        ROCMINFER_HIP_CHECK(hipMemcpy(ww, ww_d.data(), sizeof(ww), hipMemcpyDeviceToHost));
+        ROCMINFER_HIP_CHECK(
+            hipMemcpy(counts, counts_d.data(), sizeof(counts), hipMemcpyDeviceToHost));
+        ROCMINFER_HIP_CHECK(
+            hipMemcpy(offsets, offsets_d.data(), sizeof(offsets), hipMemcpyDeviceToHost));
+        ROCMINFER_HIP_CHECK(hipMemcpy(tr, tr_d.data(), sizeof(tr), hipMemcpyDeviceToHost));
+        ROCMINFER_HIP_CHECK(hipMemcpy(rows, rows_d.data(), sizeof(rows), hipMemcpyDeviceToHost));
+    };
+
+    ops::ggml::moe_build_device_jobs_window_f32(
+        ids_d.as<int>(), w_d.as<float>(), active_d.as<std::uint8_t>(), table_d.as<std::uint64_t>(),
+        off_gate, off_up, off_down, weight_scale, nullptr, jobs, topk, wg_d.as<std::uint64_t>(),
+        wu_d.as<std::uint64_t>(), wd_d.as<std::uint64_t>(), ww_d.as<float>(), counts_d.as<int>(),
+        offsets_d.as<int>(), tr_d.as<int>(), rows_d.as<int>(), stream->handle());
+    readback();
+
+    bool pass = true;
+    auto check = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL window jobs: %s\n", what);
+            pass = false;
+        }
+    };
+    for (int j = 0; j < jobs; ++j) {
+        const int e = route_ids_host[j];
+        const bool active = active_host[e] != 0;
+        if (active) {
+            const std::uint64_t base = slot_table_host[e];
+            check(wg[j] == base + off_gate, "wg active");
+            check(wu[j] == base + off_up, "wu active");
+            check(wd[j] == base + off_down, "wd active");
+            check(std::fabs(ww[j] - route_w_host[j] * weight_scale) < 1e-6f, "weight active");
+            check(counts[j] == 1, "count active");
+            check(offsets[j] == j, "offset active");
+            check(tr[j] == j, "token_route active");
+        } else {
+            check(wg[j] == 0 && wu[j] == 0 && wd[j] == 0, "null ptr inactive");
+            check(ww[j] == 0.0f, "zero weight inactive");
+            check(counts[j] == 0, "zero count inactive");
+            check(tr[j] == -1, "token_route -1 inactive");
+        }
+        check(rows[j] == j / topk, "row id");
+    }
+
+    // Null active mask: every route becomes a job.
+    ops::ggml::moe_build_device_jobs_window_f32(
+        ids_d.as<int>(), w_d.as<float>(), nullptr, table_d.as<std::uint64_t>(), off_gate,
+        off_up, off_down, weight_scale, nullptr, jobs, topk, wg_d.as<std::uint64_t>(),
+        wu_d.as<std::uint64_t>(), wd_d.as<std::uint64_t>(), ww_d.as<float>(), counts_d.as<int>(),
+        offsets_d.as<int>(), tr_d.as<int>(), rows_d.as<int>(), stream->handle());
+    readback();
+    check(wg[0] == slot_table_host[0] + off_gate, "null mask resolves first route");
+    check(wg[2] == slot_table_host[2] + off_gate, "null mask resolves third route");
+    check(counts[0] == 1 && counts[2] == 1, "null mask counts");
+    check(tr[0] == 0 && tr[2] == 2, "null mask token routes");
+    check(std::fabs(ww[4] - route_w_host[4] * weight_scale) < 1e-6f,
+          "null mask weight scaling");
+    std::printf("window jobs %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 } // namespace
 
 int main() {
@@ -476,6 +588,7 @@ int main() {
     ok = run_pair_scale_order_case() && ok;
     ok = run_block32_grouped_case(kMXFP4, "MXFP4") && ok;
     ok = run_block32_grouped_case(kQ8_0, "Q8_0") && ok;
+    ok = run_window_jobs_case() && ok;
     const int counts[] = {47, 48, 49, 96, 97};
     for (int count : counts) {
         ok = run_route_tile_case(kIQ2_XS, "IQ2_XS", count, false) && ok;

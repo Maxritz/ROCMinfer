@@ -439,6 +439,19 @@ void moe_build_device_jobs_f32(const int* route_ids, const float* route_w,
                                std::uint64_t* wg, std::uint64_t* wu, std::uint64_t* wd,
                                float* weighted_w, int* counts, int* offsets, int* token_routes,
                                int* row_ids, hipStream_t stream);
+// Window variant of the per-route device job table: routes whose expert is not in the
+// resident `active` mask (size >= experts) are skipped (counts = 0, token_routes = -1).
+// When `active` is null this is identical to moe_build_device_jobs_f32.
+void moe_build_device_jobs_window_f32(
+    const int* route_ids, const float* route_w, const std::uint8_t* active,
+    const std::uint64_t* slot_table, std::uint64_t off_gate, std::uint64_t off_up,
+    std::uint64_t off_down, float weight_scale, const float* expert_scale, int jobs, int topk,
+    std::uint64_t* wg, std::uint64_t* wu, std::uint64_t* wd, float* weighted_w, int* counts,
+    int* offsets, int* token_routes, int* row_ids, hipStream_t stream);
+// Sorts each token's top-k route slots by expert id (ascending, skipped routes last) so
+// the device-routed reduce accumulates in the same order as the host-routed path.
+void moe_sort_token_routes_i32(const int* route_ids, int* token_routes, int tokens, int topk,
+                                 hipStream_t stream);
 void gather_rows_f32(const float* src, const std::int32_t* row_ids, int count, int width,
                      float* dst, hipStream_t stream);
 
@@ -479,6 +492,11 @@ void matmul_q8_0_i8_x2_f32(const void* w_dev, int rows, int k, const std::int8_t
                            const std::int8_t* xq1, const float* sx0, const float* sx1,
                            int tokens, int out_stride, float* out, hipStream_t stream);
 
+// True for types handled by the dense int8 dot4 route for the given shape (tokens, k).
+bool ggml_i8_dense_type_supported(std::uint32_t type, int tokens, int k);
+// True for types handled by the int8 dot4 grouped-MoE route.
+bool ggml_i8_grouped_type_supported(std::uint32_t type);
+// Legacy union predicate (see ggml_ops.hip); prefer the precise predicates above.
 bool ggml_i8_type_supported(std::uint32_t type);
 bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
                          const std::int8_t* xq0, const std::int8_t* xq1, const float* sx0,

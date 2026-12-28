@@ -437,6 +437,26 @@ headroom on a 12 GB WDDM card; 8000 MiB fits. Cache debug at 8000 MiB showed 301
 loads (5.33 GB read once), `host_hits=0`, and 3781 VRAM slots (>3018 touched experts), so the
 measured pass is not disk-streaming-bound once warm.
 
+### 4.6 Shared MoE engine implementation (§8.6–8.8), P1/P2, build warnings (2026-12-28)
+
+Full evidence is in `docs/RDNA2_OPTIMIZATION_WORKLOG.md` §43 and
+`docs/PREFILL_DECODE_DIAGNOSIS.md` / `docs/FULL_DEEP_ANALYSIS.md`. Summary:
+
+| Change | Location | Verification |
+|---|---|---|
+| P2: MXFP4 direct FP16 E2M1 decode + half E8M0 scale in grouped gate/up, grouped down and the 64x128 FP16 tile | `src/ops/ggml_quant.cuh`, `src/ops/ggml_ops.hip` | `ops_grouped_moe_oracles`: MXFP4 gate/up max_abs=2.539e-07, down max_abs=1.192e-07 PASS; 100-token Qwen3.5-35B IDs unchanged |
+| §8.6 `MoeGroupedExecutor` and `CompactActiveSet`; both `run_grouped_moe_layer` and `run_grouped_moe_device` launch through it | `src/moe/moe_grouped_exec.{h,cpp}` | `moe_streaming` compact-set checks PASS; both runtime paths exercised on Qwen3.5-35B |
+| P1: optimistic resident device-routed grouped MoE for `qwen35moe` decode/verify (event-gated route readback overlapping MoE kernels, per-layer resident slot table/mask cached by residency version, fallback on residency miss) | `src/runtime/gguf_runtime_impl.h` (`run_grouped_moe_device_resident`, `moe_refresh_resident_table`), `src/ops/ggml_ops.hip` (`moe_build_device_jobs_window_f32`, `moe_sort_token_routes_i32`), `src/families/qwen35moe/forward.cpp` | Qwen3.5-35B tg16: 62.65/62.66 vs 32.58/32.75 tok/s decode, identical 16 IDs; tg100: 38.00 vs 32.12 tok/s, identical 100 IDs; automatic budgets: 64.94 vs 36.31 tok/s, identical IDs |
+| §8.8 `TieredWeightCache` owning `ExpertStore` + `ExpertResidency` + bounded lazy pinned host tier + optional `PrefillStager`; `WeightCache` delegates its expert tier to it when the stored layout is used verbatim | `src/moe/tiered_weight_cache.{h,cpp}`, `src/runtime/gguf_runtime_impl.h` | new `moe_tiered_cache` CTest PASS (synthetic 2-layer GGUF, VRAM/host epoch/pin/evict/stager/bytes); Qwen3.5-35B tiered vs `ROCMINFER_RDNA2_NO_TIERED_MOE=1`: 173.8/63.24 vs 168.1/58.86 tok/s, identical IDs |
+| §8.7 `MoePrefillDriver` layer-major macro-chunk orchestration | `src/moe/moe_prefill_driver.{h,cpp}` | unit test in `moe_streaming` PASS; not yet wired into the runtime forward loop |
+| O-24: A8 predicates reflect actual dispatch (`ggml_i8_dense_type_supported(type,tokens,k)`, `ggml_i8_grouped_type_supported(type)`) | `src/ops/ggml_ops.hip`, `src/ops/ggml_kernels.h`, `src/runtime/gguf_runtime_impl.h` | `ops_quant_coverage` 39 types, failures=0 |
+| Build errors/warnings: `cpu_routes` scope, 758 getenv deprecations, 21 nodiscard warnings, 3 ld.lld occupancy warnings, libmdbx build-flags pragma, 6 nlohmann 3.11.2 deprecations, 2 xgrammar return-type warnings, qwen4exp `%d` size_t, test_types nodiscard, jinja/utf8proc LNK4217 | `CMakeLists.txt`, `src/ops/ggml_ops.hip`, `src/runtime/gguf_runtime_impl.h`, `src/families/qwen4exp/forward.cpp`, `src/text/*.cpp`, `third_party/xgrammar/cpp/support/utils.h`, `tests/ops/test_types.cpp` | final build `build/logs/build_trace_tiered.log` has zero compiler warnings and zero linker warnings |
+
+The route-combine order was made deterministic (`moe_sort_token_routes_i32`): the first P1 run
+matched the host-routed path for 16 tokens but diverged from it at generated token 75 of a
+100-token run because the device path summed the top-k routes in router order while the host path
+sums in ascending expert order. With the sort, 100 greedy IDs are identical.
+
 ---
 
 ## 5. Measured results from this session

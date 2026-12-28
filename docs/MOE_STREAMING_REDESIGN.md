@@ -626,7 +626,13 @@ The device-side compact active list and two-bank slot tables belong in the next
 implementation step (`moe_route_plan` device wrapper); the CSR/window rules are already
 fixed and tested here so the runtime does not re-invent them inline.
 
-### 8.6 `src/moe/moe_grouped_exec.h/.hip` (to implement/refactor)
+### 8.6 `src/moe/moe_grouped_exec.h/.cpp` (implemented and wired)
+
+Status: `MoeGroupedExecutor` and `CompactActiveSet` exist in
+`src/moe/moe_grouped_exec.{h,cpp}`. Both `run_grouped_moe_layer` (host-routed) and
+`run_grouped_moe_device` (device-routed) launch through it, and the optional
+resident device-routed decode path uses it directly; the runtime links `rocminfer_moe`.
+Trace op records receive the resolved active-expert bytes via `Trace::update_op_metrics`.
 
 Purpose: replace the current mixed `run_grouped_moe_device`/`run_grouped_moe_layer`
 paths with one active-only grouped executor.
@@ -640,7 +646,11 @@ Requirements:
 - No per-batch `stream.synchronize()`; callers own pin/event lifetime.
 - Trace fields report launched active experts, rows, bytes and computed bandwidth.
 
-### 8.7 `src/moe/moe_prefill_driver.h/.cpp` (to implement)
+### 8.7 `src/moe/moe_prefill_driver.h/.cpp` (implemented, unit-tested, not yet wired)
+
+Status: `MoePrefillDriver` exists in `src/moe/moe_prefill_driver.{h,cpp}` and is covered by
+`tests/moe/test_moe_streaming.cpp`. The qwen35moe runtime still processes one prefill chunk at
+a time; wiring the driver into the family forward loop is the next implementation step.
 
 Purpose: layer-major macro-chunk orchestration for Qwen4.
 
@@ -657,7 +667,12 @@ Purpose: layer-major macro-chunk orchestration for Qwen4.
 - Fallback to the existing chunk path for MTP, multi-sequence, or unsupported states.
 - Workspace reservation must account for `T_macro x hidden` and staging ring VRAM.
 
-### 8.8 `src/moe/tiered_weight_cache.h/.cpp` (to implement)
+### 8.8 `src/moe/tiered_weight_cache.h/.cpp` (implemented and wired)
+
+Status: `TieredWeightCache` exists in `src/moe/tiered_weight_cache.{h,cpp}` and is tested by
+`tests/moe/test_tiered_cache.cpp` (`moe_tiered_cache` CTest). `WeightCache` constructs it over
+the expert region of its VRAM pool when the stored layout is used verbatim and delegates its
+expert-tier calls to it (`ROCMINFER_RDNA2_NO_TIERED_MOE=1` keeps the legacy inline path).
 
 Purpose: replace ad-hoc host/disk logic in `WeightCache`.
 

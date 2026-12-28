@@ -2605,11 +2605,19 @@ __launch_bounds__(RG * (TOKS / TPT)) __global__ void matmul_tile64x128_f16_kerne
                 const std::uint8_t* wrow =
                     w + std::uint64_t(grow) * std::uint64_t(blocks) * kBlockBytes;
                 const int b0 = k0 >> 5;
+                if constexpr (Type == kMXFP4) {
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    dst[j * 32 + lane] = __float2half_rn(
-                        decode32_lane<Type>(wrow + std::uint64_t(b0 + j) * kBlockBytes,
-                                              lane));
+                    for (int j = 0; j < 4; ++j)
+                        dst[j * 32 + lane] =
+                            decode32_lane_mxfp4_half(wrow + std::uint64_t(b0 + j) * kBlockBytes,
+                                                       lane);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        dst[j * 32 + lane] = __float2half_rn(
+                            decode32_lane<Type>(wrow + std::uint64_t(b0 + j) * kBlockBytes,
+                                                  lane));
+                }
             } else {
                 constexpr int kBlockBytes = BlockBytes<Type>::value;
                 const int blocks = k >> 8;
@@ -11615,6 +11623,116 @@ void moe_build_device_jobs_f32(const int* route_ids, const float* route_w,
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 
+// Window variant of the per-route device job table: a route whose expert is not in the
+// resident `active` mask is skipped (`counts = 0`, `token_routes = -1`) so its block
+// exits before dereferencing the weight table. This is the compact active list for the
+// decode/verify device-routed path (top-k routes <= 64): every launched block maps to one
+// route and `slot_table[route_ids[j]]` is resolved on the device.
+__launch_bounds__(64) __global__ void moe_build_device_jobs_window_kernel(
+    const int* __restrict__ route_ids, const float* __restrict__ route_w,
+    const std::uint8_t* __restrict__ active, const std::uint64_t* __restrict__ slot_table,
+    std::uint64_t off_gate, std::uint64_t off_up, std::uint64_t off_down, float weight_scale,
+    const float* __restrict__ expert_scale, int jobs, int topk,
+    std::uint64_t* __restrict__ wg, std::uint64_t* __restrict__ wu,
+    std::uint64_t* __restrict__ wd, float* __restrict__ weighted_w, int* __restrict__ counts,
+    int* __restrict__ offsets, int* __restrict__ token_routes, int* __restrict__ row_ids,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int j = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (j >= jobs) return;
+    const int e = route_ids[j];
+    if (e >= 0 && active[e]) {
+        const std::uint64_t base = slot_table[e];
+        wg[j] = base + off_gate;
+        wu[j] = base + off_up;
+        wd[j] = base + off_down;
+        weighted_w[j] = route_w[j] * (expert_scale ? expert_scale[e] : weight_scale);
+        counts[j] = 1;
+        offsets[j] = j;
+        token_routes[j] = j;
+    } else {
+        wg[j] = 0ull;
+        wu[j] = 0ull;
+        wd[j] = 0ull;
+        weighted_w[j] = 0.0f;
+        counts[j] = 0;
+        offsets[j] = j;
+        token_routes[j] = -1;
+    }
+    row_ids[j] = j / topk;
+}
+
+void moe_build_device_jobs_window_f32(
+    const int* route_ids, const float* route_w, const std::uint8_t* active,
+    const std::uint64_t* slot_table, std::uint64_t off_gate, std::uint64_t off_up,
+    std::uint64_t off_down, float weight_scale, const float* expert_scale, int jobs, int topk,
+    std::uint64_t* wg, std::uint64_t* wu, std::uint64_t* wd, float* weighted_w, int* counts,
+    int* offsets, int* token_routes, int* row_ids, hipStream_t stream) {
+    if (jobs <= 0) return;
+    if (!active) {
+        moe_build_device_jobs_f32(route_ids, route_w, slot_table, off_gate, off_up, off_down,
+                                    weight_scale, expert_scale, jobs, topk, wg, wu, wd,
+                                    weighted_w, counts, offsets, token_routes, row_ids, stream);
+        return;
+    }
+    const unsigned blocks = static_cast<unsigned>((jobs + 31) / 32);
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "moe_build_device_jobs_window_kernel", blocks, 1, 1, 32, 1, 1, 0,
+        std::uint64_t(jobs) * 16ull, std::uint64_t(jobs) * 36ull);
+    moe_build_device_jobs_window_kernel<<<blocks, 32, 0, stream>>>(
+        route_ids, route_w, active, slot_table, off_gate, off_up, off_down, weight_scale,
+        expert_scale, jobs, topk, wg, wu, wd, weighted_w, counts, offsets, token_routes,
+        row_ids, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+// Deterministic route-combine order for the device-routed path: sorts each token's top-k
+// route slots by expert id (ties keep original route order, skipped routes stay last),
+// matching the host-routed path which groups routes expert-major in ascending expert order.
+// Floating-point addition is not associative; without this the reduce kernel summed the
+// routes in top-k order on the device path and a 1-ulp difference could flip a greedy token.
+__launch_bounds__(64) __global__ void moe_sort_token_routes_kernel(
+    const int* __restrict__ route_ids, int* __restrict__ token_routes, int tokens, int topk) {
+    const int t = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (t >= tokens) return;
+    const int n = min(topk, 32);
+    const int base = t * topk;
+    int slot[32];
+    int key[32];
+    for (int j = 0; j < n; ++j) {
+        slot[j] = token_routes[base + j];
+        key[j] = slot[j] < 0 ? 0x7fffffff : route_ids[base + j];
+    }
+    for (int i = 1; i < n; ++i) {
+        const int ks = key[i];
+        const int ss = slot[i];
+        int j = i - 1;
+        while (j >= 0 && key[j] > ks) {
+            key[j + 1] = key[j];
+            slot[j + 1] = slot[j];
+            --j;
+        }
+        key[j + 1] = ks;
+        slot[j + 1] = ss;
+    }
+    for (int j = 0; j < n; ++j) token_routes[base + j] = slot[j];
+}
+
+void moe_sort_token_routes_i32(const int* route_ids, int* token_routes, int tokens, int topk,
+                                 hipStream_t stream) {
+    if (!route_ids || !token_routes || tokens <= 0 || topk <= 1) return;
+    const unsigned blocks = static_cast<unsigned>((tokens + 63) / 64);
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "moe_sort_token_routes_kernel", blocks, 1, 1, 64, 1, 1, 0,
+        std::uint64_t(tokens) * std::uint64_t(topk) * 8ull,
+        std::uint64_t(tokens) * std::uint64_t(topk) * 4ull);
+    moe_sort_token_routes_kernel<<<blocks, 64, 0, stream>>>(route_ids, token_routes, tokens,
+                                                              topk);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
 // ---------------------------------------------------------------------------
 // Grouped MoE experts: one launch covers all active experts in a batch. Each
 // blockIdx.y is one expert from the device pointer table; route slots are
@@ -12055,21 +12173,32 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
                 if (!any_row) continue;
                 const int b = g * 8 + block_local;
                 if (b >= blocks) continue;
-                float vg0[8], vu0[8], vg1[8], vu1[8];
-                decode32_sub8<Type>(wg0 + std::uint64_t(b) * kBlockBytes, sub, vg0);
-                if constexpr (Planes == 2)
-                    decode32_sub8<Type>(wu0 + std::uint64_t(b) * kBlockBytes, sub, vu0);
-                decode32_sub8<Type>(wg1 + std::uint64_t(b) * kBlockBytes, sub, vg1);
-                if constexpr (Planes == 2)
-                    decode32_sub8<Type>(wu1 + std::uint64_t(b) * kBlockBytes, sub, vu1);
                 __half2 hg0[4], hu0[4], hg1[4], hu1[4];
+                if constexpr (Type == kMXFP4) {
+                    // MXFP4: decode nibbles directly to FP16 pairs and scale in
+                    // half precision; no FP32 E2M1/FMA round-trip.
+                    decode32_sub8_mxfp4_half(wg0 + std::uint64_t(b) * kBlockBytes, sub, hg0);
+                    if constexpr (Planes == 2)
+                        decode32_sub8_mxfp4_half(wu0 + std::uint64_t(b) * kBlockBytes, sub, hu0);
+                    decode32_sub8_mxfp4_half(wg1 + std::uint64_t(b) * kBlockBytes, sub, hg1);
+                    if constexpr (Planes == 2)
+                        decode32_sub8_mxfp4_half(wu1 + std::uint64_t(b) * kBlockBytes, sub, hu1);
+                } else {
+                    float vg0[8], vu0[8], vg1[8], vu1[8];
+                    decode32_sub8<Type>(wg0 + std::uint64_t(b) * kBlockBytes, sub, vg0);
+                    if constexpr (Planes == 2)
+                        decode32_sub8<Type>(wu0 + std::uint64_t(b) * kBlockBytes, sub, vu0);
+                    decode32_sub8<Type>(wg1 + std::uint64_t(b) * kBlockBytes, sub, vg1);
+                    if constexpr (Planes == 2)
+                        decode32_sub8<Type>(wu1 + std::uint64_t(b) * kBlockBytes, sub, vu1);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    hg0[j] = __floats2half2_rn(vg0[2 * j], vg0[2 * j + 1]);
-                    hg1[j] = __floats2half2_rn(vg1[2 * j], vg1[2 * j + 1]);
-                    if constexpr (Planes == 2) {
-                        hu0[j] = __floats2half2_rn(vu0[2 * j], vu0[2 * j + 1]);
-                        hu1[j] = __floats2half2_rn(vu1[2 * j], vu1[2 * j + 1]);
+                    for (int j = 0; j < 4; ++j) {
+                        hg0[j] = __floats2half2_rn(vg0[2 * j], vg0[2 * j + 1]);
+                        hg1[j] = __floats2half2_rn(vg1[2 * j], vg1[2 * j + 1]);
+                        if constexpr (Planes == 2) {
+                            hu0[j] = __floats2half2_rn(vu0[2 * j], vu0[2 * j + 1]);
+                            hu1[j] = __floats2half2_rn(vu1[2 * j], vu1[2 * j + 1]);
+                        }
                     }
                 }
 #pragma unroll
@@ -12414,14 +12543,19 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
                 if (!any_row) continue;
                 const int b = g * 8 + block_local;
                 if (b >= blocks) continue;
-                float vw0[8], vw1[8];
-                decode32_sub8<Type>(wrow0 + std::uint64_t(b) * kBlockBytes, sub, vw0);
-                decode32_sub8<Type>(wrow1 + std::uint64_t(b) * kBlockBytes, sub, vw1);
                 __half2 hw0[4], hw1[4];
+                if constexpr (Type == kMXFP4) {
+                    decode32_sub8_mxfp4_half(wrow0 + std::uint64_t(b) * kBlockBytes, sub, hw0);
+                    decode32_sub8_mxfp4_half(wrow1 + std::uint64_t(b) * kBlockBytes, sub, hw1);
+                } else {
+                    float vw0[8], vw1[8];
+                    decode32_sub8<Type>(wrow0 + std::uint64_t(b) * kBlockBytes, sub, vw0);
+                    decode32_sub8<Type>(wrow1 + std::uint64_t(b) * kBlockBytes, sub, vw1);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    hw0[j] = __floats2half2_rn(vw0[2 * j], vw0[2 * j + 1]);
-                    hw1[j] = __floats2half2_rn(vw1[2 * j], vw1[2 * j + 1]);
+                    for (int j = 0; j < 4; ++j) {
+                        hw0[j] = __floats2half2_rn(vw0[2 * j], vw0[2 * j + 1]);
+                        hw1[j] = __floats2half2_rn(vw1[2 * j], vw1[2 * j + 1]);
+                    }
                 }
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
@@ -14342,19 +14476,28 @@ __launch_bounds__(256) __global__ void matmul_i8_tiled32_kernel(
  * `A8HasMin`: affine form `w = scale * code - min`; needs activation sums for the min term.
  * `A8HostSum`: the min term uses the host-computed per-32 activation sums `sumq`.
  */
+/**
+ * @brief Runtime-queryable form of the A8 tiled64 type set.
+ *
+ * Kept as one constexpr function so the support predicate for the dispatcher
+ * (`ggml_i8_dense_type_supported`) and the kernel's `A8Tiled64Type` trait can never drift
+ * apart.
+ */
+constexpr bool a8_tiled64_type_id(std::uint32_t type) {
+    return type == kQ4_0 || type == kQ4_1 || type == kQ5_0 || type == kQ5_1 ||
+           type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 ||
+           type == kQ2_K || type == kQ3_K || type == kQ4_K || type == kQ5_K ||
+           type == kQ6_K ||
+           type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ3_S ||
+           type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S || type == kIQ1_M ||
+           type == kTQ1_0 || type == kTQ2_0 || type == kQ2_0 || type == kPQ2_0 ||
+           type == kPTQ1_0 || type == kNVFP4 || type == kIQ2_XXS_128 || type == kIQ2_XS_128 ||
+           type == kQ4_0_ROCMFP4 || type == kQ4_0_ROCMFP4_FAST || type == kQ4_0_ROCMI4 ||
+           type == kQ6_0_ROCMFPX || type == kQ8_0_ROCMFPX || type == kQ3_0_ROCMFPX ||
+           type == kQ2_0_ROCMFPX;
+}
 template <std::uint32_t Type> struct A8Tiled64Type {
-    static constexpr bool value =
-        Type == kQ4_0 || Type == kQ4_1 || Type == kQ5_0 || Type == kQ5_1 ||
-        Type == kQ8_0 || Type == kIQ4_NL || Type == kMXFP4 ||
-        Type == kQ2_K || Type == kQ3_K || Type == kQ4_K || Type == kQ5_K ||
-        Type == kQ6_K ||
-        Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ3_XXS || Type == kIQ3_S ||
-        Type == kIQ2_S || Type == kIQ4_XS || Type == kIQ1_S || Type == kIQ1_M ||
-        Type == kTQ1_0 || Type == kTQ2_0 || Type == kQ2_0 || Type == kPQ2_0 ||
-        Type == kPTQ1_0 || Type == kNVFP4 || Type == kIQ2_XXS_128 || Type == kIQ2_XS_128 ||
-        Type == kQ4_0_ROCMFP4 || Type == kQ4_0_ROCMFP4_FAST || Type == kQ4_0_ROCMI4 ||
-        Type == kQ6_0_ROCMFPX || Type == kQ8_0_ROCMFPX || Type == kQ3_0_ROCMFPX ||
-        Type == kQ2_0_ROCMFPX;
+    static constexpr bool value = a8_tiled64_type_id(Type);
 };
 template <std::uint32_t Type> struct A8Group16 {
     static constexpr bool value =
@@ -15002,8 +15145,17 @@ __device__ __forceinline__ void stage_i8_tiled64_extra(
 // sees the minimum bank spread, while the per-32 (Q5_K) or per-16 (Q6_K) scales are stored
 // in a matching permuted [s][64] layout and loaded as one float4 per row/token group.
 // Weight blocks are preloaded for all 8 rows per warp before decode to hide global latency.
+// Occupancy target for the A8 tiled64 kernel. Six waves/EU is achievable for every
+// tiled64 type except Q2_K, IQ2_XXS and IQ2_XS at TOKS=64, whose LDS footprint (16
+// scale/min groups plus the mirrored IQ tables) caps them at four waves/EU; asking
+// for six there only makes the device linker warn.
+template <std::uint32_t Type> struct A8Tiled64Waves {
+    static constexpr int value =
+        (Type == kQ2_K || Type == kIQ2_XXS || Type == kIQ2_XS) ? 4 : 6;
+};
 template <std::uint32_t Type, int TOKS>
-__launch_bounds__(16 * (TOKS / 4)) __attribute__((amdgpu_waves_per_eu(6, 8)))
+__launch_bounds__(16 * (TOKS / 4))
+__attribute__((amdgpu_waves_per_eu(A8Tiled64Waves<Type>::value, 8)))
 __global__ void matmul_i8_tiled64_kernel(
     const std::uint8_t* __restrict__ w, int rows, int k, const std::int8_t* __restrict__ xq,
     const float* __restrict__ sx, const std::int32_t* __restrict__ sumq, int tokens,
@@ -15724,18 +15876,50 @@ bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
     }
 }
 
+/**
+ * @brief True for types handled by `grouped_moe_gate_up_*_i8_f32` and
+ *        `grouped_moe_down_i8_f32` (the int8 dot4 grouped-MoE route).
+ *
+ * @param type GGML tensor type id.
+ */
+bool ggml_i8_grouped_type_supported(std::uint32_t type) {
+    return type == kQ8_0 || type == kQ4_K || type == kQ4_K_NATIVE || type == kQ5_K ||
+           type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS ||
+           type == kIQ4_NL;
+}
+
+/**
+ * @brief True when the dense A8 route (`matmul_i8_dense_f32`) actually handles this shape.
+ *
+ * The generic dense-i8 switch covers Q8_0/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/
+ * IQ2_S/IQ4_XS/IQ4_NL for every token count. `matmul_i8_tiled64_kernel` additionally covers
+ * the full `a8_tiled64_type_id` set for prefill (tokens > 8) when K is a multiple of 256.
+ * Types or shapes outside that set would have their activation quantized and then silently
+ * fall back to A16, so callers must gate A8 on this predicate (FULL_DEEP_ANALYSIS O-24).
+ *
+ * @param type   GGML tensor type id.
+ * @param tokens Number of activation rows.
+ * @param k      Reduction width (must be a multiple of 32).
+ */
+bool ggml_i8_dense_type_supported(std::uint32_t type, int tokens, int k) {
+    if (tokens <= 0 || k <= 0 || (k & 31) != 0) return false;
+    if (type == kQ8_0 || type == kQ4_K || type == kQ5_K || type == kQ6_K ||
+        type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ3_S ||
+        type == kIQ2_S || type == kIQ4_XS || type == kIQ4_NL)
+        return true;
+    return tokens > 8 && (k & 255) == 0 && a8_tiled64_type_id(type);
+}
+
+/**
+ * @brief Legacy union predicate: type can reach an int8 dot4 kernel on some shape/path.
+ *
+ * Kept for classification/reporting. New call sites must use the shape-aware dense
+ * predicate (`ggml_i8_dense_type_supported`) or the grouped predicate
+ * (`ggml_i8_grouped_type_supported`).
+ */
 bool ggml_i8_type_supported(std::uint32_t type) {
-    return type == kQ8_0 || type == kQ4_K || type == kQ5_K || type == kQ6_K ||
-           type == kQ4_0 || type == kQ4_1 || type == kQ5_0 || type == kQ5_1 ||
-           type == kQ2_K || type == kQ3_K ||
-           type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ3_S ||
-           type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S || type == kIQ1_M ||
-           type == kIQ4_NL || type == kTQ1_0 || type == kTQ2_0 || type == kQ2_0 ||
-           type == kPQ2_0 || type == kPTQ1_0 || type == kMXFP4 || type == kNVFP4 ||
-           type == kIQ2_XXS_128 || type == kIQ2_XS_128 || type == kQ4_K_NATIVE ||
-           type == kQ4_0_ROCMFP4 || type == kQ4_0_ROCMFP4_FAST || type == kQ4_0_ROCMI4 ||
-           type == kQ6_0_ROCMFPX || type == kQ8_0_ROCMFPX || type == kQ3_0_ROCMFPX ||
-           type == kQ2_0_ROCMFPX;
+    return ggml_i8_grouped_type_supported(type) ||
+           ggml_i8_dense_type_supported(type, 64, 256);
 }
 
 template <std::uint32_t Type, bool GeGLU = false, int RPW = 2>

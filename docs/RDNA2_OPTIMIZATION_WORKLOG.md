@@ -1117,3 +1117,210 @@ as future architecture work only.
 4. **Per-family validation**: run the same traced baseline and oracle checks for qwen3moe,
    qwen35moe, gemma4, deepseek2, deepseek4, dense, flint, k2, laguna and inkling2, and
    record BPW + IDs per family.
+
+### 43. Shared MoE engine rewrite: §8.6 executor, optimistic device-routed decode, P2 MXFP4 half2 decode, §8.8 tiered cache, §8.7 prefill driver, O-24 predicates (2026-12-28)
+
+Evidence and priority map: `docs/PREFILL_DECODE_DIAGNOSIS.md` and `docs/FULL_DEEP_ANALYSIS.md`.
+The structural finding was that two parallel MoE implementations existed and the legacy inline
+path (`WeightCache` + `run_grouped_moe_layer`/`run_grouped_moe_device`) was live while the
+designed `src/moe/` components were test-only; §8.6–8.8 did not exist. This pass implements and
+wires the shared components.
+
+#### 43.1 Build errors and warnings fixed
+
+- `src/runtime/gguf_runtime_impl.h` `qwen35moe_forward_chunk` scope error
+  (`use of undeclared identifier 'cpu_routes'`): `cpu_routes`, `cpu_gate_type` and
+  `cpu_down_type` were declared inside the host-path branch but used after the shared expert.
+  Declared before the branch.
+- 758 `'getenv' is deprecated` warnings: `add_compile_definitions(_CRT_SECURE_NO_WARNINGS)` in
+  `CMakeLists.txt` (the runtime has ~100 documented `std::getenv` policy switches).
+- 21 `-Wunused-result` warnings (`[[nodiscard]] Trace::update_op_metrics`): the optimistic MoE
+  path now consumes the result through a checked `patch_op` helper that throws on a bad op index.
+- 3 `ld.lld` occupancy warnings (`failed to meet occupancy target ... desired occupancy was 6,
+  final occupancy is 4` for `matmul_i8_tiled64_kernel<10/16/17,64>`): added `A8Tiled64Waves<Type>`
+  so `Q2_K`/`IQ2_XXS`/`IQ2_XS` request the achievable 4 waves/EU, all others keep 6.
+- libmdbx `#pragma message("warning: Build flags undefined...")`: defined
+  `MDBX_BUILD_FLAGS="rocminfer-cmake"` on `rocminfer_mdbx`.
+- 6 `nlohmann::json` 3.11.2 deprecation warnings (`'operator==' is deprecated: use
+  operator==(json_pointer)`): in `json_schema.cpp`, `schema_composition.cpp` and
+  `schema_types.cpp`, bind `Json::json_pointer` to a const lvalue so overload resolution picks
+  the non-template `basic_json::at(const json_pointer&)` instead of the generic `at(KeyType&&)`
+  template whose SFINAE comparability check instantiates the deprecated overload.
+- 2 xgrammar `-Wreturn-type` warnings: `XGRAMMAR_UNREACHABLE()` was empty unless `__GNUC__` was
+  defined, but clang++ on Windows defines `__clang__` + `_MSC_VER` and not `__GNUC__`. The
+  macro now uses `__builtin_unreachable()` for GCC/clang and `__assume(false)` for MSVC.
+- `src/families/qwen4exp/forward.cpp` `%d` with `std::size_t` in the `[ws]` debug print:
+  cast to `int`.
+- `tests/ops/test_types.cpp` `[[nodiscard]] row_bytes` inside `expect_throw`: explicit `(void)`.
+- `lld-link` `LNK4217` utf8proc warnings: `rocminfer_jinja` now links `rocminfer_utf8proc`
+  (propagates `UTF8PROC_STATIC` to the jinja sources that call `utf8proc_*`).
+
+Final builds (`build/logs/build_trace_tiered.log`) complete with no compiler warnings and no
+linker warnings.
+
+#### 43.2 P2: direct FP16 E2M1 decode + half E8M0 scale for MXFP4 (`ggml_quant.cuh`, `ggml_ops.hip`)
+
+- Added `mxfp4_e8m0_half`, `mxfp4_e2m1_half_bits`, `mxfp4_e2m1_half`, `mxfp4_e2m1_half2`,
+  `decode32_sub8_mxfp4_half` and `decode32_lane_mxfp4_half`.
+- `grouped_gate_up_r2_kernel` and `grouped_down_r2_kernel` block-32 MXFP4 path decode nibbles
+  directly into `__half2` and scale in half precision (no FP32 E2M1 decode or
+  `__floats2half2_rn` round-trip).
+- `matmul_tile64x128_f16_kernel` block-32 MXFP4 path uses the direct half lane decode.
+- Evidence (`ops_grouped_moe_oracles`): `grouped MXFP4 gate/up max_abs=2.539e-07 peak=2.215
+  down max_abs=1.192e-07 peak=2.546 PASS`; Qwen3.5-35B 100-token IDs identical across routes.
+
+#### 43.3 §8.6 `src/moe/moe_grouped_exec.{h,cpp}`
+
+- `CompactActiveSet` / `build_compact_active_set`: host-side compact active expert list
+  (`expert_ids`, `counts`, `slot_offsets`, `total_routes`, `max_count`).
+- `MoeGroupedExecutor` with `Spec`, `I8Input`, `GateUpCall`, `DownCall`, `ReduceCall` and
+  `Stats`. `launch_gate_up` tries the int8 dot4 route when enabled and falls back to the FP32
+  kernels; activation variants SiLU/ClampedSwiGLU/GeGLU/SiTU are selected from the spec.
+  `launch_down` mirrors this; `launch_reduce` handles the deterministic combine (overwrite or
+  add).
+- Wired into `run_grouped_moe_layer` (host-routed) and `run_grouped_moe_device` (device-routed),
+  so every grouped-MoE kernel launch in the runtime now goes through the one executor.
+- `CMakeLists.txt`: `rocminfer_moe` links `rocminfer_ops`; `rocminfer_runtime` links
+  `rocminfer_moe`.
+- Test: `moe_streaming` (`tests/moe/test_moe_streaming.cpp`) checks `build_compact_active_set`
+  (offsets, null-offset prefix sums, truncation, empty input).
+
+#### 43.4 P1: optimistic resident device-routed MoE for qwen35moe
+
+- `WeightCache::layer_vram_version(layer)`: monotonic per-layer residency version bumped on
+  every `vram_map_` insert/evict (`alloc_vram_slot` evict, `load_expert_vram`,
+  `prefetch_vram_experts`, `drop_streaming_entries`). Also
+  `WeightCache::wait_layer_vram_prefetch(layer, stream)`.
+- `run_grouped_moe_device_resident(...)` in the runtime:
+  1. refreshes the layer's device slot table + resident mask only when the residency version
+     changed (`moe_refresh_resident_table`; `moe_active_mask_table_dev` is new);
+  2. enqueues the route D2H copy **before** the MoE kernels and records a dedicated
+     `moe_resident_route_event`;
+  3. builds the compact device job table with the new
+     `moe_build_device_jobs_window_f32` kernel (`slot_table[route_ids[j]]`, non-resident
+     experts get `counts=0`/`token_routes=-1`);
+  4. launches gate/up, down and reduce through `MoeGroupedExecutor` without syncing;
+  5. waits only for the route event, which completes while the MoE kernels run, then verifies
+     that every selected expert was resident;
+  6. on a residency miss, drains the optimistic kernels and returns false so the existing
+     host-routed path stages the missing experts and overwrites `ffn_out`;
+  7. patches the trace op records with the actual active expert count/weight bytes once the
+     route readback has resolved it (`Trace::update_op_metrics`).
+- `moe_sort_token_routes_i32` (new kernel): sorts each token's top-k route slots by expert id
+  before the reduce, matching the host-routed path's ascending-expert summation order. Without
+  it, 16-token runs matched but the 100-token run diverged at generated token 75 because
+  floating-point addition order differed.
+- `src/families/qwen35moe/forward.cpp` now calls
+  `configure_device_moe(c.layers, c.experts, c.top_k, routes)`. The forward path tries the
+  device fast path for `tokens <= 8` (decode/verify) and falls back for prefill or on a
+  residency miss. `ROCMINFER_RDNA2_NO_DEV_ROUTE=1` disables it.
+- Trace op attribution verified with
+  `--trace build\logs\qwen35_p1_trace2.jsonl`: decode shows `moe.device_jobs` (1200),
+  `moe.sort_routes` (1200), `qwen35.moe_gate_up_silu` (1655), `qwen35.moe_down_scatter` (1655),
+  `moe.reduce_routes` (1655); summary `h2d_bytes=4,207,404,856` over `h2d_ops=4014` (after fixing
+  TieredWeightCache tracing, which previously underreported H2D).
+
+Measured on Qwen3.5-35B-A3B-UD-Q4_K_XL, prompt = 12 seeded token ids
+(`--seed 271,248068,198,90700,8340,25,271,16,13,220,2972,2014 --context 256 --warmup 1 --ids`),
+one GPU process at a time, 15 s spacing:
+
+| Case | Prefill tok/s | Decode tok/s | IDs |
+| --- | ---: | ---: | --- |
+| tg16, `--vram-mib 8000 --host-mib 30000`, default (device fast path) run 1/run 2 | 172.8 / 172.6 | 62.65 / 62.66 | 16 IDs identical to host path |
+| tg16, same, `ROCMINFER_RDNA2_NO_DEV_ROUTE=1` run 1/run 2 | 172.0 / 173.3 | 32.58 / 32.75 | `53983 279 5952 64700 198 262 348 256 5396 25 328 16 13 220 17 13` |
+| tg100, same, default | 106.6 | 38.00 | 100 IDs identical to host path |
+| tg100, same, `NO_DEV_ROUTE=1` | 96.8 | 32.12 | same 100 IDs |
+| tg16, automatic budgets (no `--vram-mib`/`--host-mib`), default | 178.6 | 64.94 | `cache_slots=5100 host_slots=4243`; 16 IDs identical |
+| tg16, automatic budgets, `NO_DEV_ROUTE=1` | 180.0 | 36.31 | `cache_slots=5099 host_slots=4291`; same 16 IDs |
+| tg100, automatic budgets, default | 140.9 | 49.45 | same 100 IDs |
+| tg16, flags, `ROCMINFER_RDNA2_NO_TIERED_MOE=1`, default | 168.1 | 58.86 | 16 IDs identical |
+| tg16, flags, `ROCMINFER_RDNA2_NO_TIERED_MOE=1`, `NO_DEV_ROUTE=1` | 173.8 | 32.78 | same 16 IDs |
+| tg16, flags, default (tiered) | 173.8 | 63.24 | same 16 IDs |
+| tg16, flags, `NO_DEV_ROUTE=1` (tiered) | 179.4 | 36.15 | same 16 IDs |
+
+(Auto-budget defaults: VRAM = `min(total-2 GiB-workspace, free-1 GiB-workspace) - context_reserve`,
+then reserves for prepack/DF2/MTP, capped by tensor bytes + 128 MiB; host = `(avail_phys - 8 GiB)/4`
+clamped to 2–16 GiB; `--vram-mib`/`--host-mib` override. So "no flags" loads normally with a
+bounded automatic cache and still reached 64.94 tok/s decode on tg16.)
+
+#### 43.5 §8.8 `src/moe/tiered_weight_cache.{h,cpp}` and WeightCache integration
+
+- `TieredWeightCache` owns an `ExpertStore` (exact stored GGUF bytes via `MappedFiles::read_batch`
+  / `read_at`), an `ExpertResidency` (per-layer VRAM quotas, active-set epoch protection,
+  pin/protected policy, heat + LRU victims), a bounded lazily-allocated pinned host tier (16-slot
+  slabs, per-layer quotas, heat/LRU victim, skip rules for prefetch-reserved,
+  active-set-epoch-protected and in-flight-copy slots), and an optional injected `PrefillStager`
+  (created when `Config::ring_slots > 0`; the runtime uses it when the host tier is absent).
+- Demand path: VRAM hit -> return; host hit -> H2D on the compute stream with per-slot copy
+  event; disk miss -> ExpertStore read into a host slot (admit + learn hot set) or through the
+  stager ring -> H2D. `consume()` releases active-set protection; ring/host admissions update the
+  hot set.
+- `WeightCache::configure_experts` constructs the `TieredWeightCache` over the expert region of
+  its existing VRAM pool whenever the stored layout is used verbatim (no `-RQ` requant, no
+  native Q4_K conversion, not a shared pool, every layer has a quota). Every expert-tier
+  method of `WeightCache` (`acquire_expert_slice`, `vram_has`, `expert_vram_base`,
+  `ensure_expert_vram`, `pin_expert`/`unpin_expert`, `resident_batch_limit`,
+  `dynamic_batch_limit`, `expert_protected`, `layer_vram_version`, `prefetch_experts_async`,
+  `prefetch_host_expert`, `host_has_expert`, `host_expert_planes`, `begin_host_expert_pass(_ids)`,
+  stats getters, warm start) delegates to it when present. `ROCMINFER_RDNA2_NO_TIERED_MOE=1`
+  keeps the legacy inline path.
+- `begin_host_pass` protects only the host tier's active set in VRAM-neutral fashion; protecting
+  the whole active VRAM set plus ~85% profile pins left no eviction victim during prefill
+  (`WeightCache: no expert slot layer=15 expert=191`), which is why the batch loop keeps
+  pinning its acquired experts instead.
+- Test: `tests/moe/test_tiered_cache.cpp` (`moe_tiered_cache`, 22nd CTest) builds a synthetic
+  2-layer x 4-expert GGUF and checks: demand miss -> host admission -> H2D and VRAM hit; VRAM
+  active-set protection; host epoch protection + `consume` release + victim choice; warm-start
+  byte cap; injected PrefillStager ring path with no host tier; `begin_host_pass` protecting only
+  the host tier; exact plane bytes at slot offsets `{0,64,128}`.
+
+#### 43.6 §8.7 `src/moe/moe_prefill_driver.{h,cpp}`
+
+- Implemented `MoePrefillDriver`: configurable macro-chunk/sub-chunk geometry via
+  `make_macro_chunk_plan`, `residual_bytes`, and a layer-major `run()` that per layer calls
+  attention for every sub-chunk, builds one full-macro route plan with `build_grouped_route`,
+  passes the expert-major CSR plan to the routed-expert callback (compact active list + rows per
+  expert), then the shared/post callback. Any rejected callback returns fallback with a reason so
+  callers can use the existing chunk path.
+- Tested in `moe_streaming` (2 layers, 3 tokens, sub-chunks of 2 and 1, active experts
+  `{0,2,4}`, counts `{2,2,2}`, fallback reason on rejection).
+- **Not yet wired into `qwen35moe_forward_chunk`**: the runtime still processes one prefill chunk
+  at a time. Wiring the macro-chunk requires restructuring the qwen35moe attention/GDN state and
+  MTP/DF2 snapshot loop and is the next implementation step.
+
+#### 43.7 O-24: A8 support predicates now reflect the real dispatch
+
+- Added `ggml_i8_dense_type_supported(type, tokens, k)` (generic dense int8 switch set OR the
+  `A8Tiled64Type` set for prefill `tokens > 8 && k % 256 == 0`) and
+  `ggml_i8_grouped_type_supported(type)` (Q8_0/Q4_K/Q4_K_NATIVE/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/
+  IQ3_XXS/IQ4_NL). `ggml_i8_type_supported` remains as a union classification predicate.
+- Runtime dense call sites use the shaped dense predicate; all grouped-MoE call sites use the
+  grouped predicate. Previously `ggml_i8_type_supported` returned true for ~36 types, so A8
+  quantized activations for types that then fell back to A16.
+- `a8_tiled64_type_id()` is shared by the support predicate and the `A8Tiled64Type` trait.
+
+#### 43.8 Tests and full-suite evidence
+
+- `ctest --test-dir build --output-on-failure`: **22/22 passed** in 51.28 s (`build/logs/ctest_final.log`),
+  including the new `moe_tiered_cache` test and updated `core_trace`, `ops_grouped_moe_oracles`,
+  `moe_streaming`.
+- `moe_streaming`: `all checks passed`; `tiered_cache: all checks passed`.
+- `ops_grouped_moe_oracles`: MXFP4/Q8_0, situ pair-scale, IQ2_XS/IQ3_XXS 47/48/49/96/97,
+  `window jobs PASS`, `grouped moe oracles PASS`.
+- `ops_quant_coverage`: `39 registered types (fused_moe=26 grouped_moe=28 i8=36), failures=0`.
+- `core_trace`: `trace schema PASS` (including deferred `update_op_metrics` patching).
+
+#### 43.9 FULL_DEEP_ANALYSIS items not yet implemented
+
+- Phase 0 remaining fixtures (O-01 DF2 >64 tokens, O-04 DS4 clamp fixture).
+- Phase 1 full host-submit/storage/convert/alloc/queue-wait separation and shape histogram.
+- Phase 4 remaining: §8.7 wiring into the runtime macro-chunk loop (component exists, not wired).
+- Phase 6 (P4): dense MXFP4 small-N split-K/wider tile; Block64/128 multi-token GEMM.
+- Phase 7: O-07 repeated A8 quantization per projection; O-09 grouped MoE for Flint/Hy4.
+- Phase 8: tiled A8 grouped kernel for Q4_K/Q5_K/Q6_K/Q8_0; `__launch_bounds__` 2nd param
+  experiments; launch fusion.
+- Phase 9: MLA 2–4 query tokens/block and query-tiled prefill for non-BF16 KV formats.
+- Phase 10: shared global LRU (LLRU) tier and bandwidth-adaptive CPU split.
+- Phase 11: policy consolidation and CU count from `DeviceFacts`.
+- Per-family smoke validation of all MoE families on the new shared tiered cache/executor
+  (Qwen3.5-35B verified; the other families still need their smoke matrix rerun).

@@ -56,7 +56,10 @@ const Json& resolve(const Json& node, const Json& document, std::set<std::string
         if ((ref != "#" && !ref.starts_with("#/")) || !seen.insert(ref).second)
             throw RequestError(RequestErrorKind::UnsupportedJsonSchema,
                                "schema requires resolvable local references");
-        return resolve(document.at(Json::json_pointer(ref.substr(1))), document, seen);
+        // const lvalue selects the non-template at(const json_pointer&) overload (see
+        // json_schema.cpp).
+        const Json::json_pointer ref_ptr(ref.substr(1));
+        return resolve(document.at(ref_ptr), document, seen);
     }
     if (node.contains("allOf") && node["allOf"].is_array() && node["allOf"].size() == 1)
         return resolve(node["allOf"][0], document, seen);
@@ -96,8 +99,8 @@ TypeDomain domain(const Json& node, const Json& document, std::set<const Json*> 
         const auto ref = node["$ref"].get<std::string>();
         if (ref == "#" || ref.starts_with("#/")) {
             try {
-                result.intersect(
-                    domain(document.at(Json::json_pointer(ref.substr(1))), document, seen));
+                const Json::json_pointer ref_ptr(ref.substr(1));
+                result.intersect(domain(document.at(ref_ptr), document, seen));
             } catch (const Json::exception&) {}
         }
         // draft-07 ignores assertion siblings of $ref.
