@@ -18095,21 +18095,19 @@ struct GenericRuntime::Impl {
                         ffn_normed, rot_sign_gu, rot_q_gu,
                         w.tb_y_gu_dev.as<std::uint32_t>(),
                         H, 9, 1, T, stream_h);
-                    // Step 2: trellis gate_up matmul → ink_group_partial [T, TOPK, 2*EF].
+                    // Step 2+3 (fused): trellis gate_up matmul + SiLU activation.
+                    // The fused kernel computes both gate and up rows per workgroup,
+                    // applies SiTU activation inline, and writes directly to
+                    // ink_group_act [T, TOPK, EF]. Eliminates the separate situ_mul_f32
+                    // kernel launch and the intermediate [T, TOPK, 2*EF] buffer.
                     // shared_input=true: all routes read the same rotated input per token.
-                    ops::ggml::trellis_mul_mat_id_tb(
+                    ops::ggml::trellis_mul_mat_id_tb_fused_silu(
                         tb_data_ptr, w.tb_y_gu_dev.as<std::uint32_t>(),
                         ink_route_ids_dev.as<std::int32_t>(), tb_idx_ptr,
                         tb_sc_gu_ptr, cb_ptr, nullptr,
-                        ink_group_partial.as<float>(),
-                        2 * EF, H / 576, TOPK, 1, T, E, false, stream_h, true);
-                    // Step 3: SiLU(gate) * up → ink_group_act [T, TOPK, EF].
-                    // situ_mul reads [pairs, 2*width] → writes [pairs, width].
-                    // The trellis scale is already applied in Step 2 (tb_scale_gu), so
-                    // pair_scale=1.0. gate_cap/up_cap are model-level constants.
-                    ops::inkling2::situ_mul_f32(
-                        ink_group_partial.as<float>(), T * TOPK, EF, 1.0f,
-                        c.gate_cap, c.up_cap, ink_group_act.as<float>(), stream_h);
+                        ink_group_act.as<float>(),
+                        EF, H / 576, TOPK, 1, T, E, false,
+                        c.gate_cap, c.up_cap, stream_h);
                     // Step 4: rotate + quantize activation → tb_y_dn (per-route).
                     // n_b=TOPK so each (token, route) pair gets its own rotated vector.
                     ops::ggml::trellis_rotate_quant_f32(
