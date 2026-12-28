@@ -172,7 +172,45 @@ persistence).
 
 ---
 
-## 3. What needs training (deferred)
+## 2a. The test cycle (autotune)
+
+The user asked for "a test cycle where it can do some test and then select the
+right layers to loop." This is implemented as `autotune_inner_loop()`:
+
+1. **Baseline run:** Forward a calibration prompt with no loop (R=0), capture
+   logits for the last token.
+2. **Candidate sweep:** Try (start, end, R) configs at 30-70% of layer depth,
+   R=2 and R=3. For each:
+   - Reset state, forward the calibration tokens, capture logits.
+   - Check for NaN/inf → reject (report to AIRS).
+   - Score: L1 divergence from baseline (more change = more refinement).
+   - Reject scores ≥ 1.0 (pathological shifts).
+3. **Select:** Pick the config with the highest score that didn't diverge.
+4. **Apply:** Set it as the active loop config (overrides env vars).
+5. **Persist:** Store in the adaptive MIP metadata, publish a
+   `LoopAutotuneCompleted` event.
+
+**Trigger:** `ROCMINFER_RDNA2_LOOP_AUTOTUNE=1` — runs once on the first
+`generate_tokens` call, using the first 64 tokens of the prompt as calibration.
+
+**Manual API:** `engine.autotune_inner_loop(calib_ids)` or
+`engine.set_inner_loop(R, start, end)`.
+
+**Debug:** `ROCMINFER_RDNA2_LOOP_DEBUG=1` prints each candidate's score.
+
+## 2b. Model family coverage
+
+The inner loop is implemented for:
+- **qwen3moe** (standard attention + MoE) — the most common path
+- **qwen35moe** (GDN recurrent + MoE) — has a known limitation: recurrent state
+  is modified in-place on each loop. Test with `ROCMINFER_RDNA2_MOE_DEBUG`.
+
+Other families (dense, deepseek2, qwen4exp, gemma4, etc.) can be added with the
+same pattern: convert the `for (int l = 0; l < N; ++l)` to a `while` loop, save
+h(0) at the loop boundary, apply `lerp_inplace_f32` after each application, and
+jump back to the loop start.
+
+
 
 | Technique | Paper | Why deferred |
 |---|---|---|

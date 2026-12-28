@@ -120,6 +120,7 @@ struct Rdna2Engine::Impl {
     std::size_t state_bytes = 0;
     std::size_t ws_used = 0;
     bool initialized = false;
+    bool loop_autotuned_ = false; // inner-loop autotune runs once on first generate
 
     std::uint64_t h2d_bytes = 0, d2h_bytes = 0;
 
@@ -1150,6 +1151,28 @@ struct Rdna2Engine::Impl {
 
     GenerationResult generate_tokens(std::vector<int> prompt_ids,
                                      const GenerationOptions& go) {
+        // Inner-loop autotune (arXiv:2602.14759): on the first generate_tokens
+        // call, if ROCMINFER_RDNA2_LOOP_AUTOTUNE=1, run the test cycle to find
+        // the best (R, start, end) loop config. Uses the first 64 tokens of the
+        // prompt as calibration data. The selected config overrides env vars.
+        if (generic && !loop_autotuned_ &&
+            std::getenv("ROCMINFER_RDNA2_LOOP_AUTOTUNE") != nullptr) {
+            loop_autotuned_ = true;
+            std::vector<int> calib(prompt_ids.begin(),
+                prompt_ids.begin() + std::min<std::size_t>(prompt_ids.size(), 64));
+            auto result = generic->autotune_inner_loop(calib);
+            if (result.r > 0 && adaptive) {
+                adaptive->publish_event("LoopAutotuneCompleted",
+                    "{\"R\":" + std::to_string(result.r) +
+                    ",\"start\":" + std::to_string(result.start) +
+                    ",\"end\":" + std::to_string(result.end) +
+                    ",\"score\":" + std::to_string(result.score) + "}");
+                adaptive->mip().metadata["inner_loop_r"] = std::to_string(result.r);
+                adaptive->mip().metadata["inner_loop_start"] = std::to_string(result.start);
+                adaptive->mip().metadata["inner_loop_end"] = std::to_string(result.end);
+                adaptive->mip().metadata["inner_loop_score"] = std::to_string(result.score);
+            }
+        }
         if (generic) return generic->generate_tokens(std::move(prompt_ids), go);
         const auto& tok = tokenizer_ref();
         if (prompt_ids.empty()) throw std::invalid_argument("prompt token list is empty");
@@ -1415,6 +1438,15 @@ void Rdna2Engine::set_adaptive_perf(double prefill_tok_s, double decode_tok_s) {
         impl_->adaptive->mip().prefill_tok_s = prefill_tok_s;
         impl_->adaptive->mip().decode_tok_s = decode_tok_s;
     }
+}
+Rdna2Engine::AutotuneResult Rdna2Engine::autotune_inner_loop(
+    const std::vector<int>& calib_ids) {
+    if (!impl_->generic) return {};
+    auto r = impl_->generic->autotune_inner_loop(calib_ids);
+    return {r.r, r.start, r.end, r.score, r.diverged};
+}
+void Rdna2Engine::set_inner_loop(int r, int start, int end) {
+    if (impl_->generic) impl_->generic->set_inner_loop(r, start, end);
 }
 
 void Rdna2Engine::write_adaptive(const std::string& path) {

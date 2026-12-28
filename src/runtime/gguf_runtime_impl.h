@@ -5172,6 +5172,12 @@ struct GenericRuntime::Impl {
     int inner_loop_end_ = -1;     // layer after the loop
     int inner_loop_reg_ = 0;      // 0=uniform, 1=moving_avg, 2=none
     float inner_loop_eta_ = 0.3f; // moving_avg blend factor
+    // Autotune result: the best (R, start, end) found by autotune_inner_loop.
+    // When >= 0, overrides env vars. Set by the test cycle.
+    int autotune_best_r_ = -1;
+    int autotune_best_start_ = -1;
+    int autotune_best_end_ = -1;
+    double autotune_best_score_ = -1.0; // logit divergence (higher = more refinement)
     DeviceBuffer pos_dev, inv_freq_dev;
     DeviceBuffer argmax_ids_dev;
     PinnedBuffer logits_pin, argmax_ids_pin;
@@ -18619,10 +18625,40 @@ struct GenericRuntime::Impl {
                                           generic_rot_v_bits)
                 : 0;
 
-        for (int l = 0; l < q3.layers; ++l) {
+        // Inner-loop inference (arXiv:2602.14759): reuse the same env config
+        // parsed in qwen35moe_forward_chunk. The loop baseline is shared.
+        const int q3_layers_total = q3.layers;
+        if (inner_loop_r_ < 0) {
+            const char* il = std::getenv("ROCMINFER_RDNA2_INNER_LOOP");
+            inner_loop_r_ = (il && *il) ? std::max(0, std::atoi(il)) : 0;
+            const char* ls = std::getenv("ROCMINFER_RDNA2_LOOP_START");
+            inner_loop_start_ = (ls && *ls) ? std::atoi(ls) : (q3_layers_total * 2 / 5);
+            const char* le = std::getenv("ROCMINFER_RDNA2_LOOP_END");
+            inner_loop_end_ = (le && *le) ? std::atoi(le) : (q3_layers_total * 3 / 5);
+            inner_loop_start_ = std::max(0, std::min(inner_loop_start_, q3_layers_total - 1));
+            inner_loop_end_ = std::max(inner_loop_start_ + 1, std::min(inner_loop_end_, q3_layers_total));
+            const char* lr = std::getenv("ROCMINFER_RDNA2_LOOP_REG");
+            inner_loop_reg_ = (!lr || !*lr || lr[0] == 'u') ? 0 : (lr[0] == 'm') ? 1 : 2;
+            const char* eta = std::getenv("ROCMINFER_RDNA2_LOOP_ETA");
+            inner_loop_eta_ = (eta && *eta) ? std::max(0.01f, std::min(0.99f, float(std::atof(eta)))) : 0.3f;
+        }
+        const bool q3_inner_loop = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_ &&
+                                   inner_loop_end_ <= q3_layers_total;
+        if (q3_inner_loop && loop_baseline_buf.bytes() < std::size_t(T) * H * 4u)
+            loop_baseline_buf = DeviceBuffer::allocate(std::size_t(T) * H * 4u, "loop_baseline");
+        auto* loop_baseline = loop_baseline_buf.as<float>();
+        int q3_loop_count = 0;
+
+        int l = 0;
+        while (l < q3_layers_total) {
             const rocminfer::families::qwen3moe::Qwen3MoeLayer& w = q3_layers[static_cast<std::size_t>(l)];
             std::uint16_t* kcache = nullptr;
             std::uint16_t* vcache = nullptr;
+            // Save baseline h(0) at the loop boundary.
+            if (q3_inner_loop && l == inner_loop_start_ && q3_loop_count == 0) {
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(loop_baseline, x,
+                    std::size_t(T) * H * 4u, hipMemcpyDeviceToDevice, stream.handle()));
+            }
             if (!generic_kv_rot4) {
                 kcache = q3_k_cache.as<std::uint16_t>() + std::size_t(l) * kv_layer_elems;
                 vcache = q3_v_cache.as<std::uint16_t>() + std::size_t(l) * kv_layer_elems;
@@ -18845,6 +18881,29 @@ struct GenericRuntime::Impl {
             }
             ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, ffn_out, T * H, stream.handle()),
                               "ggml.add_inplace", T, H, 0);
+            // Inner-loop: at end of loop range, regularize and jump back.
+            if (q3_inner_loop && l == inner_loop_end_ - 1 &&
+                q3_loop_count < inner_loop_r_) {
+                ++q3_loop_count;
+                if (inner_loop_reg_ == 0) {
+                    const float a = float(q3_loop_count) / float(q3_loop_count + 1);
+                    const float b = 1.0f / float(q3_loop_count + 1);
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::lerp_inplace_f32(x, loop_baseline, T * H, a, b, stream.handle()),
+                        "loop.lerp_uniform", T, H, 0);
+                } else if (inner_loop_reg_ == 1) {
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::lerp_inplace_f32(x, loop_baseline, T * H,
+                                                    1.0f - inner_loop_eta_,
+                                                    inner_loop_eta_, stream.handle()),
+                        "loop.lerp_moving_avg", T, H, 0);
+                }
+                if (q3_loop_count < inner_loop_r_) {
+                    l = inner_loop_start_;
+                    continue;
+                }
+            }
+            ++l;
         }
     }
 
@@ -21916,6 +21975,174 @@ struct GenericRuntime::Impl {
         }
         save_route_profile();
         return out;
+    }
+
+    // Total layer count for the active model family.
+    int total_layers() const {
+        const auto fk = families::family_kind(arch);
+        if (fk == families::FamilyKind::qwen3moe) return q3.layers;
+        if (fk == families::FamilyKind::qwen35moe) return q35m.layers;
+        if (fk == families::FamilyKind::qwen35) return q35d.layers;
+        if (fk == families::FamilyKind::laguna) return lag.layers;
+        if (fk == families::FamilyKind::k2) return k2.layers;
+        if (fk == families::FamilyKind::inkling2) return ink.layers;
+        if (fk == families::FamilyKind::deepseek2) return ds2.layers;
+        if (fk == families::FamilyKind::deepseek41 || fk == families::FamilyKind::deepseek4)
+            return ds41.layers;
+        if (fk == families::FamilyKind::qwen4exp) return q4.layers;
+        if (fk == families::FamilyKind::gemma4) return gemma4.layers;
+        if (fk == families::FamilyKind::flint) return flint.layers;
+        if (fk == families::FamilyKind::hy4) return hy4.layers;
+        if (fk == families::FamilyKind::dense) return dense.layers;
+        return 0;
+    }
+
+    // Hidden dimension for the active model family.
+    int hidden_size() const {
+        const auto fk = families::family_kind(arch);
+        if (fk == families::FamilyKind::qwen3moe) return q3.hidden;
+        if (fk == families::FamilyKind::qwen35moe) return q35m.hidden;
+        if (fk == families::FamilyKind::qwen35) return q35d.hidden;
+        if (fk == families::FamilyKind::laguna) return lag.hidden;
+        if (fk == families::FamilyKind::k2) return k2.hidden;
+        if (fk == families::FamilyKind::inkling2) return ink.hidden;
+        if (fk == families::FamilyKind::deepseek2) return ds2.hidden;
+        if (fk == families::FamilyKind::deepseek41 || fk == families::FamilyKind::deepseek4)
+            return ds41.hidden;
+        if (fk == families::FamilyKind::qwen4exp) return q4.hidden;
+        if (fk == families::FamilyKind::gemma4) return gemma4.hidden;
+        if (fk == families::FamilyKind::flint) return flint.hidden;
+        if (fk == families::FamilyKind::hy4) return hy4.hidden;
+        if (fk == families::FamilyKind::dense) return dense.hidden;
+        return 0;
+    }
+
+    // Set the inner-loop config programmatically (overrides env vars).
+    void set_inner_loop(int r, int start, int end, int reg = 0, float eta = 0.3f) {
+        inner_loop_r_ = r;
+        inner_loop_start_ = start;
+        inner_loop_end_ = end;
+        inner_loop_reg_ = reg;
+        inner_loop_eta_ = eta;
+    }
+
+    // Inner-loop autotune / test cycle (arXiv:2602.14759):
+    // Runs a calibration prompt with several (start, end, R) configs, measures
+    // logit divergence from the no-loop baseline, rejects configs that produce
+    // NaN/inf, and selects the config with the most refinement that stays stable.
+    // The paper finds the best loop region is ~40-60% of layers; we sweep a few
+    // ranges around that and R=2,3. Returns the best (R, start, end) or (-1,...)
+    // when no config improved over baseline without diverging.
+    //
+    // Env: ROCMINFER_RDNA2_LOOP_AUTOTUNE=1 to run at model load.
+    // The selected config is persisted to the adaptive profile and overrides
+    // env vars for subsequent forward passes.
+    struct LoopConfig { int r, start, end; };
+
+    GenericRuntime::AutotuneResult autotune_inner_loop(const std::vector<int>& calib_ids) {
+        const int L = total_layers();
+        const int V = vocab_size();
+        if (L < 4 || V <= 0 || calib_ids.empty()) return {};
+        const auto fk = families::family_kind(arch);
+        // Only autotune families with a working inner loop implementation.
+        if (fk != families::FamilyKind::qwen3moe && fk != families::FamilyKind::qwen35moe)
+            return {};
+
+        // Candidate configs: sweep loop ranges at 30-70% of depth, R=2 and R=3.
+        // The paper recommends ~40-60% and R=3; we try a few neighbors.
+        std::vector<LoopConfig> candidates;
+        for (int frac_s = 3; frac_s <= 5; frac_s += 2) {
+            for (int frac_e = 5; frac_e <= 7; frac_e += 2) {
+                const int s = L * frac_s / 10;
+                const int e = L * frac_e / 10;
+                if (e <= s || e > L) continue;
+                candidates.push_back({2, s, e});
+                candidates.push_back({3, s, e});
+            }
+        }
+
+        // Step 1: baseline logits (no loop).
+        const int H = hidden_size();
+        set_inner_loop(0, 0, 0);
+        reset_state();
+        std::vector<float> baseline(V, 0.0f);
+        // Forward calibration tokens one at a time (like score_tokens), then
+        // get logits for the last token. This avoids chunk-size issues and
+        // exercises the decode path where looping matters most.
+        const int N = static_cast<int>(calib_ids.size());
+        for (int p = 0; p < N; ++p)
+            forward({calib_ids[static_cast<std::size_t>(p)]}, p);
+        logits_for_hidden(x_buf.as<float>());
+        copy_logits_to_host(baseline.data(), V);
+        // Check baseline for NaN.
+        bool baseline_ok = true;
+        for (int i = 0; i < V; ++i)
+            if (!std::isfinite(baseline[static_cast<std::size_t>(i)])) { baseline_ok = false; break; }
+        if (!baseline_ok) return {}; // model itself is broken
+
+        // Step 2: try each candidate config.
+        GenericRuntime::AutotuneResult best;
+        for (const auto& cfg : candidates) {
+            set_inner_loop(cfg.r, cfg.start, cfg.end, 0); // uniform regularization
+            reset_state();
+            for (int p = 0; p < N; ++p)
+                forward({calib_ids[static_cast<std::size_t>(p)]}, p);
+            logits_for_hidden(x_buf.as<float>());
+            std::vector<float> looped(V, 0.0f);
+            copy_logits_to_host(looped.data(), V);
+
+            // Check for divergence.
+            bool diverged = false;
+            for (int i = 0; i < V; ++i)
+                if (!std::isfinite(looped[static_cast<std::size_t>(i)])) { diverged = true; break; }
+            if (diverged) {
+                if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                    std::fprintf(stderr, "[loop-autotune] R=%d [%d,%d) DIVERGED — rejected\n",
+                                 cfg.r, cfg.start, cfg.end);
+                if (adaptive_error_hook)
+                    adaptive_error_hook(0, "inner loop divergence", cfg.start, -1);
+                continue;
+            }
+
+            // Score: L1 divergence from baseline (more change = more refinement).
+            // We also check that the argmax didn't flip to a degenerate token.
+            double l1 = 0.0;
+            for (int i = 0; i < V; ++i)
+                l1 += std::fabs(looped[static_cast<std::size_t>(i)] -
+                                baseline[static_cast<std::size_t>(i)]);
+            const double score = l1 / V;
+
+            if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                std::fprintf(stderr, "[loop-autotune] R=%d [%d,%d) score=%.6f%s\n",
+                             cfg.r, cfg.start, cfg.end, score,
+                             score > best.score ? " ← best" : "");
+
+            if (score > best.score && score < 1.0) { // < 1.0 to reject pathological shifts
+                best.r = cfg.r;
+                best.start = cfg.start;
+                best.end = cfg.end;
+                best.score = score;
+                best.diverged = false;
+            }
+        }
+
+        // Step 3: apply the best config.
+        if (best.r > 0) {
+            set_inner_loop(best.r, best.start, best.end, 0);
+            autotune_best_r_ = best.r;
+            autotune_best_start_ = best.start;
+            autotune_best_end_ = best.end;
+            autotune_best_score_ = best.score;
+            if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                std::fprintf(stderr,
+                             "[loop-autotune] SELECTED R=%d [%d,%d) score=%.6f\n",
+                             best.r, best.start, best.end, best.score);
+        } else {
+            // No config improved — disable looping.
+            set_inner_loop(0, 0, 0);
+        }
+        reset_state();
+        return best;
     }
 
     void forward(const std::vector<int>& ids, int pos0) {

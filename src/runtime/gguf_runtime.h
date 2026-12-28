@@ -60,6 +60,14 @@ public:
     // IVAC correctness hook: called from device-vs-host MoE comparison with the
     // two output vectors. Returns max error, or -1 when no adaptive engine.
     void set_ivac_callback(std::function<double(int, const float*, const float*, std::size_t)> hook);
+    // Inner-loop autotune (arXiv:2602.14759): runs a calibration prompt with
+    // several (start, end, R) configs, rejects diverging ones, and selects the
+    // config with the most logit refinement. Returns {R, start, end, score}
+    // or {-1, ...} when no config improved.
+    struct AutotuneResult { int r = -1, start = -1, end = -1; double score = -1; bool diverged = false; };
+    AutotuneResult autotune_inner_loop(const std::vector<int>& calib_ids);
+    // Set the inner-loop config programmatically (R=0 disables).
+    void set_inner_loop(int r, int start, int end);
     // Push device-side routing histograms to the counts sink (finalize time only).
     void flush_adaptive_route_counts();
 

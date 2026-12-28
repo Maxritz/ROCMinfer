@@ -102,6 +102,13 @@ void GenericRuntime::set_ivac_callback(
     std::function<double(int, const float*, const float*, std::size_t)> hook) {
     impl_->adaptive_ivac_hook = std::move(hook);
 }
+GenericRuntime::AutotuneResult GenericRuntime::autotune_inner_loop(
+    const std::vector<int>& calib_ids) {
+    return impl_->autotune_inner_loop(calib_ids);
+}
+void GenericRuntime::set_inner_loop(int r, int start, int end) {
+    impl_->set_inner_loop(r, start, end);
+}
 void GenericRuntime::flush_adaptive_route_counts() {
     impl_->flush_adaptive_route_hist();
 }

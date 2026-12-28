@@ -183,6 +183,15 @@ public:
     // Uses the live engine's observer and routing counters; no throwaway engine.
     void write_adaptive(const std::string& path);
     void set_adaptive_perf(double prefill_tok_s, double decode_tok_s);
+    // Inner-loop autotune (arXiv:2602.14759): runs a calibration prompt through
+    // several (start, end, R) loop configs, rejects diverging ones, and selects
+    // the config with the most logit refinement. Also triggered automatically on
+    // the first generate_tokens call when ROCMINFER_RDNA2_LOOP_AUTOTUNE=1.
+    struct AutotuneResult { int r = -1, start = -1, end = -1; double score = -1; bool diverged = false; };
+    AutotuneResult autotune_inner_loop(const std::vector<int>& calib_ids);
+    // Set the inner-loop config programmatically (R=0 disables, start/end are
+    // layer indices, default regularization is uniform).
+    void set_inner_loop(int r, int start, int end);
 
 private:
     struct Impl;

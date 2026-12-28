@@ -1991,3 +1991,28 @@ Files: `src/ops/ggml_ops.hip`, `src/ops/ggml_kernels.h`, `src/runtime/gguf_runti
 
 **Known limitation:** GDN recurrent layers modify state in-place on each loop.
 Standard attention models are safe. Test with `ROCMINFER_RDNA2_MOE_DEBUG`.
+
+---
+
+### §44.17 Inner loop: qwen3moe support + autotune test cycle (2026-12-27)
+
+Extended the inner loop (§44.16) to the qwen3moe forward path (standard
+attention + MoE, the most common model family). Same while-loop + lerp pattern.
+
+**Autotune / test cycle** — the user's "test and select the right layers" feature:
+- `autotune_inner_loop(calib_ids)`: runs a calibration prompt with no loop to
+  get baseline logits, then tries (start, end, R) configs at 30-70% of depth
+  with R=2,3. For each: forward, check NaN/inf (reject + AIRS), score by L1
+  logit divergence from baseline. Selects highest non-diverging score.
+- `ROCMINFER_RDNA2_LOOP_AUTOTUNE=1`: triggers on first generate_tokens, uses
+  first 64 prompt tokens as calibration. Result persisted to adaptive MIP.
+- `ROCMINFER_RDNA2_LOOP_DEBUG=1`: prints each candidate's score.
+- Manual API: `engine.autotune_inner_loop(ids)` / `engine.set_inner_loop(R,s,e)`.
+
+**Public API:** `Rdna2Engine::autotune_inner_loop()` and `set_inner_loop()` added
+to `include/engine/engine.h`. Wraps `GenericRuntime` equivalents.
+
+**Files:** `src/runtime/gguf_runtime_impl.h` (qwen3moe loop + autotune method +
+total_layers/hidden_size accessors), `src/runtime/gguf_runtime.{h,cpp}` (public
+interface), `src/runtime/engine.cpp` (autotune trigger + wrappers),
+`include/engine/engine.h` (public API).
