@@ -306,6 +306,14 @@ public:
     // Priority score for an expert given persisted/runtime stats (higher = prefetch first).
     // Lock-free relaxed atomic load; 0 when unknown or out of range.
     int expert_priority(int layer, int expert) const;
+    // Mira per-layer hot-set (arXiv:2609.38090): returns the top-K expert IDs for
+    // `layer` by observed routing count, descending. Lock-free reads of the
+    // routing counters. Empty when no routing has been observed for that layer.
+    // The sibling engine measured the hottest ~6 experts/layer (2.3% of slots)
+    // carrying 42% of all acquires — protecting them from eviction is cheap and
+    // high-value. The runtime calls this periodically to set_protected() on the
+    // returned experts (ROCMINFER_RDNA2_HOT_SET=K).
+    std::vector<int> hot_experts(int layer, int k) const;
     // Materialise live routing counters into mip_.tasks[0].expert_usage so the
     // profile, JSON sidecar and MDBX store all agree. Called from finalize().
     void flush_routing_stats();

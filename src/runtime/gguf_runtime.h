@@ -44,6 +44,12 @@ public:
     void set_moe_route_observer(std::function<void(int, const int*, const float*, int)> hook);
     void set_moe_expert_priority(std::function<int(int, int)> hook);
     void set_moe_route_counts_sink(std::function<void(int, const std::uint32_t*, int)> hook);
+    // Mira per-layer hot-set (arXiv:2609.38090): the callback returns the top-K
+    // expert IDs for a given layer by observed routing frequency. The runtime
+    // calls it periodically (env-gated ROCMINFER_RDNA2_HOT_SET=K) and marks those
+    // experts non-evictable via TieredWeightCache::set_protected(). Protection
+    // only prevents eviction of already-resident experts; it cannot change output.
+    void set_hot_set_callback(std::function<std::vector<int>(int, int)> hook);
     // Push device-side routing histograms to the counts sink (finalize time only).
     void flush_adaptive_route_counts();
 

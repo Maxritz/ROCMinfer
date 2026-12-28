@@ -9,6 +9,7 @@
 #include <chrono>
 #include <string>
 #include <algorithm>
+#include <utility>
 #include <filesystem>
 #include <limits>
 #include <functional>
@@ -647,6 +648,31 @@ void AdaptiveEngine::record_routing(int layer, const int* experts, int n, const 
 int AdaptiveEngine::expert_priority(int layer, int expert) const {
     if (layer < 0 || layer >= kMaxLayers || expert < 0 || expert >= kMaxExperts) return 0;
     return counter(layer, expert).v.load(std::memory_order_relaxed);
+}
+
+std::vector<int> AdaptiveEngine::hot_experts(int layer, int k) const {
+    std::vector<int> result;
+    if (layer < 0 || layer >= kMaxLayers || k <= 0) return result;
+    // Collect (count, expert) pairs for this layer via lock-free relaxed loads.
+    std::vector<std::pair<int, int>> scored;
+    scored.reserve(64);
+    for (int e = 0; e < kMaxExperts; ++e) {
+        const int v = counter(layer, e).v.load(std::memory_order_relaxed);
+        if (v > 0) scored.emplace_back(v, e);
+    }
+    if (scored.empty()) return result;
+    // Partial sort: top-K by count descending. We only need K elements, so
+    // std::nth_element + sort the first K is O(n) + O(k log k).
+    const int kk = std::min(k, static_cast<int>(scored.size()));
+    if (kk < static_cast<int>(scored.size())) {
+        std::nth_element(scored.begin(), scored.begin() + kk, scored.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+    std::sort(scored.begin(), scored.begin() + kk,
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    result.reserve(static_cast<std::size_t>(kk));
+    for (int i = 0; i < kk; ++i) result.push_back(scored[static_cast<std::size_t>(i)].second);
+    return result;
 }
 
 void AdaptiveEngine::add_routing_counts(int layer, const std::uint32_t* counts, int n) {

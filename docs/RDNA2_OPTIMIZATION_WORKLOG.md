@@ -1854,3 +1854,57 @@ most H2D bandwidth). Fiddler's insight is the opposite: send the **coldest** exp
 When `ROCMINFER_RDNA2_FREE_TOKEN_FIDDLER=1` is set alongside `ROCMINFER_RDNA2_FREE_TOKEN=1`,
 the partial_sort switches from hottest-first to coldest-first. The q* count is unchanged;
 only the selection order changes.
+
+---
+
+### §44.13 Adaptive engine wiring + paper evaluation (2026-12-27)
+
+Evaluated four reference documents against the current source:
+`adaptive_self_improving_inference_engine_architecture.md` (the adaptive vision),
+`PAPER-EVALUATION-2026-11.md` (8 arxiv papers), `RESEARCH-REFERENCES.md` (Kraken
+measurements), and `RocmInfer_Max_Deep_Review.md` (source review of an older snapshot).
+
+**Deep-review defect verification:** All four correctness defects (C1 Inkling2
+pair-scale, C2 DeepSeek-V4.1 SwiGLU, C3 IQ2_XS route truncation, C4 non-causal
+attention) and both test-quality issues (P0 Release assert, P2 env var mismatch)
+are **already fixed** in the current branch. PrefillStager is wired into
+TieredWeightCache. The deep review was of an older ZIP snapshot.
+
+**Adaptive engine discovery:** RocmInfer already implements the full adaptive
+architecture (`src/adaptive/adaptive.{h,cpp}`): CapabilityManifest, Observer,
+MIP, AIRS, URIM, MERM, KIAE, IVAC, ARLS, EventBus, AsyncWorker, and an
+AdaptiveEngine orchestrator with lock-free routing counters. Routing observation
+and expert-priority hooks are wired into the runtime. Full evaluation in
+`docs/research/ADAPTIVE_ENGINE_EVALUATION.md`.
+
+**Three host-side implementations this batch:**
+
+1. **Dispatch observability + KIAE wiring** — `ROCMINFER_RDNA2_DISPATCH_LOG=1`
+   env-gated stderr log in `matmul_f32()` and `attention_gqa_f32()` (type, dims,
+   gather mode; attention tokens/head_dim/non_causal/split). At finalize,
+   `write_trace()` now feeds `adaptive::KIAE` with `KernelCandidate` entries
+   (tok_s from device_ms, correctness-first) and populates `mip_.kernels` with
+   `KernelStat` entries. KIAE's `best()` and the MIP kernel profile are no longer
+   empty. Files: `src/ops/ggml_ops.hip`, `src/runtime/engine.cpp`.
+
+2. **Mira per-layer hot-set auto-protection** (arXiv:2609.38090) —
+   `ROCMINFER_RDNA2_HOT_SET=K`. `AdaptiveEngine::hot_experts(layer, k)` returns
+   top-K expert IDs by lock-free routing counter value (nth_element + sort).
+   `maybe_apply_hot_set()` in the runtime calls this every 128 prefetch calls and
+   marks the returned experts non-evictable via `tiered_->set_protected()`.
+   Previously protected experts that drift out of the hot set are unprotected.
+   Sibling-engine measurement: hottest 6/layer (2.3% of slots) carry 42% of
+   acquires. Files: `src/adaptive/adaptive.{h,cpp}`,
+   `src/runtime/gguf_runtime.{h,cpp}`, `src/runtime/gguf_runtime_impl.h`,
+   `src/runtime/engine.cpp`.
+
+3. **Evaluation document** — `docs/research/ADAPTIVE_ENGINE_EVALUATION.md`: maps
+   the adaptive vision and all 8+ papers to RocmInfer's actual state, identifies
+   what's implementable now (host-side) vs needs compile/test (kernel-level), and
+   lists the unwired adaptive subsystems (AIRS, URIM, IVAC, EventBus) as next
+   targets.
+
+**Adaptive subsystems still defined but not wired:** AIRS (no error reporting),
+URIM (no budget consultation), IVAC (no correctness verification), EventBus (no
+events published), AsyncWorker (no tasks submitted). These are the next wiring
+targets.

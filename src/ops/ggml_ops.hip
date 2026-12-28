@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -9739,6 +9740,13 @@ void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const fl
                 int tokens, int out_stride, float* out, hipStream_t stream,
                 const int* x_row_ids, float* splitk_scratch, std::uint64_t splitk_floats) {
     if (rows <= 0 || tokens <= 0) return;
+    // Adaptive Phase 0 / deep-review Phase 5: dispatch observability. Env-gated,
+    // off by default, stderr-only. Records the quant type, dimensions and gather
+    // mode so the selected kernel path (visible in the trace) can be attributed
+    // to a specific (type, M, K, N) workload. ROCMINFER_RDNA2_DISPATCH_LOG=1.
+    if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
+        std::fprintf(stderr, "[dispatch] matmul type=%u rows=%d k=%d tokens=%d gather=%d\n",
+                     type, rows, k, tokens, x_row_ids ? 1 : 0);
     switch (type) {
     case kF32: launch_matmul_type<kF32>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kF16: launch_matmul_type<kF16>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
@@ -17294,6 +17302,13 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
                        bool non_causal) {
     if (tokens <= 0) return;
     if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
+    // Adaptive Phase 0 / deep-review Phase 5: dispatch observability for attention.
+    // ROCMINFER_RDNA2_DISPATCH_LOG=1.
+    if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
+        std::fprintf(stderr,
+                     "[dispatch] attn tokens=%d pos0=%d q_heads=%d kv_heads=%d hd=%d non_causal=%d split=%d\n",
+                     tokens, pos0, q_heads, kv_heads, head_dim, int(non_causal),
+                     split_state ? split_chunks : 0);
     if (split_state != nullptr && split_chunks > 1 && tokens <= 8) {
         const int span_rows = window > 0 ? std::min(pos0 + tokens, window) : (pos0 + tokens);
         const int chunks = std::min(split_chunks, std::max(1, span_rows / 1024));

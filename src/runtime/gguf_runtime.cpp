@@ -87,6 +87,9 @@ void GenericRuntime::set_moe_route_counts_sink(
     std::function<void(int, const std::uint32_t*, int)> hook) {
     impl_->adaptive_route_counts_hook = std::move(hook);
 }
+void GenericRuntime::set_hot_set_callback(std::function<std::vector<int>(int, int)> hook) {
+    impl_->adaptive_hot_set_hook = std::move(hook);
+}
 void GenericRuntime::flush_adaptive_route_counts() {
     impl_->flush_adaptive_route_hist();
 }

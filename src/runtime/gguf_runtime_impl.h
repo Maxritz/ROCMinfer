@@ -3699,6 +3699,13 @@ struct GenericRuntime::Impl {
     // Optional per-layer routing histogram sink (device-side counts, no host sync on
     // the token path). Set by the engine when adaptive observation is requested.
     std::function<void(int, const std::uint32_t*, int)> adaptive_route_counts_hook;
+    // Optional Mira hot-set callback (arXiv:2609.38090): returns top-K expert IDs
+    // for a layer by observed routing frequency. The runtime protects them from
+    // eviction. Env-gated ROCMINFER_RDNA2_HOT_SET=K (0 = disabled).
+    std::function<std::vector<int>(int, int)> adaptive_hot_set_hook;
+    int hot_set_k_ = -1;            // lazily parsed from env, -1 = not yet parsed
+    int hot_set_refresh_counter_ = 0; // counts prefetch_active_experts calls
+    std::vector<unsigned char> hot_set_prev_; // previously protected (layer*E+e) -> 1
 
     int chunk_capacity = 1;
     int max_context = 1;
@@ -7318,6 +7325,46 @@ struct GenericRuntime::Impl {
                std::forward<F>(fn));
     }
 
+    // Mira per-layer hot-set auto-protection (arXiv:2609.38090). Called from
+    // prefetch_active_experts on a throttled basis. Uses the adaptive engine's
+    // lock-free routing counters (via the hot_set_hook) to identify the top-K
+    // hottest experts per layer and marks them non-evictable. The hottest ~6
+    // experts/layer (2.3% of slots) carry 42% of acquires (sibling-engine
+    // measurement), so protecting them is cheap and high-value. Protection only
+    // prevents eviction of already-resident experts; it cannot change output.
+    void maybe_apply_hot_set(int layer, int n_experts) {
+        if (hot_set_k_ < 0) {
+            const char* hs = std::getenv("ROCMINFER_RDNA2_HOT_SET");
+            hot_set_k_ = (hs && *hs) ? std::max(0, std::atoi(hs)) : 0;
+        }
+        if (hot_set_k_ <= 0 || !adaptive_hot_set_hook || !tiered_) return;
+        // Throttle: refresh every 128 calls (~3 forward passes for a 40-layer
+        // model). The hot set is stable over short horizons (reuse distance
+        // p50 ≈ 2 tokens), so frequent refresh is unnecessary.
+        if (++hot_set_refresh_counter_ < 128) return;
+        hot_set_refresh_counter_ = 0;
+        // The hook returns the top-K expert IDs for this layer by routing count.
+        const std::vector<int> hot = adaptive_hot_set_hook(layer, hot_set_k_);
+        if (hot.empty()) return;
+        // Unprotect experts that were protected last time for this layer but are
+        // no longer in the hot set, then protect the new set. This keeps the
+        // protected set bounded to K per layer and tracks drift over time.
+        const std::size_t base = static_cast<std::size_t>(layer) * 512;
+        if (hot_set_prev_.size() <= base + 512)
+            hot_set_prev_.resize(base + 512, 0);
+        for (int e = 0; e < n_experts && e < 512; ++e) {
+            if (hot_set_prev_[base + static_cast<std::size_t>(e)]) {
+                tiered_->set_protected(layer, e, false);
+                hot_set_prev_[base + static_cast<std::size_t>(e)] = 0;
+            }
+        }
+        for (int e : hot) {
+            if (e < 0 || e >= n_experts || e >= 512) continue;
+            tiered_->set_protected(layer, e, true);
+            hot_set_prev_[base + static_cast<std::size_t>(e)] = 1;
+        }
+    }
+
     void prefetch_active_experts(int layer, const int* counts, int n_experts) {
         int active_experts[512];
         int active_counts[512];
@@ -7331,6 +7378,8 @@ struct GenericRuntime::Impl {
                 ++n;
             }
         }
+        // Mira per-layer hot-set: protect the hottest experts from eviction.
+        maybe_apply_hot_set(layer, n_experts);
         // Insertion sort by priority, highest first. Priority is fetched once per
         // expert above (it used to be re-queried inside the comparison, O(n^2)).
         // ROCMINFER_RDNA2_NO_PREFETCH_PRIORITY keeps the router's ascending expert order

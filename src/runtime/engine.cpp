@@ -237,6 +237,12 @@ struct Rdna2Engine::Impl {
                 generic->set_moe_expert_priority([a](int layer, int expert) {
                     return a->expert_priority(layer, expert);
                 });
+                // Mira per-layer hot-set (arXiv:2609.38090): the adaptive engine's
+                // lock-free routing counters identify the hottest experts per layer.
+                // The runtime protects them from eviction (ROCMINFER_RDNA2_HOT_SET=K).
+                generic->set_hot_set_callback([a](int layer, int k) {
+                    return a->hot_experts(layer, k);
+                });
                 // Device-side routing histogram: opt-in (`ROCMINFER_ADAPTIVE_ROUTE_OBS=1`)
                 // because it adds one tiny atomic kernel per layer per token. No host sync.
                 if (std::getenv("ROCMINFER_ADAPTIVE_ROUTE_OBS") != nullptr) {
@@ -1310,15 +1316,43 @@ void Rdna2Engine::write_trace() {
     if (impl_->adaptive) {
         // Drain any device-side routing histogram (no-op when observation is off).
         if (impl_->generic) impl_->generic->flush_adaptive_route_counts();
-        // Record observed ops from the trace into the adaptive observer.
+        // Record observed ops from the trace into the adaptive observer, and
+        // feed KIAE + MIP kernel stats so the kernel-intelligence and profile
+        // subsystems are no longer empty shells. Each trace op becomes one
+        // KernelStat (aggregated by name in the MIP) and one KernelCandidate
+        // (correctness-first selection in KIAE). Adaptive Phase 0/5: make
+        // dispatch observable and reproducible.
+        auto& kiae = impl_->adaptive->kiae();
+        auto& mip_kernels = impl_->adaptive->mip().kernels;
+        mip_kernels.clear();
         for (const auto& op : impl_->trace.ops()) {
+            const std::string name = op.op ? op.op : "";
             rocminfer::adaptive::ObservedOp o;
-            o.op = op.op ? op.op : "";
+            o.op = name;
             o.tokens = op.tokens;
             o.host_ms = op.host_ms;
             o.device_ms = op.device_ms;
             o.launches = op.launches;
             impl_->adaptive->observer().record(o);
+            // MIP kernel stats (name, launches, device_ms, host_ms, bytes).
+            rocminfer::adaptive::KernelStat ks;
+            ks.name = name;
+            ks.launches = op.launches;
+            ks.device_ms = op.device_ms;
+            ks.host_ms = op.host_ms;
+            ks.bytes = op.read_bytes + op.write_bytes;
+            mip_kernels.push_back(ks);
+            // KIAE kernel candidates (correctness-first: tok_s from device_ms).
+            // correct=true because the trace recorded the op without an error;
+            // AIRS can invalidate later when it reports a numerical issue.
+            if (op.device_ms > 0.0 && op.tokens > 0) {
+                rocminfer::adaptive::KernelCandidate kc;
+                kc.name = name;
+                kc.tok_s = double(op.tokens) / (op.device_ms / 1000.0);
+                kc.correct = true;
+                kc.hw = impl_->device.facts().name;
+                kiae.add(kc);
+            }
         }
         // Finalize to a sidecar next to the model.
         std::string base = impl_->options.model_path.string();
