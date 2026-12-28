@@ -87,6 +87,31 @@ void GenericRuntime::set_moe_route_counts_sink(
     std::function<void(int, const std::uint32_t*, int)> hook) {
     impl_->adaptive_route_counts_hook = std::move(hook);
 }
+void GenericRuntime::set_hot_set_callback(std::function<std::vector<int>(int, int)> hook) {
+    impl_->adaptive_hot_set_hook = std::move(hook);
+}
+void GenericRuntime::set_error_callback(
+    std::function<std::string(int, const std::string&, int, int)> hook) {
+    impl_->adaptive_error_hook = std::move(hook);
+}
+void GenericRuntime::set_inference_callback(
+    std::function<void(bool, std::uint64_t, std::uint64_t)> hook) {
+    impl_->adaptive_inference_hook = std::move(hook);
+}
+void GenericRuntime::set_ivac_callback(
+    std::function<double(int, const float*, const float*, std::size_t)> hook) {
+    impl_->adaptive_ivac_hook = std::move(hook);
+}
+GenericRuntime::AutotuneResult GenericRuntime::autotune_inner_loop(
+    const std::vector<int>& calib_ids) {
+    return impl_->autotune_inner_loop(calib_ids);
+}
+void GenericRuntime::set_inner_loop(int r, int start, int end) {
+    impl_->set_inner_loop(r, start, end);
+}
+int GenericRuntime::total_layers() const {
+    return impl_->total_layers();
+}
 void GenericRuntime::flush_adaptive_route_counts() {
     impl_->flush_adaptive_route_hist();
 }
@@ -308,6 +333,14 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     result.prompt_token_ids = prompt_ids;
     result.prefill_tokens = static_cast<int>(prompt_ids.size());
     const double total_start = now_seconds();
+    // Adaptive inference boundary: publish InferenceStarted event and sync URIM
+    // resource telemetry from cache stats. The adaptive engine uses this to
+    // track resource pressure and emit typed events without per-token overhead.
+    if (im.adaptive_inference_hook) {
+        const std::uint64_t vram_used = im.cache ? im.cache->vram_bytes_used() : 0;
+        const std::uint64_t host_used = im.cache ? im.cache->host_filled_bytes() : 0;
+        im.adaptive_inference_hook(true, vram_used, host_used);
+    }
     im.reset_state();
     if (im.plan_layers > 0 && im.plan_experts > 0) {
         const std::size_t total =
@@ -341,7 +374,21 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     };
     int pos = 0;
     const bool logit_debug = std::getenv("ROCMINFER_RDNA2_LOGIT_LOG") != nullptr;
+    // Sampling: when temperature > 0, use stochastic sampling instead of argmax.
+    // Seed the RNG once from GenerationOptions::seed (0 → already clock-seeded).
+    const bool use_sampling = go.temperature > 0.0f;
+    if (use_sampling && !im.sample_rng_seeded_) {
+        if (go.seed != 0) im.sample_rng_.seed(go.seed);
+        im.sample_rng_seeded_ = true;
+    }
     const auto run_head = [&](const float* hidden_row) -> int {
+        if (use_sampling) {
+            im.logits_for_hidden(hidden_row);
+            im.copy_logits_to_host(logits.data(), im.vocab_size());
+            if (logit_debug) logit_top5("head", pos, logits.data(), valid_tokens);
+            return im.sample_token_host(logits.data(), valid_tokens,
+                                        go.temperature, go.top_k, go.top_p);
+        }
         im.logits_for_hidden(hidden_row);
         if (logit_debug) {
             im.copy_logits_to_host(logits.data(), im.vocab_size());
@@ -622,11 +669,39 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             }
             im.trace.set_step("decode", decode_step++);
             im.dflash_capture_armed = true;
+            // Per-token adaptive looping (TaH2 arXiv:2609.35748, training-free):
+            // the first decode token is a probe (R=0); after each token we
+            // measure max-softmax confidence and set R for the next token —
+            // loop only when the model is uncertain (below threshold).
+            if (im.per_token_loop_ && im.per_token_base_r_ < 0) {
+                im.per_token_base_r_ = (im.autotune_best_r_ > 0)
+                    ? im.autotune_best_r_ : im.inner_loop_r_;
+                im.inner_loop_r_ = 0; // first token: probe, no loop
+            }
             im.forward({token}, pos);
             im.dflash_capture_armed = false;
             im.dflash_process_captured(1, pos);
             ++pos;
-            next = run_head(im.x_buf.as<float>());
+            if (im.per_token_loop_ && im.per_token_base_r_ > 0) {
+                // Single D2H copy gives us the token + confidence for the gate.
+                im.logits_for_hidden(im.x_buf.as<float>());
+                im.copy_logits_to_host(logits.data(), im.vocab_size());
+                next = use_sampling
+                    ? im.sample_token_host(logits.data(), valid_tokens,
+                                           go.temperature, go.top_k, go.top_p)
+                    : im.argmax_logits_host(logits.data(), valid_tokens);
+                const float conf =
+                    im.max_softmax_confidence(logits.data(), valid_tokens);
+                im.inner_loop_r_ = (conf < im.loop_confidence_threshold_)
+                    ? im.per_token_base_r_ : 0;
+                if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                    std::fprintf(stderr,
+                        "[loop-per-token] pos=%d conf=%.3f → R=%d%s\n",
+                        pos - 1, conf, im.inner_loop_r_,
+                        im.inner_loop_r_ > 0 ? " (loop)" : "");
+            } else {
+                next = run_head(im.x_buf.as<float>());
+            }
             continue;
         }
         if (spec_max > 0) {
@@ -1092,6 +1167,13 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     if (!go.skip_text_decode) result.text = tok.decode(result.output_token_ids, true);
     im.decode_phase_active = false;
     im.save_route_profile();
+    // Adaptive inference boundary: publish InferenceCompleted event and sync
+    // URIM resource telemetry with final cache stats.
+    if (im.adaptive_inference_hook) {
+        const std::uint64_t vram_used = im.cache ? im.cache->vram_bytes_used() : 0;
+        const std::uint64_t host_used = im.cache ? im.cache->host_filled_bytes() : 0;
+        im.adaptive_inference_hook(false, vram_used, host_used);
+    }
     if (std::getenv("ROCMINFER_RDNA2_SPEC_POS_LOG") || std::getenv("ROCMINFER_RDNA2_SPEC_LOG")) {
         std::fprintf(stderr, "[spec-pos]");
         for (int r = 0; r < 8; ++r)

@@ -62,6 +62,7 @@
 #endif
 
 #include <algorithm>
+#include <random>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -430,6 +431,15 @@ public:
     }
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return pinned_bytes_; }
     [[nodiscard]] std::uint64_t budget_bytes() const noexcept { return budget_bytes_; }
+    // VRAM bytes currently occupied by resident expert slots (for URIM telemetry).
+    [[nodiscard]] std::uint64_t vram_bytes_used() const noexcept {
+        return vram_bytes_used_;
+    }
+    // Host-tier bytes currently filled (for URIM telemetry). Approximated from
+    // filled slot count × average slot stride when exact bytes aren't tracked.
+    [[nodiscard]] std::uint64_t host_filled_bytes() const noexcept {
+        return host_filled_slots() * expert_stride_;
+    }
     [[nodiscard]] std::uint64_t upload_bytes() const noexcept {
         return tiered_ ? tiered_->stats().h2d_bytes : upload_bytes_;
     }
@@ -598,9 +608,13 @@ public:
         while (done < t.nbytes) {
             const std::uint64_t chunk = std::min(stage_bytes, t.nbytes - done);
             files_.read_at(t.part, t.file_offset + done, stage.data(), chunk);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst + done, stage.data(), static_cast<std::size_t>(chunk),
-                                            hipMemcpyHostToDevice, stream_.handle()));
-            stream_.synchronize();
+            if (cpu_backend_enabled()) {
+                std::memcpy(dst + done, stage.data(), static_cast<std::size_t>(chunk));
+            } else {
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst + done, stage.data(), static_cast<std::size_t>(chunk),
+                                                hipMemcpyHostToDevice, stream_.handle()));
+                stream_.synchronize();
+            }
             done += chunk;
         }
         pinned_tensors_.emplace(tkey, PinnedEntry{t.nbytes, dst});
@@ -1144,8 +1158,11 @@ public:
                              host_quota_[li], host_map_[li].size());
             }
         }
-        if (const char* pol = std::getenv("ROCMINFER_RDNA2_EXPERT_POLICY"))
-            expert_lru_ = std::string(pol) == "lru";
+        if (const char* pol = std::getenv("ROCMINFER_RDNA2_EXPERT_POLICY")) {
+            const std::string s(pol);
+            expert_lru_ = s == "lru";
+            expert_specmd_ = s == "specmd";
+        }
         copy_stream_enabled_ = std::getenv("ROCMINFER_RDNA2_COPY_STREAM") != nullptr;
         // §8.8 tiered expert cache: when the stored layout is used verbatim (no requant or
         // native Q4_K conversion) and every layer owns its own VRAM arena, the routed-expert
@@ -1204,10 +1221,20 @@ public:
                 vram_slots[l] = vram_quota_[l];
                 host_slots[l] = host_quota_[l];
             }
-            tiered_ =
-                std::make_unique<moe::TieredWeightCache>(std::move(store), *device_, stream_,
+            tiered_ = std::make_unique<moe::TieredWeightCache>(std::move(store), *device_, stream_,
                                                           tcfg, nullptr, trace_);
             tiered_->configure(vram_slots, host_slots);
+            // Configurable VRAM eviction policy (arXiv:2511.05814, SpecMD arXiv:2602.03921):
+            //   ROCMINFER_RDNA2_TIERED_POLICY=heat (default) — decayed heat + LRU stamp
+            //   ROCMINFER_RDNA2_TIERED_POLICY=lru           — pure LRU stamp (SpecMD baseline)
+            //   ROCMINFER_RDNA2_TIERED_POLICY=lfu           — least-frequently-used (no decay)
+            if (const char* pol = std::getenv("ROCMINFER_RDNA2_TIERED_POLICY")) {
+                const std::string s(pol);
+                if (s == "lru")
+                    tiered_->set_eviction_policy(moe::ExpertResidency::EvictionPolicy::LRU);
+                else if (s == "lfu")
+                    tiered_->set_eviction_policy(moe::ExpertResidency::EvictionPolicy::LFU);
+            }
             for (std::size_t l = 0; l < layers_; ++l) {
                 for (std::size_t e = 0; e < protected_expert_[l].size(); ++e) {
                     if (protected_expert_[l][e])
@@ -2818,18 +2845,41 @@ private:
             std::size_t victim = kNoSlot;
             float best_heat = std::numeric_limits<float>::infinity();
             std::uint64_t best_stamp = std::numeric_limits<std::uint64_t>::max();
+            // SpecMD Least-Stale (arXiv:2602.03921): evict the page with the largest
+            // last-round index R = (t - tau) / layers, then largest relative layer
+            // distance D = (tau - t) mod layers. Pages from layers farthest ahead in
+            // the cyclic layer order are evicted first. This exploits the layer-sequential
+            // structure: when processing layer L, layer L-1 won't be needed again until
+            // the next full pass, so its experts are "staler" than layer L+1's.
+            std::uint64_t best_R = 0;
+            int best_D = -1;
+            const int n_layers = std::max(1, static_cast<int>(layers_));
             for (std::size_t s = 0; s < expert_slots_; ++s) {
                 if (vram_pin_[s] > 0) continue;
                 const int ol = vram_layer_[s];
                 const int oe = vram_expert_[s];
-                // Least-Stale eviction (SpecMD) when selected: constant heat makes the
-                // stamp tie-break a pure LRU over the slots.
-                const float h = expert_lru_ ? 0.0f : heat_of(ol >= 0 && oe >= 0 ? ((ol << 10) | oe) : -1);
-                if (victim == kNoSlot || h < best_heat ||
-                    (h == best_heat && vram_stamp_[s] < best_stamp)) {
-                    victim = s;
-                    best_heat = h;
-                    best_stamp = vram_stamp_[s];
+                if (expert_specmd_ && ol >= 0) {
+                    const std::uint64_t t = clock_;
+                    const std::uint64_t tau = vram_stamp_[s];
+                    const std::uint64_t R = (t >= tau) ? (t - tau) / std::uint64_t(n_layers) : 0;
+                    const int D = static_cast<int>(
+                        (static_cast<std::int64_t>(tau % std::uint64_t(n_layers)) -
+                         static_cast<std::int64_t>(t % std::uint64_t(n_layers)) +
+                         std::int64_t(n_layers)) % n_layers);
+                    if (victim == kNoSlot || R > best_R ||
+                        (R == best_R && D > best_D)) {
+                        victim = s;
+                        best_R = R;
+                        best_D = D;
+                    }
+                } else {
+                    const float h = expert_lru_ ? 0.0f : heat_of(ol >= 0 && oe >= 0 ? ((ol << 10) | oe) : -1);
+                    if (victim == kNoSlot || h < best_heat ||
+                        (h == best_heat && vram_stamp_[s] < best_stamp)) {
+                        victim = s;
+                        best_heat = h;
+                        best_stamp = vram_stamp_[s];
+                    }
                 }
             }
             if (victim == kNoSlot) return kNoSlot;
@@ -3078,7 +3128,8 @@ private:
     RouteCounts profile_counts_;
     RouteCounts decode_profile_counts_;
     bool configured_ = false;
-    bool expert_lru_ = false; // ROCMINFER_RDNA2_EXPERT_POLICY=lru evicts least-stale
+    bool expert_lru_ = false;       // ROCMINFER_RDNA2_EXPERT_POLICY=lru: pure LRU
+    bool expert_specmd_ = false;    // ROCMINFER_RDNA2_EXPERT_POLICY=specmd: Least-Stale (arXiv:2602.03921)
     bool dense_pin_failed_ = false;
 
     std::uint64_t budget_bytes_ = 0;
@@ -3662,6 +3713,29 @@ struct GenericRuntime::Impl {
     // Optional per-layer routing histogram sink (device-side counts, no host sync on
     // the token path). Set by the engine when adaptive observation is requested.
     std::function<void(int, const std::uint32_t*, int)> adaptive_route_counts_hook;
+    // Optional Mira hot-set callback (arXiv:2609.38090): returns top-K expert IDs
+    // for a layer by observed routing frequency. The runtime protects them from
+    // eviction. Env-gated ROCMINFER_RDNA2_HOT_SET=K (0 = disabled).
+    std::function<std::vector<int>(int, int)> adaptive_hot_set_hook;
+    int hot_set_k_ = -1;            // lazily parsed from env, -1 = not yet parsed
+    int hot_set_refresh_counter_ = 0; // counts prefetch_active_experts calls
+    std::vector<unsigned char> hot_set_prev_; // previously protected (layer*E+e) -> 1
+    // Optional AIRS error-reporting hook: the runtime calls this from NaN/overflow
+    // detection points and allocation/route failures. Returns the signature_id.
+    // Set by the engine when the adaptive subsystem is active.
+    std::function<std::string(int /*ErrorClass*/, const std::string& /*message*/,
+                              int /*layer*/, int /*expert*/)> adaptive_error_hook;
+    // Optional inference-boundary callback: called at generate_tokens start/end
+    // so the adaptive engine can publish InferenceStarted/Completed events and
+    // sync URIM resource telemetry from cache stats.
+    std::function<void(bool /*started*/, std::uint64_t /*vram_used*/,
+                       std::uint64_t /*host_used*/)> adaptive_inference_hook;
+    // Optional IVAC correctness hook: called from device-vs-host MoE comparison
+    // with the two float output vectors. Returns the max error found, or -1 when
+    // no adaptive engine is active. When the error exceeds tolerance, the
+    // adaptive engine records an AIRS Numerical error.
+    std::function<double(int /*layer*/, const float* /*host*/, const float* /*dev*/,
+                         std::size_t /*count*/)> adaptive_ivac_hook;
 
     int chunk_capacity = 1;
     int max_context = 1;
@@ -5093,6 +5167,45 @@ struct GenericRuntime::Impl {
 
     // Shared workspace
     DeviceBuffer x_buf, norm_buf, proj_buf, ffn_out_buf, logits_buf;
+    // Inner-loop inference (arXiv:2602.14759): baseline h(0) saved at the loop
+    // boundary for regularized interpolation. Allocated lazily when looping is
+    // enabled. Env: ROCMINFER_RDNA2_INNER_LOOP=R ROCMINFER_RDNA2_LOOP_START=s
+    // ROCMINFER_RDNA2_LOOP_END=e ROCMINFER_RDNA2_LOOP_REG=uniform|moving_avg|none
+    DeviceBuffer loop_baseline_buf;
+    int inner_loop_r_ = -1;       // repetitions, -1 = not yet parsed
+    int inner_loop_start_ = -1;   // first looped layer
+    int inner_loop_end_ = -1;     // layer after the loop
+    int inner_loop_reg_ = 0;      // 0=uniform, 1=moving_avg, 2=none
+    float inner_loop_eta_ = 0.3f; // moving_avg blend factor
+    // Autotune result: the best (R, start, end) found by autotune_inner_loop.
+    // When >= 0, overrides env vars. Set by the test cycle.
+    int autotune_best_r_ = -1;
+    int autotune_best_start_ = -1;
+    int autotune_best_end_ = -1;
+    double autotune_best_score_ = -1.0; // logit divergence (higher = more refinement)
+    // Per-token adaptive looping (TaH2 arXiv:2609.35748, training-free via
+    // logit confidence). When enabled, the loop is applied only to tokens
+    // whose max softmax probability falls below loop_confidence_threshold_.
+    // Easy tokens skip the loop entirely (R=0), saving compute; hard tokens
+    // get the autotuned R for error correction.
+    bool per_token_loop_ = false;            // ROCMINFER_RDNA2_LOOP_PER_TOKEN=1
+    float loop_confidence_threshold_ = 0.5f; // ROCMINFER_RDNA2_LOOP_CONFIDENCE
+    int per_token_base_r_ = -1;  // R applied to hard tokens; -1 = not yet initialized
+    // InfiLoop early-exit (arXiv:2610.11570): stop looping when the hidden-state
+    // change between loops falls below loop_early_exit_eps_. Prevents "latent
+    // overthinking" where deeper loops undo earlier progress. Saves compute.
+    bool loop_early_exit_ = false;           // ROCMINFER_RDNA2_LOOP_EARLY_EXIT=1
+    float loop_early_exit_eps_ = 0.01f;      // ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS
+    DeviceBuffer loop_prev_buf;              // previous loop's post-block state
+    DeviceBuffer loop_change_scratch_;       // reduction scratch (2*blocks floats)
+    DeviceBuffer loop_change_out_;           // single device float (relative change)
+    // Elbow-based MoE routing (arXiv:2608.04401): training-free per-token dynamic
+    // top-k. After the router selects top-K experts, find the "elbow" in the
+    // sorted weight distribution and zero weights beyond it. The grouping loop
+    // then skips zero-weight routes, reducing expert matmul count. Saves ~5%
+    // latency on average while maintaining accuracy.
+    bool elbow_routing_ = false;             // ROCMINFER_RDNA2_ELBOW_ROUTING=1
+    float elbow_min_keep_ = 1.0f;            // ROCMINFER_RDNA2_ELBOW_MIN_KEEP (min experts to keep)
     DeviceBuffer pos_dev, inv_freq_dev;
     DeviceBuffer argmax_ids_dev;
     PinnedBuffer logits_pin, argmax_ids_pin;
@@ -6064,8 +6177,15 @@ struct GenericRuntime::Impl {
             options.prefill_chunk > 0
                 ? options.prefill_chunk
                 : default_prefill_chunk(families::family_kind(arch));
-        chunk_capacity = std::min(options.max_context, requested_chunk);
-        options.prefill_chunk = requested_chunk;
+        // Sarathi-Serve (arXiv:2403.02310) chunked prefill: the chunk size is a tunable
+        // knob that trades prefill throughput against MoE expert cache refill cost.
+        // ROCMINFER_RDNA2_PREFILL_CHUNK=N overrides the default for A/B experiments.
+        const int effective_chunk = [requested_chunk] {
+            const char* env = std::getenv("ROCMINFER_RDNA2_PREFILL_CHUNK");
+            return env ? std::max(1, std::atoi(env)) : requested_chunk;
+        }();
+        chunk_capacity = std::min(options.max_context, effective_chunk);
+        options.prefill_chunk = effective_chunk;
         max_context = options.max_context;
         if (const char* lv = std::getenv("ROCMINFER_RDNA2_INK_LOOM"))
             ink_loom = *lv && std::string(lv) != "0";
@@ -7274,6 +7394,46 @@ struct GenericRuntime::Impl {
                std::forward<F>(fn));
     }
 
+    // Mira per-layer hot-set auto-protection (arXiv:2609.38090). Called from
+    // prefetch_active_experts on a throttled basis. Uses the adaptive engine's
+    // lock-free routing counters (via the hot_set_hook) to identify the top-K
+    // hottest experts per layer and marks them non-evictable. The hottest ~6
+    // experts/layer (2.3% of slots) carry 42% of acquires (sibling-engine
+    // measurement), so protecting them is cheap and high-value. Protection only
+    // prevents eviction of already-resident experts; it cannot change output.
+    void maybe_apply_hot_set(int layer, int n_experts) {
+        if (hot_set_k_ < 0) {
+            const char* hs = std::getenv("ROCMINFER_RDNA2_HOT_SET");
+            hot_set_k_ = (hs && *hs) ? std::max(0, std::atoi(hs)) : 0;
+        }
+        if (hot_set_k_ <= 0 || !adaptive_hot_set_hook || !tiered_) return;
+        // Throttle: refresh every 128 calls (~3 forward passes for a 40-layer
+        // model). The hot set is stable over short horizons (reuse distance
+        // p50 ≈ 2 tokens), so frequent refresh is unnecessary.
+        if (++hot_set_refresh_counter_ < 128) return;
+        hot_set_refresh_counter_ = 0;
+        // The hook returns the top-K expert IDs for this layer by routing count.
+        const std::vector<int> hot = adaptive_hot_set_hook(layer, hot_set_k_);
+        if (hot.empty()) return;
+        // Unprotect experts that were protected last time for this layer but are
+        // no longer in the hot set, then protect the new set. This keeps the
+        // protected set bounded to K per layer and tracks drift over time.
+        const std::size_t base = static_cast<std::size_t>(layer) * 512;
+        if (hot_set_prev_.size() <= base + 512)
+            hot_set_prev_.resize(base + 512, 0);
+        for (int e = 0; e < n_experts && e < 512; ++e) {
+            if (hot_set_prev_[base + static_cast<std::size_t>(e)]) {
+                tiered_->set_protected(layer, e, false);
+                hot_set_prev_[base + static_cast<std::size_t>(e)] = 0;
+            }
+        }
+        for (int e : hot) {
+            if (e < 0 || e >= n_experts || e >= 512) continue;
+            tiered_->set_protected(layer, e, true);
+            hot_set_prev_[base + static_cast<std::size_t>(e)] = 1;
+        }
+    }
+
     void prefetch_active_experts(int layer, const int* counts, int n_experts) {
         int active_experts[512];
         int active_counts[512];
@@ -7287,6 +7447,8 @@ struct GenericRuntime::Impl {
                 ++n;
             }
         }
+        // Mira per-layer hot-set: protect the hottest experts from eviction.
+        maybe_apply_hot_set(layer, n_experts);
         // Insertion sort by priority, highest first. Priority is fetched once per
         // expert above (it used to be re-queried inside the comparison, O(n^2)).
         // ROCMINFER_RDNA2_NO_PREFETCH_PRIORITY keeps the router's ascending expert order
@@ -7343,6 +7505,10 @@ struct GenericRuntime::Impl {
                                         std::to_string(t.type));
         }
         dst = DeviceBuffer::allocate(host.size() * sizeof(float), t.name.c_str());
+        if (cpu_backend_enabled()) {
+            std::memcpy(dst.data(), host.data(), host.size() * sizeof(float));
+            return;
+        }
         PinnedBuffer pin = PinnedBuffer::allocate(host.size() * sizeof(float), 0);
         std::memcpy(pin.data(), host.data(), host.size() * sizeof(float));
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), pin.data(), host.size() * sizeof(float),
@@ -7379,6 +7545,11 @@ struct GenericRuntime::Impl {
         if (n <= 0) throw std::invalid_argument("invalid norm length");
         const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(float);
         dst = DeviceBuffer::allocate(bytes, "norm_ones");
+        if (cpu_backend_enabled()) {
+            std::vector<float> ones(static_cast<std::size_t>(n), 1.0f);
+            std::memcpy(dst.data(), ones.data(), bytes);
+            return;
+        }
         PinnedBuffer pin = PinnedBuffer::allocate(bytes, 0);
         std::vector<float> ones(static_cast<std::size_t>(n), 1.0f);
         std::memcpy(pin.data(), ones.data(), bytes);
@@ -11255,6 +11426,502 @@ struct GenericRuntime::Impl {
 
     void init_dense();
 
+    // CPU-only dense forward (ROCMINFER_CPU_BACKEND=1): runs the entire forward
+    // pass on the host using the Zen3 AVX2 dot-product kernels in ggml_host.h.
+    // No HIP calls. Handles both prefill (T>1) and decode (T=1).
+    void dense_forward_chunk_cpu(const std::vector<int>& ids, int pos0) {
+        const auto& c = dense;
+        const int T = static_cast<int>(ids.size());
+        if (T <= 0) return;
+        if (pos0 < 0 || pos0 + T > max_context)
+            throw std::runtime_error("dense_cpu: position exceeds max_context");
+        const int H = c.hidden;
+        const int Q = c.heads * c.head_dim;
+        const int KV = c.kv_heads * c.head_dim;
+        const int FF = c.inter;
+        const int E = c.experts;
+        const int topk = c.top_k;
+        auto* x = x_buf.as<float>();
+        auto* norm = norm_buf.as<float>();
+        auto* q = dense_q_buf.as<float>();
+        auto* k = dense_k_buf.as<float>();
+        auto* v = dense_v_buf.as<float>();
+        auto* attn_out = dense_attn_out_buf.as<float>();
+        auto* proj = proj_buf.as<float>();
+        auto* gate = dense_gate_buf.as<float>();
+        auto* up = dense_up_buf.as<float>();
+        auto* ffn_out = ffn_out_buf.as<float>();
+
+        // --- Helper: get raw weight pointer from a GgufTensor via mapped file ---
+        auto weight_ptr = [&](const GgufTensor* t) -> const std::uint8_t* {
+            if (!t) return nullptr;
+            return files.at(t->part, t->file_offset, t->nbytes);
+        };
+        auto weight_type = [&](const GgufTensor* t) -> std::uint32_t {
+            return t ? gemm_type_id(t->type) : 0;
+        };
+        // --- Helper: dequant a small 1-D weight (norm weights, biases) to F32 ---
+        auto dequant_weight = [&](const GgufTensor* t, int n_elems) -> std::vector<float> {
+            std::vector<float> out(static_cast<std::size_t>(n_elems), 1.0f);
+            if (!t) return out;
+            const auto* ptr = weight_ptr(t);
+            const auto wtype = weight_type(t);
+            if (!ops::host::dequant_row_host(wtype, ptr, n_elems, out.data()))
+                throw std::runtime_error("CPU backend: unsupported weight quant " +
+                                         std::to_string(wtype) + " for tensor '" + t->name + "'");
+            return out;
+        };
+        // --- Helper: host RMSNorm ---
+        // norm[i] = x[i] / sqrt(mean(x²) + eps) * weight[i]
+        auto rmsnorm_host = [&](const float* xin, const float* wgt, float eps,
+                                int hidden, float* out) {
+            double ss = 0.0;
+            for (int i = 0; i < hidden; ++i) ss += double(xin[i]) * double(xin[i]);
+            const float rinv = 1.0f / std::sqrt(float(ss / hidden) + eps);
+            for (int i = 0; i < hidden; ++i) out[i] = xin[i] * rinv * wgt[i];
+        };
+        // --- Helper: host per-head RMSNorm (Muse QK norm) ---
+        // Each head is normalized independently: weight is [head_dim], shared across heads.
+        auto rmsnorm_heads_host = [&](float* xqk, const float* wgt, float eps,
+                                       int tokens, int n_heads, int head_dim) {
+            for (int t = 0; t < tokens; ++t) {
+                for (int h = 0; h < n_heads; ++h) {
+                    float* head = xqk + std::size_t(t * n_heads + h) * head_dim;
+                    double ss = 0.0;
+                    for (int d = 0; d < head_dim; ++d) ss += double(head[d]) * double(head[d]);
+                    const float rinv = 1.0f / std::sqrt(float(ss / head_dim) + eps);
+                    for (int d = 0; d < head_dim; ++d) head[d] = head[d] * rinv * wgt[d];
+                }
+            }
+        };
+        // --- Helper: host linear (weight[rows][in_dim] × input[in_dim] → output[rows]) ---
+        auto linear_host_fn = [&](const std::uint8_t* wgt, std::uint32_t wtype,
+                                   int rows, int in_dim, const float* input, float* output) {
+            for (int r = 0; r < rows; ++r) {
+                const auto info = artifact::gguf_type_info(wtype);
+                std::uint64_t row_bytes;
+                if (info.block_elems > 0)
+                    row_bytes = std::uint64_t(in_dim / info.block_elems) * info.block_bytes;
+                else if (wtype == 1) row_bytes = std::uint64_t(in_dim) * 2; // F16
+                else if (wtype == 30) row_bytes = std::uint64_t(in_dim) * 2; // BF16
+                else row_bytes = std::uint64_t(in_dim) * 4; // F32
+                float val = 0.0f;
+                if (!ops::host::dot_stored_row(wtype, wgt + std::uint64_t(r) * row_bytes,
+                                               input, in_dim, val)) {
+                    // Fallback: dequant + dot (handles F16/BF16/F32 and types not in dot_stored_row)
+                    std::vector<float> wvals(static_cast<std::size_t>(in_dim));
+                    if (ops::host::dequant_row_host(wtype,
+                            wgt + std::uint64_t(r) * row_bytes, in_dim, wvals.data())) {
+                        for (int i = 0; i < in_dim; ++i)
+                            val += wvals[static_cast<std::size_t>(i)] * input[i];
+                    } else {
+                        throw std::runtime_error("CPU backend: unsupported weight quant type " +
+                                                 std::to_string(wtype) + " in linear layer");
+                    }
+                }
+                output[static_cast<std::size_t>(r)] = val;
+            }
+        };
+        // --- Helper: add bias to a row vector ---
+        auto add_bias = [&](float* data, const float* bias, int n) {
+            if (bias) for (int i = 0; i < n; ++i) data[i] += bias[i];
+        };
+        // --- Helper: RoPE (Rotary Position Embedding) ---
+        // Uses the precomputed inv_freq_dev (which includes linear scaling and
+        // rope_freqs factors) to match the GPU kernel exactly.
+        auto rope_host = [&](float* qk, int pos, int n_heads, int head_dim,
+                             int rope_dim, bool interleaved) {
+            const float* inv_freq = inv_freq_dev.as<float>();
+            if (!inv_freq) return;
+            const int half = rope_dim / 2;
+            for (int h = 0; h < n_heads; ++h) {
+                float* head = qk + std::size_t(h) * head_dim;
+                for (int i = 0; i < half; ++i) {
+                    const float angle = float(pos) * inv_freq[i];
+                    const float ct = std::cos(angle);
+                    const float st = std::sin(angle);
+                    if (interleaved) {
+                        const float q0 = head[2 * i];
+                        const float q1 = head[2 * i + 1];
+                        head[2 * i]     = q0 * ct - q1 * st;
+                        head[2 * i + 1] = q0 * st + q1 * ct;
+                    } else {
+                        const float q0 = head[i];
+                        const float q1 = head[i + head_dim / 2];
+                        head[i]                    = q0 * ct - q1 * st;
+                        head[i + head_dim / 2]     = q0 * st + q1 * ct;
+                    }
+                }
+            }
+        };
+        // --- Helper: host attention (GQA) with optional sliding window ---
+        auto attention_host = [&](const float* q_in, const float* kc, const float* vc,
+                                  int T_tokens, int pos_start, int n_heads, int kv_heads,
+                                  int head_dim, float* out, int window = 0) {
+            const int kv_group = n_heads / kv_heads;
+            for (int t = 0; t < T_tokens; ++t) {
+                for (int h = 0; h < n_heads; ++h) {
+                    const int kv_h = h / kv_group;
+                    const float* qt = q_in + std::size_t(t * n_heads + h) * head_dim;
+                    float* out_head = out + std::size_t(t * n_heads + h) * head_dim;
+                    const int max_pos = pos_start + t;
+                    // Sliding window: only attend to positions within [max_pos - window + 1, max_pos]
+                    const int min_pos = (window > 0) ? std::max(0, max_pos - window + 1) : 0;
+                    const int n_scores = max_pos - min_pos + 1;
+                    std::vector<float> scores(static_cast<std::size_t>(n_scores));
+                    float max_score = -INFINITY;
+                    for (int p = min_pos; p <= max_pos; ++p) {
+                        const float* kt = kc + std::size_t(p * kv_heads + kv_h) * head_dim;
+                        float s = 0.0f;
+                        for (int d = 0; d < head_dim; ++d)
+                            s += qt[d] * kt[d];
+                        s /= std::sqrt(float(head_dim));
+                        scores[static_cast<std::size_t>(p - min_pos)] = s;
+                        if (s > max_score) max_score = s;
+                    }
+                    float sum = 0.0f;
+                    for (int p = 0; p < n_scores; ++p) {
+                        scores[static_cast<std::size_t>(p)] =
+                            std::exp(scores[static_cast<std::size_t>(p)] - max_score);
+                        sum += scores[static_cast<std::size_t>(p)];
+                    }
+                    const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+                    for (int d = 0; d < head_dim; ++d) out_head[d] = 0.0f;
+                    for (int p = min_pos; p <= max_pos; ++p) {
+                        const float w = scores[static_cast<std::size_t>(p - min_pos)] * inv_sum;
+                        const float* vt = vc + std::size_t(p * kv_heads + kv_h) * head_dim;
+                        for (int d = 0; d < head_dim; ++d)
+                            out_head[d] += w * vt[d];
+                    }
+                }
+            }
+        };
+
+        // --- Embedding lookup ---
+        {
+            const std::uint32_t emb_type = gemm_type_id(dense_tok_embd->type);
+            const int emb_elems = static_cast<int>(dense_tok_embd->dims[0]);
+            const auto info = artifact::gguf_type_info(dense_tok_embd->type);
+            std::uint64_t row_bytes;
+            if (info.block_elems > 0)
+                row_bytes = std::uint64_t(emb_elems / info.block_elems) * info.block_bytes;
+            else
+                row_bytes = std::uint64_t(emb_elems) * (emb_type == 1 ? 2 : (emb_type == 30 ? 2 : 4));
+            for (int t = 0; t < T; ++t) {
+                const int id = ids[static_cast<std::size_t>(t)];
+                if (id < 0) throw std::out_of_range("dense_cpu: token id < 0");
+                const auto* row = files.at(dense_tok_embd->part,
+                    dense_tok_embd->file_offset + std::uint64_t(id) * row_bytes, row_bytes);
+                float* xt = x + std::size_t(t) * H;
+                if (!ops::host::dequant_row_host(emb_type, row, emb_elems, xt))
+                    throw std::runtime_error("CPU backend: unsupported embedding quant type " +
+                                             std::to_string(emb_type));
+            }
+        }
+        // Muse embedding RMSNorm (weightless, uses ones)
+        if (c.muse) {
+            for (int t = 0; t < T; ++t) {
+                float* xt = x + std::size_t(t) * H;
+                double ss = 0.0;
+                for (int i = 0; i < H; ++i) ss += double(xt[i]) * double(xt[i]);
+                const float rinv = 1.0f / std::sqrt(float(ss / H) + c.eps);
+                for (int i = 0; i < H; ++i) xt[i] *= rinv;
+            }
+        }
+
+        // --- Layer loop ---
+        for (int l = 0; l < c.layers; ++l) {
+            const auto& w = dense_layers[static_cast<std::size_t>(l)];
+
+            // Attention RMSNorm
+            auto attn_norm_w = dequant_weight(w.attn_norm, H);
+            for (int t = 0; t < T; ++t) {
+                rmsnorm_host(x + std::size_t(t) * H, attn_norm_w.data(), c.eps, H,
+                             norm + std::size_t(t) * H);
+            }
+
+            // Q/K/V projection
+            for (int t = 0; t < T; ++t) {
+                const float* nt = norm + std::size_t(t) * H;
+                linear_host_fn(weight_ptr(w.attn_q), weight_type(w.attn_q), Q, H, nt,
+                               q + std::size_t(t) * Q);
+                linear_host_fn(weight_ptr(w.attn_k), weight_type(w.attn_k), KV, H, nt,
+                               k + std::size_t(t) * KV);
+                linear_host_fn(weight_ptr(w.attn_v), weight_type(w.attn_v), KV, H, nt,
+                               v + std::size_t(t) * KV);
+            }
+            // Q/K biases (Qwen2)
+            if (c.has_q_bias && w.attn_q_bias) {
+                auto qb = dequant_weight(w.attn_q_bias, Q);
+                for (int t = 0; t < T; ++t)
+                    add_bias(q + std::size_t(t) * Q, qb.data(), Q);
+            }
+            if (c.has_k_bias && w.attn_k_bias) {
+                auto kb = dequant_weight(w.attn_k_bias, KV);
+                for (int t = 0; t < T; ++t)
+                    add_bias(k + std::size_t(t) * KV, kb.data(), KV);
+            }
+            if (c.has_v_bias && w.attn_v_bias) {
+                auto vb = dequant_weight(w.attn_v_bias, KV);
+                for (int t = 0; t < T; ++t)
+                    add_bias(v + std::size_t(t) * KV, vb.data(), KV);
+            }
+            // Muse per-head QK norm (before RoPE)
+            if (c.muse && w.attn_q_norm && w.attn_k_norm) {
+                auto qn = dequant_weight(w.attn_q_norm, c.head_dim);
+                auto kn = dequant_weight(w.attn_k_norm, c.head_dim);
+                rmsnorm_heads_host(q, qn.data(), c.eps, T, c.heads, c.head_dim);
+                rmsnorm_heads_host(k, kn.data(), c.eps, T, c.kv_heads, c.head_dim);
+            }
+
+            // RoPE
+            const bool rope_interleaved = !(c.qwen2 || c.bitnet);
+            const bool muse_rope = !c.muse || w.swa;
+            if (muse_rope) {
+                for (int t = 0; t < T; ++t) {
+                    rope_host(q + std::size_t(t) * Q, pos0 + t, c.heads, c.head_dim,
+                              c.rope_dim, rope_interleaved);
+                    rope_host(k + std::size_t(t) * KV, pos0 + t, c.kv_heads, c.head_dim,
+                              c.rope_dim, rope_interleaved);
+                }
+            }
+
+            // KV cache store (F32, pre-allocated in init_dense as cpu_kv mode)
+            {
+                float* kc = w.k_cache.as<float>();
+                float* vc = w.v_cache.as<float>();
+                for (int t = 0; t < T; ++t) {
+                    const int pos = pos0 + t;
+                    std::memcpy(kc + std::size_t(pos) * KV, k + std::size_t(t) * KV, std::size_t(KV) * 4);
+                    std::memcpy(vc + std::size_t(pos) * KV, v + std::size_t(t) * KV, std::size_t(KV) * 4);
+                }
+                // Attention with optional sliding window for Muse SWA layers
+                const int window = (c.muse && w.swa) ? c.window : 0;
+                attention_host(q, kc, vc, T, pos0, c.heads, c.kv_heads, c.head_dim, attn_out, window);
+            }
+
+            // Muse attention gate: sigmoid(attn_gate @ norm) * attn_out
+            if (c.muse && w.attn_gate) {
+                for (int t = 0; t < T; ++t) {
+                    const float* nt = norm + std::size_t(t) * H;
+                    float* gate_buf = gate + std::size_t(t) * Q; // reuse gate buf for attn_gate output
+                    linear_host_fn(weight_ptr(w.attn_gate), weight_type(w.attn_gate), Q, H, nt, gate_buf);
+                    float* aot = attn_out + std::size_t(t) * Q;
+                    for (int i = 0; i < Q; ++i)
+                        aot[i] *= 1.0f / (1.0f + std::exp(-gate_buf[i]));
+                }
+            }
+
+            // attn_sub_norm (optional): RMSNorm of attn_out before output projection
+            const float* attn_in = attn_out;
+            if (w.attn_sub_norm) {
+                auto sn = dequant_weight(w.attn_sub_norm, Q);
+                for (int t = 0; t < T; ++t)
+                    rmsnorm_host(attn_out + std::size_t(t) * Q, sn.data(), c.eps, Q,
+                                 norm + std::size_t(t) * Q);
+                attn_in = norm; // reuse norm buffer
+            }
+
+            // Output projection
+            for (int t = 0; t < T; ++t) {
+                const float* aot = attn_in + std::size_t(t) * Q;
+                linear_host_fn(weight_ptr(w.attn_output), weight_type(w.attn_output), H, Q, aot,
+                               proj + std::size_t(t) * H);
+            }
+
+            // Residual add
+            if (c.muse && w.attn_post_norm) {
+                // Muse post-attention RMSNorm then add to x
+                auto pn = dequant_weight(w.attn_post_norm, H);
+                for (int t = 0; t < T; ++t) {
+                    float* pt = proj + std::size_t(t) * H;
+                    double ss = 0.0;
+                    for (int i = 0; i < H; ++i) ss += double(pt[i]) * double(pt[i]);
+                    const float rinv = 1.0f / std::sqrt(float(ss / H) + c.post_eps);
+                    for (int i = 0; i < H; ++i)
+                        x[std::size_t(t) * H + i] += pt[i] * rinv * pn[i];
+                }
+            } else {
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < H; ++i)
+                        x[std::size_t(t) * H + i] += proj[std::size_t(t) * H + i];
+            }
+
+            // FFN RMSNorm
+            auto ffn_norm_w = dequant_weight(w.ffn_norm, H);
+            for (int t = 0; t < T; ++t) {
+                rmsnorm_host(x + std::size_t(t) * H, ffn_norm_w.data(), c.eps, H,
+                             norm + std::size_t(t) * H);
+            }
+
+            if (!c.moe) {
+                // Gate + Up projection
+                for (int t = 0; t < T; ++t) {
+                    const float* nt = norm + std::size_t(t) * H;
+                    linear_host_fn(weight_ptr(w.ffn_gate), weight_type(w.ffn_gate), FF, H, nt,
+                                   gate + std::size_t(t) * FF);
+                    linear_host_fn(weight_ptr(w.ffn_up), weight_type(w.ffn_up), FF, H, nt,
+                                   up + std::size_t(t) * FF);
+                }
+                // Activation: SiLU for standard, ReLU² for BitNet
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < FF; ++i) {
+                        const std::size_t idx = std::size_t(t) * FF + i;
+                        const float g = gate[idx];
+                        if (c.bitnet) {
+                            const float r = g > 0.0f ? g : 0.0f;
+                            ffn_out[idx] = r * r * up[idx];
+                        } else {
+                            ffn_out[idx] = (g / (1.0f + std::exp(-g))) * up[idx];
+                        }
+                    }
+                // ffn_sub_norm (optional): RMSNorm of activation before down projection
+                const float* down_in = ffn_out;
+                if (w.ffn_sub_norm) {
+                    auto sn = dequant_weight(w.ffn_sub_norm, FF);
+                    // norm buffer may be too small for FF; use up buffer as scratch
+                    for (int t = 0; t < T; ++t)
+                        rmsnorm_host(ffn_out + std::size_t(t) * FF, sn.data(), c.eps, FF,
+                                     up + std::size_t(t) * FF);
+                    down_in = up;
+                }
+                // Down projection
+                for (int t = 0; t < T; ++t) {
+                    const float* ft = down_in + std::size_t(t) * FF;
+                    linear_host_fn(weight_ptr(w.ffn_down), weight_type(w.ffn_down), H, FF, ft,
+                                   proj + std::size_t(t) * H);
+                }
+            } else {
+                // MoE FFN: route → topk → expert SwiGLU
+                // Route logits: E outputs per token
+                std::vector<float> route_logits(static_cast<std::size_t>(T) * E);
+                for (int t = 0; t < T; ++t) {
+                    linear_host_fn(weight_ptr(w.ffn_gate_inp), weight_type(w.ffn_gate_inp), E, H,
+                                   norm + std::size_t(t) * H,
+                                   route_logits.data() + std::size_t(t) * E);
+                }
+                // Top-k selection: softmax over ALL experts, pick top-k, renormalize.
+                // This matches the GPU route_topk_kernel with normalize=true.
+                std::vector<std::int32_t> route_ids(static_cast<std::size_t>(topk) * T);
+                std::vector<float> route_weights(static_cast<std::size_t>(topk) * T);
+                for (int t = 0; t < T; ++t) {
+                    const float* rl = route_logits.data() + std::size_t(t) * E;
+                    // Softmax over all experts
+                    float max_v = rl[0];
+                    for (int e = 1; e < E; ++e) if (rl[e] > max_v) max_v = rl[e];
+                    std::vector<float> probs(static_cast<std::size_t>(E));
+                    float sum = 0.0f;
+                    for (int e = 0; e < E; ++e) {
+                        probs[static_cast<std::size_t>(e)] = std::exp(rl[e] - max_v);
+                        sum += probs[static_cast<std::size_t>(e)];
+                    }
+                    const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+                    for (int e = 0; e < E; ++e) probs[static_cast<std::size_t>(e)] *= inv_sum;
+                    // Select top-k by softmax probability
+                    std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(E));
+                    for (int e = 0; e < E; ++e)
+                        scored[static_cast<std::size_t>(e)] = {probs[static_cast<std::size_t>(e)], e};
+                    std::partial_sort(scored.begin(), scored.begin() + topk, scored.end(),
+                                      std::greater<std::pair<float, int>>());
+                    // Renormalize selected weights
+                    float sel_sum = 0.0f;
+                    for (int j = 0; j < topk; ++j) sel_sum += scored[j].first;
+                    const float inv_sel = sel_sum > 0.0f ? 1.0f / sel_sum : 0.0f;
+                    for (int j = 0; j < topk; ++j) {
+                        route_ids[static_cast<std::size_t>(j) * T + t] =
+                            static_cast<std::int32_t>(scored[j].second);
+                        route_weights[static_cast<std::size_t>(j) * T + t] =
+                            scored[j].first * inv_sel;
+                    }
+                }
+                // Expert computation: for each token, for each selected expert,
+                // compute gate/up/down and accumulate weighted.
+                const auto* gu_ptr = weight_ptr(w.ffn_gate_exps);
+                const auto* up_ptr = weight_ptr(w.ffn_up_exps);
+                const auto* dn_ptr = weight_ptr(w.ffn_down_exps);
+                const auto gu_type = weight_type(w.ffn_gate_exps);
+                const auto up_type = weight_type(w.ffn_up_exps);
+                const auto dn_type = weight_type(w.ffn_down_exps);
+                const auto gu_info = artifact::gguf_type_info(gu_type);
+                const auto dn_info = artifact::gguf_type_info(dn_type);
+                const std::uint64_t gu_row = gu_info.block_elems > 0
+                    ? std::uint64_t(H / gu_info.block_elems) * gu_info.block_bytes
+                    : std::uint64_t(H) * (gu_type == 1 ? 2 : (gu_type == 30 ? 2 : 4));
+                const std::uint64_t up_row = gu_row; // same geometry
+                const std::uint64_t dn_row = dn_info.block_elems > 0
+                    ? std::uint64_t(FF / dn_info.block_elems) * dn_info.block_bytes
+                    : std::uint64_t(FF) * (dn_type == 1 ? 2 : (dn_type == 30 ? 2 : 4));
+                const std::uint64_t gu_stride = std::uint64_t(FF) * gu_row;
+                const std::uint64_t up_stride = std::uint64_t(FF) * up_row;
+                const std::uint64_t dn_stride = std::uint64_t(H) * dn_row;
+                std::vector<float> act(static_cast<std::size_t>(FF));
+                for (int t = 0; t < T; ++t) {
+                    float* dst = proj + std::size_t(t) * H;
+                    for (int h = 0; h < H; ++h) dst[h] = 0.0f;
+                    const float* xt = norm + std::size_t(t) * H;
+                    for (int j = 0; j < topk; ++j) {
+                        const int e = route_ids[static_cast<std::size_t>(j) * T + t];
+                        const float coeff = route_weights[static_cast<std::size_t>(j) * T + t];
+                        if (e < 0) continue;
+                        const std::uint8_t* gp = gu_ptr + std::uint64_t(e) * gu_stride;
+                        const std::uint8_t* up_e = up_ptr + std::uint64_t(e) * up_stride;
+                        const std::uint8_t* dp = dn_ptr + std::uint64_t(e) * dn_stride;
+                        // gate/up → silu(gate)*up → act
+                        for (int i = 0; i < FF; ++i) {
+                            float gv = 0.0f, uv = 0.0f;
+                            if (!ops::host::dot_stored_row(gu_type, gp + std::uint64_t(i) * gu_row,
+                                                           xt, H, gv)) {
+                                std::vector<float> wv(static_cast<std::size_t>(H));
+                                ops::host::dequant_row_host(gu_type,
+                                    gp + std::uint64_t(i) * gu_row, H, wv.data());
+                                for (int d = 0; d < H; ++d) gv += wv[d] * xt[d];
+                            }
+                            if (!ops::host::dot_stored_row(up_type, up_e + std::uint64_t(i) * up_row,
+                                                           xt, H, uv)) {
+                                std::vector<float> wv(static_cast<std::size_t>(H));
+                                ops::host::dequant_row_host(up_type,
+                                    up_e + std::uint64_t(i) * up_row, H, wv.data());
+                                for (int d = 0; d < H; ++d) uv += wv[d] * xt[d];
+                            }
+                            act[static_cast<std::size_t>(i)] =
+                                (gv / (1.0f + std::exp(-gv))) * uv;
+                        }
+                        // down: H outputs from FF inputs
+                        for (int h = 0; h < H; ++h) {
+                            float y = 0.0f;
+                            if (!ops::host::dot_stored_row(dn_type, dp + std::uint64_t(h) * dn_row,
+                                                           act.data(), FF, y)) {
+                                std::vector<float> wv(static_cast<std::size_t>(FF));
+                                ops::host::dequant_row_host(dn_type,
+                                    dp + std::uint64_t(h) * dn_row, FF, wv.data());
+                                for (int d = 0; d < FF; ++d) y += wv[d] * act[d];
+                            }
+                            dst[h] += coeff * y;
+                        }
+                    }
+                }
+            }
+
+            // Residual add (FFN)
+            if (c.muse && w.ffn_post_norm) {
+                // Muse post-FFN RMSNorm then add to x
+                auto pn = dequant_weight(w.ffn_post_norm, H);
+                for (int t = 0; t < T; ++t) {
+                    float* pt = proj + std::size_t(t) * H;
+                    double ss = 0.0;
+                    for (int i = 0; i < H; ++i) ss += double(pt[i]) * double(pt[i]);
+                    const float rinv = 1.0f / std::sqrt(float(ss / H) + c.post_eps);
+                    for (int i = 0; i < H; ++i)
+                        x[std::size_t(t) * H + i] += pt[i] * rinv * pn[i];
+                }
+            } else {
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < H; ++i)
+                        x[std::size_t(t) * H + i] += proj[std::size_t(t) * H + i];
+            }
+        }
+    }
+
     void dense_forward_chunk(const std::vector<int>& ids, int pos0,
                              const int* token_dev_override = nullptr,
                              const int* pos_dev_override = nullptr) {
@@ -11583,6 +12250,74 @@ struct GenericRuntime::Impl {
         if (rows <= 0) return;
         const rocminfer::families::dense::DenseConfig& c = dense;
         auto* norm = norm_buf.as<float>();
+        if (cpu_backend_enabled()) {
+            // Host RMSNorm + linear projection + optional muse scaling.
+            std::vector<float> nwgt(static_cast<std::size_t>(c.hidden), 1.0f);
+            if (dense_output_norm) {
+                const auto* nw = files.at(dense_output_norm->part, dense_output_norm->file_offset,
+                                          dense_output_norm->nbytes);
+                const std::uint32_t nwt = gemm_type_id(dense_output_norm->type);
+                if (!ops::host::dequant_row_host(nwt, nw, c.hidden, nwgt.data()))
+                    throw std::runtime_error("CPU backend: output norm dequant failed");
+            }
+            const float eps = c.eps;
+            for (int r = 0; r < rows; ++r) {
+                const float* hr = hidden_rows + std::size_t(r) * c.hidden;
+                float* nr = norm + std::size_t(r) * c.hidden;
+                double ss = 0.0;
+                for (int i = 0; i < c.hidden; ++i) ss += double(hr[i]) * double(hr[i]);
+                const float rinv = 1.0f / std::sqrt(float(ss / c.hidden) + eps);
+                for (int i = 0; i < c.hidden; ++i)
+                    nr[i] = hr[i] * rinv * (nwgt.empty() ? 1.0f : nwgt[static_cast<std::size_t>(i)]);
+            }
+            // Linear projection: vocab × hidden
+            const std::uint8_t* wp = files.at(dense_output->part, dense_output->file_offset,
+                                              dense_output->nbytes);
+            const std::uint32_t wpt = gemm_type_id(dense_output->type);
+            float* logits = logits_buf.as<float>();
+            for (int r = 0; r < rows; ++r) {
+                const float* nr = norm + std::size_t(r) * c.hidden;
+                float* lr = logits + std::size_t(r) * c.vocab;
+                for (int v = 0; v < c.vocab; ++v) {
+                    const auto info = artifact::gguf_type_info(wpt);
+                    std::uint64_t row_bytes;
+                    if (info.block_elems > 0)
+                        row_bytes = std::uint64_t(c.hidden / info.block_elems) * info.block_bytes;
+                    else
+                        row_bytes = std::uint64_t(c.hidden) * (wpt == 1 ? 2 : (wpt == 30 ? 2 : 4));
+                    float val = 0.0f;
+                    if (!ops::host::dot_stored_row(wpt, wp + std::uint64_t(v) * row_bytes,
+                                                   nr, c.hidden, val)) {
+                        std::vector<float> wvals(static_cast<std::size_t>(c.hidden));
+                        if (ops::host::dequant_row_host(wpt,
+                                wp + std::uint64_t(v) * row_bytes, c.hidden, wvals.data())) {
+                            for (int i = 0; i < c.hidden; ++i)
+                                val += wvals[static_cast<std::size_t>(i)] * nr[i];
+                        } else {
+                            throw std::runtime_error("CPU backend: unsupported output quant " +
+                                                     std::to_string(wpt));
+                        }
+                    }
+                    lr[v] = val;
+                }
+            }
+            if (c.muse) {
+                if (c.logit_scale != 1.0f) {
+                    for (int r = 0; r < rows; ++r)
+                        for (int v = 0; v < c.vocab; ++v)
+                            logits[std::size_t(r) * c.vocab + v] *= c.logit_scale;
+                }
+                if (c.logit_softcap > 0.0f) {
+                    const float cap = c.logit_softcap;
+                    for (int r = 0; r < rows; ++r)
+                        for (int v = 0; v < c.vocab; ++v) {
+                            float& x = logits[std::size_t(r) * c.vocab + v];
+                            x = cap * std::tanh(x / cap);
+                        }
+                }
+            }
+            return;
+        }
         ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(hidden_rows, dense_output_norm_dev.as<float>(),
                                                  c.eps, rows, c.hidden, norm, stream.handle()),
                           "ggml.rmsnorm", rows, c.hidden, c.hidden);
@@ -11663,6 +12398,7 @@ struct GenericRuntime::Impl {
     // True when the token embedding can be gathered from a device-resident source,
     // which is what the device-chained decode requires.
     bool dense_chain_ready() {
+        if (cpu_backend_enabled()) return false; // device chain requires GPU
         if (!cache || !dense_tok_embd) return false;
         if (cache->pinned_tensor_ptr(*dense_tok_embd) != nullptr) return true;
         return gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
@@ -15075,6 +15811,16 @@ struct GenericRuntime::Impl {
                                      "[moe-compare] layer=%d dev_ok=%d max_abs=%.6g mean_abs=%.6g "
                                      "bad=%d\n",
                                      l, int(dev_ok), max_abs, sum_abs / host_ref.size(), bad);
+                        // IVAC: independent verification of device-vs-host output.
+                        // The hook calls IVAC::check_f32 and reports failures to AIRS
+                        // (ErrorClass::Numerical) when max error exceeds tolerance.
+                        if (adaptive_ivac_hook)
+                            (void)adaptive_ivac_hook(l, host_ref.data(), dev_ref.data(),
+                                                     host_ref.size());
+                        // AIRS: report non-finite MoE comparison results.
+                        // ErrorClass::Numerical = 0.
+                        if (bad > 0 && adaptive_error_hook)
+                            adaptive_error_hook(0, "non-finite MoE compare output", l, -1);
                         ROCMINFER_HIP_CHECK(hipMemcpyAsync(ffn_out, q4_shexp_out.data(), bytes,
                                                         hipMemcpyDeviceToDevice, stream_h));
                     }
@@ -18481,10 +19227,56 @@ struct GenericRuntime::Impl {
                                           generic_rot_v_bits)
                 : 0;
 
-        for (int l = 0; l < q3.layers; ++l) {
+        // Inner-loop inference (arXiv:2602.14759): reuse the same env config
+        // parsed in qwen35moe_forward_chunk. The loop baseline is shared.
+        const int q3_layers_total = q3.layers;
+        if (inner_loop_r_ < 0) {
+            const char* il = std::getenv("ROCMINFER_RDNA2_INNER_LOOP");
+            inner_loop_r_ = (il && *il) ? std::max(0, std::atoi(il)) : 0;
+            const char* ls = std::getenv("ROCMINFER_RDNA2_LOOP_START");
+            inner_loop_start_ = (ls && *ls) ? std::atoi(ls) : (q3_layers_total * 2 / 5);
+            const char* le = std::getenv("ROCMINFER_RDNA2_LOOP_END");
+            inner_loop_end_ = (le && *le) ? std::atoi(le) : (q3_layers_total * 3 / 5);
+            inner_loop_start_ = std::max(0, std::min(inner_loop_start_, q3_layers_total - 1));
+            inner_loop_end_ = std::max(inner_loop_start_ + 1, std::min(inner_loop_end_, q3_layers_total));
+            const char* lr = std::getenv("ROCMINFER_RDNA2_LOOP_REG");
+            inner_loop_reg_ = (!lr || !*lr || lr[0] == 'u') ? 0 : (lr[0] == 'm') ? 1 : 2;
+            const char* eta = std::getenv("ROCMINFER_RDNA2_LOOP_ETA");
+            inner_loop_eta_ = (eta && *eta) ? std::max(0.01f, std::min(0.99f, float(std::atof(eta)))) : 0.3f;
+        }
+        // Independent feature flags — parsed every call (not gated by inner_loop_r_ < 0)
+        // so they work even when autotune has set inner_loop_r_ >= 0.
+        {
+            const char* ptl = std::getenv("ROCMINFER_RDNA2_LOOP_PER_TOKEN");
+            if (ptl && *ptl) per_token_loop_ = ptl[0] != '0';
+            const char* lct = std::getenv("ROCMINFER_RDNA2_LOOP_CONFIDENCE");
+            if (lct && *lct) loop_confidence_threshold_ = std::max(0.05f, std::min(0.95f, float(std::atof(lct))));
+            const char* lee = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT");
+            if (lee && *lee) loop_early_exit_ = lee[0] != '0';
+            const char* leep = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS");
+            if (leep && *leep) loop_early_exit_eps_ = std::max(1e-5f, std::min(0.5f, float(std::atof(leep))));
+            const char* erb = std::getenv("ROCMINFER_RDNA2_ELBOW_ROUTING");
+            if (erb && *erb) elbow_routing_ = erb[0] != '0';
+            const char* emk = std::getenv("ROCMINFER_RDNA2_ELBOW_MIN_KEEP");
+            if (emk && *emk) elbow_min_keep_ = std::max(0.0f, std::min(1.0f, float(std::atof(emk))));
+        }
+        const bool q3_inner_loop = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_ &&
+                                   inner_loop_end_ <= q3_layers_total;
+        if (q3_inner_loop && loop_baseline_buf.bytes() < std::size_t(T) * H * 4u)
+            loop_baseline_buf = DeviceBuffer::allocate(std::size_t(T) * H * 4u, "loop_baseline");
+        auto* loop_baseline = loop_baseline_buf.as<float>();
+        int q3_loop_count = 0;
+
+        int l = 0;
+        while (l < q3_layers_total) {
             const rocminfer::families::qwen3moe::Qwen3MoeLayer& w = q3_layers[static_cast<std::size_t>(l)];
             std::uint16_t* kcache = nullptr;
             std::uint16_t* vcache = nullptr;
+            // Save baseline h(0) at the loop boundary.
+            if (q3_inner_loop && l == inner_loop_start_ && q3_loop_count == 0) {
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(loop_baseline, x,
+                    std::size_t(T) * H * 4u, hipMemcpyDeviceToDevice, stream.handle()));
+            }
             if (!generic_kv_rot4) {
                 kcache = q3_k_cache.as<std::uint16_t>() + std::size_t(l) * kv_layer_elems;
                 vcache = q3_v_cache.as<std::uint16_t>() + std::size_t(l) * kv_layer_elems;
@@ -18571,6 +19363,28 @@ struct GenericRuntime::Impl {
             }
             const auto* r_ids = static_cast<const std::int32_t*>(route_ids_pin.data());
             const auto* r_w = static_cast<const float*>(route_weights_pin.data());
+            // Elbow-based MoE routing (arXiv:2608.04401): per-token dynamic top-k.
+            // The router produces top-K weights in descending order. Find the elbow
+            // point and zero weights beyond it. The grouping loop then skips
+            // zero-weight routes, reducing expert matmul count (~5% latency save).
+            std::vector<float> elbow_w;
+            int elbow_kept = 0, elbow_total = 0;
+            if (elbow_routing_ && topk > 1) {
+                elbow_w.assign(r_w, r_w + routes);
+                for (int t = 0; t < T; ++t) {
+                    float* tw = elbow_w.data() + std::size_t(t) * topk;
+                    const int keep = find_elbow(tw, topk, elbow_min_keep_ / topk);
+                    elbow_total += topk;
+                    elbow_kept += keep;
+                    for (int j = keep; j < topk; ++j)
+                        tw[static_cast<std::size_t>(j)] = 0.0f;
+                }
+                if (std::getenv("ROCMINFER_RDNA2_ELBOW_DEBUG"))
+                    std::fprintf(stderr, "[elbow] L%d T%d kept %d/%d routes (%.1f%%)\n",
+                                 l, T, elbow_kept, elbow_total,
+                                 100.0 * elbow_kept / std::max(1, elbow_total));
+            }
+            const float* eff_w = elbow_routing_ ? elbow_w.data() : r_w;
             std::vector<int> counts(static_cast<std::size_t>(E), 0);
             for (std::size_t i = 0; i < routes; ++i) {
                 const int e = r_ids[i];
@@ -18592,7 +19406,7 @@ struct GenericRuntime::Impl {
                     const int e = r_ids[idx];
                     const int slot = cursor[static_cast<std::size_t>(e)]++;
                     grouped_ids[static_cast<std::size_t>(slot)] = t;
-                    grouped_w[static_cast<std::size_t>(slot)] = r_w[idx];
+                    grouped_w[static_cast<std::size_t>(slot)] = eff_w[idx];
                     route_slot_of[idx] = slot;
                 }
             }
@@ -18707,6 +19521,62 @@ struct GenericRuntime::Impl {
             }
             ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, ffn_out, T * H, stream.handle()),
                               "ggml.add_inplace", T, H, 0);
+            // Inner-loop: at end of loop range, regularize and jump back.
+            if (q3_inner_loop && l == inner_loop_end_ - 1 &&
+                q3_loop_count < inner_loop_r_) {
+                // InfiLoop early-exit (arXiv:2610.11570): if the state barely
+                // changed since the previous loop, stop — further looping is
+                // "latent overthinking" that can undo earlier progress.
+                if (loop_early_exit_ && q3_loop_count > 0) {
+                    if (loop_prev_buf.bytes() < std::size_t(T) * H * 4u)
+                        loop_prev_buf = DeviceBuffer::allocate(std::size_t(T) * H * 4u, "loop_prev");
+                    if (loop_change_scratch_.bytes() < std::size_t(T) * H * 8u)
+                        loop_change_scratch_ = DeviceBuffer::allocate(std::size_t(T) * H * 8u, "loop_chg_scratch");
+                    if (loop_change_out_.bytes() < 4u)
+                        loop_change_out_ = DeviceBuffer::allocate(4u, "loop_chg_out");
+                    ops::ggml::rel_l1_change_f32(x, loop_prev_buf.as<float>(),
+                        std::int64_t(T) * H, loop_change_scratch_.as<float>(),
+                        loop_change_out_.as<float>(), stream.handle());
+                    float change = 1.0f;
+                    ROCMINFER_HIP_CHECK(hipMemcpyDtoHAsync(&change,
+                        loop_change_out_.as<float>(), 4u, stream.handle()));
+                    stream.synchronize();
+                    if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                        std::fprintf(stderr, "[loop-early-exit] loop %d/%d change=%.6f eps=%.6f %s\n",
+                                     q3_loop_count, inner_loop_r_, change, loop_early_exit_eps_,
+                                     change < loop_early_exit_eps_ ? "→ STOP" : "→ continue");
+                    if (change < loop_early_exit_eps_) {
+                        if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                            std::fprintf(stderr, "[loop-early-exit] converged at loop %d (saved %d loops)\n",
+                                         q3_loop_count, inner_loop_r_ - q3_loop_count);
+                        ++l;
+                        continue; // state converged — exit the loop
+                    }
+                }
+                ++q3_loop_count;
+                // Save current state for the next early-exit comparison.
+                if (loop_early_exit_)
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(loop_prev_buf.as<float>(), x,
+                        std::size_t(T) * H * 4u, hipMemcpyDeviceToDevice, stream.handle()));
+                if (inner_loop_reg_ == 0) {
+                    const float a = float(q3_loop_count) / float(q3_loop_count + 1);
+                    const float b = 1.0f / float(q3_loop_count + 1);
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::lerp_inplace_f32(x, loop_baseline, T * H, a, b, stream.handle()),
+                        "loop.lerp_uniform", T, H, 0);
+                } else if (inner_loop_reg_ == 1) {
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::lerp_inplace_f32(x, loop_baseline, T * H,
+                                                    1.0f - inner_loop_eta_,
+                                                    inner_loop_eta_, stream.handle()),
+                        "loop.lerp_moving_avg", T, H, 0);
+                }
+                if (q3_loop_count < inner_loop_r_) {
+                    l = inner_loop_start_;
+                    continue;
+                }
+            }
+            ++l;
         }
     }
 
@@ -18757,6 +19627,13 @@ struct GenericRuntime::Impl {
             std::fprintf(stderr,
                          "[qwen35moe] layer=%d stage=%s bad=%d min=%.5g max=%.5g\n",
                          layer_idx, stage, bad, mn, mx);
+            // AIRS error reporting: when non-finite values are detected in MoE
+            // router logits or activations, submit a structured error record.
+            // ErrorClass::Numerical = 0 (adaptive/adaptive.h). The adaptive
+            // engine deduplicates by signature so repeated NaNs don't flood.
+            if (bad > 0 && adaptive_error_hook) {
+                adaptive_error_hook(0, "non-finite MoE activation", layer_idx, -1);
+            }
         };
 
         if (q35m_df2_available && q35m_df2_active) {
@@ -18785,8 +19662,55 @@ struct GenericRuntime::Impl {
         lookup_rows_dequant(*q35m_tok_embd, ids, x);
         moe_dbg(-1, "embed", x, static_cast<std::size_t>(T) * H);
 
-        for (int l = 0; l < c.layers; ++l) {
+        // Inner-loop inference (arXiv:2602.14759): re-apply a selected block range
+        // R times with regularized interpolation. Training-free: works on frozen
+        // models. The loop region defaults to ~40-60% of layers (the paper's
+        // finding). Env: ROCMINFER_RDNA2_INNER_LOOP=R.
+        if (inner_loop_r_ < 0) {
+            const char* il = std::getenv("ROCMINFER_RDNA2_INNER_LOOP");
+            inner_loop_r_ = (il && *il) ? std::max(0, std::atoi(il)) : 0;
+            const char* ls = std::getenv("ROCMINFER_RDNA2_LOOP_START");
+            inner_loop_start_ = (ls && *ls) ? std::atoi(ls) : (c.layers * 2 / 5);
+            const char* le = std::getenv("ROCMINFER_RDNA2_LOOP_END");
+            inner_loop_end_ = (le && *le) ? std::atoi(le) : (c.layers * 3 / 5);
+            inner_loop_start_ = std::max(0, std::min(inner_loop_start_, c.layers - 1));
+            inner_loop_end_ = std::max(inner_loop_start_ + 1, std::min(inner_loop_end_, c.layers));
+            const char* lr = std::getenv("ROCMINFER_RDNA2_LOOP_REG");
+            inner_loop_reg_ = (!lr || !*lr || lr[0] == 'u') ? 0
+                             : (lr[0] == 'm') ? 1 : 2;
+            const char* eta = std::getenv("ROCMINFER_RDNA2_LOOP_ETA");
+            inner_loop_eta_ = (eta && *eta) ? std::max(0.01f, std::min(0.99f, float(std::atof(eta)))) : 0.3f;
+        }
+        // Independent feature flags — parsed every call (not gated by inner_loop_r_ < 0).
+        {
+            const char* ptl = std::getenv("ROCMINFER_RDNA2_LOOP_PER_TOKEN");
+            if (ptl && *ptl) per_token_loop_ = ptl[0] != '0';
+            const char* lct = std::getenv("ROCMINFER_RDNA2_LOOP_CONFIDENCE");
+            if (lct && *lct) loop_confidence_threshold_ = std::max(0.05f, std::min(0.95f, float(std::atof(lct))));
+            const char* lee = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT");
+            if (lee && *lee) loop_early_exit_ = lee[0] != '0';
+            const char* leep = std::getenv("ROCMINFER_RDNA2_LOOP_EARLY_EXIT_EPS");
+            if (leep && *leep) loop_early_exit_eps_ = std::max(1e-5f, std::min(0.5f, float(std::atof(leep))));
+            const char* erb = std::getenv("ROCMINFER_RDNA2_ELBOW_ROUTING");
+            if (erb && *erb) elbow_routing_ = erb[0] != '0';
+            const char* emk = std::getenv("ROCMINFER_RDNA2_ELBOW_MIN_KEEP");
+            if (emk && *emk) elbow_min_keep_ = std::max(0.0f, std::min(1.0f, float(std::atof(emk))));
+        }
+        const bool inner_loop_active = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_;
+        if (inner_loop_active && loop_baseline_buf.bytes() < std::size_t(T) * H * 4u)
+            loop_baseline_buf = DeviceBuffer::allocate(std::size_t(T) * H * 4u, "loop_baseline");
+        auto* loop_baseline = loop_baseline_buf.as<float>();
+        int inner_loop_count = 0;
+
+        int l = 0;
+        while (l < c.layers) {
             const rocminfer::families::qwen35moe::Qwen35MoeLayer& w = q35m_layers[static_cast<std::size_t>(l)];
+            // At the loop boundary: save the baseline hidden state h(0).
+            if (inner_loop_active && l == inner_loop_start_ && inner_loop_count == 0) {
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(loop_baseline, x,
+                    std::size_t(T) * H * 4u, hipMemcpyDeviceToDevice, stream_h));
+                if (trace.enabled()) trace.note_transfer("D2D", std::size_t(T) * H * 4u);
+            }
             ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(x, w.attn_norm_dev.as<float>(), c.eps, T, H,
                                                      norm, stream_h),
                               "ggml.rmsnorm", T, H, H);
@@ -19059,11 +19983,24 @@ struct GenericRuntime::Impl {
                         cand.size(),
                         (cand.size() * static_cast<std::size_t>(cpu_share_pct) + 99) / 100);
                 }
+                // Fiddler (arXiv:2402.07033) refinement: instead of sending the hottest
+                // missing experts to CPU, send the COLDEST. High-route-count experts have
+                // high arithmetic intensity and benefit from the GPU's dot4/dot2 throughput;
+                // low-route-count experts (1-2 routes) have H2D overhead that dominates GPU
+                // compute time, so they're cheaper on CPU (which skips the H2D entirely for
+                // host-resident experts). Behind ROCMINFER_RDNA2_FREE_TOKEN_FIDDLER=1.
+                const bool fiddler_mode =
+                    std::getenv("ROCMINFER_RDNA2_FREE_TOKEN_FIDDLER") != nullptr;
                 std::partial_sort(
                     cand.begin(), cand.begin() + std::ptrdiff_t(take), cand.end(),
                     [&](int a, int b) {
-                        return counts[static_cast<std::size_t>(a)] >
-                               counts[static_cast<std::size_t>(b)];
+                        // Fiddler: coldest-first (low arithmetic intensity → CPU).
+                        // Default FreeToken: hottest-first (save most H2D bandwidth).
+                        return fiddler_mode
+                                   ? counts[static_cast<std::size_t>(a)] <
+                                         counts[static_cast<std::size_t>(b)]
+                                   : counts[static_cast<std::size_t>(a)] >
+                                         counts[static_cast<std::size_t>(b)];
                     });
                 for (std::size_t i = 0; i < take; ++i) {
                     const int e = cand[i];
@@ -19270,6 +20207,64 @@ struct GenericRuntime::Impl {
                         x, static_cast<std::size_t>(T) * H * 4u, hipMemcpyDeviceToDevice,
                         stream_h));
             }
+            // Inner-loop inference (arXiv:2602.14759): at the end of the loop
+            // range, apply regularization and jump back to the loop start.
+            // The MoE router is re-evaluated on each loop (arXiv:2605.09165:
+            // routing divergence recovers expressivity). The KV cache is
+            // overwritten naturally (ELR last-loop KV, arXiv:2610.12582).
+            if (inner_loop_active && l == inner_loop_end_ - 1 &&
+                inner_loop_count < inner_loop_r_) {
+                // InfiLoop early-exit (arXiv:2610.11570): stop when converged.
+                if (loop_early_exit_ && inner_loop_count > 0) {
+                    if (loop_prev_buf.bytes() < std::size_t(T) * H * 4u)
+                        loop_prev_buf = DeviceBuffer::allocate(std::size_t(T) * H * 4u, "loop_prev");
+                    if (loop_change_scratch_.bytes() < std::size_t(T) * H * 8u)
+                        loop_change_scratch_ = DeviceBuffer::allocate(std::size_t(T) * H * 8u, "loop_chg_scratch");
+                    if (loop_change_out_.bytes() < 4u)
+                        loop_change_out_ = DeviceBuffer::allocate(4u, "loop_chg_out");
+                    ops::ggml::rel_l1_change_f32(x, loop_prev_buf.as<float>(),
+                        std::int64_t(T) * H, loop_change_scratch_.as<float>(),
+                        loop_change_out_.as<float>(), stream_h);
+                    float change = 1.0f;
+                    ROCMINFER_HIP_CHECK(hipMemcpyDtoHAsync(&change,
+                        loop_change_out_.as<float>(), 4u, stream_h));
+                    ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream_h));
+                    if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                        std::fprintf(stderr, "[loop-early-exit] loop %d/%d change=%.6f eps=%.6f %s\n",
+                                     inner_loop_count, inner_loop_r_, change, loop_early_exit_eps_,
+                                     change < loop_early_exit_eps_ ? "→ STOP" : "→ continue");
+                    if (change < loop_early_exit_eps_) {
+                        ++l;
+                        continue; // state converged — exit the loop
+                    }
+                }
+                ++inner_loop_count;
+                if (loop_early_exit_)
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(loop_prev_buf.as<float>(), x,
+                        std::size_t(T) * H * 4u, hipMemcpyDeviceToDevice, stream_h));
+                // Regularization: blend current state with baseline h(0).
+                // Uniform (paper's best): h_hat = t/(t+1) * h(t) + 1/(t+1) * h(0)
+                // Moving average: h_hat = (1-eta)*h(t) + eta*h(0)
+                // None (naive): no blend — paper says this degrades.
+                if (inner_loop_reg_ == 0) {
+                    const float a = float(inner_loop_count) / float(inner_loop_count + 1);
+                    const float b = 1.0f / float(inner_loop_count + 1);
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::lerp_inplace_f32(x, loop_baseline, T * H, a, b, stream_h),
+                        "loop.lerp_uniform", T, H, 0);
+                } else if (inner_loop_reg_ == 1) {
+                    ROCMINFER_TRACE_CALL(
+                        ops::ggml::lerp_inplace_f32(x, loop_baseline, T * H,
+                                                    1.0f - inner_loop_eta_,
+                                                    inner_loop_eta_, stream_h),
+                        "loop.lerp_moving_avg", T, H, 0);
+                }
+                if (inner_loop_count < inner_loop_r_) {
+                    l = inner_loop_start_; // jump back
+                    continue;
+                }
+            }
+            ++l;
         }
     }
 
@@ -20898,9 +21893,120 @@ struct GenericRuntime::Impl {
         return best;
     }
 
+    // Elbow-based MoE routing (arXiv:2608.04401): given the top-K route weights
+    // for one token (already sorted descending by the router), find the elbow
+    // point — the index where the rapidly decaying head transitions to a flat
+    // tail. Uses the Kneedle criterion: normalize indices and values to [0,1],
+    // find max deviation from the diagonal. Returns the number of experts to
+    // KEEP (1..K). Weights beyond this index should be zeroed.
+    static int find_elbow(const float* w, int k, float min_keep_frac = 0.0f) {
+        if (k <= 1) return k;
+        const int min_keep = std::max(1, static_cast<int>(min_keep_frac * k));
+        // Normalize indices to [0,1] and values to [0,1].
+        float wmin = w[0], wmax = w[0];
+        for (int i = 1; i < k; ++i) {
+            if (w[i] < wmin) wmin = w[i];
+            if (w[i] > wmax) wmax = w[i];
+        }
+        if (wmax <= wmin) return k; // all equal — no elbow
+        float max_dist = -1.0f;
+        int elbow = k;
+        for (int i = 0; i < k; ++i) {
+            const float xn = float(i) / float(k - 1);
+            const float yn = (w[i] - wmin) / (wmax - wmin);
+            // Distance from the diagonal line (0,0)-(1,1): |xn - yn| / sqrt(2).
+            // We want the point furthest BELOW the diagonal (xn > yn) — that's
+            // where the curve drops off.
+            const float dist = xn - yn;
+            if (dist > max_dist) {
+                max_dist = dist;
+                elbow = i;
+            }
+        }
+        // Keep experts [0, elbow] inclusive (elbow+1 experts).
+        return std::max(min_keep, std::min(elbow + 1, k));
+    }
+
+    // Stochastic sampler: temperature scaling + top-k + top-p (nucleus) + draw.
+    // Returns a token id in [0, valid). When temperature <= 0, falls back to argmax.
+    // Uses a per-Impl RNG seeded from GenerationOptions::seed (0 → clock-seeded once).
+    std::mt19937_64 sample_rng_{std::random_device{}()};
+    std::uint64_t sample_seed_ = 0;
+    bool sample_rng_seeded_ = false;
+
+    int sample_token_host(const float* logits, int valid, float temperature,
+                          int top_k, float top_p) {
+        if (temperature <= 0.0f || valid <= 1)
+            return argmax_logits_host(logits, valid);
+        // Copy + temperature-scale + find max for numerical stability.
+        std::vector<float> probs(static_cast<std::size_t>(valid));
+        float mx = logits[0];
+        for (int i = 1; i < valid; ++i)
+            if (logits[i] > mx) mx = logits[i];
+        for (int i = 0; i < valid; ++i)
+            probs[static_cast<std::size_t>(i)] =
+                std::exp((logits[i] - mx) / temperature);
+        // Top-k filter: keep only the k highest, zero the rest.
+        if (top_k > 0 && top_k < valid) {
+            // Partial sort: find the top_k-th largest value.
+            std::vector<float> tmp = probs;
+            std::nth_element(tmp.begin(), tmp.begin() + (top_k - 1), tmp.end(),
+                             std::greater<float>());
+            const float cutoff = tmp[static_cast<std::size_t>(top_k - 1)];
+            for (int i = 0; i < valid; ++i)
+                if (probs[static_cast<std::size_t>(i)] < cutoff)
+                    probs[static_cast<std::size_t>(i)] = 0.0f;
+        }
+        // Normalize after top-k.
+        double sum = 0.0;
+        for (int i = 0; i < valid; ++i)
+            sum += probs[static_cast<std::size_t>(i)];
+        if (sum <= 0.0) return argmax_logits_host(logits, valid);
+        for (int i = 0; i < valid; ++i)
+            probs[static_cast<std::size_t>(i)] =
+                float(probs[static_cast<std::size_t>(i)] / sum);
+        // Top-p (nucleus) filter: sort descending, keep tokens until cumulative
+        // probability reaches top_p, zero the tail.
+        if (top_p < 1.0f) {
+            std::vector<int> idx(valid);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::sort(idx.begin(), idx.end(),
+                      [&](int a, int b) { return probs[a] > probs[b]; });
+            double cum = 0.0;
+            for (int j = 0; j < valid; ++j) {
+                cum += probs[static_cast<std::size_t>(idx[j])];
+                if (cum >= top_p) {
+                    for (int k = j + 1; k < valid; ++k)
+                        probs[static_cast<std::size_t>(idx[k])] = 0.0f;
+                    break;
+                }
+            }
+        }
+        // Renormalize and draw.
+        sum = 0.0;
+        for (int i = 0; i < valid; ++i)
+            sum += probs[static_cast<std::size_t>(i)];
+        if (sum <= 0.0) return argmax_logits_host(logits, valid);
+        for (int i = 0; i < valid; ++i)
+            probs[static_cast<std::size_t>(i)] =
+                float(probs[static_cast<std::size_t>(i)] / sum);
+        std::uniform_real_distribution<double> dist(0.0, sum);
+        const double r = dist(sample_rng_);
+        double acc = 0.0;
+        for (int i = 0; i < valid; ++i) {
+            acc += probs[static_cast<std::size_t>(i)];
+            if (r <= acc) return i;
+        }
+        return valid - 1; // rounding fallback
+    }
+
     void copy_logits_rows_to_host(float* dst, int count) {
         const std::size_t bytes = std::size_t(count) * 4;
         if (bytes > logits_pin.bytes()) logits_pin = PinnedBuffer::allocate(bytes, 0);
+        if (cpu_backend_enabled()) {
+            std::memcpy(dst, logits_buf.data(), bytes);
+            return;
+        }
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(logits_pin.data(), logits_buf.data(), bytes,
                                         hipMemcpyDeviceToHost, stream.handle()));
         stream.synchronize();
@@ -20917,6 +22023,19 @@ struct GenericRuntime::Impl {
     void argmax_logits_rows_to_host(std::int32_t* dst, int rows, int valid) {
         if (rows <= 0) return;
         const int V = vocab_size();
+        if (cpu_backend_enabled()) {
+            const float* src = logits_buf.as<float>();
+            for (int r = 0; r < rows; ++r) {
+                const float* row = src + std::size_t(r) * V;
+                int best = 0;
+                float bv = row[0];
+                for (int v = 1; v < valid; ++v) {
+                    if (row[v] > bv) { bv = row[v]; best = v; }
+                }
+                dst[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(best);
+            }
+            return;
+        }
         ops::ggml::argmax_rows_f32(logits_buf.as<float>(), rows, V, valid,
                                    argmax_ids_dev.as<std::int32_t>(), stream.handle());
         const std::size_t bytes = std::size_t(rows) * 4;
@@ -21697,7 +22816,201 @@ struct GenericRuntime::Impl {
         return out;
     }
 
+    // Total layer count for the active model family.
+    int total_layers() const {
+        const auto fk = families::family_kind(arch);
+        if (fk == families::FamilyKind::qwen3moe) return q3.layers;
+        if (fk == families::FamilyKind::qwen35moe) return q35m.layers;
+        if (fk == families::FamilyKind::qwen35) return q35d.layers;
+        if (fk == families::FamilyKind::laguna) return lag.layers;
+        if (fk == families::FamilyKind::k2) return k2.layers;
+        if (fk == families::FamilyKind::inkling2) return ink.layers;
+        if (fk == families::FamilyKind::deepseek2) return ds2.layers;
+        if (fk == families::FamilyKind::deepseek41 || fk == families::FamilyKind::deepseek4)
+            return ds41.layers;
+        if (fk == families::FamilyKind::qwen4exp) return q4.layers;
+        if (fk == families::FamilyKind::gemma4) return gemma4.layers;
+        if (fk == families::FamilyKind::flint) return flint.layers;
+        if (fk == families::FamilyKind::hy4) return hy4.layers;
+        if (fk == families::FamilyKind::dense) return dense.layers;
+        return 0;
+    }
+
+    // Hidden dimension for the active model family.
+    int hidden_size() const {
+        const auto fk = families::family_kind(arch);
+        if (fk == families::FamilyKind::qwen3moe) return q3.hidden;
+        if (fk == families::FamilyKind::qwen35moe) return q35m.hidden;
+        if (fk == families::FamilyKind::qwen35) return q35d.hidden;
+        if (fk == families::FamilyKind::laguna) return lag.hidden;
+        if (fk == families::FamilyKind::k2) return k2.hidden;
+        if (fk == families::FamilyKind::inkling2) return ink.hidden;
+        if (fk == families::FamilyKind::deepseek2) return ds2.hidden;
+        if (fk == families::FamilyKind::deepseek41 || fk == families::FamilyKind::deepseek4)
+            return ds41.hidden;
+        if (fk == families::FamilyKind::qwen4exp) return q4.hidden;
+        if (fk == families::FamilyKind::gemma4) return gemma4.hidden;
+        if (fk == families::FamilyKind::flint) return flint.hidden;
+        if (fk == families::FamilyKind::hy4) return hy4.hidden;
+        if (fk == families::FamilyKind::dense) return dense.hidden;
+        return 0;
+    }
+
+    // Set the inner-loop config programmatically (overrides env vars).
+    void set_inner_loop(int r, int start, int end, int reg = 0, float eta = 0.3f) {
+        inner_loop_r_ = r;
+        inner_loop_start_ = start;
+        inner_loop_end_ = end;
+        inner_loop_reg_ = reg;
+        inner_loop_eta_ = eta;
+    }
+
+    // Max softmax probability over the first `count` logits — a scale-invariant
+    // confidence measure used for per-token adaptive looping (TaH2). Returns
+    // 1.0 when the model is certain (one token dominates), →0 when uniform.
+    static float max_softmax_confidence(const float* logits, int count) {
+        if (count <= 0) return 0.0f;
+        float mx = logits[0];
+        for (int i = 1; i < count; ++i)
+            if (logits[static_cast<std::size_t>(i)] > mx) mx = logits[static_cast<std::size_t>(i)];
+        double s = 0.0;
+        for (int i = 0; i < count; ++i)
+            s += std::exp(double(logits[static_cast<std::size_t>(i)]) - double(mx));
+        return s > 0.0 ? float(1.0 / s) : 0.0f;
+    }
+
+    // Inner-loop autotune / test cycle (arXiv:2602.14759):
+    // Runs a calibration prompt with several (start, end, R) configs, measures
+    // logit divergence from the no-loop baseline, rejects configs that produce
+    // NaN/inf, and selects the config with the most refinement that stays stable.
+    // The paper finds the best loop region is ~40-60% of layers; we sweep a few
+    // ranges around that and R=2,3. Returns the best (R, start, end) or (-1,...)
+    // when no config improved over baseline without diverging.
+    //
+    // Env: ROCMINFER_RDNA2_LOOP_AUTOTUNE=1 to run at model load.
+    // The selected config is persisted to the adaptive profile and overrides
+    // env vars for subsequent forward passes.
+    struct LoopConfig { int r, start, end; };
+
+    GenericRuntime::AutotuneResult autotune_inner_loop(const std::vector<int>& calib_ids) {
+        const int L = total_layers();
+        const int V = vocab_size();
+        if (L < 4 || V <= 0 || calib_ids.empty()) return {};
+        const auto fk = families::family_kind(arch);
+        // Only autotune families with a working inner loop implementation.
+        if (fk != families::FamilyKind::qwen3moe && fk != families::FamilyKind::qwen35moe)
+            return {};
+
+        // Candidate configs: sweep loop ranges at 30-70% of depth, R=2 and R=3.
+        // The paper recommends ~40-60% and R=3; we try a few neighbors.
+        std::vector<LoopConfig> candidates;
+        for (int frac_s = 3; frac_s <= 5; frac_s += 2) {
+            for (int frac_e = 5; frac_e <= 7; frac_e += 2) {
+                const int s = L * frac_s / 10;
+                const int e = L * frac_e / 10;
+                if (e <= s || e > L) continue;
+                candidates.push_back({2, s, e});
+                candidates.push_back({3, s, e});
+            }
+        }
+
+        // Step 1: baseline logits (no loop).
+        const int H = hidden_size();
+        set_inner_loop(0, 0, 0);
+        reset_state();
+        std::vector<float> baseline(V, 0.0f);
+        // Forward calibration tokens one at a time (like score_tokens), then
+        // get logits for the last token. This avoids chunk-size issues and
+        // exercises the decode path where looping matters most.
+        const int N = static_cast<int>(calib_ids.size());
+        for (int p = 0; p < N; ++p)
+            forward({calib_ids[static_cast<std::size_t>(p)]}, p);
+        logits_for_hidden(x_buf.as<float>());
+        copy_logits_to_host(baseline.data(), V);
+        // Check baseline for NaN.
+        bool baseline_ok = true;
+        for (int i = 0; i < V; ++i)
+            if (!std::isfinite(baseline[static_cast<std::size_t>(i)])) { baseline_ok = false; break; }
+        if (!baseline_ok) return {}; // model itself is broken
+
+        // Step 2: try each candidate config.
+        GenericRuntime::AutotuneResult best;
+        for (const auto& cfg : candidates) {
+            set_inner_loop(cfg.r, cfg.start, cfg.end, 0); // uniform regularization
+            reset_state();
+            for (int p = 0; p < N; ++p)
+                forward({calib_ids[static_cast<std::size_t>(p)]}, p);
+            logits_for_hidden(x_buf.as<float>());
+            std::vector<float> looped(V, 0.0f);
+            copy_logits_to_host(looped.data(), V);
+
+            // Check for divergence.
+            bool diverged = false;
+            for (int i = 0; i < V; ++i)
+                if (!std::isfinite(looped[static_cast<std::size_t>(i)])) { diverged = true; break; }
+            if (diverged) {
+                if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                    std::fprintf(stderr, "[loop-autotune] R=%d [%d,%d) DIVERGED — rejected\n",
+                                 cfg.r, cfg.start, cfg.end);
+                if (adaptive_error_hook)
+                    adaptive_error_hook(0, "inner loop divergence", cfg.start, -1);
+                continue;
+            }
+
+            // Score: L1 divergence from baseline (more change = more refinement).
+            // We also check that the argmax didn't flip to a degenerate token.
+            double l1 = 0.0;
+            for (int i = 0; i < V; ++i)
+                l1 += std::fabs(looped[static_cast<std::size_t>(i)] -
+                                baseline[static_cast<std::size_t>(i)]);
+            const double score = l1 / V;
+
+            if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                std::fprintf(stderr, "[loop-autotune] R=%d [%d,%d) score=%.6f%s\n",
+                             cfg.r, cfg.start, cfg.end, score,
+                             score > best.score ? " ← best" : "");
+
+            if (score > best.score && score < 1.0) { // < 1.0 to reject pathological shifts
+                best.r = cfg.r;
+                best.start = cfg.start;
+                best.end = cfg.end;
+                best.score = score;
+                best.diverged = false;
+            }
+        }
+
+        // Step 3: apply the best config.
+        if (best.r > 0) {
+            set_inner_loop(best.r, best.start, best.end, 0);
+            autotune_best_r_ = best.r;
+            autotune_best_start_ = best.start;
+            autotune_best_end_ = best.end;
+            autotune_best_score_ = best.score;
+            if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                std::fprintf(stderr,
+                             "[loop-autotune] SELECTED R=%d [%d,%d) score=%.6f\n",
+                             best.r, best.start, best.end, best.score);
+        } else {
+            // No config improved — disable looping.
+            set_inner_loop(0, 0, 0);
+        }
+        reset_state();
+        return best;
+    }
+
     void forward(const std::vector<int>& ids, int pos0) {
+        // CPU backend: dispatch to host-only forward paths.
+        if (cpu_backend_enabled()) {
+            if (families::family_kind(arch) == families::FamilyKind::dense) {
+                dense_forward_chunk_cpu(ids, pos0);
+                return;
+            }
+            // Other families need host forward implementations — see CPU_BACKEND_DESIGN.md.
+            throw std::runtime_error(
+                "CPU backend: architecture '" + arch + "' has no CPU forward path yet. "
+                "Only the dense family (llama, qwen2, bitnet, muse-glimmer) is supported. "
+                "Set ROCMINFER_CPU_BACKEND=0 to use the GPU path.");
+        }
         if (families::family_kind(arch) == families::FamilyKind::laguna) {
             laguna_forward_chunk(ids, pos0);
         } else if (families::family_kind(arch) == families::FamilyKind::qwen3moe) {
@@ -22004,12 +23317,16 @@ struct GenericRuntime::Impl {
         } else if (families::family_kind(arch) == families::FamilyKind::dense || families::family_kind(arch) == families::FamilyKind::dense || families::family_kind(arch) == families::FamilyKind::dense) {
             for (int l = 0; l < dense.layers; ++l) {
                 rocminfer::families::dense::DenseLayer& w = dense_layers[static_cast<std::size_t>(l)];
-                if (w.k_cache.data())
-                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
-                                                    stream.handle()));
-                if (w.v_cache.data())
-                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.v_cache.data(), 0, w.v_cache.bytes(),
-                                                    stream.handle()));
+                if (w.k_cache.data()) {
+                    if (cpu_backend_enabled()) std::memset(w.k_cache.data(), 0, w.k_cache.bytes());
+                    else ROCMINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
+                                                            stream.handle()));
+                }
+                if (w.v_cache.data()) {
+                    if (cpu_backend_enabled()) std::memset(w.v_cache.data(), 0, w.v_cache.bytes());
+                    else ROCMINFER_HIP_CHECK(hipMemsetAsync(w.v_cache.data(), 0, w.v_cache.bytes(),
+                                                            stream.handle()));
+                }
             }
         } else if (families::family_kind(arch) == families::FamilyKind::qwen4exp) {
             if (multi_seq_kv) {

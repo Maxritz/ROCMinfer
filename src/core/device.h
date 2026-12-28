@@ -10,6 +10,12 @@
 
 namespace rocminfer {
 
+// CPU backend mode: when ROCMINFER_CPU_BACKEND=1, all "device" allocations are
+// host memory, streams are no-ops, and HIP calls are bypassed. The forward path
+// uses the existing host (Zen3 AVX2) kernels for dequant + matmul. This enables
+// running models on CPU-only machines without a ROCm-capable GPU.
+[[nodiscard]] bool cpu_backend_enabled() noexcept;
+
 struct DeviceFacts {
     int device = 0;
     std::string name;

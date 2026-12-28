@@ -113,6 +113,16 @@ struct GenerationOptions {
     // Called with each token id as it is committed (streaming output). Runs on the
     // generating thread; empty disables it.
     std::function<void(int)> on_token;
+    // Sampling parameters. temperature=0 (default) = greedy/argmax, the
+    // original behavior. temperature>0 enables stochastic sampling: logits are
+    // divided by temperature, then top_k and top_p (nucleus) filtering apply,
+    // then a token is drawn from the resulting distribution. top_k=0 means no
+    // top-k limit; top_p=1.0 means no nucleus cutoff.
+    float temperature = 0.0f;
+    int top_k = 0;
+    float top_p = 1.0f;
+    // RNG seed for reproducible sampling. 0 = nondeterministic (seeded from clock).
+    std::uint64_t seed = 0;
 };
 
 struct GenerationResult {
@@ -183,6 +193,23 @@ public:
     // Uses the live engine's observer and routing counters; no throwaway engine.
     void write_adaptive(const std::string& path);
     void set_adaptive_perf(double prefill_tok_s, double decode_tok_s);
+    // Inner-loop autotune (arXiv:2602.14759): runs a calibration prompt through
+    // several (start, end, R) loop configs, rejects diverging ones, and selects
+    // the config with the most logit refinement. Also triggered automatically on
+    // the first generate_tokens call when ROCMINFER_RDNA2_LOOP_AUTOTUNE=1.
+    struct AutotuneResult { int r = -1, start = -1, end = -1; double score = -1; bool diverged = false; };
+    AutotuneResult autotune_inner_loop(const std::vector<int>& calib_ids);
+    // Set the inner-loop config programmatically (R=0 disables, start/end are
+    // layer indices, default regularization is uniform).
+    void set_inner_loop(int r, int start, int end);
+    // Recursive Self-Aggregation (arXiv:2509.26626): test-time scaling that
+    // generates a population of N candidate completions, then iteratively
+    // recombines subsets by prompting the model to aggregate them into improved
+    // solutions. Needs no training — pure engine-layer orchestration. Returns
+    // the best solution after K aggregation rounds.
+    GenerationResult recursive_self_aggregation(
+        std::string_view prompt, const GenerationOptions& options,
+        int population_n = 4, int rounds = 2);
 
 private:
     struct Impl;

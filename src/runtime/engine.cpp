@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 
 namespace rocminfer {
@@ -119,6 +120,9 @@ struct Rdna2Engine::Impl {
     std::size_t state_bytes = 0;
     std::size_t ws_used = 0;
     bool initialized = false;
+    bool loop_autotuned_ = false; // inner-loop autotune runs once on first generate
+    // Stored autotune result for restoring loop config after RSA/temporary overrides.
+    int saved_loop_r_ = -1, saved_loop_start_ = -1, saved_loop_end_ = -1;
 
     std::uint64_t h2d_bytes = 0, d2h_bytes = 0;
 
@@ -214,6 +218,14 @@ struct Rdna2Engine::Impl {
             adaptive = std::make_unique<rocminfer::adaptive::AdaptiveEngine>(
                 options.model_path.string(), arch, fp);
             adaptive->load_hot(options.model_path.string() + ".adaptive.json");
+            // Configure URIM budget from measured device facts (VRAM total,
+            // host RAM estimate, CPU threads). The default budget is a guess;
+            // this replaces it with the actual hardware envelope.
+            {
+                const auto& df = device.facts();
+                adaptive->configure_urim(df.vram_total, std::max<std::uint64_t>(df.vram_total * 4, 16ull << 30),
+                                         0, static_cast<int>(std::thread::hardware_concurrency()));
+            }
             adaptive->inspect_model([&]() {
                 rocminfer::adaptive::CapabilityManifest m;
                 m.model_fingerprint = fp;
@@ -237,6 +249,35 @@ struct Rdna2Engine::Impl {
                 generic->set_moe_expert_priority([a](int layer, int expert) {
                     return a->expert_priority(layer, expert);
                 });
+                // Mira per-layer hot-set (arXiv:2609.38090): the adaptive engine's
+                // lock-free routing counters identify the hottest experts per layer.
+                // The runtime protects them from eviction (ROCMINFER_RDNA2_HOT_SET=K).
+                generic->set_hot_set_callback([a](int layer, int k) {
+                    return a->hot_experts(layer, k);
+                });
+                // AIRS error reporting: the runtime calls this from NaN/overflow
+                // detection points. ErrorClass is passed as int (0=Numerical).
+                generic->set_error_callback(
+                    [a](int cls, const std::string& msg, int layer, int expert) {
+                        using EC = rocminfer::adaptive::ErrorClass;
+                        return a->report_error(static_cast<EC>(cls), msg, layer, expert);
+                    });
+                // Inference boundary hook: publish InferenceStarted/Completed
+                // events and sync URIM resource telemetry from cache stats.
+                generic->set_inference_callback(
+                    [a](bool started, std::uint64_t vram, std::uint64_t host) {
+                        const double pressure = a->update_resource_usage(vram, host);
+                        a->publish_event(started ? "InferenceStarted" : "InferenceCompleted",
+                                         "{\"vram_used\":" + std::to_string(vram) +
+                                             ",\"host_used\":" + std::to_string(host) +
+                                             ",\"vram_pressure\":" + std::to_string(pressure) + "}");
+                    });
+                // IVAC correctness verification: device-vs-host MoE comparison
+                // feeds IVAC::check_f32. Failures are reported to AIRS.
+                generic->set_ivac_callback(
+                    [a](int layer, const float* host, const float* dev, std::size_t count) {
+                        return a->verify_output(layer, host, dev, count);
+                    });
                 // Device-side routing histogram: opt-in (`ROCMINFER_ADAPTIVE_ROUTE_OBS=1`)
                 // because it adds one tiny atomic kernel per layer per token. No host sync.
                 if (std::getenv("ROCMINFER_ADAPTIVE_ROUTE_OBS") != nullptr) {
@@ -1017,6 +1058,20 @@ struct Rdna2Engine::Impl {
           << ", lanes/row=" << lanes_per_row << "\n"
           << "  trace: " << (trace.enabled() ? options.trace.path : std::string("off"))
           << "\n";
+        // Adaptive Phase 0 / deep-review env-var centralization: dump all
+        // active ROCMINFER_RDNA2_* env vars so the scattered policy (108+ unique
+        // vars across runtime + ops) is observable at startup. Env-gated:
+        // ROCMINFER_RDNA2_POLICY_DUMP=1.
+        if (std::getenv("ROCMINFER_RDNA2_POLICY_DUMP") != nullptr) {
+            extern char** environ;
+            o << "  active policy env vars:\n";
+            for (char** ep = environ; ep && *ep; ++ep) {
+                std::string entry(*ep);
+                if (entry.rfind("ROCMINFER_RDNA2_", 0) == 0 ||
+                    entry.rfind("ROCMINFER_ADAPTIVE_", 0) == 0)
+                    o << "    " << entry << "\n";
+            }
+        }
         return o.str();
     }
 
@@ -1098,6 +1153,33 @@ struct Rdna2Engine::Impl {
 
     GenerationResult generate_tokens(std::vector<int> prompt_ids,
                                      const GenerationOptions& go) {
+        // Inner-loop autotune (arXiv:2602.14759): on the first generate_tokens
+        // call, if ROCMINFER_RDNA2_LOOP_AUTOTUNE=1, run the test cycle to find
+        // the best (R, start, end) loop config. Uses the first 64 tokens of the
+        // prompt as calibration data. The selected config overrides env vars.
+        if (generic && !loop_autotuned_ &&
+            std::getenv("ROCMINFER_RDNA2_LOOP_AUTOTUNE") != nullptr) {
+            loop_autotuned_ = true;
+            std::vector<int> calib(prompt_ids.begin(),
+                prompt_ids.begin() + std::min<std::size_t>(prompt_ids.size(), 64));
+            auto result = generic->autotune_inner_loop(calib);
+            if (result.r > 0) {
+                saved_loop_r_ = result.r;
+                saved_loop_start_ = result.start;
+                saved_loop_end_ = result.end;
+            }
+            if (result.r > 0 && adaptive) {
+                adaptive->publish_event("LoopAutotuneCompleted",
+                    "{\"R\":" + std::to_string(result.r) +
+                    ",\"start\":" + std::to_string(result.start) +
+                    ",\"end\":" + std::to_string(result.end) +
+                    ",\"score\":" + std::to_string(result.score) + "}");
+                adaptive->mip().metadata["inner_loop_r"] = std::to_string(result.r);
+                adaptive->mip().metadata["inner_loop_start"] = std::to_string(result.start);
+                adaptive->mip().metadata["inner_loop_end"] = std::to_string(result.end);
+                adaptive->mip().metadata["inner_loop_score"] = std::to_string(result.score);
+            }
+        }
         if (generic) return generic->generate_tokens(std::move(prompt_ids), go);
         const auto& tok = tokenizer_ref();
         if (prompt_ids.empty()) throw std::invalid_argument("prompt token list is empty");
@@ -1310,19 +1392,51 @@ void Rdna2Engine::write_trace() {
     if (impl_->adaptive) {
         // Drain any device-side routing histogram (no-op when observation is off).
         if (impl_->generic) impl_->generic->flush_adaptive_route_counts();
-        // Record observed ops from the trace into the adaptive observer.
+        // Record observed ops from the trace into the adaptive observer, and
+        // feed KIAE + MIP kernel stats so the kernel-intelligence and profile
+        // subsystems are no longer empty shells. Each trace op becomes one
+        // KernelStat (aggregated by name in the MIP) and one KernelCandidate
+        // (correctness-first selection in KIAE). Adaptive Phase 0/5: make
+        // dispatch observable and reproducible.
+        auto& kiae = impl_->adaptive->kiae();
+        auto& mip_kernels = impl_->adaptive->mip().kernels;
+        mip_kernels.clear();
         for (const auto& op : impl_->trace.ops()) {
+            const std::string name = op.op ? op.op : "";
             rocminfer::adaptive::ObservedOp o;
-            o.op = op.op ? op.op : "";
+            o.op = name;
             o.tokens = op.tokens;
             o.host_ms = op.host_ms;
             o.device_ms = op.device_ms;
             o.launches = op.launches;
             impl_->adaptive->observer().record(o);
+            // MIP kernel stats (name, launches, device_ms, host_ms, bytes).
+            rocminfer::adaptive::KernelStat ks;
+            ks.name = name;
+            ks.launches = op.launches;
+            ks.device_ms = op.device_ms;
+            ks.host_ms = op.host_ms;
+            ks.bytes = op.read_bytes + op.write_bytes;
+            mip_kernels.push_back(ks);
+            // KIAE kernel candidates (correctness-first: tok_s from device_ms).
+            // correct=true because the trace recorded the op without an error;
+            // AIRS can invalidate later when it reports a numerical issue.
+            if (op.device_ms > 0.0 && op.tokens > 0) {
+                rocminfer::adaptive::KernelCandidate kc;
+                kc.name = name;
+                kc.tok_s = double(op.tokens) / (op.device_ms / 1000.0);
+                kc.correct = true;
+                kc.hw = impl_->device.facts().name;
+                kiae.add(kc);
+            }
         }
-        // Finalize to a sidecar next to the model.
+        // Finalize to a sidecar next to the model. Offload to the AsyncWorker
+        // pool so file I/O (JSON + MDBX writes) does not block the caller.
+        // The AdaptiveEngine destructor calls worker_.stop(), which joins all
+        // pending tasks, so the engine outlives any submitted work.
         std::string base = impl_->options.model_path.string();
-        impl_->adaptive->finalize(base + ".adaptive.json");
+        impl_->adaptive->worker().submit(
+            [a = impl_->adaptive.get(), base]() { a->finalize(base + ".adaptive.json"); });
     }
 }
 
@@ -1331,6 +1445,139 @@ void Rdna2Engine::set_adaptive_perf(double prefill_tok_s, double decode_tok_s) {
         impl_->adaptive->mip().prefill_tok_s = prefill_tok_s;
         impl_->adaptive->mip().decode_tok_s = decode_tok_s;
     }
+}
+Rdna2Engine::AutotuneResult Rdna2Engine::autotune_inner_loop(
+    const std::vector<int>& calib_ids) {
+    if (!impl_->generic) return {};
+    auto r = impl_->generic->autotune_inner_loop(calib_ids);
+    return {r.r, r.start, r.end, r.score, r.diverged};
+}
+void Rdna2Engine::set_inner_loop(int r, int start, int end) {
+    if (impl_->generic) impl_->generic->set_inner_loop(r, start, end);
+}
+
+GenerationResult Rdna2Engine::recursive_self_aggregation(
+    std::string_view prompt, const GenerationOptions& options,
+    int population_n, int rounds) {
+    // Recursive Self-Aggregation (arXiv:2509.26626): test-time scaling via
+    // population generation + iterative recombination. No training needed.
+    //
+    // Diversity comes from two sources:
+    // 1. Temperature sampling (primary): each candidate runs with temperature
+    //    0.7 / top_p 0.9 (or the caller's temperature if set). The RNG is
+    //    clock-seeded, so each candidate draws different tokens.
+    // 2. Different inner-loop configs (structural): R=0 baseline, R=2/R=3 at
+    //    different layer ranges produce different hidden states via MoE routing
+    //    divergence (arXiv:2605.09165, 2609.40316). This adds structural
+    //    diversity on top of the stochastic diversity.
+    //
+    // Algorithm:
+    //   1. Generate N candidates with different loop configs.
+    //   2. Build an aggregation prompt: question + all candidates → "combine".
+    //   3. Generate the aggregated answer.
+    //   4. For rounds 2..K: replace the weakest candidate with the previous
+    //      aggregate, re-aggregate.
+    //   5. Return the final aggregate.
+    const auto& tok = impl_->tokenizer_ref();
+    const int L = impl_->generic ? impl_->generic->total_layers() : 0;
+
+    // Diverse loop configs for the population. Falls back to R=0 (no loop) if
+    // the model has too few layers or the loop isn't supported. With
+    // temperature > 0, diversity also comes from stochastic sampling — the loop
+    // configs add structural diversity on top.
+    struct LoopCfg { int r, s, e; };
+    std::vector<LoopCfg> cfgs;
+    if (L >= 8) {
+        cfgs.push_back({0, 0, 0});                              // baseline, no loop
+        cfgs.push_back({2, L * 3 / 10, L * 4 / 10});           // early-mid, R=2
+        cfgs.push_back({2, L * 4 / 10, L * 5 / 10});           // mid, R=2
+        cfgs.push_back({3, L * 5 / 10, L * 6 / 10});           // late-mid, R=3
+    } else {
+        for (int i = 0; i < population_n; ++i) cfgs.push_back({0, 0, 0});
+    }
+    while (static_cast<int>(cfgs.size()) < population_n)
+        cfgs.push_back(cfgs.back());
+
+    auto run_with_cfg = [&](const LoopCfg& cfg, std::string_view p) -> GenerationResult {
+        if (impl_->generic) impl_->generic->set_inner_loop(cfg.r, cfg.s, cfg.e);
+        auto go = options;
+        go.on_token = nullptr; // no streaming during population generation
+        // If temperature is 0, use a moderate temperature for population diversity.
+        if (go.temperature <= 0.0f) {
+            go.temperature = 0.7f;
+            go.top_p = 0.9f;
+            go.seed = 0; // clock-seeded → different per call
+        }
+        return impl_->generate_tokens(
+            tok.encode(tok.render_chat(p, options.system_prompt, options.enable_thinking)),
+            go);
+    };
+
+    // Step 1: generate the population.
+    std::vector<GenerationResult> population;
+    population.reserve(static_cast<std::size_t>(population_n));
+    for (int i = 0; i < population_n; ++i)
+        population.push_back(run_with_cfg(cfgs[static_cast<std::size_t>(i)], prompt));
+
+    // Reset loop to off for aggregation rounds (the aggregate itself doesn't loop).
+    if (impl_->generic) impl_->generic->set_inner_loop(0, 0, 0);
+
+    GenerationResult best = population[0];
+    auto build_agg_prompt = [&](const std::vector<GenerationResult>& pop) -> std::string {
+        std::string s = "Below is a question with ";
+        s += std::to_string(pop.size());
+        s += " candidate answers. Combine the correct parts of all candidates ";
+        s += "into a single improved answer. Discard any incorrect reasoning.\n\n";
+        s += "Question: ";
+        s += prompt;
+        s += "\n\n";
+        for (std::size_t i = 0; i < pop.size(); ++i) {
+            s += "Candidate ";
+            s += std::to_string(i + 1);
+            s += ": ";
+            s += pop[i].text.empty() ? tok.decode(pop[i].output_token_ids) : pop[i].text;
+            s += "\n\n";
+        }
+        s += "Combined answer:";
+        return s;
+    };
+
+    // Steps 2-4: iterative aggregation.
+    for (int round = 0; round < rounds; ++round) {
+        const std::string agg_prompt = build_agg_prompt(population);
+        auto go = options;
+        go.on_token = nullptr;
+        auto agg = impl_->generate_tokens(
+            tok.encode(tok.render_chat(agg_prompt, options.system_prompt, options.enable_thinking)),
+            go);
+        if (std::getenv("ROCMINFER_RDNA2_RSA_DEBUG"))
+            std::fprintf(stderr, "[rsa] round %d aggregate: %.80s...\n",
+                         round, agg.text.c_str());
+        // Replace the weakest candidate (shortest output = likely worst) with
+        // the aggregate, keeping diversity in the population.
+        std::size_t weakest = 0;
+        for (std::size_t i = 1; i < population.size(); ++i)
+            if (population[i].output_token_ids.size() < population[weakest].output_token_ids.size())
+                weakest = i;
+        population[weakest] = std::move(agg);
+        best = population[weakest];
+    }
+
+    // Step 5: final aggregation over the evolved population.
+    if (rounds > 0) {
+        const std::string final_prompt = build_agg_prompt(population);
+        auto go = options;
+        best = impl_->generate_tokens(
+            tok.encode(tok.render_chat(final_prompt, options.system_prompt, options.enable_thinking)),
+            go);
+    }
+
+    // Restore loop to autotuned/env config.
+    if (impl_->saved_loop_r_ > 0)
+        impl_->generic->set_inner_loop(impl_->saved_loop_r_,
+                                       impl_->saved_loop_start_,
+                                       impl_->saved_loop_end_);
+    return best;
 }
 
 void Rdna2Engine::write_adaptive(const std::string& path) {

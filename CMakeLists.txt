@@ -404,6 +404,11 @@ if(ROCMINFER_BUILD_TESTS)
   rocminfer_stage_runtime(rocminfer_test_matmul_oracles)
   add_test(NAME ops_matmul_oracles COMMAND rocminfer_test_matmul_oracles)
 
+  add_executable(rocminfer_test_batch_invariance tests/ops/test_batch_invariance.cpp)
+  target_link_libraries(rocminfer_test_batch_invariance PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_batch_invariance)
+  add_test(NAME ops_batch_invariance COMMAND rocminfer_test_batch_invariance)
+
   add_executable(rocminfer_bench_matmul_dispatch tests/ops/bench_matmul_dispatch.cpp)
   target_link_libraries(rocminfer_bench_matmul_dispatch PRIVATE rocminfer_ops)
   rocminfer_stage_runtime(rocminfer_bench_matmul_dispatch)

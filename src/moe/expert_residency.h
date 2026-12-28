@@ -13,10 +13,19 @@ namespace rocminfer::moe {
 //   - per-layer slot quota (a hot layer cannot consume another layer's quota),
 //   - an acquired slot is protected by pin() until the consuming kernels have completed,
 //   - the current layer's unconsumed active set is protected for that pass (epoch),
-//   - victim selection is decayed-heat first, then least-recently-used stamp,
+//   - victim selection is configurable via set_eviction_policy():
+//       Heat   (default): decayed-heat first, then least-recently-used stamp,
+//       LRU:   pure least-recently-used stamp (heat ignored) — SpecMD baseline,
+//       LFU:   least-frequently-used (heat as frequency, no decay) — arXiv:2511.05814,
 //   - protected profile experts can be marked non-evictable until explicitly released.
 class ExpertResidency {
 public:
+    enum class EvictionPolicy {
+        Heat,  // decayed heat first, then LRU stamp (default)
+        LRU,   // pure least-recently-used stamp (SpecMD/LLRU baseline)
+        LFU,   // least-frequently-used (no decay; arXiv:2511.05814)
+    };
+
     struct Stats {
         std::uint64_t hits = 0;
         std::uint64_t misses = 0;
@@ -61,6 +70,12 @@ public:
     void note_use(int layer, int expert, double amount = 1.0);
     void decay(double factor);
 
+    /// Sets the victim selection policy. Default is Heat (decayed heat + LRU stamp).
+    /// LRU ignores heat and evicts by stamp only (SpecMD baseline). LFU uses heat as
+    /// raw frequency without decay (arXiv:2511.05814).
+    void set_eviction_policy(EvictionPolicy policy) noexcept { policy_ = policy; }
+    [[nodiscard]] EvictionPolicy eviction_policy() const noexcept { return policy_; }
+
     void drop_all();
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
 
@@ -82,6 +97,7 @@ private:
     std::vector<unsigned char> protected_expert_;
     std::uint64_t clock_ = 0;
     std::uint64_t epoch_ = 0;
+    EvictionPolicy policy_ = EvictionPolicy::Heat;
     Stats stats_{};
 };
 

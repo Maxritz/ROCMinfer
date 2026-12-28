@@ -113,6 +113,13 @@ void relu2_mul_f32(const float* gate, const float* up, int n, float* out,
 void gelu_tanh_mul_f32(const float* gate, const float* up, int n, float* out,
                        hipStream_t stream);
 void scale_inplace_f32(float* x, int n, float s, hipStream_t stream);
+// Inner-loop regularization (arXiv:2602.14759): x = alpha * x + beta * src.
+void lerp_inplace_f32(float* x, const float* src, int n, float alpha, float beta,
+                      hipStream_t stream);
+// Relative L1 change ||x-prev||_1/||prev||_1 for InfiLoop early-exit (arXiv:2610.11570).
+// scratch must hold >= 2*ceil(n/256) floats; out is a single device float.
+void rel_l1_change_f32(const float* x, const float* prev, std::int64_t n,
+                       float* scratch, float* out, hipStream_t stream);
 void scale_cols_f32(float* x, const float* scale, int rows, int width, hipStream_t stream);
 // Logit soft cap (Gemma 4): x[i] = cap * tanh(x[i] / cap) in place.
 void softcap_f32(float* x, int n, float cap, hipStream_t stream);
@@ -544,5 +551,25 @@ bool grouped_moe_down_i8_x2_f32(
     const float* sx0, const float* sx1, const std::int32_t* sumq0,
     const std::int32_t* sumq1, int max_count, float* out, int out_stride,
     hipStream_t stream);
+
+} // namespace rocminfer::ops::ggml
+
+// Trellis-coded quantization kernels (Fermion / Neutrino-2 packed format).
+// Port of neutrino2-vulkan Vulkan shaders to HIP.
+namespace rocminfer::ops::ggml {
+
+// Rotate input vectors and quantize to int8 with one scale per tile.
+void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
+                               std::uint32_t* y, int n_cols, int n_q, int n_b,
+                               int n_tokens, hipStream_t stream);
+
+// Trellis-coded MoE matmul: decode expert tiles on-the-fly and multiply.
+void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
+                            const std::int32_t* ids, const std::int32_t* index,
+                            const float* scale, const std::uint32_t* codebook,
+                            const std::uint32_t* map, float* dst,
+                            int n_rows, int n_tiles, int n_used, int n_b,
+                            int n_tokens, int n_as, bool grouped,
+                            hipStream_t stream);
 
 } // namespace rocminfer::ops::ggml

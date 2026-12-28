@@ -138,6 +138,16 @@ public:
     void unpin(int layer, int expert);
     void set_protected(int layer, int expert, bool flag = true);
     void note_use(int layer, int expert, double amount = 1.0);
+    /// Sets the VRAM eviction policy on the underlying ExpertResidency.
+    void set_eviction_policy(moe::ExpertResidency::EvictionPolicy policy) {
+        residency_.set_eviction_policy(policy);
+    }
+    /// Periodic heat decay (only meaningful for Heat policy; LFU intentionally skips decay).
+    /// Called by the runtime every `kHeatDecayInterval` note_use calls.
+    void decay_heat(double factor) {
+        if (residency_.eviction_policy() == moe::ExpertResidency::EvictionPolicy::Heat)
+            residency_.decay(factor);
+    }
     void drop_all();
     [[nodiscard]] bool resident(int layer, int expert) const;
     [[nodiscard]] bool host_resident(int layer, int expert) const;
@@ -236,6 +246,7 @@ private:
 
     std::uint64_t clock_ = 0;
     std::uint64_t host_pass_epoch_ = 0;
+    std::uint64_t heat_notes_ = 0;  // periodic decay counter for Heat policy
     Stats stats_{};
 };
 
