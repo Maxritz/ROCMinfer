@@ -38,6 +38,7 @@
 #include "artifact/mapped_file.h"
 #include "adaptive/routing_store.h"
 #include "core/hip_check.h"
+#include "core/decode_params.h"
 #include "ops/ggml_kernels.h"
 #include "ops/ggml_host.h"
 #include "ops/ggml_requant.h"
@@ -5242,6 +5243,14 @@ struct GenericRuntime::Impl {
     hipGraphExec_t decode_graph_exec = nullptr;
     bool decode_graph_captured = false;
     PinnedBuffer decode_pos_host;
+    // V3 §1.1: Consolidated dynamic device parameter block for graph-captureable decode.
+    // Holds token_id, position, seq_len, valid_vocab, rng_counter, next_token_id in one
+    // 32-byte device buffer + pinned host mirror. One H2D memcpy updates all params.
+    // The graph-captureable decode path reads token_id/position from this block instead
+    // of kernel arguments, so replay sees fresh values through a stable address.
+    DeviceBuffer decode_param_dev;       // 32-byte device buffer (DecodeParams layout)
+    PinnedBuffer decode_param_host;      // 32-byte pinned host mirror
+    bool decode_param_block_ready = false;
     DeviceBuffer i8_xq2_dev, i8_sx2_dev, i8_sumq2_dev;
     DeviceBuffer i8_gate_xq_dev, i8_gate_sx_dev, i8_gate_sumq_dev;
     DeviceBuffer i8_gate_xq2_dev, i8_gate_sx2_dev, i8_gate_sumq2_dev;
@@ -7229,6 +7238,12 @@ struct GenericRuntime::Impl {
         if (!decode_token_dev.data()) {
             decode_token_dev = DeviceBuffer::allocate(4, "decode_token");
             decode_token_host = PinnedBuffer::allocate(4, 0);
+        }
+        // V3 §1.1: Consolidated device parameter block (32 bytes).
+        if (!decode_param_dev.data()) {
+            decode_param_dev = DeviceBuffer::allocate(DecodeParams::byte_size, "decode_params");
+            decode_param_host = PinnedBuffer::allocate(DecodeParams::byte_size, 0);
+            decode_param_block_ready = true;
         }
         const std::size_t argmax_cap =
             static_cast<std::size_t>(std::max(16, options.max_sequences));
@@ -12409,6 +12424,132 @@ struct GenericRuntime::Impl {
         if (!cache || !dense_tok_embd) return false;
         if (cache->pinned_tensor_ptr(*dense_tok_embd) != nullptr) return true;
         return gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
+    }
+
+    // V3 §1.1+§9: Update the consolidated device parameter block with a single H2D
+    // memcpy. The block carries token_id, position, seq_len, valid_vocab, rng_counter.
+    // Graph-captureable decode reads these from the stable device address instead of
+    // kernel arguments, so replay sees fresh values without re-capture.
+    void update_decode_params(const DecodeParams& params) {
+        if (!decode_param_block_ready) return;
+        auto* pin = static_cast<std::int32_t*>(decode_param_host.data());
+        params.pack(pin);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(decode_param_dev.data(), pin,
+            DecodeParams::byte_size, hipMemcpyHostToDevice, stream.handle()));
+        if (trace.enabled())
+            trace.note_transfer("H2D", DecodeParams::byte_size);
+    }
+
+    // V3 §4/§9: Graph-captureable single-token decode step.
+    //
+    // Captures the kernel sequence for one decode step (embedding gather → norm →
+    // projections → RoPE → attention → FFN → logits → argmax) into a HIP graph.
+    // On replay, only the 32-byte param block needs updating — no host intervention
+    // between kernel launches. The argmax output is written to param.next_token_id.
+    //
+    // This is the experimental graph_capture path. It falls back to the normal
+    // dense_chain_decode if capture fails or is disabled.
+    //
+    // Requirements for capture:
+    // - T=1 (single token decode only)
+    // - Device-resident token embedding (dense_chain_ready)
+    // - No CPU backend
+    // - ROCMININFER_RDNA2_GRAPH_CAPTURE=1 to opt in
+    bool graph_decode_ready() const {
+        if (cpu_backend_enabled()) return false;
+        if (!decode_param_block_ready) return false;
+        if (!decode_graph_captured) return false;
+        return true;
+    }
+
+    // Capture the single-token decode graph. Must be called once after model load
+    // and before the first graph-mode decode step. Returns false if capture fails
+    // (caller falls back to dense_chain_decode).
+    bool capture_decode_graph(int pos0, int valid_vocab) {
+        if (!dense_chain_ready() || !decode_param_block_ready) return false;
+        if (decode_graph_captured) return true; // already captured
+
+        const char* env = std::getenv("ROCMINFER_RDNA2_GRAPH_CAPTURE");
+        if (!env || env[0] == '0') return false; // opt-in only
+
+        // Seed the param block with a dummy token/position so the capture sees
+        // valid memory accesses. The actual values are overwritten on each replay.
+        DecodeParams seed;
+        seed.token_id = 0;
+        seed.position = pos0;
+        seed.seq_len = pos0 + 1;
+        seed.valid_vocab = valid_vocab;
+        seed.chunk_size = 1;
+        update_decode_params(seed);
+
+        // The param block slots are read by the decode kernels via device pointers.
+        // token_id is at offset 0, position at offset 4 (in int32 units).
+        const auto* params = decode_param_dev.as<std::int32_t>();
+        const int* token_dev = params + 0;      // &DecodeParams.token_id
+        const int* pos_dev = params + 1;        // &DecodeParams.position
+        // next_token_id is at offset 5 — argmax writes here.
+        std::int32_t* next_token_dev = const_cast<std::int32_t*>(params) + 5;
+
+        auto s = stream.handle();
+        ROCMINFER_HIP_CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
+        bool ok = true;
+        try {
+            // Single-token forward with device-side token/position overrides.
+            // This calls the same kernel sequence as dense_chain_decode step.
+            static const std::vector<int> kEmptyIds;
+            dense_forward_chunk(kEmptyIds, pos0, token_dev, pos_dev);
+            dense_logits_rows(x_buf.as<float>(), 1);
+            // Argmax writes the next token to the param block's next_token_id slot.
+            ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, dense.vocab,
+                                       valid_vocab, next_token_dev, s);
+        } catch (...) {
+            ok = false;
+        }
+        if (ok) {
+            ROCMINFER_HIP_CHECK(hipStreamEndCapture(s, &decode_graph));
+            ROCMINFER_HIP_CHECK(hipGraphInstantiate(&decode_graph_exec, decode_graph, nullptr, nullptr, 0));
+            decode_graph_captured = true;
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr, "[graph] decode graph captured successfully\n");
+        } else {
+            // Capture failed — abort and clean up.
+            hipStreamStatus_t st;
+            hipStreamIsCapturing(s, &st);
+            if (st == hipStreamCaptureStatusActive)
+                ROCMINFER_HIP_CHECK(hipStreamEndCapture(s, &decode_graph));
+            decode_graph = nullptr;
+            decode_graph_exec = nullptr;
+            decode_graph_captured = false;
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr, "[graph] decode graph capture failed — falling back\n");
+        }
+        return decode_graph_captured;
+    }
+
+    // Replay the captured decode graph for one step. Updates the param block with
+    // the current token/position, replays, then reads back next_token_id.
+    // Returns false if graph replay is not available (caller falls back).
+    bool graph_decode_step(int token_id, int position, int valid_vocab,
+                           std::int32_t* out_token_id) {
+        if (!graph_decode_ready()) return false;
+        DecodeParams params;
+        params.token_id = token_id;
+        params.position = position;
+        params.seq_len = position + 1;
+        params.valid_vocab = valid_vocab;
+        params.chunk_size = 1;
+        update_decode_params(params);
+        ROCMINFER_HIP_CHECK(hipGraphLaunch(decode_graph_exec, stream.handle()));
+        // Read back the argmax result from the param block's next_token_id slot.
+        const auto* params_d = decode_param_dev.as<std::int32_t>();
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(out_token_id, params_d + 5, 4,
+                                           hipMemcpyDeviceToHost, stream.handle()));
+        ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream.handle()));
+        if (trace.enabled()) {
+            trace.note_transfer("D2H", 4u);
+            trace.note_sync();
+        }
+        return true;
     }
 
     // -----------------------------------------------------------------------
