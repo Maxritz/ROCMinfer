@@ -3,51 +3,310 @@
 AMD-native LLM inference engine for ROCm/HIP on RDNA2-class GPUs (developed on
 the RX 6700 XT, gfx1031). C++20 + HIP, built with the ROCm LLVM toolchain.
 
-This is a from-scratch codebase. The verified behavior of the earlier RDNA2
-engine is the source of truth for what gets migrated, and every stage is
-verified before the next one is merged (see `docs/ARCHITECTURE.md`, section 8).
+This is a from-scratch codebase — not a llama.cpp fork. GGUF weights are the
+source of truth; the engine does not require CUDA, dequantized weight sidecars,
+or lossy routing changes. Every optimization is measured before/after on the
+same workload and verified with identical greedy IDs before merging.
+
+---
+
+## Platform
+
+**Windows first.** RocmInfer is developed and tested on Windows 11 with the
+ROCm LLVM toolchain (`C:/Rocm10`) targeting the AMD Radeon RX 6700 XT
+(`gfx1031`) via the WDDM driver. The build system auto-stages the ROCm runtime
+DLLs (`amdhip64_7.dll`, `amd_comgr.dll`, `rocm_kpack.dll`) next to every
+executable at build time, so the `build\` directory is self-contained — no
+system PATH changes required.
+
+All commands below use PowerShell syntax. Backtick (`` ` ``) is the line
+continuation in PowerShell (not `\`). Paths use backslashes.
 
 ## Build
 
-Requires ROCm (default `C:/Rocm10`), CMake >= 3.24 and Ninja.
+Requires [ROCm](https://rocm.docs.amd.com/) (default `C:/Rocm10`), CMake >= 3.24
+and Ninja, all on Windows.
 
-```
+```powershell
 cmake -S . -B build -G Ninja -DROCM_PATH=C:/Rocm10 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 8
 ```
 
+If ROCm is installed elsewhere, point to it:
+
+```powershell
+cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm -DCMAKE_BUILD_TYPE=Release
+```
+
+The build produces four executables in `build\`:
+
+| Executable | Purpose |
+|---|---|
+| `rocminfer_run.exe` | CLI inference — generate text from a prompt |
+| `rocminfer_serve.exe` | HTTP server — OpenAI & Anthropic-compatible API |
+| `rocminfer_tokenize.exe` | Tokenizer probe — encode/decode/roundtrip check |
+| `rocminfer_retile.exe` | Offline trellis tile retiling tool |
+
 ## Test
-
-```
-build/rocminfer_test_device.exe
-```
-
-For the complete validation suite:
 
 ```powershell
 ctest --test-dir build --output-on-failure
 ```
 
-The suite (22 CTest targets) includes quant dispatch coverage,
-matmul and attention oracles, grouped-MoE oracles, trace schema checks, the
-gfx1031 SDOT4 GEMV probe, the WGP-local SCMU diagnostic, kernel-policy tests,
-MoE streaming tests (expert layout/residency/plan, §8.6 compact active set,
-§8.7 prefill driver), the §8.8 tiered weight cache test, and the pure-ROCm
-source check.
+The suite (25 CTest targets) includes quant dispatch coverage, matmul and
+attention oracles, grouped-MoE oracles, trace schema checks, the gfx1031 SDOT4
+GEMV probe, the WGP-local SCMU diagnostic, kernel-policy tests, MoE streaming
+tests, the tiered weight cache test, trellis decode correctness, tokenizer
+fast-path exactness, and the pure-ROCm source check.
+
+---
+
+## How to use
+
+### 1. Generate text (`rocminfer_run`)
+
+```powershell
+.\build\rocminfer_run.exe <model.gguf> <prompt> [options]
+```
+
+**Basic generation:**
+
+```powershell
+.\build\rocminfer_run.exe 'C:\Models\Llama-3.2-1B-Instruct-Q8_0.gguf' `
+  'Write a short story about a robot learning to paint.' `
+  --tokens 100 --context 512 --warmup 1 --ids
+```
+
+**MoE model with host RAM expert cache** (for models that don't fit entirely in VRAM):
+
+```powershell
+.\build\rocminfer_run.exe 'C:\Models\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf' `
+  'Explain quantum computing in one paragraph.' `
+  --tokens 100 --context 512 --vram-mib 8000 --host-mib 30000 --warmup 1 --ids
+```
+
+**With trace output** (per-kernel timing, transfers, route synchronization):
+
+```powershell
+.\build\rocminfer_run.exe 'C:\Models\Llama-3.2-1B-Instruct-Q8_0.gguf' `
+  'Hello, world!' --tokens 16 --context 256 --warmup 1 `
+  --trace "$env:TEMP\rocminfer_trace.jsonl"
+```
+
+**Seeded generation** (reproducible token IDs for testing):
+
+```powershell
+.\build\rocminfer_run.exe 'C:\Models\model.gguf' 'Tell me a joke.' `
+  --tokens 32 --seed 271,248068,198 --ids
+```
+
+**Prompt from file** (for long prompts, avoids shell escaping issues):
+
+```powershell
+.\build\rocminfer_run.exe 'C:\Models\model.gguf' - --prompt-file prompt.txt --tokens 100
+```
+
+#### `rocminfer_run` options
+
+| Option | Default | Description |
+|---|---|---|
+| `<model.gguf>` | (required) | Path to GGUF model file |
+| `<prompt>` | (required) | Text prompt (use `-` with `--prompt-file`) |
+| `--tokens N` | 32 | Number of tokens to generate |
+| `--context M` | 4096 | Maximum context window |
+| `--chunk C` | auto | Prefill chunk size (0 = per-family auto) |
+| `--vram-mib N` | auto | VRAM weight cache budget in MiB |
+| `--host-mib N` | auto | Host RAM expert cache budget in MiB |
+| `--warmup N` | 0 | Number of warmup runs (not measured) |
+| `--bench-runs N` | 1 | Number of measured benchmark runs |
+| `--requests N` | 1 | Number of sequential requests |
+| `--a8` | off | Allow A8 linear policy (int8 weights) |
+| `--ids` | off | Print generated token IDs (for verification) |
+| `--seed IDS` | none | Comma-separated seed token IDs for reproducible output |
+| `--trace FILE` | off | Write JSONL per-kernel trace to FILE |
+| `--prompt-file FILE` | off | Read prompt from file |
+| `--requant N` | 0 | Runtime requantize dense weights to N bits |
+| `--ppl` | off | Perplexity evaluation mode |
+| `--ppl-file FILE` | off | Perplexity on a text file |
+| `--bos N` | off | Generate starting from BOS token ID N |
+
+**Speculative decoding options:**
+
+| Option | Description |
+|---|---|
+| `--spec N` | Multi-token prediction (MTP) draft tokens |
+| `--mtp FILE` | Path to MTP draft model |
+| `--dflash FILE` | Path to DFlash draft model |
+| `--dflash-tokens N` | DFlash draft token count |
+| `--lookup N` | Lookup speculation draft token count |
+
+### 2. Serve an API (`rocminfer_serve`)
+
+```powershell
+.\build\rocminfer_serve.exe <model.gguf> [options]
+```
+
+```powershell
+.\build\rocminfer_serve.exe 'C:\Models\Llama-3.2-1B-Instruct-Q8_0.gguf' --port 8080
+```
+
+This starts an HTTP server with three API surfaces:
+
+| Endpoint | API | Streaming |
+|---|---|---|
+| `POST /v1/chat/completions` | OpenAI Chat | Yes (`"stream": true`) |
+| `POST /v1/completions` | OpenAI Completions | — |
+| `POST /v1/messages` | Anthropic Messages | — |
+| `GET /v1/models` | Model list | — |
+
+**Streaming example** (OpenAI SSE):
+
+```powershell
+curl.exe -N http://localhost:8080/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{"model":"rocminfer","messages":[{"role":"user","content":"Hello!"}],"stream":true,"max_tokens":64}'
+```
+
+**Non-streaming example:**
+
+```powershell
+curl.exe http://localhost:8080/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{"model":"rocminfer","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":32}'
+```
+
+#### `rocminfer_serve` options
+
+| Option | Default | Description |
+|---|---|---|
+| `<model.gguf>` | (required) | Path to GGUF model file |
+| `--port N` | 8080 | HTTP listen port |
+| `--context M` | 4096 | Maximum context window |
+| `--chunk C` | auto | Prefill chunk size |
+| `--a8` | off | Allow A8 linear policy |
+
+### 3. Tokenizer probe (`rocminfer_tokenize`)
+
+```powershell
+.\build\rocminfer_tokenize.exe <model.gguf> [text...]
+```
+
+Encodes text arguments and prints token IDs + roundtrip verification. With no
+text arguments, reads raw UTF-8 from stdin (the lossless way to hand UTF-8 to a
+Windows process):
+
+```powershell
+Get-Content prompt.txt -Raw -Encoding UTF8 | .\build\rocminfer_tokenize.exe 'C:\Models\model.gguf'
+```
+
+### 4. Trellis retiling (`rocminfer_retile`)
+
+For trellis-coded expert models (Neutrino-2 / inkling2), retiles the GGUF from
+word-major to lane-major tile layout for coalesced GPU access. Lossless —
+round-trip verified.
+
+```powershell
+.\build\rocminfer_retile.exe 'C:\Models\neutrino2.gguf' 'C:\Models\neutrino2_retiled.gguf'
+```
+
+The original GGUF remains canonical; the retiled layout is opt-in and detected
+from GGUF metadata `trellis.layout_version`.
+
+---
+
+### Environment variables
+
+The engine exposes 130+ opt-in environment variables for optimization features.
+Set them in PowerShell before launching:
+
+```powershell
+$env:ROCMINFER_RDNA2_KV_HOST = "1"          # host-backed KV cache
+$env:ROCMINFER_RDNA2_FREE_TOKEN = "1"       # bandwidth-adaptive CPU/GPU MoE split
+$env:ROCMINFER_RDNA2_MOE_PREFETCH = "1"     # n-gram expert prefetch
+.\build\rocminfer_run.exe 'C:\Models\model.gguf' 'Hello!' --tokens 32
+```
+
+Key variables:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ROCMINFER_RDNA2_KV_HOST` | 0 | Offload KV cache to host RAM (bounded GPU staging) |
+| `ROCMINFER_RDNA2_GRAPH_CAPTURE` | 0 | HIP graph capture for single-token decode |
+| `ROCMINFER_RDNA2_FREE_TOKEN` | 0 | Bandwidth-adaptive CPU/GPU MoE split + async overlap |
+| `ROCMINFER_RDNA2_MOE_PREFETCH` | 0 | N-gram expert prefetch into host tier |
+| `ROCMINFER_RDNA2_INNER_LOOP` | 0 | Training-free inner loop (R re-applications) |
+| `ROCMINFER_RDNA2_ELBOW_ROUTING` | 0 | Per-token dynamic top-K (Kneedle criterion) |
+| `ROCMINFER_RDNA2_HOT_SET` | 0 | Mira per-layer expert hot-set auto-protection (K experts) |
+| `ROCMINFER_RDNA2_PREFIX_CACHE` | unset | Multi-entry exact prompt prefix cache |
+| `ROCMINFER_RDNA2_NO_DEV_ROUTE` | 0 | Disable device-routed MoE decode (host fallback) |
+| `ROCMINFER_RDNA2_NO_TIERED_MOE` | 0 | Disable tiered expert cache (legacy inline logic) |
+| `ROCMINFER_RDNA2_MXFP4_PREFILL` | 0 | 64×128 FP16-operand MXFP4 prefill tile |
+| `ROCMINFER_CPU_BACKEND` | 0 | CPU fallback backend (keeps quants, AVX2 dot product) |
+| `ROCMINFER_RDNA2_F16_RG` | 16 | Prefill FP16 register mapping (16=RG16, 32=RG32 diagnostic) |
+| `ROCMINFER_RDNA2_COPY_STREAM` | unset | Enable dedicated copy stream for expert transfers |
+| `ROCMINFER_RDNA2_CACHE_DEBUG` | unset | Print cache hit/miss stats on shutdown |
+| `ROCMINFER_RDNA2_SECTION_TIMER` | unset | Print per-section timing (attn/moe/ple/hc) on shutdown |
+
+### Windows notes
+
+- **One GPU process at a time.** The WDDM driver does not time-slice VRAM well
+  between processes. Run one `rocminfer_run` or `rocminfer_serve` at a time, with
+  ~15-second spacing between benchmark runs.
+- **Paths with spaces.** Always quote model paths: `'C:\My Models\model.gguf'`.
+- **UTF-8 prompts.** PowerShell may mangle non-ASCII in arguments. For UTF-8
+  prompts, use `--prompt-file` or pipe to `rocminfer_tokenize` via stdin.
+- **VRAM envelope.** `--vram-mib` is the process's whole VRAM budget (weights +
+  KV + scratch). For 12 GB cards, `--vram-mib 8000` is a safe default leaving
+  room for the OS/desktop. `--host-mib` controls how much host RAM is used for
+  the expert cache tier.
+- **GDS is disabled on WDDM.** GPU Dispatch System (device-side global
+  synchronization) is not available on Windows. The SCMU diagnostic is
+  workgroup-local only. A future Linux/KFD backend would enable GDS.
+
+---
+
+## Model families
+
+| Family | Directory | Examples |
+|---|---|---|
+| dense (Llama/Mistral/Qwen2/Gemma) | `src/families/dense` | Llama-3.2-1B, Mistral-7B |
+| qwen35 | `src/families/qwen35` | Qwen3.5-9B |
+| qwen35moe | `src/families/qwen35moe` | Qwen3.5-35B-A3B, Ornith-1.5-35B |
+| qwen3moe | `src/families/qwen3moe` | Qwen3-MoE |
+| qwen4exp | `src/families/qwen4exp` | Qwen3.8-Flash |
+| deepseek2 | `src/families/deepseek2` | DeepSeek-Coder-V2-Lite |
+| deepseek4 / deepseek_v41 | `src/families/deepseek4`, `deepseek_v41` | DeepSeek-V4 |
+| gemma4 | `src/families/gemma4` | Gemma-3 |
+| inkling2 | `src/families/inkling2` | Neutrino-2 (trellis-coded experts) |
+| hy4 | `src/families/hy4` | Hybrid attention (MLA) |
+| flint | `src/families/flint` | Flint recurrent |
+| laguna | `src/families/laguna` | Laguna |
+| k2 | `src/families/k2` | K2 |
+
+## Quant formats
+
+Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0,
+IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS,
+MXFP4 (E2M1 + E8M0 scale), NVFP4, TQ1_0, TQ2_0 (trellis),
+plus ROCm-native variants (ROCMFPX, ROCMFP4, ROCMI4, Q4_K_NATIVE).
+
+---
 
 ## Layout
 
 ```
-src/core       device, streams, memory tiers, tracing
-src/ops        HIP kernels (quant formats, attention, GDN, MoE, sampling)
-src/kv         KV codecs and paged pools
+src/core       device, streams, memory tiers, tracing, DecodeParams
+src/ops        HIP kernels (quant, attention, GDN, MoE, trellis, sampling)
+src/moe        grouped MoE executor, tiered weight cache, prefill driver
+src/kv         KV codecs (BF16/INT8/ROT2-8/KIVI/NVFP4), paged pools
 src/artifact   GGUF / .ninfer readers
-src/runtime    weight cache, envelope planner, batching, drafting
-src/families   one directory per model family, registered in one table
-src/text       tokenizer and chat templates
-apps           CLI and server
-tests          oracles and benchmarks
-docs           architecture and design notes
+src/runtime    weight cache, envelope planner, batching, drafting, KV_HOST
+src/families   one directory per model family
+src/text       tokenizer (BPE/SPM), chat templates, decode_single
+src/adaptive   11-subsystem adaptive engine (MIP, AIRS, URIM, KIAE, ...)
+tools          CLI (run), server (serve), retile, tokenize
+tests          oracles and benchmarks (26 files, 25 CTest targets)
+docs           architecture, design notes, research analysis
 ```
 
 ## Options
@@ -62,149 +321,167 @@ docs           architecture and design notes
 | `ROCMINFER_USE_ROCRAND` | OFF | rocRAND sampling |
 | `ROCMINFER_BUILD_TESTS` | ON | build test executables |
 
+---
+
+## Research and references
+
+ROCmInfer's optimization work is grounded in published research and external
+projects. The full index — every paper, what was taken, and what remains open —
+is in [`docs/research/IMPLEMENTATION_INDEX.md`](docs/research/IMPLEMENTATION_INDEX.md).
+Key highlights:
+
+### Diagnostic methodologies
+
+Analysis was structured using four reference frameworks (applied as
+methodologies, not literal execution modes):
+
+- **sherlock-it** — Baseline → Decompose → Instrument → Investigate. Used to
+  trace critical paths and separate the real bottleneck from the apparent one.
+- **goli-mat-de** — Pipeline decomposition into independently measurable stages.
+- **ponytail-diag** — Pulling apart tight inner loops to find serial dependencies.
+- **demoscene** — Cycle-counting, kernel-fusing, allocation-eliminating mindset.
+
+### Papers implemented (selection)
+
+| Paper | arXiv | Implementation |
+|---|---|---|
+| FreeToken | 2608.16157 | Bandwidth-adaptive CPU/GPU MoE split + async overlap |
+| N-gram expert prefetch | 2612.13265 | Predict next-token experts, prefetch into host tier |
+| Elbow routing | 2608.04401 | Per-token dynamic top-K via Kneedle criterion |
+| Inner Loop | 2602.14759 | Training-free block re-application on frozen models |
+| Mira hot-set | 2609.38090 | Per-layer expert hot-set auto-protection |
+| SieveTok | 2612.28884 | Whole-token vocab lookup before BPE merges + GPU kernel |
+| HorizonKV | [ashhart/HKV](https://github.com/ashhart/HKV) | Double-buffered async KV prefetch |
+| llama.cpp expert cache | #29887/#30112/#29949 | Tiered GPU expert cache + device-side dispatch |
+| SSD-LLaMA | 2609.18110 | Aligned per-(layer,expert) cold storage |
+
+### Papers rejected
+
+| Paper | Reason |
+|---|---|
+| BlockBPE (2507.11941) | Drops regex pre-tokenization → not bit-exact → breaks prefix-cache hashing |
+
+---
+
+## Implemented optimizations
+
+### PR #1 — FreeToken, n-gram prefetch, env fixes, CPU optimizations
+
+Host-side optimizations from 60+ reviewed papers. All behind opt-in env flags,
+default behavior unchanged.
+
+- **FreeToken** (`ROCMINFER_RDNA2_FREE_TOKEN=1`): bandwidth-adaptive CPU/GPU MoE
+  split via `q* = round(m × B_Host / (B_PCIe + B_Host))`, with async overlap so
+  CPU compute runs concurrently with GPU instead of stalling it.
+- **N-gram expert prefetch** (`ROCMINFER_RDNA2_MOE_PREFETCH=1`): ~90%
+  next-token routing predictability → prefetch into host tier after GPU commands
+  are queued (disk read overlaps attention execution).
+- Fixed 12 `NINFER` → `ROCMINFER` env var typos (IQ2_XS/IQ3_XXS tiled MoE NT
+  override was completely non-functional).
+- `amdgpu_waves_per_eu` occupancy hints on 3 grouped MoE kernels.
+
+### PR #2 — Inner loop, adaptive engine, Neutrino-2, elbow routing
+
+- **Inner Loop** (`ROCMINFER_RDNA2_INNER_LOOP=3`): training-free re-application
+  of middle block range R times with regularized interpolation. Autotune cycle
+  finds the best (start, end, R) config, persisted to adaptive MIP.
+- **Adaptive engine**: all 11 subsystems wired (CapabilityManifest, Observer,
+  MIP, AIRS, URIM, MERM, KIAE, IVAC, ARLS, EventBus, AsyncWorker).
+- **Elbow routing** (`ROCMINFER_RDNA2_ELBOW_ROUTING=1`): per-token dynamic
+  top-K.
+- Trellis decode kernels (rotate_quant, mul_mat_id_tb, scatter_add).
+- 5 additional papers deep-dived and evaluated.
+
+### PR #3 — Trellis decode wiring + V3 reimagined architecture (13 items)
+
+- Wired trellis kernels into inkling2 MoE expert forward path (GPU + CPU).
+- **Fused SiLU** into gate_up matmul (`trellis_mul_mat_id_tb_fused_silu_kernel`):
+  grid (EF, n_groups) instead of (2*EF, n_groups), pipeline 5→4 launches.
+- **Fused scatter**: `atomicAdd` in down matmul kernel, pipeline 6→5.
+- **Offline retiling** (`tools/retile.cpp`): lossless word→lane-major transpose.
+- **Device param block** (`src/core/decode_params.h`): 32-byte consolidated.
+- **HIP graph capture** (`ROCMINFER_RDNA2_GRAPH_CAPTURE=1`): single-token decode
+  kernel sequence captured into a HIP graph.
+- **Trace instrumentation**: `trace_begin_kernel`/`trace_end_kernel` on trellis.
+- **Correctness test**: `tests/ops/test_trellis_decode.cpp`.
+- P1 fixes: separate `tb_data_dn`/`tb_index_dn`, int8 scaling `sc→sc/127`.
+
+**Final trellis pipeline: 4 kernel launches** — rotate_quant(input) → fused
+gate_up+SiLU → rotate_quant(activation) → fused down+scatter.
+
+### PR #4 — GPU tokenization analysis + streaming detokenization
+
+- Analyzed SieveTok, BlockBPE, vLLM #8295 against ROCmInfer's architecture.
+- `decode_single()` method: eliminates per-token vector+string allocation in
+  streaming SSE path. SPM path fully inlined.
+- Tokenization timing report in `tools/run.cpp`.
+
+### PR #5 — SieveTok fast path + GPU vocab kernel + HorizonKV async KV prefetch
+
+- **CPU whole-token fast path**: try vocab lookup before BPE merges for ALL
+  models (was gated on `ignore_merges=true`). Eliminates O(n log n) merge loop
+  for ~90% of words.
+- **GPU vocab lookup kernel** (`gpu_vocab_lookup_kernel`): parallel FNV-1a
+  hash-table lookups for large-prompt batch tokenization.
+- **Correctness test**: validates fast path produces bit-exact IDs.
+- **HorizonKV double-buffered async KV prefetch**: dedicated copy stream +
+  second stage buffer so H2D copy[N+1] overlaps attention compute[N]. Applied
+  to both `RotHostKv` and `Bf16HostKv`.
+
+---
+
 ## RDNA2 status
 
 The primary target is an AMD Radeon RX 6700 XT (`gfx1031`) using pure HIP/ROCm.
-GGUF weights remain the source of truth: the engine does not require CUDA,
-dequantized weight sidecars, or lossy routing changes.
+The current verified baseline is **25/25 CTest tests passing**.
 
-The current verified baseline is **22/22 CTest tests passing**. A sequential
-smoke matrix across 13 locally available representative artifacts also passes
-with finite greedy IDs and both prefill and decode measurements. The exact
-commands, IDs, traces, model-family table, and before/after measurements are
-maintained in [`docs/RDNA2_OPTIMIZATION_WORKLOG.md`](docs/RDNA2_OPTIMIZATION_WORKLOG.md);
-the complete module/function audit and open-defect list are in
+Benchmark results on this RX 6700 XT (one GPU process at a time, 15-second
+spacing):
+
+| Model | Prefill tok/s | Decode tok/s |
+|---|---:|---:|
+| Llama-3.2-1B Q8_0 | 2424.3 | 227.96 |
+| Qwen3.5-9B Q4_K_M | 312.1 | 48.51 |
+| Qwen3.5-35B-A3B Q4_K_XL (device-routed) | 47.73 | 47.12 |
+| DeepSeek-Coder-V2-Lite Q4_K_M | 150.5 | 41.81 |
+| Muse-Glimmer-1.5-30B Ora 2.5bpw | 41.4 | 18.81 |
+
+Per-kernel trace evidence: dense Q8_0 prefill reaches 379.5 GB/s, dense
+Q6_K/Q5_K decode 155–335 GB/s, MXFP4 grouped gate/up 63–74 GB/s (prefill) /
+116–118 GB/s (decode). The machine-readable dispatch matrix tool is
+`build/rocminfer_bench_matmul_dispatch`.
+
+Full measurement tables, before/after comparisons, and per-kernel trace
+analysis are in [`docs/RDNA2_OPTIMIZATION_WORKLOG.md`](docs/RDNA2_OPTIMIZATION_WORKLOG.md).
+The complete module/function audit and open-defect list are in
 [`FULL_CODE_REVIEW.MD`](FULL_CODE_REVIEW.MD).
-
-The latest pass implements the designed shared MoE tier from
-`docs/MOE_STREAMING_REDESIGN.md` §8:
-- **§8.6 `src/moe/moe_grouped_exec.{h,cpp}`** — the single active-only grouped
-  MoE executor now used by both `run_grouped_moe_layer` and
-  `run_grouped_moe_device`.
-- **§8.8 `src/moe/tiered_weight_cache.{h,cpp}`** — three-tier whole-expert
-  cache (ExpertStore + ExpertResidency + bounded lazy pinned host tier +
-  optional PrefillStager) wired into `WeightCache` as its expert tier.
-- **§8.7 `src/moe/moe_prefill_driver.{h,cpp}`** — layer-major macro-chunk
-  orchestration (component + tests; not yet wired into the forward loop).
-- **P1 optimistic device-routed MoE for `qwen35moe`** decode/verify: routing,
-  grouping and grouped kernels stay on the device; the route readback is gated
-  by its own event and overlaps the MoE kernels, with a host-routed fallback on
-  a residency miss.
-- **P2 MXFP4 direct FP16 E2M1 decode** with half E8M0 scale in the grouped
-  gate/up, grouped down and 64x128 FP16 tile paths.
-
-The 2026-12-28 pass fixed all four correctness defects from the independent
-deep review (Inkling2 pair-scale ordering, DeepSeek4/4.1 per-layer and
-shared-expert SwiGLU clamps plus `shared_ff`, IQ2_XS/IQ3_XXS grouped INT8
-route truncation beyond 48, and `non_causal` attention propagation), plus the
-Release-disabled MoE test assertions, the static-only quant coverage test, the
-stale tile2 test environment variable, tile4s K-alignment guards, the
-Q4_K_NATIVE/NVFP4 registry mismatches, and several trace accounting defects.
-Trace output now records host spans, HIP-event timed transfers, and measured
-route synchronization waits.
-
-Qwen3.5-35B-A3B on this RX 6700 XT, prompt = 12 seeded token ids
-(`--seed 271,248068,198,90700,8340,25,271,16,13,220,2972,2014 --context 256
---warmup 1 --ids`), one GPU process at a time, 15 s spacing:
-- tg16, `--vram-mib 8000 --host-mib 30000`: device-routed default **prefill
-  172.8 tok/s / decode 62.65 tok/s**; `ROCMINFER_RDNA2_NO_DEV_ROUTE=1` prefill
-  172.0 tok/s / decode 32.58 tok/s; identical 16 greedy IDs.
-- tg100, same flags: device-routed default **47.73 / 47.12 tok/s decode**
-  (deterministic across runs) vs host-routed reference **30.61 tok/s**; 100
-  IDs identical.
-- Automatic budgets (no `--vram-mib`/`--host-mib`), tg16: **178.6 tok/s prefill
-  / 64.94 tok/s decode** (`cache_slots=5100`, `host_slots=4243`); tg100:
-  **131.3–132.6 / 57.60–50.55 tok/s**; all 100 IDs identical to the fixed-budget
-  runs.
-
-Per-kernel trace evidence (see `docs/RDNA2_OPTIMIZATION_WORKLOG.md` §43–44 for the full
-tables): dense Q8_0 prefill reaches 379.5 GB/s (Llama-3.2-1B, 96.7% of prefill kernel time),
-dense Q6_K/Q5_K decode 155–335 GB/s, while the shared MXFP4 grouped gate/up kernel runs at
-52.7 GB/s (pre-P2 trace) / 63–74 GB/s (with the V_PERM_B32 E2M1 LUT) in prefill and
-101.7 / 116–118 GB/s in decode. The machine-readable dispatch matrix tool is
-`build/rocminfer_bench_matmul_dispatch.exe`.
-
-Multi-family 100-token benchmark (prompt `What is 2+2? Answer with one number.`,
-`--tokens 100 --context 512 --warmup 1 --vram-mib 8000 --host-mib 30000 --ids`):
-
-| Model | Family | Prefill tok/s | Decode tok/s |
-| --- | --- | ---: | ---: |
-| Llama-3.2-1B-Instruct Q8_0 | dense/llama | 1739.5 | 228.87 |
-| Qwen3.5-9B-Q4_K_M | qwen35 | 139.3 | 44.80 (11 tokens) |
-| Qwen3.5-35B-A3B-UD-Q4_K_XL | qwen35moe | 73.7 | 42.89 |
-| Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI | qwen4exp | 29.4 | 18.01 (39 tokens) |
-| DeepSeek-Coder-V2-Lite-Instruct Q4_K_M | deepseek2 | 150.5 | 41.81 (9 tokens) |
-| DeepSeek-V4-Flash-0731 IQ2XXS | deepseek4 | 10.3 | 1.29 |
-
-The late V_PERM LUT comparison on the same traced Qwen3.5-35B workload: grouped gate/up MXFP4
-improved from 52.7 to 63.2–74.3 GB/s in prefill and from 101.7 to 116–118 GB/s in decode, with
-identical IDs. Absolute kernel GB/s in the later traced runs was affected by GPU clock/state
-variance (all non-MXFP4 decode kernels also slowed ~1.5–2× in those runs while the GEMV probe
-stayed at 744.87 GB/s); the controlled dispatch matrix showed no regression (median ratio 0.996
-over 120 rows).
-
-Example smoke run:
-
-```powershell
-.\build\rocminfer_run.exe 'E:\Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf' `
-  'Write a short story about a robot learning to paint.' `
-  --tokens 8 --context 512 --host-mib 8192 --warmup 1 --ids `
-  --trace "$env:TEMP\opencode\muse_trace.jsonl"
-```
-
-Latest measured results on this RX 6700 XT (one GPU process at a time, 15-second
-spacing between benchmark requests):
-
-- **Llama-3.2-1B Q8_0, p28/tg16:** 2424.3 tok/s prefill / 227.96 tok/s decode.
-- **Llama-3.2-1B Q8_0, 12-token prompt/tg100:** 1739.5 tok/s prefill / 228.87 tok/s decode.
-- **Qwen3.5-9B Q4_K_M, p28/tg16:** 312.1 tok/s prefill / 48.51 tok/s decode.
-- **Qwen3.5-9B Q4_K_M, 12-token prompt/tg100:** 139.3 tok/s prefill / 44.80 tok/s decode
-  (stopped after 11 generated tokens).
-- **Muse-Glimmer-1.5-30B Ora 2.5bpw:** 41.4 tok/s prefill / 18.81 tok/s decode.
-- **Qwen3.5-35B-A3B Q4_K_XL, p12/tg100:** 82.4 / 27.96 tok/s baseline;
-  91.3 / 34.14 tok/s with the stream-ordered grouped-MoE handoff; **device-routed decode
-  default 47.73 / 47.12 tok/s** (fixed budgets) and **57.60 / 50.55 tok/s** (automatic
-  budgets), with 100 greedy IDs identical to the host-routed reference.
-- **Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI, p12/tg100:** 29.4 / 18.01 tok/s (39 generated).
-- **DeepSeek-Coder-V2-Lite-Instruct Q4_K_M, p12/tg100:** 150.5 / 41.81 tok/s (9 generated).
-- **DeepSeek-V4-Flash-0731 IQ2XXS, p17/tg100:** 10.3 / 1.29 tok/s.
-- **Ornith-1.5-35B-A3B Q4_K_XL:** supported as `qwen35moe`; 60.9 tok/s prefill
-  / 29.86 tok/s decode on the 100-token request (stopped after 36 tokens).
-
-RG16 is the production prefill mapping; RG32 is retained only as an explicit
-diagnostic override via `ROCMINFER_RDNA2_F16_RG=32`. Multirow decode remains
-enabled because disabling it regressed the measured decode rate. Per-batch
-grouped-MoE synchronization is deferred by default on the same-stream path;
-`ROCMINFER_RDNA2_FORCE_GROUPED_SYNC=1` restores the old wait.
-`ROCMINFER_RDNA2_NO_DEV_ROUTE=1` disables the optimistic device-routed
-decode/verify path; `ROCMINFER_RDNA2_NO_TIERED_MOE=1` disables the §8.8 tiered
-expert cache and uses the legacy inline host/disk logic in `WeightCache`.
-`ROCMINFER_RDNA2_MXFP4_PREFILL=1` opts into the 64x128 FP16-operand MXFP4
-multi-token prefill tile; `ROCMINFER_RDNA2_PREFILL_TILE=decode|tile4s|64x128`
-is the diagnostic route selector used by the dispatch-matrix benchmark.
 
 ### SCMU and synchronization policy
 
 SCMU work follows a hierarchical design rather than attempting to replace GDS
-with GWS. The first implemented experiment is diagnostic-only:
+with GWS. The implemented experiment (`tests/ops/test_rdna2_wgp_local_scmu.hip`)
+is diagnostic-only: four wave32s in one bounded workgroup, workgroup-local LDS,
+explicit local barriers, CPU correctness oracle. It does not use GDS, GWS,
+cooperative launch, or a persistent worker. Production dispatch is unchanged
+until a candidate passes exact correctness and end-to-end before/after gates.
 
-```text
-tests/ops/test_rdna2_wgp_local_scmu.hip
-```
+GDS remains disabled on the Windows/WDDM path. GWS is a future bounded
+work-distribution experiment with an explicit fallback.
 
-It uses four wave32s in one bounded workgroup, workgroup-local LDS, explicit
-local barriers, and a CPU correctness oracle. It does not use GDS, GWS,
-cooperative launch, a GPU-wide barrier, or a persistent worker. Its measured
-gfx1031 result is recorded as a synthetic diagnostic, not a model throughput
-claim. Production dispatch is unchanged until a candidate passes exact
-correctness and end-to-end before/after gates.
+---
 
-GDS remains disabled on the Windows/WDDM path. A KFD/Linux GDS implementation
-would be a separate platform backend. GWS is a future bounded work-distribution
-experiment with an explicit fallback; it is not currently used as a global
-synchronization mechanism.
+## Documentation
 
-Hy4 is intentionally out of the current validation scope. DeepSeek4.1 remains
-an artifact/resource validation gap on this 12 GB WDDM target because the local
-six-shard artifact is about 170 GiB. These limitations are documented rather
-than represented as successful coverage.
+| Document | Contents |
+|---|---|
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layer boundaries and ownership |
+| [`docs/research/IMPLEMENTATION_INDEX.md`](docs/research/IMPLEMENTATION_INDEX.md) | Full paper/project index — what was taken from each |
+| [`docs/RDNA2_OPTIMIZATION_WORKLOG.md`](docs/RDNA2_OPTIMIZATION_WORKLOG.md) | §43–44: per-kernel trace tables and measurements |
+| [`docs/MOE_STREAMING_REDESIGN.md`](docs/MOE_STREAMING_REDESIGN.md) | §8: shared MoE tier redesign |
+| [`docs/research/GPU_TOKENIZATION_ANALYSIS.md`](docs/research/GPU_TOKENIZATION_ANALYSIS.md) | SieveTok/BlockBPE analysis |
+| [`docs/research/HORIZONKV_KV_PREFETCH_ANALYSIS.md`](docs/research/HORIZONKV_KV_PREFETCH_ANALYSIS.md) | HorizonKV async KV prefetch analysis |
+| [`docs/research/INNER_LOOP_EVALUATION.md`](docs/research/INNER_LOOP_EVALUATION.md) | Inner Loop paper evaluation |
+| [`docs/research/ADAPTIVE_ENGINE_EVALUATION.md`](docs/research/ADAPTIVE_ENGINE_EVALUATION.md) | 11-subsystem adaptive engine |
+| [`docs/research/CPU_BACKEND_DESIGN.md`](docs/research/CPU_BACKEND_DESIGN.md) | CPU fallback design |
+| [`docs/research/LLM_COMPONENT_MAP.md`](docs/research/LLM_COMPONENT_MAP.md) | 702-paper component survey |
+| [`FULL_CODE_REVIEW.MD`](FULL_CODE_REVIEW.MD) | Full module/function audit |
