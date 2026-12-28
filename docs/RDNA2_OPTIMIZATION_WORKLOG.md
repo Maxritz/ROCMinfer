@@ -2305,3 +2305,73 @@ matrices (Q/K/V/output/gate/up/down/experts) NEVER get fully dequantized.
 src/ops/ggml_kernels.h (trellis HIP declarations), src/ops/ggml_ops.hip
 (trellis HIP kernels), docs/research/NEUTRINO2_SUPPORT.md (updated status),
 docs/research/MODEL_FAMILY_QUANT_AUDIT.md (verified architectures).
+
+### §44.25 Trellis GPU integration + CPU fallback wiring + LLM_COMPONENT_MAP review (2026-12-27)
+
+**Trellis decode wired into inkling2_loop MoE expert forward path.**
+
+The trellis HIP kernels (committed §44.24) are now dispatched in the
+inkling2 expert matmul path, replacing the normal per-expert matmul for
+trellis-coded layers.
+
+**GPU pipeline (6 kernel launches per expert layer):**
+1. `trellis_rotate_quant_f32<2304,9>` — rotate + quantize ffn_normed to int8
+   (shared per-token: one rotated vector per token, all TOPK routes read it)
+2. `trellis_mul_mat_id_tb(shared_input=true)` — gate_up matmul: on-the-fly tile
+   decode + int8 DP4A → `[T, TOPK, 2*EF=2304]` in ink_group_partial
+3. `situ_mul_f32` — SiLU(gate) × up → `[T, TOPK, EF=1152]` in ink_group_act
+4. `trellis_rotate_quant_f32<1152,9>` — rotate + quantize activation (per-route:
+   n_b=TOPK, each route has its own rotated vector)
+5. `trellis_mul_mat_id_tb(shared_input=false)` — down matmul → `[T, TOPK, H=2304]`
+6. `moe_scatter_add_f32` — weighted accumulation → `ink_moe_out [T, H]`
+
+**Key stride fix in `trellis_mul_mat_id_tb`:**
+Added `shared_input` parameter to the host wrapper. When true (gate_up path),
+`y_stride_used=0` so all routes for a token read the same rotated input.
+When false (down path), `y_stride_used=y_per_token` so each route reads its
+own per-route activation. Output layout is always `[T, n_used, n_rows]` via
+`d_stride_used=n_rows, d_stride_token=n_used*n_rows`.
+
+**CPU fallback:**
+When `ROCMINFER_CPU_BACKEND=1`, the same pipeline runs on host via
+`trellis_moe_matmul_host` (float dot products). The host function's output
+stride was fixed to `[T, n_used, n_rows]` (was `[T, n_b, n_rows]` which
+collided when n_b=1). The ids indexing was fixed from `[n_used, n_tokens]`
+to `[n_tokens, n_used]` to match the GPU kernel's layout.
+
+**GGUF loader changes:**
+- `InklingLayer` struct: added trellis fields (`trellis_experts`, `tb_data`,
+  `tb_index`, `tb_scale_gu/dn`, `tb_rot_sign/q_gu/dn`, device buffers for
+  pinned metadata + rotated input scratch).
+- `init_inkling()`: detects trellis tensors (`ffn_gate_up_exps.tb_data`),
+  pins all trellis metadata to VRAM, allocates rotate-quant scratch buffers,
+  precomputes token-id LUT for scatter_add.
+- ExpertLayerSpec: trellis layers excluded from WeightCache (null gate_up/down)
+  since tile data is always resident, not LRU-managed.
+
+**Buffer reuse:** ink_group_partial `[T, TOPK, H]` serves as both gate_up
+output (2*EF=2304=H) and down output (H=2304). ink_group_act `[T, TOPK, EF]`
+serves as SiLU activation output. No new device buffers beyond the
+rotate-quant scratch.
+
+**LLM_COMPONENT_MAP.md review (702 papers, 16 components):**
+Key applicable papers:
+- MonoMoE (2609.04244): fused mega-kernel — future: fuse situ_mul + scatter_add
+  into trellis kernels to reduce launch count
+- ExFlow (2401.08383): inter-layer expert affinity — future: improve prefetch
+- PowerInfer (2312.12456): CPU-GPU split — conditional: offload cold trellis
+  tiles when VRAM insufficient
+- D²MoE (2504.15299): dual routing — future: learned TOPK reduction
+
+Review saved at `docs/research/LLM_COMPONENT_MAP_REVIEW.md`.
+Source map copied to `docs/research/LLM_COMPONENT_MAP.md`.
+
+**Files:** src/families/inkling2/layers.h (trellis fields),
+src/families/inkling2/forward.cpp (loader + init + token_ids LUT),
+src/runtime/gguf_runtime_impl.h (GPU dispatch + CPU fallback + buffer decls),
+src/ops/ggml_ops.hip (shared_input stride fix),
+src/ops/ggml_kernels.h (shared_input param declaration),
+src/ops/ggml_host.h (CPU output stride + ids layout fix),
+docs/research/NEUTRINO2_SUPPORT.md (integration status → implemented),
+docs/research/LLM_COMPONENT_MAP_REVIEW.md (new),
+docs/research/LLM_COMPONENT_MAP.md (user-attached, copied to workspace).

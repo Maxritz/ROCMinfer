@@ -98,6 +98,17 @@ void GenericRuntime::Impl::init_inkling() {
         ink_group_partial = DeviceBuffer::allocate(
             std::size_t(chunk_capacity) * std::size_t(c.top_k) * std::size_t(c.hidden) * 4u,
             "ink_group_partial");
+        // Trellis token-id LUT: token_ids[t*TOPK + u] = t (filled once, reused per chunk).
+        {
+            std::vector<std::int32_t> tids(
+                static_cast<std::size_t>(chunk_capacity) * static_cast<std::size_t>(c.top_k));
+            for (int t = 0; t < chunk_capacity; ++t)
+                for (int u = 0; u < c.top_k; ++u)
+                    tids[static_cast<std::size_t>(t) * c.top_k + u] = t;
+            ink_tb_token_ids_dev = DeviceBuffer::allocate(tids.size() * 4, "ink_tb_token_ids");
+            ROCMINFER_HIP_CHECK(hipMemcpy(ink_tb_token_ids_dev.data(), tids.data(),
+                                          tids.size() * 4, hipMemcpyHostToDevice));
+        }
         configure_device_moe(c.layers, c.experts, c.top_k, chunk_capacity * c.top_k);
         configure_grouped_moe(std::size_t(chunk_capacity) * std::size_t(c.top_k));
         const std::size_t T = std::max<std::size_t>(static_cast<std::size_t>(chunk_capacity), 8u);
@@ -120,15 +131,42 @@ void GenericRuntime::Impl::init_inkling() {
             w.attn_gate = &tensor(p + "attn_gate.weight");
             w.attn_sink_proj = &tensor(p + "attn_sink_proj.weight");
             w.ffn_gate_inp = &tensor(p + "ffn_gate_inp.weight");
-            w.ffn_gate_up = &tensor(p + "ffn_gate_up_exps.weight");
-            w.ffn_down = &tensor(p + "ffn_down_exps.weight");
-            if (w.ffn_gate_up->nbytes % std::uint64_t(c.experts) != 0 ||
-                w.ffn_down->nbytes % std::uint64_t(c.experts) != 0)
-                throw std::runtime_error("inkling2: expert bank not divisible");
-            w.gu_slice_bytes = w.ffn_gate_up->nbytes / std::uint64_t(c.experts);
-            w.down_slice_bytes = w.ffn_down->nbytes / std::uint64_t(c.experts);
-            if (w.ffn_gate_up->nbytes == 0 || w.ffn_down->nbytes == 0)
-                throw std::runtime_error("inkling2: expert bank empty");
+            // Trellis-coded experts (Fermion/Neutrino-2 packed format): when the
+            // packed GGUF replaces ffn_gate_up_exps/ffn_down_exps with tb_data +
+            // tb_index + tb_scale + rotation params, detect and load them here.
+            // The router (ffn_gate_inp) and routing logic are unchanged.
+            if (gguf.has_tensor(p + "ffn_gate_up_exps.tb_data")) {
+                w.trellis_experts = true;
+                w.tb_data = &tensor(p + "ffn_gate_up_exps.tb_data");
+                w.tb_index = &tensor(p + "ffn_gate_up_exps.tb_index");
+                w.tb_scale_gu = &tensor(p + "ffn_gate_up_exps.tb_scale");
+                w.tb_scale_dn = &tensor(p + "ffn_down_exps.tb_scale");
+                if (gguf.has_tensor(p + "ffn_gate_up_exps.tb_rot_sign")) {
+                    w.tb_rot_sign_gu = &tensor(p + "ffn_gate_up_exps.tb_rot_sign");
+                    w.tb_rot_q_gu = &tensor(p + "ffn_gate_up_exps.tb_rot_q");
+                }
+                if (gguf.has_tensor(p + "ffn_down_exps.tb_rot_sign")) {
+                    w.tb_rot_sign_dn = &tensor(p + "ffn_down_exps.tb_rot_sign");
+                    w.tb_rot_q_dn = &tensor(p + "ffn_down_exps.tb_rot_q");
+                }
+                // Stub gate_up/down pointers so the pin/prefetch logic doesn't crash;
+                // the actual expert data lives in tb_data. The trellis dispatch path
+                // reads tb_* directly and never dereferences ffn_gate_up/ffn_down rows.
+                w.ffn_gate_up = w.tb_data;
+                w.ffn_down = w.tb_data;
+                w.gu_slice_bytes = 0;
+                w.down_slice_bytes = 0;
+            } else {
+                w.ffn_gate_up = &tensor(p + "ffn_gate_up_exps.weight");
+                w.ffn_down = &tensor(p + "ffn_down_exps.weight");
+                if (w.ffn_gate_up->nbytes % std::uint64_t(c.experts) != 0 ||
+                    w.ffn_down->nbytes % std::uint64_t(c.experts) != 0)
+                    throw std::runtime_error("inkling2: expert bank not divisible");
+                w.gu_slice_bytes = w.ffn_gate_up->nbytes / std::uint64_t(c.experts);
+                w.down_slice_bytes = w.ffn_down->nbytes / std::uint64_t(c.experts);
+                if (w.ffn_gate_up->nbytes == 0 || w.ffn_down->nbytes == 0)
+                    throw std::runtime_error("inkling2: expert bank empty");
+            }
             if (w.full) {
                 w.q_inp_norm = &tensor(p + "attn_q_inp_norm.weight");
                 w.k_inp_norm = &tensor(p + "attn_k_inp_norm.weight");
@@ -363,13 +401,52 @@ void GenericRuntime::Impl::init_inkling() {
                 }
             }
         }
+        // Trellis-coded expert support (Fermion/Neutrino-2 packed format).
+        // Pin the shared codebook + per-layer tile data/index/scale/rotation
+        // into VRAM so the HIP trellis kernels can read them directly.
+        if (gguf.has_tensor("trellis_codebook.weight")) {
+            ink_trellis_codebook = &tensor("trellis_codebook.weight");
+            cache->pin_tensor(*ink_trellis_codebook);
+            ink_has_trellis = true;
+            for (int l = 0; l < c.layers; ++l) {
+                auto& w = ink_layers[static_cast<std::size_t>(l)];
+                if (!w.trellis_experts) continue;
+                // Pin tile data + metadata so they're in VRAM for the kernels.
+                cache->pin_tensor(*w.tb_data);
+                cache->pin_tensor(*w.tb_index);
+                cache->pin_tensor(*w.tb_scale_gu);
+                cache->pin_tensor(*w.tb_scale_dn);
+                if (w.tb_rot_sign_gu) cache->pin_tensor(*w.tb_rot_sign_gu);
+                if (w.tb_rot_q_gu) cache->pin_tensor(*w.tb_rot_q_gu);
+                if (w.tb_rot_sign_dn) cache->pin_tensor(*w.tb_rot_sign_dn);
+                if (w.tb_rot_q_dn) cache->pin_tensor(*w.tb_rot_q_dn);
+                // Allocate rotated+quantized input scratch.
+                // gu: one rotated vector per token (shared across routes).
+                //   y_stride = n_tiles + n_cols/4 = 4 + 576 = 580 uint32s per token.
+                // dn: one rotated vector per (token, route) pair (per-route activation).
+                //   y_stride = 2 + 288 = 290 uint32s, TOPK vectors per token.
+                const int gu_y_stride = 4 + 576;
+                const int dn_y_stride = 2 + 288;
+                const std::size_t gu_y_bytes =
+                    std::size_t(chunk_capacity) * gu_y_stride * 4;
+                const std::size_t dn_y_bytes =
+                    std::size_t(chunk_capacity) * std::size_t(c.top_k) * dn_y_stride * 4;
+                w.tb_y_gu_dev = DeviceBuffer::allocate(gu_y_bytes, "ink_tb_y_gu");
+                w.tb_y_dn_dev = DeviceBuffer::allocate(dn_y_bytes, "ink_tb_y_dn");
+            }
+        }
         std::vector<WeightCache::ExpertLayerSpec> specs(static_cast<std::size_t>(c.layers));
         for (int l = 0; l < c.layers; ++l) {
             const rocminfer::families::inkling2::InklingLayer& w = ink_layers[static_cast<std::size_t>(l)];
             WeightCache::ExpertLayerSpec sp;
             sp.experts = c.experts;
-            sp.gate_up = w.ffn_gate_up;
-            sp.down = w.ffn_down;
+            // Trellis-coded experts bypass the WeightCache entirely: tile data is
+            // pinned at init and decoded on-the-fly during matmul. Leave gate_up/down
+            // null so configure_experts / preload_all_experts_vram skip these layers.
+            if (!w.trellis_experts) {
+                sp.gate_up = w.ffn_gate_up;
+                sp.down = w.ffn_down;
+            }
             specs[static_cast<std::size_t>(l)] = sp;
         }
         loaded_profile_ = load_route_profile(specs);

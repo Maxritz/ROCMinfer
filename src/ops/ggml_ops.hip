@@ -20236,16 +20236,25 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
                             const std::uint32_t* map, float* dst,
                             int n_rows, int n_tiles, int n_used, int n_b,
                             int n_tokens, int n_as, bool grouped,
-                            hipStream_t stream) {
+                            hipStream_t stream, bool shared_input) {
     if (n_tokens <= 0 || n_rows <= 0) return;
     const int n_groups = grouped ? (map ? static_cast<int>(map[0]) : 0) : n_tokens * n_used;
     if (n_groups <= 0) return;
-    const int y_stride_used = n_tiles + (576 * n_tiles) / 4;
+    // y stride: shared_input=true → one rotated vector per token (gate_up path,
+    //   input is ffn_normed, same for all routes). y_stride_used=0.
+    // shared_input=false → one rotated vector per (token, route) pair (down path,
+    //   input is per-route activation). y_stride_used=y_per_token.
+    // dst layout: always [n_tokens, n_used, n_rows].
+    const int y_per_token = n_tiles + (576 * n_tiles) / 4;
+    const int y_stride_used = shared_input ? 0 : y_per_token;
+    const int y_stride_token = shared_input ? y_per_token : (n_b * y_per_token);
+    const int d_stride_used = n_rows;
+    const int d_stride_token = n_used * n_rows;
     dim3 grid(n_rows, n_groups, 1);
     trellis_mul_mat_id_tb_kernel<<<grid, 64, 0, stream>>>(
         data, y, ids, index, scale, codebook, map, dst,
         n_rows, n_tiles, n_used, n_b, n_tokens, n_as, grouped,
-        n_used, y_stride_used, n_b * y_stride_used, n_rows, n_b * n_rows,
+        n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token,
         grouped && map ? static_cast<int>(map[0]) : 0);
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }

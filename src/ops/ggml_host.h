@@ -1108,7 +1108,7 @@ inline void trellis_moe_matmul_host(
     std::vector<std::vector<std::pair<int, int>>> uses(static_cast<std::size_t>(n_as));
     for (int t = 0; t < n_tokens; ++t) {
         for (int u = 0; u < n_used; ++u) {
-            const int id = ids[static_cast<std::size_t>(u) * n_tokens + t];
+            const int id = ids[static_cast<std::size_t>(t) * n_used + u];
             if (id >= 0 && id < n_as)
                 uses[static_cast<std::size_t>(id)].emplace_back(t, u);
         }
@@ -1139,8 +1139,8 @@ inline void trellis_moe_matmul_host(
             }
             for (std::size_t i = 0; i < uses[static_cast<std::size_t>(a)].size(); ++i) {
                 const auto [t, u] = uses[static_cast<std::size_t>(a)][i];
-                out[static_cast<std::size_t>(t) * n_b * n_rows +
-                    static_cast<std::size_t>(n_b == 1 ? 0 : u) * n_rows + r] =
+                out[static_cast<std::size_t>(t) * n_used * n_rows +
+                    static_cast<std::size_t>(u) * n_rows + r] =
                     sums[i] * scales[r];
             }
         }

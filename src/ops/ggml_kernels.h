@@ -564,12 +564,16 @@ void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
                                int n_tokens, hipStream_t stream);
 
 // Trellis-coded MoE matmul: decode expert tiles on-the-fly and multiply.
+// shared_input=true: one rotated vector per token, shared across all routes
+//   (gate_up path — input is ffn_normed, same for all experts).
+// shared_input=false: one rotated vector per (token, route) pair
+//   (down path — input is the per-route activation, different per expert).
 void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
                             const std::int32_t* ids, const std::int32_t* index,
                             const float* scale, const std::uint32_t* codebook,
                             const std::uint32_t* map, float* dst,
                             int n_rows, int n_tiles, int n_used, int n_b,
                             int n_tokens, int n_as, bool grouped,
-                            hipStream_t stream);
+                            hipStream_t stream, bool shared_input = true);
 
 } // namespace rocminfer::ops::ggml
