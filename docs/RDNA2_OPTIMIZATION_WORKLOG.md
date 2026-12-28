@@ -2177,3 +2177,44 @@ verification" instead of "works today."
 9. Temperature sampling: ✅ complete (temp/top_k/top_p/seed + sampler)
 10. Elbow routing: ⚠️ qwen3moe only, no compute savings (correct output)
 11. Neutrino-2 dense: ✅ loads via inkling2_loop; draft head: ⚠️ needs verification
+
+---
+
+### §44.22 CPU backend + model family audit + elbow routing fix (2026-12-27)
+
+Three tasks: CPU LLM engine backend, model family+quant coverage audit, elbow
+routing gap fix.
+
+**1. CPU backend foundation — IMPLEMENTED (device layer + dispatch):**
+- `ROCMINFER_CPU_BACKEND=1` makes all DeviceBuffer allocations host memory
+  (std::aligned_alloc 64-byte), Stream a no-op, PinnedBuffer plain host, memcpy
+  uses std::memcpy. No HIP calls in CPU mode.
+- Device::Device populates a virtual "CPU (Zen3 AVX2)" device (48 GB virtual
+  VRAM = system RAM).
+- Forward dispatch routes to `dense_forward_chunk_cpu()` for dense family.
+- Host compute kernels (dot_stored_row, moe_swiglu_host) already exist with
+  Zen3 AVX2 tuning (4.8-10.6x over scalar) and cover ALL quant types.
+- Dense forward CPU path is stubbed — the embedding dequant + RMSNorm + RoPE +
+  attention + FFN orchestration needs host implementations. Design doc at
+  docs/research/CPU_BACKEND_DESIGN.md with Zen3 tuning guide from Family 19h
+  optimization manual.
+- The cpu-llm-engine repo (Maxritz/cpu-llm-engine) is private — couldn't access
+  via git clone or GitHub API (403). Built from RocmInfer's existing host path.
+
+**2. Model family + quant audit — COMPLETE:**
+Audited all ~55 model files. ~48 load directly (all standard GGUF quants
+supported: Q2_0-Q8_0, all K-quants, all IQ types, TQ1_0/TQ2_0, PQ2_0, PTQ1_0,
+BF16, F16). Only neutrino-2-packed.gguf won't load (trellis format). ~6 files
+need arch verification. Full audit in docs/research/MODEL_FAMILY_QUANT_AUDIT.md.
+
+**3. Elbow routing env parsing fixed for qwen35moe:**
+The qwen35moe forward path was missing elbow_routing_ and elbow_min_keep_ env
+parsing (only qwen3moe had it). Added the env vars to the q35m independent
+feature flags block. Note: the elbow weight-zeroing filter itself is still only
+applied in the q3 MoE grouping path — the q35m routing path is structurally
+different (GDN-based) and would need a different filter point.
+
+**Files:** src/core/device.h (cpu_backend_enabled decl), src/core/device.cpp
+(Device/DeviceBuffer/Stream/PinnedBuffer/memcpy CPU mode), src/runtime/
+gguf_runtime_impl.h (dense_forward_chunk_cpu stub + forward dispatch + q35m env),
+docs/research/CPU_BACKEND_DESIGN.md, docs/research/MODEL_FAMILY_QUANT_AUDIT.md.

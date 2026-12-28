@@ -12,7 +12,22 @@ std::atomic<std::uint64_t> g_alloc_calls{0};
 std::atomic<std::uint64_t> g_alloc_bytes{0};
 std::atomic<std::uint64_t> g_alloc_live{0};
 std::atomic<std::uint64_t> g_alloc_live_bytes{0};
+
+bool g_cpu_backend_initialized = false;
+bool g_cpu_backend = false;
+
+void init_cpu_backend() {
+    if (g_cpu_backend_initialized) return;
+    g_cpu_backend_initialized = true;
+    const char* env = std::getenv("ROCMINFER_CPU_BACKEND");
+    g_cpu_backend = (env && *env && env[0] != '0');
+}
 } // namespace
+
+bool cpu_backend_enabled() noexcept {
+    if (!g_cpu_backend_initialized) init_cpu_backend();
+    return g_cpu_backend;
+}
 
 DeviceAllocationStats device_allocation_stats() noexcept {
     DeviceAllocationStats s;
@@ -24,6 +39,32 @@ DeviceAllocationStats device_allocation_stats() noexcept {
 }
 
 Device::Device(int device_id) : id_(device_id) {
+    if (cpu_backend_enabled()) {
+        // CPU backend: no GPU required. Populate facts for a "virtual" device
+        // so the rest of the engine (budget planning, trace) can proceed.
+        facts_.device = 0;
+        facts_.name = "CPU (Zen3 AVX2)";
+        facts_.gfx = "cpu";
+        facts_.hip_runtime_version = 0;
+        facts_.hip_driver_version = 0;
+        facts_.compute_units = 0;
+        facts_.warp_size = 64;
+        // Use available system RAM as "VRAM" (capped at 48 GB for planning).
+        std::size_t ram = 48ull * (1ull << 30);
+        facts_.vram_total = ram;
+        facts_.vram_free = ram;
+        facts_.l2_bytes = 0;
+        facts_.shared_block_bytes = 0;
+        facts_.max_threads_block = 0;
+        facts_.regs_block = 0;
+        facts_.can_map_host = true;
+        facts_.cooperative_launch = false;
+        facts_.clock_khz = 0;
+        facts_.mem_clock_khz = 0;
+        facts_.bus_width_bits = 0;
+        facts_.hsa_override = "";
+        return;
+    }
     int count = 0;
     ROCMINFER_HIP_CHECK(hipGetDeviceCount(&count));
     if (count <= 0) throw std::runtime_error("no ROCm-capable device detected");
@@ -67,12 +108,16 @@ std::unique_ptr<Stream> Device::create_stream() const {
 }
 
 Stream::Stream(const Device&) {
-    ROCMINFER_HIP_CHECK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
+    if (!cpu_backend_enabled())
+        ROCMINFER_HIP_CHECK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
 }
 Stream::~Stream() {
-    if (stream_) (void)hipStreamDestroy(stream_);
+    if (stream_ && !cpu_backend_enabled()) (void)hipStreamDestroy(stream_);
 }
-void Stream::synchronize() const { ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream_)); }
+void Stream::synchronize() const {
+    if (cpu_backend_enabled()) return; // everything is synchronous
+    ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream_));
+}
 void Stream::wait_event(const Event& event) const {
     ROCMINFER_HIP_CHECK(hipStreamWaitEvent(stream_, event.event_, 0));
 }
@@ -131,7 +176,15 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
     DeviceBuffer b;
     b.label_ = label ? label : "";
     b.bytes_ = bytes;
-    if (bytes) ROCMINFER_HIP_CHECK(hipMalloc(&b.ptr_, bytes));
+    if (bytes) {
+        if (cpu_backend_enabled()) {
+            // CPU backend: aligned host allocation (64-byte for AVX2 alignment).
+            b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
+            if (!b.ptr_) throw std::runtime_error("CPU backend: allocation failed");
+        } else {
+            ROCMINFER_HIP_CHECK(hipMalloc(&b.ptr_, bytes));
+        }
+    }
     g_alloc_calls.fetch_add(1, std::memory_order_relaxed);
     g_alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
     g_alloc_live.fetch_add(1, std::memory_order_relaxed);
@@ -140,7 +193,11 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
 }
 void DeviceBuffer::release() {
     if (ptr_) {
-        (void)hipFree(ptr_);
+        if (cpu_backend_enabled()) {
+            std::free(ptr_);
+        } else {
+            (void)hipFree(ptr_);
+        }
         ptr_ = nullptr;
     }
     if (bytes_) {
@@ -150,7 +207,13 @@ void DeviceBuffer::release() {
     bytes_ = 0;
 }
 void DeviceBuffer::zero(const Stream& stream) const {
-    if (ptr_ && bytes_) ROCMINFER_HIP_CHECK(hipMemsetAsync(ptr_, 0, bytes_, stream.handle()));
+    if (ptr_ && bytes_) {
+        if (cpu_backend_enabled()) {
+            std::memset(ptr_, 0, bytes_);
+        } else {
+            ROCMINFER_HIP_CHECK(hipMemsetAsync(ptr_, 0, bytes_, stream.handle()));
+        }
+    }
 }
 
 PinnedBuffer::~PinnedBuffer() { release(); }
@@ -178,6 +241,14 @@ PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
 }
 PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
     PinnedBuffer b;
+    if (cpu_backend_enabled()) {
+        b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
+        if (!b.ptr_) throw std::runtime_error("CPU backend: pinned allocation failed");
+        b.device_ptr_ = b.ptr_; // same pointer — no device/host split
+        b.bytes_ = bytes;
+        b.mapped_ = true;
+        return b;
+    }
     ROCMINFER_HIP_CHECK(hipHostMalloc(&b.ptr_, bytes, flags));
     b.bytes_ = bytes;
     if (flags & hipHostMallocMapped) {
@@ -188,7 +259,11 @@ PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
 }
 void PinnedBuffer::release() {
     if (ptr_) {
-        (void)hipHostFree(ptr_);
+        if (cpu_backend_enabled()) {
+            std::free(ptr_);
+        } else {
+            (void)hipHostFree(ptr_);
+        }
         ptr_ = nullptr;
         device_ptr_ = nullptr;
         bytes_ = 0;
@@ -198,16 +273,19 @@ void PinnedBuffer::release() {
 
 void memcpy_h2d(void* dst, const void* src, std::size_t bytes, hipStream_t stream, bool async) {
     if (!bytes) return;
+    if (cpu_backend_enabled()) { std::memcpy(dst, src, bytes); return; }
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream));
     if (!async) ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream));
 }
 void memcpy_d2h(void* dst, const void* src, std::size_t bytes, hipStream_t stream, bool async) {
     if (!bytes) return;
+    if (cpu_backend_enabled()) { std::memcpy(dst, src, bytes); return; }
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, stream));
     if (!async) ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream));
 }
 void memcpy_d2d(void* dst, const void* src, std::size_t bytes, hipStream_t stream, bool async) {
     if (!bytes) return;
+    if (cpu_backend_enabled()) { std::memcpy(dst, src, bytes); return; }
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream));
     if (!async) ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream));
 }
