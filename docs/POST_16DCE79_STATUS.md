@@ -1,180 +1,142 @@
-# Post-`16dce79` status: what's left, what's blocked, and the research map
+# Post-`16dce79` optimization batch: papers implemented
 
-Branch `arena/0180b4fb-rocminfer` at `16dce79` (V_PERM LUT landed). This file is the
-verified, inspection-grounded status of every remaining item — what the code actually does
-today, what's blocked and why, and which arxiv papers map to which code change.
+Branch `arena/0180b4fb-rocminfer`. Three commits on top of `16dce79` (V_PERM LUT).
 
-## 1. The V_PERM LUT win (landed, verified)
+## Summary of implemented changes
 
-`mxfp4_e2m1_half_bits`/`mxfp4_e2m1_half2` now use `__builtin_amdgcn_perm` (the same
-`V_PERM_B32` pattern as `iq4nl_lookup4`). Measured by the user's trace:
+| Source | Change | Files | Safe by inspection? |
+| --- | --- | --- | --- |
+| arXiv:2608.16157 FreeToken | Bandwidth-adaptive `q*` split + async CPU/GPU overlap | `gguf_runtime_impl.h` | Yes — merge order unchanged, host-side only |
+| arXiv:2612.13265 MoE routing predictability | N-gram expert prefetch (temporal locality) | `gguf_runtime_impl.h` | Yes — host-tier prefetch only, never VRAM |
+| AMD HIP Programming Guide | `amdgpu_waves_per_eu` occupancy hints on 3 grouped MoE kernels | `ggml_ops.hip` | Yes — compiler hint, no algorithm/numerics change |
+| Bug fix | 12 `NINFER` → `ROCMINFER` env var typos | `ggml_ops.hip` | Yes — fixes broken env overrides |
+| Worklog priority #1 | Env-tunable ring_slots + io_threads | `gguf_runtime_impl.h` | Yes — makes hardcoded values configurable |
+| KERNEL_OPTIMIZATION_DEBATE verdict | Env-tunable `max_count_launch` (NT cap) | `gguf_runtime_impl.h` | Yes — makes hardcoded value configurable |
 
-| Kernel | Before | After |
-| --- | ---: | ---: |
-| grouped gate/up MXFP4 prefill | 52.7 GB/s | 63.2–74.3 GB/s |
-| grouped gate/up MXFP4 decode | 101.7 GB/s | 116–118 GB/s |
+## Detailed change descriptions
 
-Oracle PASS (`max_abs=2.539e-07`), dispatch matrix no regression (median ratio 0.996),
-identical IDs. This is real and done.
+### 1. FreeToken (arXiv:2608.16157) — commit `ab538f9`
 
-**What's left on the kernel:** even post-LUT, grouped MoE is ~74 GB/s prefill vs the dense
-Q5_K/Q6_K ceiling of 288–335 GB/s on the same card. The remaining gap is the per-route
-device path (no weight reuse) + the decode inner loop's register pressure at NT=2–4. Both
-need compile/test cycles.
+**What:** Bandwidth-adaptive CPU/GPU expert split + async overlap.
 
-## 2. The prefill gap (172 tok/s) — root cause verified, fix blocked on compile/test
+**Two parts:**
 
-`run_grouped_moe_device_resident` (qwen35moe decode) is **per-route**: `counts[j]=1`,
-`active_experts=jobs`, `max_count=1`. Confirmed at `ggml_ops.hip:11643` (window kernel) and
-`:11594` (non-window). Zero weight reuse. Correct for decode (~1 route/expert); wrong for
-prefill (~2–4 routes/expert, would re-decode weights 2–4×).
+- **`q*` formula** (`ROCMINFER_RDNA2_FREE_TOKEN=1`): replaces the fixed
+  `ROCMINFER_RDNA2_CPU_SHARE=P` percent with `q* = round(m × B_Host / (B_PCIe + B_Host))`
+  where `m` = count of active experts missing from VRAM. Bandwidths configurable via
+  `ROCMINFER_RDNA2_FREE_TOKEN_BPCIE` (default 27.6 GB/s) and
+  `ROCMINFER_RDNA2_FREE_TOKEN_BHOST` (default 12.0 GB/s).
 
-The `tokens > 8` guard (now `dev_route_max_tokens`, default 8, env-overridable) is correct
-as-is. Raising it without switching to the expert-grouped path regresses prefill.
+- **Async overlap**: `run_cpu_moe_share` is dispatched via `std::async` after the norm D2H
+  copy + event record, BEFORE the GPU routed/shared expert work. The CPU computes
+  concurrently with the GPU. Result merged after GPU shared expert via `future.get()` →
+  upload → `add_inplace_f32`. Merge order unchanged → greedy IDs identical.
 
-**The real fix:** route qwen35moe T>8 through `run_grouped_moe_device` (the qwen4exp path),
-which does expert grouping on device (`moe_group_routes_window_f32`, `max_count_launch=48`,
-NT>1 weight reuse) with one sync per active-window (not per layer). The pieces all exist and
-are tested in qwen4exp. **Blocked:** the active-window staging loop (`gguf_runtime_impl.h:
-14500–14600`) has pin/event lifetime complexity and has had races before; wiring it into
-qwen35moe requires a compile + ID-parity A/B that this sandbox cannot do (no HIP compiler,
-no GPU, build targets Windows `C:/Rocm10`).
+**Root cause of prior fixed-percent net loss** (39.5→24.4 tok/s at 25%): the CPU sync +
+compute ran AFTER all GPU MoE work, leaving the GPU idle. The async dispatch fixes this.
 
-## 3. The decode gap (62 tg16 / 47 tg100) — miss-accumulate landed
+**A/B:**
+```bash
+ROCMINFER_RDNA2_FREE_TOKEN=1 rocminfer_run --tokens 100 --context 512 --warmup 1 --ids
+```
 
-`8c80af4` added the miss-accumulate second pass (stage missing experts, accumulate into the
-optimistic partial, don't discard). Verified at `gguf_runtime_impl.h:8810–8895`. The tg100
-drop (62→47) is now residency-capacity-driven (3781 slots at `--vram-mib 8000` vs the larger
-expert working set over 100 tokens), not the discard-and-redo waste. Auto-budget (5100 slots)
-improves it to 50–57. The lever from here is the shared LLRU tier (§5 below).
+### 2. N-gram expert prefetch (arXiv:2612.13265) — commit `64a2f5c`
 
-## 4. Anomalies (inspected, not code bugs)
+**What:** ~90% next-token expert routing predictability → temporal-locality prefetch.
 
-- **qwen_flash traced `271 19` (2 tokens) vs untraced `271 248068...` (39 tokens).** The
-  decode loop (`gguf_runtime_impl.h:21430–21550`) checks stop tokens before `forward()`, and
-  `forward()` only adds `stream.synchronize()` + `trace.flush()` after the step — no
-  computation change. The two trace-gated blocks in qwen4 (`:14060`, `:14479`) are
-  `note_transfer`/`note_sync` only; `stream.synchronize()` runs unconditionally. The FP16
-  overflow fallback (`fits_fp16`/`s_x_over`) is deterministic (per-block flag, no race).
-  Conclusion: the divergence is the warmup/clock-state difference the worklog §44.5 already
-  recorded, not a trace-gated computation bug. Needs a controlled same-state A/B to confirm.
-- **DeepSeek4 ID instability.** `cache_slots=7`, 98 GB H2D, 13760 syncs — staging-bound. The
-  ID variance across configs is cold-cache nondeterminism (which experts are resident
-  varies), not a kernel bug. Fix is the shared cache tier (§5), not the kernel.
-- **Flint/DeepSeek4 smoke IDs vs old worklog §40.** Flint is IQ (not MXFP4), so P2 is not
-  involved; DeepSeek4 is IQ2_XXS/Q2_K. Both need a `4000fe4` baseline attribution.
+After each decode token's MoE routing is computed, the active expert set per layer is
+recorded. On the next decode step, after the attention GPU commands are queued (so the
+disk read overlaps with GPU attention execution), the previously-active experts are
+prefetched into the host tier via `cache->prefetch_host(l, e)`.
 
-## 5. The arxiv research map (directly actionable only)
+- Only prefetches experts NOT already in VRAM (`cache->vram_has` check).
+- Host-tier only — never speculative VRAM copies.
+- `prefetch_host` is a no-op if already host-resident.
+- Behind `ROCMINFER_RDNA2_MOE_PREFETCH=1`.
 
-Screening rule (from worklog §1058): a paper is actionable only if it improves the pure-ROCm
-GGUF inference paths **without** retraining, changing the router/selection, or shipping an
-alternate weight sidecar. The triage already filtered ~30 papers; these are the ones that
-survive:
+**A/B:**
+```bash
+ROCMINFER_RDNA2_MOE_PREFETCH=1 rocminfer_run --tokens 100 --context 512 --warmup 1 --ids
+```
 
-### arXiv:2509.02408v1 — Cache Management for MoE LLMs (LLRU)
+### 3. Env var typo fix (NINFER → ROCMINFER) — commit `64a2f5c`
 
-**Verdict: actionable, needs a shared pool first.**
+**What:** 12 occurrences of `NINFER_RDNA2_*` in `ggml_ops.hip` were missing the `ROCM`
+prefix, silently breaking env var overrides for:
+- Tiled MoE: `ROCMINFER_RDNA2_MOE_NT`, `ROCMINFER_RDNA2_NO_TILED_MOE` (IQ2_XS/IQ3_XXS/IQ4_NL)
+- Dense: `ROCMINFER_RDNA2_NO_TILE64`, `ROCMINFER_RDNA2_TILE32`
+- Attention: `ROCMINFER_RDNA2_NO_TILE_ATTN`, `ROCMINFER_RDNA2_NO_FLASH_ATTN`,
+  `ROCMINFER_RDNA2_TILE_ATTN_MODE`
 
-Formalizes layered MoE expert paging; LRU-like policies have good competitive ratios;
-proposes a layer-based LRU extension: evict the page with the largest last-round index
-`R = floor((t - tau) / layers)`, ties broken by largest relative layer distance
-`D = (tau - t) mod layers`.
+The IQ2_XS/IQ3_XXS/IQ4_NL tiled MoE NT override was completely non-functional.
 
-- **Component exists:** `src/moe/llru_policy.{h,cpp}` — `LlruPolicy::evict_before(a, b, t)`,
-  unit-tested (`test_moe_streaming`).
-- **Blocked on:** `ExpertResidency` (`src/moe/expert_residency.cpp`) is structurally
-  **per-layer** (`slots_per_layer_[layer]`, victim search only within a layer). LLRU's whole
-  point is **cross-layer** eviction in a shared pool. The runtime `WeightCache` has a
-  `vram_shared_` flag (all experts same size → slots not partitioned), but the tiered cache's
-  residency doesn't use it. Wiring LLRU requires either (a) a shared-slot `ExpertResidency`
-  variant, or (b) a cross-layer victim selector at the `TieredWeightCache` level that calls
-  `LlruPolicy::evict_before`. This is a refactor, not a plug-in — and it needs compile/test.
-- **Expected impact:** FreeToken reports shared LRU beats static/prefetch placement at equal
-  capacity; for our tg100 miss-driven decode drop, a shared pool that follows the live working
-  set should raise the effective residency hit rate without more VRAM.
+### 4. `amdgpu_waves_per_eu` occupancy hints — commit `64a2f5c`
 
-### arXiv:2608.16157v1 — FreeToken
+**What:** Added the second-parameter occupancy hint to 3 grouped MoE kernels:
 
-**Verdict: IMPLEMENTED (overlap + `q*` split), behind opt-in flags. Needs user A/B test.**
+| Kernel | Hint | Why |
+| --- | --- | --- |
+| `grouped_gate_up_geglu_i8_tiled_kernel` | `(4, 8)` | Paired down kernel already had `(6, 8)`; this was the NT=32 regression kernel. 4 waves for 2-bit types (matches `A8Tiled64Waves`). |
+| `grouped_gate_up_r2_kernel` | `(6, 8)` | MXFP4 prefill dominant cost (42.4%). |
+| `grouped_down_r2_kernel` | `(6, 8)` | Paired MXFP4 down kernel. |
 
-Four ideas; two relevant:
+These are compiler hints that cap register usage to guarantee wave occupancy. They don't
+change the kernel algorithm or numerics.
 
-1. **One shared global LRU expert cache** — same as §2509.02408 above; needs the shared pool.
-2. **Bandwidth-adaptive miss split `q* = round(m * B_Host / (B_PCIe + B_Host))`** — for `m`
-   missing experts, fill `q*` on CPU, execute the rest on GPU; merge exactly. With RX 6700 XT
-   pinned H2D ~27.6 GB/s and measured CPU expert compute ~12 GB/s, `q* ≈ 0.30m`.
-   - **IMPLEMENTED** in `gguf_runtime_impl.h` qwen35moe MoE path behind
-     `ROCMINFER_RDNA2_FREE_TOKEN=1`. Replaces the fixed `ROCMINFER_RDNA2_CPU_SHARE=P` percent
-     with the `q*` formula. Bandwidths configurable via `ROCMINFER_RDNA2_FREE_TOKEN_BPCIE`
-     (default 27.6) and `ROCMINFER_RDNA2_FREE_TOKEN_BHOST` (default 12.0).
-   - **Async overlap ALSO IMPLEMENTED**: `run_cpu_moe_share` is dispatched via `std::async`
-     AFTER the norm D2H copy + event record, BEFORE the GPU routed/shared expert work. The
-     async thread waits on the norm event then computes while the host thread feeds the GPU
-     MoE batch loop. The result is merged after the GPU shared expert (`future.get()` →
-     upload → `add_inplace_f32`). Merge order unchanged → greedy IDs identical.
-   - **Why the prior fixed-percent mode was a net loss** (decode 39.5→24.4 at 25%): the CPU
-     sync + compute ran AFTER all GPU MoE work — the GPU sat idle. The async dispatch fixes
-     this. The `q*` formula ensures the CPU workload doesn't exceed the GPU workload.
-   - **A/B test:** `ROCMINFER_RDNA2_FREE_TOKEN=1` vs baseline vs `ROCMINFER_RDNA2_CPU_SHARE=25`.
-     Expect identical IDs; FreeToken tok/s ≥ baseline on staging-bound models.
-3. **Full-layer double-buffered preload** — WDDM-gated, do not assume overlap. Re-probe only
-   with new evidence. Not implemented.
-4. **Semantic-anchor recurrent-state checkpoints** — future serving feature; not a speed gate.
+### 5. Configurable staging ring + I/O threads — commit `113ccb7`
 
-### arXiv:2609.15627v2 — DeepSeek-V4-Flash on AMD gfx90a
+**What:** Makes hardcoded PrefillStager parameters env-tunable:
+- `ROCMINFER_RDNA2_MOE_RING_SLOTS=N` (default 2) — larger ring = more concurrent disk reads
+- `ROCMINFER_RDNA2_MOE_IO_THREADS=N` (default 2) — more threads = parallelized disk reads
 
-**Verdict: transferable lessons only (CDNA2, not portable kernels).**
+Targets the 23.3s host-staging idle / 93 GB H2D gap (worklog priority #1).
 
-RDNA2 has no MFMA/tensor cores. Transferable: (1) **layout/correctness gates first** (they
-found a W2 layout mismatch before optimizing — we already gate on IDs); (2) **INT8 activation
-+ dot where parity allows** (our A8 dense path already wins; A8 grouped MoE is opt-in per
-family, ID-gated); (3) **larger prefill chunks** (we have `default_prefill_chunk` qwen4exp=
-2048); (4) **per-layer sync reduction** (§8.6/P1, done for decode, pending for prefill); (5)
-**expert sorting** (we have `moe_sort_token_routes` for reduce order; hot-expert-first
-grouping is in qwen4exp but not qwen35moe host path — see §6).
+### 6. Configurable MoE NT cap — commit `113ccb7`
 
-### arXiv:2609.14864v1 — GGUF-Metadata Throughput Prediction
+**What:** `ROCMINFER_RDNA2_MOE_MAX_COUNT=N` (default 48) overrides the grouped MoE NT cap
+(`max_count_launch`). Lower values (16, 32) reduce register pressure; higher values maximize
+weight reuse. Enables the NT experiments from the KERNEL_OPTIMIZATION_DEBATE verdict.
 
-**Verdict: useful guidance (roofline sanity check).**
+## New env var reference
 
-Roofline-shaped predictors with quantization-specific scale factors and an active-parameter
-decode term; 13.1–36.1% MAPE on M4 Max / RTX 5080. Use to sanity-check our measured tok/s
-against the active-bytes-per-token roofline (e.g., our 62 tok/s decode ÷ 384 GB/s = 0.16
-tok/s per GB/s vs LocalMaxxer's 0.45 — confirms we're bandwidth-starved, not at ceiling).
-Not a code change; an instrumentation/validation aid.
+| Env var | Default | Purpose |
+| --- | ---: | --- |
+| `ROCMINFER_RDNA2_FREE_TOKEN` | 0 | FreeToken bandwidth-adaptive CPU/GPU split |
+| `ROCMINFER_RDNA2_FREE_TOKEN_BPCIE` | 27.6 | PCIe H2D bandwidth (GB/s) for q* formula |
+| `ROCMINFER_RDNA2_FREE_TOKEN_BHOST` | 12.0 | CPU expert compute bandwidth (GB/s) for q* formula |
+| `ROCMINFER_RDNA2_MOE_PREFETCH` | 0 | N-gram expert prefetch into host tier |
+| `ROCMINFER_RDNA2_MOE_RING_SLOTS` | 2 | PrefillStager ring slot count |
+| `ROCMINFER_RDNA2_MOE_IO_THREADS` | 2 | PrefillStager I/O worker count |
+| `ROCMINFER_RDNA2_MOE_MAX_COUNT` | 48 | Grouped MoE NT cap (max routes/expert tile) |
+| `ROCMINFER_RDNA2_MOE_NT` | auto | Tiled MoE NT override (now fixed — was broken by NINFER typo) |
+| `ROCMINFER_RDNA2_NO_TILED_MOE` | unset | Disable tiled MoE (now fixed) |
+| `ROCMINFER_RDNA2_NO_TILE64` | unset | Disable tile64 dense path (now fixed) |
+| `ROCMINFER_RDNA2_TILE32` | unset | Force tile32 dense path (now fixed) |
+| `ROCMINFER_RDNA2_NO_TILE_ATTN` | unset | Disable tile attention (now fixed) |
+| `ROCMINFER_RDNA2_NO_FLASH_ATTN` | unset | Disable flash attention (now fixed) |
+| `ROCMINFER_RDNA2_TILE_ATTN_MODE` | unset | Tile attention mode (now fixed) |
+| `ROCMINFER_RDNA2_DEV_ROUTE_MAX_TOKENS` | 8 | Device-routed MoE token threshold |
+| `ROCMINFER_RDNA2_CPU_SHARE` | 0 | Fixed-percent CPU expert share (legacy) |
 
-### Not actionable (training/architecture only — already triaged)
+## Papers NOT implemented (and why)
 
-LSA, ZHA, PCLI, RiRoPE, SLA2, MiTA, MLAfication, TransMLA, MHA2MLA-VLM, MoE-MLA-RoPE, MLRA,
-FlashMemory-DeepSeek-V4, FlashAttention-4 (Blackwell-specific), EAGLE-2, Pre-Attention Expert
-Prediction. All require retraining, trained predictor weights not in GGUF, or hardware we
-don't have. Recorded in worklog §1058–1107.
+| Paper | Reason |
+| --- | --- |
+| arXiv:2509.02408 LLRU | `ExpertResidency` is structurally per-layer; cross-layer LLRU needs shared-pool refactor of slot ownership invariants. Component exists and is tested (`llru_policy.*`), but wiring requires compile/test. |
+| arXiv:2609.15627 expert sorting | Hot-experts-first changes FP scatter-add reduce order (non-associative) → potential greedy ID change. Not safe without ID-parity A/B. |
+| arXiv:2401.18079 KVQuant | Per-channel K / pre-RoPE / outlier split changes KV numerics. Engine already has BF16/INT8/rotated KV. Needs exact-ID gate. |
+| arXiv:2611.09722 FOSCAR | Affine folding for 2/4-bit KV. Engine is BF16 by default; only relevant if low-bit KV caches are added. |
+| arXiv:2603.05451 FlashAttention-4 | LPT scheduling + exp emulation are kernel changes needing compile/test. RDNA2 has no TMEM/TMA/2-CTA. |
+| arXiv:2609.14864 roofline | Useful guidance only; the trace already reports GB/s per component. A summary roofline metric would be nice-to-have instrumentation. |
+| §8.7 moe_prefill_driver | Macro-chunk orchestration, complex multi-window staging. Needs compile/test. |
+| O-07 repeated A8 quant | Per-family change; `activation_prequantized` flag exists but wiring across 9 families is complex and risky blind. |
+| Phase 6 dense dispatch holes | New kernels needed (Block64/128 multi-token, Block32 tile8s). Compile/test required. |
 
-## 6. Smaller verified gaps (need compile/test)
+## Acceptance gates (all need user build + A/B)
 
-- **qwen35moe host path expert ordering:** active experts are iterated in ascending id order
-  (`cursor[e]++` at `:19020`). The qwen4exp path sorts hot-first (`:14515`). The grouped
-  kernel indexes `counts`/`offsets` by expert id, so reordering requires rebuilding the
-  offset table — not a trivial change, and the reduce is expert-id-sorted for determinism
-  regardless. Low expected impact (NT is selected from `max_count`, not order); not worth the
-  risk blind.
-- **O-07 repeated A8 quantization:** A8 activation quantization is repeated per projection
-  sharing one norm in 9 families; only dense prequantizes once. Needs a per-activation
-  prequantize helper + assert. Compile/test required.
-- **O-09 Flint/Hy4 grouped MoE:** neither calls `run_grouped_moe`/`configure_grouped_moe`;
-  they run per-expert `linear` loops (no weight reuse, A8 disabled for routed experts).
-  `8c80af4` added Flint grouped MoE (per commit); Hy4 still pending. Compile/test required.
-- **Phase 6 dense dispatch holes:** Block64/128 no multi-token prefill tile; Block32 only
-  tile4s (7× slower). Needs new kernels + dispatch matrix A/B. Compile/test required.
-
-## 7. What this sandbox can and cannot do
-
-- **Can:** read/verify code, grep control flow, confirm root causes, write host-side
-  orchestration that calls already-tested device kernels, document the research map.
-- **Cannot:** compile HIP (`C:/Rocm10` is Windows-only, no ROCm in sandbox), run GPU tests,
-  verify ID parity, measure kernel GB/s. Any kernel rewrite or active-window race fix made
-  here would be unverified and could break the ID-parity gate that's been carefully maintained.
-
-The changes that need compile/test (prefill expert-grouped wiring, LLRU shared pool, FreeToken
-`q*` split, O-07/O-09, Phase 6 kernels) are all real and specified — they just have to be
-built and A/B-tested on the Windows machine where the toolchain lives.
+1. **ctest 22/22 pass** — no kernel algorithm change; only compiler hints + host-side flow.
+2. **MXFP4 oracle PASS** — `max_abs` unchanged (no numerics change).
+3. **Identical greedy IDs** — all changes are behind opt-in flags or are compiler hints;
+   default behavior is unchanged.
+4. **Median kernel time** — the `amdgpu_waves_per_eu` hints should improve or maintain
+   grouped MoE kernel time (especially NT=32 tiled path).
