@@ -3706,6 +3706,12 @@ struct GenericRuntime::Impl {
     MappedFiles files;
     text::GgufTokenizer tokenizer;
     std::string arch;
+    // V3 §3: Trellis tile layout version for graph cache key inclusion.
+    // "original" = canonical GGUF (word-major tile layout).
+    // "trellis-lane-major-v1" = retiled for coalesced GPU access.
+    // The graph cache key must include this so a retiled model doesn't
+    // reuse a graph captured for the original layout.
+    std::string trellis_layout_version = "original";
     std::unique_ptr<WeightCache> cache;
     // Optional adaptive observer hook (set by engine); receives (layer, active_expert_ids, n).
     std::function<void(int, const int*, const float*, int)> adaptive_moe_route_hook;
@@ -6041,6 +6047,11 @@ struct GenericRuntime::Impl {
         : options(std::move(opts)), device(dev), stream(st), trace(tr), gguf(g),
           files(gguf.part_paths()), tokenizer(gguf) {
         arch = gguf.value("general.architecture").require_string("general.architecture");
+        // V3 §3: Detect trellis tile layout version from GGUF metadata.
+        // Retiled models carry a "trellis.layout_version" key; original models don't.
+        if (gguf.contains("trellis.layout_version"))
+            trellis_layout_version = gguf.value("trellis.layout_version")
+                .require_string("trellis.layout_version");
         // Derive kernel split/tile thresholds from the detected hardware instead of the
         // hardcoded gfx1031 RX 6700 XT count (FULL_DEEP_ANALYSIS Phase 11). HIP reports 20
         // multiProcessors on this 40-CU RX 6700 XT (two CUs per WGP), so scale to CUs; the

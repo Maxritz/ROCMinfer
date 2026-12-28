@@ -199,6 +199,12 @@ add_executable(rocminfer_run tools/run.cpp)
 target_link_libraries(rocminfer_run PRIVATE rocminfer_engine)
 rocminfer_stage_runtime(rocminfer_run)
 
+# Offline lossless trellis tile retiling tool (V3 §3).
+# Retiles trellis-coded expert tiles from word-major to lane-major layout
+# for better GPU memory coalescing. Lossless — round-trip verified.
+add_executable(rocminfer_retile tools/retile.cpp)
+target_include_directories(rocminfer_retile PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
 # OpenAI/Anthropic-compatible server over the engine.
 add_library(rocminfer_httplib INTERFACE)
 target_include_directories(rocminfer_httplib INTERFACE third_party/cpp-httplib)
