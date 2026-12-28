@@ -210,6 +210,7 @@ private:
     std::uint64_t vram_bytes_used_ = 0;
 
     bool configured_ = false;
+    std::vector<unsigned char> layer_active_;      // 0 for dense-only layers with no experts
     std::vector<int> vram_slots_;
     std::vector<int> host_slots_;
     std::vector<std::uint64_t> layer_vram_base_;   // byte offset in vram_base_

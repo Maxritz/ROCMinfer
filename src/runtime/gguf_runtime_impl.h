@@ -1145,15 +1145,16 @@ public:
         // tier is managed by moe::TieredWeightCache (ExpertStore + ExpertResidency + bounded
         // host tier over the expert region of `pool_`).
         tiered_.reset();
-        bool tiered_quota_ok = expert_stride_ > 0 && layers_ > 0;
-        for (std::size_t l = 0; l < layers_ && tiered_quota_ok; ++l)
-            if (vram_quota_[l] <= 0) tiered_quota_ok = false;
+        bool tiered_quota_ok = expert_stride_ > 0 && layers_ > 0 && !active_layers_.empty();
+        for (int l : active_layers_) {
+            if (vram_quota_[static_cast<std::size_t>(l)] <= 0) tiered_quota_ok = false;
+        }
         if (std::getenv("ROCMINFER_RDNA2_NO_TIERED_MOE") == nullptr && requant_bits_ == 0 &&
-            !native_q4k && !vram_shared_ && !host_shared_ && tiered_quota_ok &&
-            active_layers_.size() == layers_) {
+            !native_q4k && !vram_shared_ && !host_shared_ && tiered_quota_ok) {
             std::vector<moe::ExpertLayerLayout> layouts(layers_);
             for (std::size_t l = 0; l < layers_; ++l) {
                 const LayerConfig& c = layer_cfg_[l];
+                if (c.experts <= 0) continue; // dense-only layer: empty layout
                 const ExpertLayerSpec& sp = specs_[l];
                 moe::ExpertLayerLayout lay;
                 lay.layer = static_cast<int>(l);
@@ -5090,6 +5091,10 @@ struct GenericRuntime::Impl {
     PinnedBuffer moe_meta_pin, moe_route_pin;
     int moe_route_max_routes = 0;
     int moe_meta_next_slot = 0;
+    // Completion events for the pinned moe_meta ring slots. The ring is shared across
+    // run_grouped_moe_layer calls (and the Qwen4 T=1 fast path), so a slot must not be
+    // overwritten by the host while its previous H2D copy is still in flight.
+    std::vector<std::unique_ptr<Event>> moe_meta_slot_events_;
     DeviceBuffer i8_xq_dev, i8_sx_dev, i8_sumq_dev;
     DeviceBuffer row_ids_dev;  // persistent gather ids (graph-capture friendly)
     DeviceBuffer decode_pos_dev;  // device-side position for graph-captureable RoPE
@@ -5116,6 +5121,15 @@ struct GenericRuntime::Impl {
     // WeightCache's layer residency version changes.
     DeviceBuffer moe_active_mask_table_dev;
     PinnedBuffer moe_active_mask_table_pin;
+    // Second-pass (missing experts) job table staging + combined route order for the
+    // optimistic device-routed path. Tail slots [jobs, jobs + missing_routes) of the job
+    // buffers keep the resident pass's tables intact while it is still in flight.
+    DeviceBuffer moe_resident_combined_routes_dev;
+    PinnedBuffer moe_resident_miss_pin;
+    // Guards the pinned host sources of the device-routed H2D copies: the host must not
+    // overwrite them while the previous async H2D is still in flight.
+    std::unique_ptr<Event> moe_resident_table_event;
+    std::unique_ptr<Event> moe_resident_miss_event;
     std::vector<std::uint64_t> moe_layer_dev_version;
     std::vector<unsigned char> moe_layer_dev_version_valid;
     std::unique_ptr<Event> moe_resident_route_event;
@@ -5315,6 +5329,9 @@ struct GenericRuntime::Impl {
     DeviceBuffer q35m_output_norm_dev;
     DeviceBuffer q35m_qg, q35m_q, q35m_gate, q35m_k_raw, q35m_v_raw, q35m_attn_out;
     DeviceBuffer q35m_qkvz, q35m_ba, q35m_gated, q35m_gate_buf, q35m_up_buf, q35m_down_buf;
+    // Number of route slots allocated in q35m_gate_buf / q35m_down_buf (T_init * top_k); the
+    // optimistic device-routed MoE path bounds its resident + missing passes by this.
+    int q35m_moe_route_capacity = 0;
     DeviceBuffer q35m_shexp_out, q35m_shexp_gate;
     // CPU expert share (ROCMINFER_RDNA2_CPU_SHARE): pool, pinned norm staging and worker scratch.
     std::unique_ptr<CpuPool> cpu_pool;
@@ -5866,6 +5883,11 @@ struct GenericRuntime::Impl {
         : options(std::move(opts)), device(dev), stream(st), trace(tr), gguf(g),
           files(gguf.part_paths()), tokenizer(gguf) {
         arch = gguf.value("general.architecture").require_string("general.architecture");
+        // Derive kernel split/tile thresholds from the detected hardware instead of the
+        // hardcoded gfx1031 RX 6700 XT count (FULL_DEEP_ANALYSIS Phase 11). HIP reports 20
+        // multiProcessors on this 40-CU RX 6700 XT (two CUs per WGP), so scale to CUs; the
+        // tuned thresholds were measured against 40 CUs.
+        ops::ggml::set_device_compute_units(device.facts().compute_units * 2);
         gemm_split_ws = DeviceBuffer::allocate(std::size_t(8) << 20, "gemm_split_ws");
         if (families::family_kind(arch) == families::FamilyKind::qwen35moe && gguf.contains("qwen35moe.block_count") &&
             gguf.contains("qwen35moe.nextn_predict_layers")) {
@@ -7893,6 +7915,40 @@ struct GenericRuntime::Impl {
         moe_meta_next_slot = 0;
     }
 
+    /**
+     * @brief Returns the next pinned MoE launch-metadata slot, waiting for any in-flight
+     *        H2D copy from that slot before the host overwrites it.
+     *
+     * The ring is shared across `run_grouped_moe_layer` calls and the Qwen4 T=1 fast path.
+     * A per-slot completion event prevents the host from overwriting a pinned slot while the
+     * GPU is still reading it, which was exposed when grouped MoE was enabled for Flint
+     * (route ids for a later layer came back as garbage after a ring wrap).
+     *
+     * Call `end_moe_meta_slot(slot)` right after the H2D copy from this slot is enqueued.
+     */
+    std::uint8_t* begin_moe_meta_slot(int& slot) {
+        slot = moe_meta_next_slot++ % kMoeMetaRing;
+        if (moe_meta_slot_events_.size() < static_cast<std::size_t>(kMoeMetaRing))
+            moe_meta_slot_events_.resize(static_cast<std::size_t>(kMoeMetaRing));
+        auto& ev = moe_meta_slot_events_[static_cast<std::size_t>(slot)];
+        if (ev && !ev->ready()) {
+            ev->synchronize();
+            if (trace.enabled()) trace.note_sync();
+        }
+        return static_cast<std::uint8_t*>(moe_meta_pin.data()) +
+               static_cast<std::size_t>(slot) * kMoeMetaSlotBytes;
+    }
+
+    /// Records the H2D completion event for a slot returned by `begin_moe_meta_slot`.
+    void end_moe_meta_slot(int slot) {
+        if (slot < 0 || slot >= kMoeMetaRing) return;
+        if (moe_meta_slot_events_.size() < static_cast<std::size_t>(kMoeMetaRing))
+            moe_meta_slot_events_.resize(static_cast<std::size_t>(kMoeMetaRing));
+        auto& ev = moe_meta_slot_events_[static_cast<std::size_t>(slot)];
+        if (!ev) ev = std::make_unique<Event>(device);
+        ev->record(stream.handle());
+    }
+
     void configure_quant_i8(int x_rows, int x_k, int gate_rows, int gate_k) {
         i8_x_max_rows = x_rows;
         i8_x_max_k = x_k;
@@ -8050,6 +8106,9 @@ struct GenericRuntime::Impl {
             DeviceBuffer::allocate(mask_table_bytes, "moe_active_mask_table");
         moe_active_mask_table_pin = PinnedBuffer::allocate(mask_table_bytes, 0);
         std::memset(moe_active_mask_table_pin.data(), 0, mask_table_bytes);
+        moe_resident_combined_routes_dev =
+            DeviceBuffer::allocate(n * 4, "moe_resident_combined_routes");
+        moe_resident_miss_pin = PinnedBuffer::allocate(n * 48ull + 64ull, 0);
         moe_layer_dev_version.assign(static_cast<std::size_t>(layers), 0);
         moe_layer_dev_version_valid.assign(static_cast<std::size_t>(layers), 0);
         moe_layer_dev_ready.assign(static_cast<std::size_t>(layers), 0);
@@ -8189,6 +8248,10 @@ struct GenericRuntime::Impl {
         const std::size_t li = static_cast<std::size_t>(layer);
         if (moe_layer_dev_version_valid[li] && moe_layer_dev_version[li] == ver) return true;
         cache->wait_layer_vram_prefetch(layer, stream);
+        if (moe_resident_table_event && !moe_resident_table_event->ready()) {
+            moe_resident_table_event->synchronize();
+            if (trace.enabled()) trace.note_sync();
+        }
         const std::size_t stride = static_cast<std::size_t>(moe_dev_experts);
         auto* hp = static_cast<std::uint64_t*>(moe_slot_table_pin.data()) + li * stride;
         auto* mp = static_cast<std::uint8_t*>(moe_active_mask_table_pin.data()) + li * stride;
@@ -8214,6 +8277,8 @@ struct GenericRuntime::Impl {
                                             stream.handle()));
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(dmp, mp, stride, hipMemcpyHostToDevice,
                                             stream.handle()));
+        if (!moe_resident_table_event) moe_resident_table_event = std::make_unique<Event>(device);
+        moe_resident_table_event->record(stream.handle());
         if (trace.enabled()) trace.note_transfer("H2D", stride * 8ull + stride);
         return true;
     }
@@ -8539,15 +8604,15 @@ struct GenericRuntime::Impl {
         const int* route_ids_dev, const float* route_w_dev, const float* x_dev,
         float* gate_grouped_dev, float* down_partial_dev, float* ffn_out_dev,
         const char* trace_gate_op, const char* trace_down_op, void* route_ids_host,
-        float* route_weights_host) {
+        float* route_weights_host, int route_capacity) {
         if (layer < 0 || layer >= moe_dev_layers || tokens <= 0 || tokens > 8 || topk <= 0 ||
-            E <= 0 || E > moe_dev_experts)
+            E <= 0 || E > moe_dev_experts || E > kMaxExpertsForRoute)
             return false;
         if (!route_ids_dev || !route_w_dev || !x_dev || !gate_grouped_dev ||
             !down_partial_dev || !ffn_out_dev || !route_ids_host || !route_weights_host)
             return false;
         const int jobs = tokens * topk;
-        if (jobs > moe_dev_max_routes) return false;
+        if (jobs <= 0 || jobs > moe_dev_max_routes || jobs > kMaxExpertsForRoute) return false;
         if (!grouped_moe_available(gate_t, down_t, gate_type, up_type, down_type, H, EF,
                                     std::size_t(jobs)))
             return false;
@@ -8695,32 +8760,54 @@ struct GenericRuntime::Impl {
         moe_resident_route_event->synchronize();
         if (trace_on) trace.note_sync((now_seconds() - wait_t0) * 1e6);
 
-        // 5) Verify residency. On a miss the optimistic result is discarded.
+        // 5) Verify residency. The optimistic launch already computed every resident route.
+        //    Missing routes are staged and computed in a second pass using tail slots
+        //    [jobs, jobs + missing_routes) of the job/buffer tables; a final reduce over all
+        //    routes (in ascending expert order) replaces the optimistic partial result.
         const auto* r_ids = static_cast<const std::int32_t*>(route_ids_host);
+        const auto* r_w = route_weights_host;
         int counts_host[kMaxExpertsForRoute];
         std::memset(counts_host, 0, sizeof(counts_host));
-        bool missing = false;
+        std::vector<unsigned char> route_resident(static_cast<std::size_t>(jobs), 0);
+        int resident_routes = 0;
+        int missing_routes = 0;
         for (int i = 0; i < jobs; ++i) {
             const int e = r_ids[i];
             if (e < 0 || e >= E) {
-                missing = true;
-                break;
+                // Let the host-routed path raise its descriptive error.
+                stream.synchronize();
+                if (trace_on) trace.note_sync();
+                return false;
             }
-            if (!cache->vram_has(layer, e)) missing = true;
             if (e < kMaxExpertsForRoute) ++counts_host[e];
-        }
-        if (missing) {
-            stream.synchronize();
-            if (trace_on) trace.note_sync();
-            return false;
+            if (cache->vram_has(layer, e)) {
+                route_resident[static_cast<std::size_t>(i)] = 1;
+                ++resident_routes;
+            } else {
+                ++missing_routes;
+            }
         }
 
-        // 6) All active experts were resident. Record routing history and patch the trace
-        //    op records with the actual active expert count/routes/bytes now known.
         int active_experts = 0;
-        for (int e = 0; e < E; ++e) {
+        for (int e = 0; e < E && e < kMaxExpertsForRoute; ++e)
+            if (counts_host[e] > 0) ++active_experts;
+        int resident_experts = 0;
+        {
+            unsigned char seen_res[kMaxExpertsForRoute];
+            std::memset(seen_res, 0, sizeof(seen_res));
+            for (int i = 0; i < jobs; ++i) {
+                if (!route_resident[static_cast<std::size_t>(i)]) continue;
+                const int e = r_ids[i];
+                if (e >= 0 && e < kMaxExpertsForRoute && !seen_res[e]) {
+                    seen_res[e] = 1;
+                    ++resident_experts;
+                }
+            }
+        }
+
+        // Record routing history for all active experts (resident and missing alike).
+        for (int e = 0; e < E && e < kMaxExpertsForRoute; ++e) {
             if (counts_host[e] <= 0) continue;
-            ++active_experts;
             const std::int32_t key = (layer << 10) | e;
             cache->note_expert(key, static_cast<float>(counts_host[e]));
             record_route_count(layer, e, static_cast<std::uint32_t>(counts_host[e]));
@@ -8732,21 +8819,268 @@ struct GenericRuntime::Impl {
                 if (counts_host[e] > 0) active_ids[n++] = e;
             adaptive_moe_route_hook(layer, active_ids, nullptr, n);
         }
+
+        const auto patch_op = [&](std::size_t op_index, std::uint64_t weight_bytes,
+                                   std::uint64_t read_bytes, std::uint64_t write_bytes,
+                                   double flops) {
+            if (!trace_on) return;
+            if (!trace.update_op_metrics(op_index, weight_bytes, read_bytes, write_bytes, flops))
+                throw std::runtime_error("moe trace op index out of range");
+        };
+
+        if (missing_routes == 0) {
+            // 6a) All active experts were resident: patch the optimistic op records with the
+            //     actual active expert count/bytes and return.
+            if (trace_on) {
+                const std::uint64_t gu_bytes =
+                    std::uint64_t(active_experts) * (gate_slice + up_slice);
+                const std::uint64_t d_bytes = std::uint64_t(active_experts) * down_slice;
+                patch_op(gate_op_index, gu_bytes, gu_bytes,
+                         std::uint64_t(jobs) * EF * 4ull, 4.0 * double(jobs) * EF * H);
+                patch_op(down_op_index, d_bytes, d_bytes,
+                         std::uint64_t(jobs) * H * 4ull, 2.0 * double(jobs) * H * EF);
+                patch_op(reduce_op_index, 0, std::uint64_t(jobs) * H * 4ull,
+                         std::uint64_t(tokens) * H * 4ull, 0.0);
+            }
+            return true;
+        }
+
+        // 6b) Residency miss: keep the resident partial result and compute only the missing
+        //     routes in a second pass.
+        if (jobs + missing_routes > moe_dev_max_routes ||
+            jobs + missing_routes > route_capacity) {
+            // No tail space for a disjoint second pass: discard the optimistic result and
+            // let the caller's host-routed path redo the layer.
+            stream.synchronize();
+            if (trace_on) trace.note_sync();
+            return false;
+        }
+        if (cache->copy_stream_enabled()) {
+            // Opt-in dedicated copy stream: make sure the optimistic kernels finished
+            // reading slots before staging can overwrite them.
+            stream.synchronize();
+            if (trace_on) trace.note_sync();
+        }
+
+        // Stage each unique missing expert into VRAM (pinned so later stages cannot evict
+        // it before the second pass is launched).
+        std::int32_t pinned_keys[kMaxExpertsForRoute];
+        int n_pinned = 0;
+        bool stage_failed = false;
+        try {
+            for (int e = 0; e < E && e < kMaxExpertsForRoute; ++e) {
+                bool need = false;
+                for (int i = 0; i < jobs; ++i) {
+                    if (!route_resident[static_cast<std::size_t>(i)] && r_ids[i] == e) {
+                        need = true;
+                        break;
+                    }
+                }
+                if (!need) continue;
+                if (!cache->ensure_expert_vram(layer, e)) {
+                    stage_failed = true;
+                    break;
+                }
+                const std::int32_t key = (layer << 10) | e;
+                cache->pin_expert(key);
+                pinned_keys[n_pinned++] = key;
+            }
+        } catch (const std::exception&) {
+            stage_failed = true;
+        }
+        if (stage_failed) {
+            for (int i = 0; i < n_pinned; ++i) cache->unpin_expert(pinned_keys[i]);
+            stream.synchronize();
+            if (trace_on) trace.note_sync();
+            return false;
+        }
+
+        // Build the missing-route job table in the tail region [jobs, jobs + missing_routes).
+        const std::size_t cap = static_cast<std::size_t>(moe_dev_max_routes);
+        if (moe_resident_miss_event && !moe_resident_miss_event->ready()) {
+            moe_resident_miss_event->synchronize();
+            if (trace_on) trace.note_sync();
+        }
+        auto* pin_base = static_cast<std::uint8_t*>(moe_resident_miss_pin.data());
+        auto* pin_wg = reinterpret_cast<std::uint64_t*>(pin_base);
+        auto* pin_wu = reinterpret_cast<std::uint64_t*>(pin_base + cap * 8ull);
+        auto* pin_wd = reinterpret_cast<std::uint64_t*>(pin_base + 2ull * cap * 8ull);
+        auto* pin_job_w = reinterpret_cast<float*>(pin_base + 3ull * cap * 8ull);
+        auto* pin_counts = reinterpret_cast<int*>(pin_base + 3ull * cap * 8ull + cap * 4ull);
+        auto* pin_offsets =
+            reinterpret_cast<int*>(pin_base + 3ull * cap * 8ull + 2ull * cap * 4ull);
+        auto* pin_row_ids =
+            reinterpret_cast<int*>(pin_base + 3ull * cap * 8ull + 3ull * cap * 4ull);
+        auto* pin_combined =
+            reinterpret_cast<int*>(pin_base + 3ull * cap * 8ull + 4ull * cap * 4ull);
+        std::vector<int> route_tail(static_cast<std::size_t>(jobs), -1);
+        int m = 0;
+        for (int i = 0; i < jobs; ++i) {
+            if (route_resident[static_cast<std::size_t>(i)]) continue;
+            const int e = r_ids[i];
+            const void* base = cache->expert_vram_base(layer, e);
+            if (!base) {
+                for (int p = 0; p < n_pinned; ++p) cache->unpin_expert(pinned_keys[p]);
+                stream.synchronize();
+                if (trace_on) trace.note_sync();
+                return false;
+            }
+            const std::uint64_t addr = static_cast<std::uint64_t>(
+                reinterpret_cast<std::uintptr_t>(base));
+            pin_wg[m] = addr + off_gate;
+            pin_wu[m] = addr + off_up;
+            pin_wd[m] = addr + off_down;
+            pin_job_w[m] = r_w[i];
+            pin_counts[m] = 1;
+            pin_offsets[m] = jobs + m;
+            pin_row_ids[m] = i / topk;
+            route_tail[static_cast<std::size_t>(i)] = jobs + m;
+            ++m;
+        }
+        if (m != missing_routes) {
+            for (int p = 0; p < n_pinned; ++p) cache->unpin_expert(pinned_keys[p]);
+            stream.synchronize();
+            if (trace_on) trace.note_sync();
+            return false;
+        }
+
+        // Upload the tail job table into the tail slots of the device job buffers.
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(job_wg + jobs, pin_wg,
+                                            std::size_t(m) * 8ull, hipMemcpyHostToDevice,
+                                            stream_h));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(job_wu + jobs, pin_wu,
+                                            std::size_t(m) * 8ull, hipMemcpyHostToDevice,
+                                            stream_h));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(job_wd + jobs, pin_wd,
+                                            std::size_t(m) * 8ull, hipMemcpyHostToDevice,
+                                            stream_h));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(job_w + jobs, pin_job_w,
+                                            std::size_t(m) * 4ull, hipMemcpyHostToDevice,
+                                            stream_h));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(dev_counts + jobs, pin_counts,
+                                            std::size_t(m) * 4ull, hipMemcpyHostToDevice,
+                                            stream_h));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(dev_offsets + jobs, pin_offsets,
+                                            std::size_t(m) * 4ull, hipMemcpyHostToDevice,
+                                            stream_h));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(dev_row_ids + jobs, pin_row_ids,
+                                            std::size_t(m) * 4ull, hipMemcpyHostToDevice,
+                                            stream_h));
+
+        // Combined route order: for every token, list its top-k route slots (resident slots
+        // [0, jobs) and tail slots [jobs, jobs + m)) sorted by expert id ascending, which is
+        // the same summation order the host-routed path uses.
+        // Reuse a local array for the slot->expert map; pin_combined holds the final combined
+        // route slots.
+        std::vector<int> slot_expert(static_cast<std::size_t>(jobs + m), 0);
+        for (int i = 0; i < jobs; ++i) {
+            if (route_resident[static_cast<std::size_t>(i)])
+                slot_expert[static_cast<std::size_t>(i)] = r_ids[i];
+            else
+                slot_expert[static_cast<std::size_t>(route_tail[static_cast<std::size_t>(i)])] =
+                    r_ids[i];
+        }
+        for (int t = 0; t < tokens; ++t) {
+            std::vector<int> slots(static_cast<std::size_t>(topk));
+            for (int j = 0; j < topk; ++j) {
+                const int idx = t * topk + j;
+                slots[static_cast<std::size_t>(j)] =
+                    route_resident[static_cast<std::size_t>(idx)]
+                        ? idx
+                        : route_tail[static_cast<std::size_t>(idx)];
+            }
+            std::sort(slots.begin(), slots.end(), [&](int a, int b) {
+                const int ea = slot_expert[static_cast<std::size_t>(a)];
+                const int eb = slot_expert[static_cast<std::size_t>(b)];
+                if (ea != eb) return ea < eb;
+                return a < b;
+            });
+            for (int j = 0; j < topk; ++j)
+                pin_combined[t * topk + j] = slots[static_cast<std::size_t>(j)];
+        }
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(moe_resident_combined_routes_dev.data(),
+                                            pin_combined, bytes, hipMemcpyHostToDevice,
+                                            stream_h));
+        if (!moe_resident_miss_event)
+            moe_resident_miss_event = std::make_unique<Event>(device);
+        moe_resident_miss_event->record(stream_h);
+        if (trace_on)
+            trace.note_transfer("H2D", std::uint64_t(m) * 40ull + bytes);
+
+        // Launch the missing-route gate/up and down over tail slots.
+        const std::uint64_t miss_gu_bytes =
+            std::uint64_t(missing_routes) * (gate_slice + up_slice);
+        traced(trace_gate_op, type_name, tokens, EF, H, miss_gu_bytes, miss_gu_bytes,
+               std::uint64_t(missing_routes) * EF * 4ull,
+               4.0 * double(missing_routes) * EF * H, [&] {
+                   moe::MoeGroupedExecutor::GateUpCall gu;
+                   gu.gate_ptrs = reinterpret_cast<const void* const*>(job_wg + jobs);
+                   gu.up_ptrs = reinterpret_cast<const void* const*>(job_wu + jobs);
+                   gu.counts = dev_counts + jobs;
+                   gu.slot_offsets = dev_offsets + jobs;
+                   gu.active_experts = missing_routes;
+                   gu.max_count = 1;
+                   gu.x = x_dev;
+                   gu.x_tokens = tokens;
+                   gu.x_row_ids = row_ids;
+                   gu.out_stride = EF;
+                   gu.out = gate_grouped_dev;
+                   gu.gate_slice_bytes = gate_slice;
+                   gu.up_slice_bytes = up_slice;
+                   gu.routes = static_cast<std::uint64_t>(missing_routes);
+                   if (!exec.launch_gate_up(gu, stream_h))
+                       throw std::runtime_error("grouped_moe_gate_up failed (missing pass)");
+               });
+
+        const std::uint64_t miss_d_bytes = std::uint64_t(missing_routes) * down_slice;
+        traced(trace_down_op, type_name, tokens, H, EF, miss_d_bytes, miss_d_bytes,
+               std::uint64_t(missing_routes) * H * 4ull,
+               2.0 * double(missing_routes) * H * EF, [&] {
+                   moe::MoeGroupedExecutor::DownCall dc;
+                   dc.down_ptrs = reinterpret_cast<const void* const*>(job_wd + jobs);
+                   dc.counts = dev_counts + jobs;
+                   dc.slot_offsets = dev_offsets + jobs;
+                   dc.active_experts = missing_routes;
+                   dc.max_count = 1;
+                   dc.x = gate_grouped_dev;
+                   dc.x_stride = EF;
+                   dc.out = down_partial_dev;
+                   dc.out_stride = H;
+                   dc.down_slice_bytes = down_slice;
+                   dc.routes = static_cast<std::uint64_t>(missing_routes);
+                   if (!exec.launch_down(dc, stream_h))
+                       throw std::runtime_error("grouped_moe_down failed (missing pass)");
+               });
+
+        // Final deterministic reduce over all routes (resident + missing), regardless of how
+        // the top-k was split between the two passes.
+        traced("moe.reduce_routes", type_name, tokens, H, 0, 0ull,
+               std::uint64_t(jobs) * H * 4ull, std::uint64_t(tokens) * H * 4ull, 0.0, [&] {
+                   moe::MoeGroupedExecutor::ReduceCall rc;
+                   rc.partial = down_partial_dev;
+                   rc.weights = job_w;
+                   rc.token_routes = moe_resident_combined_routes_dev.as<int>();
+                   rc.tokens = tokens;
+                   rc.topk = topk;
+                   rc.width = H;
+                   rc.out = ffn_out_dev;
+                   exec.launch_reduce(rc, stream_h);
+               });
+
+        for (int i = 0; i < n_pinned; ++i) cache->unpin_expert(pinned_keys[i]);
+
+        // Patch the optimistic pass's op records with its share of the work (resident routes
+        // only); the missing pass records its own traced ops above.
         if (trace_on) {
-            const std::uint64_t gu_bytes =
-                std::uint64_t(active_experts) * (gate_slice + up_slice);
-            const std::uint64_t d_bytes = std::uint64_t(active_experts) * down_slice;
-            const auto patch_op = [&](std::size_t op_index, std::uint64_t weight_bytes,
-                                       std::uint64_t read_bytes, std::uint64_t write_bytes,
-                                       double flops) {
-                if (!trace.update_op_metrics(op_index, weight_bytes, read_bytes, write_bytes,
-                                              flops))
-                    throw std::runtime_error("moe trace op index out of range");
-            };
-            patch_op(gate_op_index, gu_bytes, gu_bytes, std::uint64_t(jobs) * EF * 4ull,
-                     4.0 * double(jobs) * EF * H);
-            patch_op(down_op_index, d_bytes, d_bytes, std::uint64_t(jobs) * H * 4ull,
-                     2.0 * double(jobs) * H * EF);
+            const std::uint64_t res_gu_bytes =
+                std::uint64_t(resident_experts) * (gate_slice + up_slice);
+            const std::uint64_t res_d_bytes = std::uint64_t(resident_experts) * down_slice;
+            patch_op(gate_op_index, res_gu_bytes, res_gu_bytes,
+                     std::uint64_t(resident_routes) * EF * 4ull,
+                     4.0 * double(resident_routes) * EF * H);
+            patch_op(down_op_index, res_d_bytes, res_d_bytes,
+                     std::uint64_t(resident_routes) * H * 4ull,
+                     2.0 * double(resident_routes) * H * EF);
             patch_op(reduce_op_index, 0, std::uint64_t(jobs) * H * 4ull,
                      std::uint64_t(tokens) * H * 4ull, 0.0);
         }
@@ -8943,7 +9277,6 @@ struct GenericRuntime::Impl {
             }
             batch_begin[n_batches] = pos;
         }
-
         const void* p_gate[kStreamBatch];
         const void* p_up[kStreamBatch];
         const void* p_down[kStreamBatch];
@@ -8954,17 +9287,9 @@ struct GenericRuntime::Impl {
         // after the gate/up kernel with no host roundtrip in between. The host-side pinned
         // ring can only be overwritten after the GPU has consumed its previous async upload;
         // a layer with more than kMoeMetaRing batches drains once before reusing slots.
-        int meta_batches_since_sync = 0;
         auto upload_meta = [&](int nb) -> const std::uint8_t* {
-            if (meta_batches_since_sync >= kMoeMetaRing) {
-                stream.synchronize();
-                if (trace.enabled()) trace.note_sync();
-                meta_batches_since_sync = 0;
-            }
-            ++meta_batches_since_sync;
-            const int slot = moe_meta_next_slot++ % kMoeMetaRing;
-            auto* hbase = static_cast<std::uint8_t*>(moe_meta_pin.data()) +
-                          std::size_t(slot) * kMoeMetaSlotBytes;
+            int slot = 0;
+            auto* hbase = begin_moe_meta_slot(slot);
             std::memset(hbase, 0, meta_bytes);
             auto* wg = reinterpret_cast<std::uint64_t*>(hbase);
             auto* wu = wg + kStreamBatch;
@@ -8989,6 +9314,7 @@ struct GenericRuntime::Impl {
                           std::size_t(slot) * kMoeMetaSlotBytes;
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(dbase, hbase, slot_used,
                                             hipMemcpyHostToDevice, stream.handle()));
+            end_moe_meta_slot(slot);
             if (trace.enabled()) trace.note_transfer("H2D", slot_used);
             return dbase;
         };
@@ -12576,7 +12902,10 @@ struct GenericRuntime::Impl {
             for (std::size_t i = 0; i < routes; ++i) {
                 const int e = r_ids[i];
                 if (e < 0 || e >= E)
-                    throw std::runtime_error("flint: route id out of range");
+                    throw std::runtime_error("flint: route id out of range: layer=" +
+                                             std::to_string(l) + " route=" +
+                                             std::to_string(i) + " value=" +
+                                             std::to_string(e));
                 ++counts[static_cast<std::size_t>(e)];
             }
             std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
@@ -12587,6 +12916,7 @@ struct GenericRuntime::Impl {
             std::vector<int> cursor(offsets.begin(), offsets.end() - 1);
             auto* g_ids_host = static_cast<std::int32_t*>(f_group_ids_pin.data());
             auto* g_w_host = static_cast<float*>(f_group_weights_pin.data());
+            std::vector<int> route_slot_of(routes);
             for (int t = 0; t < T; ++t) {
                 for (int j = 0; j < topk; ++j) {
                     const std::size_t idx =
@@ -12595,7 +12925,22 @@ struct GenericRuntime::Impl {
                     const int slot = cursor[static_cast<std::size_t>(e)]++;
                     g_ids_host[slot] = t;
                     g_w_host[slot] = r_w[idx];
+                    route_slot_of[idx] = slot;
                 }
+            }
+            // Deterministic route combine order (ascending grouped slot = ascending expert).
+            std::vector<std::int32_t> token_routes(routes);
+            for (int t = 0; t < T; ++t) {
+                std::vector<int> slots(static_cast<std::size_t>(topk));
+                for (int j = 0; j < topk; ++j)
+                    slots[static_cast<std::size_t>(j)] =
+                        route_slot_of[std::size_t(t) * std::size_t(topk) +
+                                       static_cast<std::size_t>(j)];
+                std::sort(slots.begin(), slots.end());
+                for (int j = 0; j < topk; ++j)
+                    token_routes[std::size_t(t) * std::size_t(topk) +
+                                  static_cast<std::size_t>(j)] =
+                        static_cast<std::int32_t>(slots[static_cast<std::size_t>(j)]);
             }
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(f_group_ids_dev.data(), g_ids_host, rbytes,
                                             hipMemcpyHostToDevice, stream_h));
@@ -12607,6 +12952,25 @@ struct GenericRuntime::Impl {
             const std::uint64_t g_slice = std::uint64_t(EF) * meta_of(*w.ffn_gate_exps).row_bytes;
             const std::uint64_t u_slice = std::uint64_t(EF) * meta_of(*w.ffn_up_exps).row_bytes;
             const std::uint64_t d_slice = std::uint64_t(H) * meta_of(*w.ffn_down_exps).row_bytes;
+            const std::uint32_t flint_gate_type =
+                gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+            const std::uint32_t flint_up_type =
+                gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+            const std::uint32_t flint_down_type =
+                gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
+            const char* flint_type_name =
+                artifact::gguf_type_info(w.ffn_gate_exps->type).name;
+            bool flint_grouped = false;
+            if (grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, flint_gate_type,
+                                   flint_up_type, flint_down_type, H, EF, routes)) {
+                flint_grouped = run_grouped_moe_layer(
+                    l, T, topk, E, H, EF, *w.ffn_gate_exps, *w.ffn_up_exps,
+                    *w.ffn_down_exps, flint_gate_type, flint_up_type, flint_down_type,
+                    flint_type_name, counts.data(), offsets.data(), g_ids_host, g_w_host,
+                    token_routes.data(), norm, T, gate_buf, down_buf, moe_out,
+                    "flint.moe_gate_up_silu", "flint.moe_down_scatter");
+            }
+            if (!flint_grouped) {
             auto* g_ids_dev = f_group_ids_dev.as<std::int32_t>();
             auto* g_w_dev = f_group_weights_dev.as<float>();
             for (int e = 0; e < E; ++e) {
@@ -12627,6 +12991,7 @@ struct GenericRuntime::Impl {
                        down_buf, nullptr, false, expert_key);
                 ops::ggml::moe_scatter_add_f32(moe_out, down_buf, ids_dev, w_dev, cnt, H,
                                                stream_h);
+            }
             }
             // Always-on shared expert.
             linear(*w.ffn_gate_shexp, 0, SF, H, norm, T, SF, gate_buf, nullptr, true);
@@ -14295,9 +14660,8 @@ struct GenericRuntime::Impl {
                     !std::getenv("ROCMINFER_RDNA2_NO_T1_FAST")) {
                     const auto* r_w =
                         static_cast<const float*>(q4_route_weights_pin.data());
-                    const int slot_a = moe_meta_next_slot++ % kMoeMetaRing;
-                    auto* ha = static_cast<std::uint8_t*>(moe_meta_pin.data()) +
-                               std::size_t(slot_a) * kMoeMetaSlotBytes;
+                    int slot_a = 0;
+                    auto* ha = begin_moe_meta_slot(slot_a);
                     // Combined layout shared by the gate/up and down kernels:
                     //   gate[16]@0, up[16]@128, down[16]@256 (=db), counts@384 (=db+128),
                     //   offsets@448 (=db+192), weights@512 (=db+256), routes@576 (=db+320).
@@ -14340,6 +14704,7 @@ struct GenericRuntime::Impl {
                                std::size_t(slot_a) * kMoeMetaSlotBytes;
                     ROCMINFER_HIP_CHECK(hipMemcpyAsync(da, ha, 640,
                                                     hipMemcpyHostToDevice, stream_h));
+                    end_moe_meta_slot(slot_a);
                     if (trace.enabled()) trace.note_transfer("H2D", 640);
                     auto* db = da + 256;
                     const bool t1_i8 =
@@ -18496,7 +18861,7 @@ struct GenericRuntime::Impl {
                     route_ids_dev.as<std::int32_t>(), route_weights_dev.as<float>(), norm,
                     gate_buf, down_buf, ffn_out, "qwen35.moe_gate_up_silu",
                     "qwen35.moe_down_scatter", route_ids_pin.data(),
-                    static_cast<float*>(route_weights_pin.data()));
+                    static_cast<float*>(route_weights_pin.data()), q35m_moe_route_capacity);
             }
             std::uint32_t cpu_gate_type = 0;
             std::uint32_t cpu_down_type = 0;

@@ -5,6 +5,11 @@
 
 namespace rocminfer::ops::ggml {
 
+// Target compute units for split/tile occupancy thresholds (default 40, gfx1031 RX 6700 XT).
+// The runtime sets this from Device::facts().compute_units once the device is open.
+void set_device_compute_units(int compute_units);
+int device_compute_units();
+
 // Generic GGUF/GGML block-format GPU ops used by the streaming model runtime. All activation
 // matrices are FP32 token-major [tokens][width]; weights are the stored ggml blocks.
 

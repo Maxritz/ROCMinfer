@@ -1202,10 +1202,22 @@ linker warnings.
   4. launches gate/up, down and reduce through `MoeGroupedExecutor` without syncing;
   5. waits only for the route event, which completes while the MoE kernels run, then verifies
      that every selected expert was resident;
-  6. on a residency miss, drains the optimistic kernels and returns false so the existing
-     host-routed path stages the missing experts and overwrites `ffn_out`;
+  6. on a residency miss, keeps the resident partial result: stages only the missing experts
+     into VRAM (pinned), uploads their job table into tail slots
+     `[jobs, jobs + missing_routes)` of the job buffers, launches a second gate/up + down
+     pass over just those routes, then runs one final reduce over all routes (resident +
+     missing, sorted ascending by expert id) that overwrites `ffn_out`. It falls back to the
+     caller's host-routed path only when tail capacity is insufficient or staging fails;
   7. patches the trace op records with the actual active expert count/weight bytes once the
-     route readback has resolved it (`Trace::update_op_metrics`).
+     route readback has resolved it (`Trace::update_op_metrics`); the missing pass records its
+     own traced ops.
+- Pinned host staging buffers reused across layers are guarded by completion events so the
+  host never overwrites them while an H2D copy is still in flight: `moe_meta_slot_events_` for
+  the 64-slot `moe_meta` ring (shared by `run_grouped_moe_layer` and the Qwen4 T=1 fast path),
+  `moe_resident_table_event` for the per-layer slot table/resident mask, and
+  `moe_resident_miss_event` for the miss-pass job table + combined route order.
+- `moe_build_device_jobs_window_f32` (new kernel) resolves `slot_table[route_ids[j]]` on the
+  device; a route whose expert is not resident gets `counts=0` and `token_routes=-1`.
 - `moe_sort_token_routes_i32` (new kernel): sorts each token's top-k route slots by expert id
   before the reduce, matching the host-routed path's ascending-expert summation order. Without
   it, 16-token runs matched but the 100-token run diverged at generated token 75 because
@@ -1237,6 +1249,9 @@ one GPU process at a time, 15 s spacing:
 | tg16, flags, `ROCMINFER_RDNA2_NO_TIERED_MOE=1`, `NO_DEV_ROUTE=1` | 173.8 | 32.78 | same 16 IDs |
 | tg16, flags, default (tiered) | 173.8 | 63.24 | same 16 IDs |
 | tg16, flags, `NO_DEV_ROUTE=1` (tiered) | 179.4 | 36.15 | same 16 IDs |
+| tg100, flags, default (miss-accumulate + pin events) run 1/run 2 | 93.7 / 93.1 | 47.73 / 47.12 | deterministic; 100 IDs identical to host path |
+| tg100, flags, `NO_DEV_ROUTE=1` (reference) | 85.2 | 30.61 | 100 IDs identical to default |
+| tg100, automatic budgets, default run 1/run 2 | 131.3 / 132.6 | 57.60 / 50.55 | `cache_slots=5100 host_slots=4459/4417`; 100 IDs identical to fixed-budget default and host path |
 
 (Auto-budget defaults: VRAM = `min(total-2 GiB-workspace, free-1 GiB-workspace) - context_reserve`,
 then reserves for prepack/DF2/MTP, capped by tensor bytes + 128 MiB; host = `(avail_phys - 8 GiB)/4`
@@ -1310,17 +1325,98 @@ bounded automatic cache and still reached 64.94 tok/s decode on tg16.)
 - `ops_quant_coverage`: `39 registered types (fused_moe=26 grouped_moe=28 i8=36), failures=0`.
 - `core_trace`: `trace schema PASS` (including deferred `update_op_metrics` patching).
 
-#### 43.9 FULL_DEEP_ANALYSIS items not yet implemented
+#### 43.9 Additional fixes landed after the first P1/P2 verification
+
+- **FP16 activation overflow in grouped MoE kernels** (`ggml_quant.cuh` `fits_fp16`,
+  `ggml_ops.hip` grouped gate/up and down, block-32 and block-256 branches): the FP16
+  `V_DOT2_F32_F16` paths staged activations with `__float2half_rn`; on
+  Flint-v1.1 layer 46 the gate/up activation reached min -1.359e5 max 6.387e4, converting to
+  -inf and then accumulating NaN (`flint: route id out of range: layer=47 route=60
+  value=2147483647`). Blocks whose activations exceed the finite FP16 range now take an FP32
+  fallback (per block/token) using the decoded float weights and the original activation
+  values; blocks in range keep the existing bit-identical FP16 path. Flint now completes
+  grouped MoE with IDs `958 1285`, identical to `ROCMINFER_RDNA2_NO_GROUPED_MOE=1`.
+- **Flint grouped MoE (O-09 partial)**: `flint_forward_chunk` now calls the shared
+  `run_grouped_moe_layer` (with per-token sorted, deterministic route combine), and
+  `init_flint` calls `configure_grouped_moe(routes)`. Previously Flint ran a per-expert
+  `linear` loop with no grouped MoE and no weight reuse.
+- **Mixed dense+MoE layers in `TieredWeightCache`**: `ExpertStore` and `TieredWeightCache`
+  now accept inactive layers (0 experts); `WeightCache` can therefore use the tiered expert
+  cache for deepseek2, flint, laguna, k2, hy4-style models with leading dense blocks.
+- **Compute-unit count from `DeviceFacts` (Phase 11)**: `ggml_ops` gained
+  `set_device_compute_units`/`device_compute_units`; the runtime calls
+  `set_device_compute_units(device.facts().compute_units * 2)` in its constructor. HIP reports
+  20 multiProcessors on this 40-CU RX 6700 XT (`rocminfer_test_device.exe`:
+  `device=AMD Radeon RX 6700 XT gfx=gfx1031 cu=20`), so scaling to CUs keeps the tuned 40 on
+  this card and adapts the `matmul_tile4s` split-K and `blocks64` tile gates on gfx1030
+  sibling parts. `A8Tiled64Waves<Type>` gives Q2_K/IQ2_XXS/IQ2_XS the achievable 4 waves/EU.
+- **Tiered cache trace accounting**: `TieredWeightCache` now takes the runtime `Trace*`,
+  records `cache.read_expert` spans and `H2D` transfer bytes for every copy it issues, and
+  reports `host_read_bytes`. Without this, a traced run under the tiered cache showed only
+  2.53 MB H2D instead of the actual 4.21 GB.
+- **Per-kernel performance check (post-P2, `build/logs/qwen35_final_trace.jsonl`,
+  `--vram-mib 8000 --host-mib 30000 --warmup 1 --tokens 16 --ids`, traced 124.4 tok/s prefill /
+  50.65 tok/s decode, IDs identical)**:
+  - Prefill kernels total 134.98 ms (2 prefill passes): `grouped_moe_gate_up_silu_r2_kernel`
+    MXFP4 60.35 ms (44.7%) at 52.7 GB/s read+write; `matmul_decode_kernel` MXFP4 29.65 ms
+    (22.0%) at 74.8 GB/s; `grouped_moe_down_r2_kernel` MXFP4 20.15 ms (14.9%) at 91.9 GB/s;
+    `matmul_tile64x128_f16_kernel` F32 8.13 ms (6.0%) at 20.8 GB/s; Q5_K 6.73 ms at
+    110.7 GB/s; Q6_K 3.37 ms at 114.8 GB/s.
+  - Decode kernels total 383.07 ms (warmup + measured): `grouped_moe_gate_up_silu_r2_kernel`
+    MXFP4 115.92 ms (30.3%) at 101.7 GB/s; `matmul_decode_kernel` MXFP4 109.57 ms (28.6%) at
+    146.1 GB/s; `matmul_decode_kernel` Q6_K 45.88 ms (12.0%) at 334.6 GB/s; grouped down
+    MXFP4 38.78 ms (10.1%) at 176.9 GB/s; Q5_K 19.01 ms at 287.8 GB/s; F32 rowblock 9.61 ms
+    at 263.0 GB/s; GDN recurrent 9.40 ms; `route_topk_kernel` 7.28 ms; attention grouped
+    5.73 ms; `moe_build_device_jobs_window_kernel` 1.70 ms.
+  - Dispatch matrix (`rocminfer_bench_matmul_dispatch.exe --quick`,
+    `build/logs/bench_dispatch_final.log`, failures=0): MXFP4 rows=512 M=12 default 0.0220 ms
+    (decode range) vs 64x128 0.0757 vs tile4s 0.1671; rows=4096 M=12 default 0.1153 vs 64x128
+    0.1958 vs tile4s 0.2352; M=64 rows=4096 default 0.2662 = 64x128 0.2668. Q4_K rows=4096
+    M=12 default 0.0790 vs tile4s 0.2620 vs 64x128 0.1118; M=64 default 0.1618 = 64x128
+    0.1621. The shape-aware default chooses the best measured route for every tested shape.
+  - Conclusion: dense Q5_K/Q6_K decode kernels already run at 288–335 GB/s (75–87% of the
+    384 GB/s card), while MXFP4 grouped gate/up runs at 53 GB/s (prefill) / 102 GB/s (decode)
+    and dense MXFP4 decode at 75–146 GB/s. Grouped MXFP4 gate/up + down are 59.6% of prefill
+    kernel time and 40.4% of decode kernel time; the remaining kernel inefficiency is still
+    the MXFP4 decode inner loop and prefill NT=2..4 register/occupancy.
+
+#### 43.10 Family smoke matrix after these changes
+
+All 14 available artifacts ran with `--tokens 2 --context 256 --host-mib 8192 --vram-mib 9000
+--ids` (prompt "What is 2+2? Answer with one number."), one process at a time, 15 s spacing:
+all returned `rc=0` with finite IDs (`build/logs/family_smoke_20261228.log`). Dense llama
+`220 19`, Muse `200007 200022`, Qwen3.5-9B `271 19`, Qwen3.5-35B `271 248068`, Ornith
+`271 248068`, Qwen3-Coder-53B `576 4226`, Whittle `271 19`, Gemma-4-26B `107 45518`,
+Inkling-2-Mini `68014 3256`, DeepSeek-Coder-V2-Lite `185 185`, DeepSeek-V4-Flash
+`128822 5809`, Laguna `268 33586`, K2 `2515 28284`. Flint fails with the pre-fix build
+(`route id out of range` due to the FP16 overflow above) and passes after the fix with
+`958 1285`. Flint and DeepSeek4 IDs differ from the older worklog §40 table; for Flint the
+current `NO_GROUPED_MOE=1` run gives the same `958 1285` (so it is not a grouped-MoE
+difference), and for DeepSeek4 its expert set is IQ2_XXS/Q2_K (no MXFP4), so this is not
+explained by P2; both need a baseline-build comparison before their ID change is attributed.
+
+#### 43.11 FULL_DEEP_ANALYSIS items not yet implemented
 
 - Phase 0 remaining fixtures (O-01 DF2 >64 tokens, O-04 DS4 clamp fixture).
-- Phase 1 full host-submit/storage/convert/alloc/queue-wait separation and shape histogram.
-- Phase 4 remaining: §8.7 wiring into the runtime macro-chunk loop (component exists, not wired).
-- Phase 6 (P4): dense MXFP4 small-N split-K/wider tile; Block64/128 multi-token GEMM.
-- Phase 7: O-07 repeated A8 quantization per projection; O-09 grouped MoE for Flint/Hy4.
+- Phase 1 full host-submit/storage/convert/alloc/queue-wait separation, dispatch reason and
+  per-forward shape histogram.
+- Phase 4 remaining: §8.7 macro-chunk wiring into the runtime forward loop (component exists
+  and is tested, not wired).
+- Phase 6 (P4): dense MXFP4 small-N split-K/wider tile; Block64/128 multi-token GEMM; dense
+  F32/F16/BF16 padding waste.
+- Phase 7: O-07 repeated A8 quantization per projection (9 families); O-09 for Hy4 (Flint is
+  now grouped).
 - Phase 8: tiled A8 grouped kernel for Q4_K/Q5_K/Q6_K/Q8_0; `__launch_bounds__` 2nd param
   experiments; launch fusion.
-- Phase 9: MLA 2–4 query tokens/block and query-tiled prefill for non-BF16 KV formats.
+- Phase 9: MLA 2–4 query tokens/block (DeepSeek2) and query-tiled prefill for non-BF16 KV
+  formats.
 - Phase 10: shared global LRU (LLRU) tier and bandwidth-adaptive CPU split.
-- Phase 11: policy consolidation and CU count from `DeviceFacts`.
-- Per-family smoke validation of all MoE families on the new shared tiered cache/executor
-  (Qwen3.5-35B verified; the other families still need their smoke matrix rerun).
+- Phase 11 policy consolidation (one immutable policy object, selected kernel/rule logging);
+  CU count derivation is done.
+- Device-routed optimistic decode for the other 9 MoE families (currently only `qwen35moe`
+  calls `run_grouped_moe_device_resident`); all families still use the shared §8.6 executor and
+  §8.8 tiered cache.
+- Prefill device routing (the optimistic path still has `tokens > 8` bail; prefill T=12 stays on
+  the host-routed path — prefill is 90% kernel-bound per the trace above).
+- Attribution of the Flint / DeepSeek4 smoke ID changes against a build of commit `7cd524b9`'s
+  predecessor (`4000fe4`).

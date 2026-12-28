@@ -457,6 +457,30 @@ matched the host-routed path for 16 tokens but diverged from it at generated tok
 100-token run because the device path summed the top-k routes in router order while the host path
 sums in ascending expert order. With the sort, 100 greedy IDs are identical.
 
+Additional fixes in the same pass (full evidence in worklog §43.9–43.11):
+- Residency misses no longer discard the optimistic device result: missing experts are staged
+  and computed in tail job slots, and a final combined reduce in expert order overwrites
+  `ffn_out` (falls back to the host path only when tail capacity is insufficient or staging
+  fails).
+- Pinned H2D staging buffers are guarded by completion events (`moe_meta` ring, per-layer slot
+  table/resident mask, miss-pass job table) so the host cannot overwrite them while a copy is in
+  flight.
+- Grouped MoE FP16 activation overflow fallback (`fits_fp16`): blocks whose activations exceed
+  the finite FP16 range use an FP32 FMA path instead of converting to ±inf and producing NaN
+  (fixed Flint layer 46: gate/up activation min -1.359e5 → NaN at layer 47).
+- Flint now uses the shared grouped MoE path (`flint_grouped`), with `configure_grouped_moe` in
+  `init_flint`; Flint smoke IDs `958 1285`, identical to the ungrouped run.
+- `TieredWeightCache`/`ExpertStore` support dense-only (inactive) layers, extending the tiered
+  cache to models with leading dense blocks.
+- Kernel occupancy thresholds derive from `DeviceFacts` (`set_device_compute_units(
+  device.facts().compute_units * 2)`; HIP reports 20 multiProcessors for this 40-CU card).
+- `TieredWeightCache` reports its H2D copies and store reads to the trace.
+
+Final verification on the cleaned build: 22/22 CTest, and repeated 100-token Qwen3.5-35B runs are
+deterministic and ID-identical between the device-routed default (`47.73 / 47.12 tok/s` decode),
+the host-routed `ROCMINFER_RDNA2_NO_DEV_ROUTE=1` reference (`30.61 tok/s`), and automatic budgets
+(`57.60 / 50.55 tok/s`, `cache_slots=5100`, `host_slots=4459/4417`).
+
 ---
 
 ## 5. Measured results from this session

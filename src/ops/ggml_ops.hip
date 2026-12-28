@@ -19,6 +19,11 @@ namespace {
 
 using namespace dev;
 
+// Detected compute-unit count for occupancy-based split/tile thresholds. Defaults to the
+// 40 CUs of the RX 6700 XT (gfx1031) until the runtime calls
+// set_device_compute_units(device.facts().compute_units) after opening the device.
+int g_device_compute_units = 40;
+
 struct IntRows32 {
     int p[32];
 };
@@ -3286,8 +3291,9 @@ void launch_matmul_tile4s(const std::uint8_t* wb, int rows, int k, const float* 
     unsigned split = 1;
     if (splitk_scratch != nullptr && k >= 1024) {
         const unsigned blocks = gx * gy;
-        if (blocks < 40) {
-            split = blocks * 8 <= 40 ? 8 : blocks * 4 <= 40 ? 4 : blocks * 2 <= 40 ? 2 : 1;
+        if (blocks < static_cast<unsigned>(g_device_compute_units)) {
+            const unsigned cu = static_cast<unsigned>(g_device_compute_units);
+            split = blocks * 8 <= cu ? 8 : blocks * 4 <= cu ? 4 : blocks * 2 <= cu ? 2 : 1;
             const int ksteps = (k + kBK - 1) / kBK;
             while (split > 1 && ksteps < int(split) * 2) split >>= 1;
             if (splitk_floats < std::uint64_t(split) * blocks * 2048ull) split = 1;
@@ -3726,7 +3732,7 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
                 const unsigned blocks64 =
                     static_cast<unsigned>((rows + 63) / 64) *
                     static_cast<unsigned>((tokens + 127) / 128);
-                if (blocks64 >= 40) {
+                if (blocks64 >= static_cast<unsigned>(g_device_compute_units)) {
                     if (std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr)
                         launch_matmul_tile64x128_f16<Type>(wb, rows, k, x, tokens, out_stride,
                                                             out, stream, x_row_ids, wbytes,
@@ -9723,6 +9729,12 @@ __launch_bounds__(1024) __global__ void argmax_rows_kernel(const float* __restri
 // ---------------------------------------------------------------------------
 // Host entry points
 // ---------------------------------------------------------------------------
+void set_device_compute_units(int compute_units) {
+    if (compute_units > 0) g_device_compute_units = compute_units;
+}
+
+int device_compute_units() { return g_device_compute_units; }
+
 void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const float* x,
                 int tokens, int out_stride, float* out, hipStream_t stream,
                 const int* x_row_ids, float* splitk_scratch, std::uint64_t splitk_floats) {
@@ -12158,15 +12170,23 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
             const int sub = lane & 3;
             const int ngroups = (blocks + 7) >> 3;
             const int sw = (tid >> 5) * 36 + (tid & 31);
+            // Double-buffered per-group overflow flags: if any staged activation of a token
+            // exceeds the finite FP16 range, that token's block is computed in FP32 instead of
+            // staging +/-inf and accumulating NaN through V_DOT2_F32_F16.
+            __shared__ int s_x_over[2][NT];
             for (int g = 0; g < ngroups; ++g) {
+                if (tid < NT) s_x_over[g & 1][tid] = 0;
                 __syncthreads();
                 const int kbase_g = g * 256;
                 const int valid = min(8, blocks - g * 8) * 32;
                 if (tid < valid) {
 #pragma unroll
                     for (int t = 0; t < NT; ++t) {
-                        if (xp[t] != nullptr)
-                            s_xh[t * 288 + sw] = __float2half_rn(xp[t][kbase_g + tid]);
+                        if (xp[t] != nullptr) {
+                            const float xv = xp[t][kbase_g + tid];
+                            s_xh[t * 288 + sw] = __float2half_rn(xv);
+                            if (!fits_fp16(xv)) s_x_over[g & 1][t] = 1;
+                        }
                     }
                 }
                 __syncthreads();
@@ -12204,6 +12224,33 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     if (xp[t] == nullptr) continue;
+                    if (s_x_over[g & 1][t]) {
+                        // FP32 fallback for this route/block: decode weights to float and dot
+                        // against the original activation values (no FP16 staging involved).
+                        float fg0[8], fu0[8], fg1[8], fu1[8];
+                        decode32_sub8<Type>(wg0 + std::uint64_t(b) * kBlockBytes, sub, fg0);
+                        if constexpr (Planes == 2)
+                            decode32_sub8<Type>(wu0 + std::uint64_t(b) * kBlockBytes, sub, fu0);
+                        decode32_sub8<Type>(wg1 + std::uint64_t(b) * kBlockBytes, sub, fg1);
+                        if constexpr (Planes == 2)
+                            decode32_sub8<Type>(wu1 + std::uint64_t(b) * kBlockBytes, sub, fu1);
+                        const int kbase = b * 32;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int xo =
+                                (Type == kQ8_0)
+                                    ? (sub * 8 + j)
+                                    : (j < 4 ? (sub * 4 + j) : (sub * 4 + 16 + (j - 4)));
+                            const float xv = xp[t][kbase + xo];
+                            ag0[t] = fmaf(fg0[j], xv, ag0[t]);
+                            if constexpr (Planes == 2)
+                                au0[t] = fmaf(fu0[j], xv, au0[t]);
+                            ag1[t] = fmaf(fg1[j], xv, ag1[t]);
+                            if constexpr (Planes == 2)
+                                au1[t] = fmaf(fu1[j], xv, au1[t]);
+                        }
+                        continue;
+                    }
                     __half2 xv[4];
                     if constexpr (Type == kQ8_0) {
                         const __half* xp0 =
@@ -12241,24 +12288,35 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
             const std::uint8_t* wg1 = wg + std::uint64_t(r1s) * blocks * kBlockBytes;
             const std::uint8_t* wu1 =
                 (Planes == 2) ? wu + std::uint64_t(r1s) * blocks * kBlockBytes : nullptr;
+            // Double-buffered per-block overflow flags (see the block-32 branch above).
+            __shared__ int s_x_over[2][NT];
             for (int b = 0; b < blocks; ++b) {
                 const int kbase = b * 256;
+                float xv_f[8];
+                bool x_over = false;
                 __half2 xv_direct[4];
                 if constexpr (NT == 1) {
                     if (any_row && xp[0] != nullptr) {
-                        float xv[8];
-                        load_x8<Type>(xp[0] + kbase, lane, xv);
+                        load_x8<Type>(xp[0] + kbase, lane, xv_f);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            if (!fits_fp16(xv_f[j])) x_over = true;
 #pragma unroll
                         for (int j = 0; j < 4; ++j)
-                            xv_direct[j] = __floats2half2_rn(xv[2 * j], xv[2 * j + 1]);
+                            xv_direct[j] = __floats2half2_rn(xv_f[2 * j], xv_f[2 * j + 1]);
                     }
                 } else {
+                    if (tid < NT) s_x_over[b & 1][tid] = 0;
                     __syncthreads();
                     const int sw = (tid >> 5) * 36 + (tid & 31);
 #pragma unroll
-                    for (int t = 0; t < NT; ++t)
-                        if (xp[t] != nullptr)
-                            s_xh[t * 288 + sw] = __float2half_rn(xp[t][kbase + tid]);
+                    for (int t = 0; t < NT; ++t) {
+                        if (xp[t] != nullptr) {
+                            const float xv = xp[t][kbase + tid];
+                            s_xh[t * 288 + sw] = __float2half_rn(xv);
+                            if (!fits_fp16(xv)) s_x_over[b & 1][t] = 1;
+                        }
+                    }
                     __syncthreads();
                 }
                 if (!any_row) continue;
@@ -12286,6 +12344,26 @@ __launch_bounds__(256) __global__ void grouped_gate_up_r2_kernel(
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     if (xp[t] == nullptr) continue;
+                    const bool over = (NT == 1) ? x_over : (s_x_over[b & 1][t] != 0);
+                    if (over) {
+                        float xf[8];
+                        if constexpr (NT == 1) {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) xf[j] = xv_f[j];
+                        } else {
+                            load_x8<Type>(xp[t] + kbase, lane, xf);
+                        }
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            ag0[t] = fmaf(vg0[j], xf[j], ag0[t]);
+                            if constexpr (Planes == 2)
+                                au0[t] = fmaf(vu0[j], xf[j], au0[t]);
+                            ag1[t] = fmaf(vg1[j], xf[j], ag1[t]);
+                            if constexpr (Planes == 2)
+                                au1[t] = fmaf(vu1[j], xf[j], au1[t]);
+                        }
+                        continue;
+                    }
                     __half2 xv[4];
                     if constexpr (NT == 1) {
 #pragma unroll
@@ -12528,15 +12606,21 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
             const int sub = lane & 3;
             const int ngroups = (blocks + 7) >> 3;
             const int sw = (tid >> 5) * 36 + (tid & 31);
+            // Double-buffered per-group overflow flags (see grouped_gate_up_r2_kernel).
+            __shared__ int s_x_over[2][NT];
             for (int g = 0; g < ngroups; ++g) {
+                if (tid < NT) s_x_over[g & 1][tid] = 0;
                 __syncthreads();
                 const int kbase_g = g * 256;
                 const int valid = min(8, blocks - g * 8) * 32;
                 if (tid < valid) {
 #pragma unroll
                     for (int t = 0; t < NT; ++t) {
-                        if (xp[t] != nullptr)
-                            s_xh[t * 288 + sw] = __float2half_rn(xp[t][kbase_g + tid]);
+                        if (xp[t] != nullptr) {
+                            const float xv = xp[t][kbase_g + tid];
+                            s_xh[t * 288 + sw] = __float2half_rn(xv);
+                            if (!fits_fp16(xv)) s_x_over[g & 1][t] = 1;
+                        }
                     }
                 }
                 __syncthreads();
@@ -12560,6 +12644,24 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     if (xp[t] == nullptr) continue;
+                    if (s_x_over[g & 1][t]) {
+                        // FP32 fallback for this route/block (see grouped_gate_up_r2_kernel).
+                        float fw0[8], fw1[8];
+                        decode32_sub8<Type>(wrow0 + std::uint64_t(b) * kBlockBytes, sub, fw0);
+                        decode32_sub8<Type>(wrow1 + std::uint64_t(b) * kBlockBytes, sub, fw1);
+                        const int kbase = b * 32;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int xo =
+                                (Type == kQ8_0)
+                                    ? (sub * 8 + j)
+                                    : (j < 4 ? (sub * 4 + j) : (sub * 4 + 16 + (j - 4)));
+                            const float xv = xp[t][kbase + xo];
+                            acc0[t] = fmaf(fw0[j], xv, acc0[t]);
+                            acc1[t] = fmaf(fw1[j], xv, acc1[t]);
+                        }
+                        continue;
+                    }
                     __half2 xv[4];
                     if constexpr (Type == kQ8_0) {
                         const __half* xp0 =
@@ -12588,24 +12690,35 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
             const int blocks = k >> 8;
             const std::uint8_t* wrow0 = w + std::uint64_t(r0s) * blocks * kBlockBytes;
             const std::uint8_t* wrow1 = w + std::uint64_t(r1s) * blocks * kBlockBytes;
+            // Double-buffered per-block overflow flags (see grouped_gate_up_r2_kernel).
+            __shared__ int s_x_over[2][NT];
             for (int b = 0; b < blocks; ++b) {
                 const int kbase = b * 256;
+                float xv_f[8];
+                bool x_over = false;
                 __half2 xv_direct[4];
                 if constexpr (NT == 1) {
                     if (any_row && xp[0] != nullptr) {
-                        float xv[8];
-                        load_x8<Type>(xp[0] + kbase, lane, xv);
+                        load_x8<Type>(xp[0] + kbase, lane, xv_f);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            if (!fits_fp16(xv_f[j])) x_over = true;
 #pragma unroll
                         for (int j = 0; j < 4; ++j)
-                            xv_direct[j] = __floats2half2_rn(xv[2 * j], xv[2 * j + 1]);
+                            xv_direct[j] = __floats2half2_rn(xv_f[2 * j], xv_f[2 * j + 1]);
                     }
                 } else {
+                    if (tid < NT) s_x_over[b & 1][tid] = 0;
                     __syncthreads();
                     const int sw = (tid >> 5) * 36 + (tid & 31);
 #pragma unroll
-                    for (int t = 0; t < NT; ++t)
-                        if (xp[t] != nullptr)
-                            s_xh[t * 288 + sw] = __float2half_rn(xp[t][kbase + tid]);
+                    for (int t = 0; t < NT; ++t) {
+                        if (xp[t] != nullptr) {
+                            const float xv = xp[t][kbase + tid];
+                            s_xh[t * 288 + sw] = __float2half_rn(xv);
+                            if (!fits_fp16(xv)) s_x_over[b & 1][t] = 1;
+                        }
+                    }
                     __syncthreads();
                 }
                 if (!any_row) continue;
@@ -12622,6 +12735,22 @@ __launch_bounds__(256) __global__ void grouped_down_r2_kernel(
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     if (xp[t] == nullptr) continue;
+                    const bool over = (NT == 1) ? x_over : (s_x_over[b & 1][t] != 0);
+                    if (over) {
+                        float xf[8];
+                        if constexpr (NT == 1) {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) xf[j] = xv_f[j];
+                        } else {
+                            load_x8<Type>(xp[t] + kbase, lane, xf);
+                        }
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            acc0[t] = fmaf(vw0[j], xf[j], acc0[t]);
+                            acc1[t] = fmaf(vw1[j], xf[j], acc1[t]);
+                        }
+                        continue;
+                    }
                     __half2 xv[4];
                     if constexpr (NT == 1) {
 #pragma unroll

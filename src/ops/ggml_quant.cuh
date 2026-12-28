@@ -209,6 +209,14 @@ __device__ __forceinline__ __half2 mxfp4_e2m1_half2(unsigned a, unsigned b) {
     return __halves2half2(mxfp4_e2m1_half(a), mxfp4_e2m1_half(b));
 }
 
+// True when `v` is representable as a finite FP16 value (max 65504). Used by the grouped
+// MoE kernels: their fast path stages activations and decoded weights as FP16 for
+// V_DOT2_F32_F16, so a block with an activation outside this range must fall back to FP32
+// FMA instead of converting to +/-inf and producing NaN when sums cancel.
+__device__ __forceinline__ bool fits_fp16(float v) {
+    return v >= -65504.0f && v <= 65504.0f;
+}
+
 // Decode 8 values of a MXFP4 block for one quarter-lane directly to half2 pairs.
 // The low nibbles are K positions 0..15, the high nibbles positions 16..31. The
 // returned pairs map to K positions {sub*4+0..3, sub*4+16..19} / 16..31 as expected

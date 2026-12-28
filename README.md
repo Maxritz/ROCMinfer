@@ -103,18 +103,26 @@ Q4_K_NATIVE/NVFP4 registry mismatches, and several trace accounting defects.
 Trace output now records host spans, HIP-event timed transfers, and measured
 route synchronization waits.
 
-Qwen3.5-35B-A3B p12/tg16 on this RX 6700 XT with `--vram-mib 8000 --host-mib
-30000 --warmup 1 --ids`:
-- device-routed default: **prefill 172.8 tok/s / decode 62.65 tok/s**
-- `ROCMINFER_RDNA2_NO_DEV_ROUTE=1`: prefill 172.0 tok/s / decode 32.58 tok/s
-- identical 16 greedy IDs on both routes.
+Qwen3.5-35B-A3B on this RX 6700 XT, prompt = 12 seeded token ids
+(`--seed 271,248068,198,90700,8340,25,271,16,13,220,2972,2014 --context 256
+--warmup 1 --ids`), one GPU process at a time, 15 s spacing:
+- tg16, `--vram-mib 8000 --host-mib 30000`: device-routed default **prefill
+  172.8 tok/s / decode 62.65 tok/s**; `ROCMINFER_RDNA2_NO_DEV_ROUTE=1` prefill
+  172.0 tok/s / decode 32.58 tok/s; identical 16 greedy IDs.
+- tg100, same flags: device-routed default **47.73 / 47.12 tok/s decode**
+  (deterministic across runs) vs host-routed reference **30.61 tok/s**; 100
+  IDs identical.
+- Automatic budgets (no `--vram-mib`/`--host-mib`), tg16: **178.6 tok/s prefill
+  / 64.94 tok/s decode** (`cache_slots=5100`, `host_slots=4243`); tg100:
+  **131.3–132.6 / 57.60–50.55 tok/s**; all 100 IDs identical to the fixed-budget
+  runs.
 
-With automatic budgets (no `--vram-mib`/`--host-mib`): 178.6 tok/s prefill /
-64.94 tok/s decode (`cache_slots=5100`, `host_slots=4243`), same IDs. A
-100-token generation is identical between device and host routes on both the
-fixed (`--vram-mib 8000 --host-mib 30000`: 38.00 vs 32.12 tok/s decode) and
-automatic budget (49.45 tok/s decode) configurations. The machine-readable
-dispatch matrix tool is `build/rocminfer_bench_matmul_dispatch.exe`.
+Per-kernel trace evidence (`build/logs/qwen35_final_trace.jsonl`): dense Q6_K/Q5_K
+decode kernels run at 288–335 GB/s (75–87% of the 384 GB/s card), while the
+shared grouped MoE MXFP4 gate/up kernel runs at 52.7 GB/s in prefill and 101.7
+GB/s in decode (59.6% of prefill and 40.4% of decode kernel time with grouped
+down). The machine-readable dispatch matrix tool is
+`build/rocminfer_bench_matmul_dispatch.exe`.
 
 Example smoke run:
 

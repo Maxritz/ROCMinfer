@@ -189,6 +189,7 @@ void GenericRuntime::Impl::init_qwen35moe() {
         q35m_ba = DeviceBuffer::allocate(T * 2 * std::size_t(c.gdn_v_heads) * 4, "q35m_ba");
         q35m_gated = DeviceBuffer::allocate(T * GDN_V * 4, "q35m_gated");
         const std::size_t routes = T * std::size_t(c.top_k);
+        q35m_moe_route_capacity = static_cast<int>(routes);
         q35m_gate_buf = DeviceBuffer::allocate(routes * FFBUF * 4, "q35m_gate");
         q35m_up_buf = DeviceBuffer::allocate(routes * FFBUF * 4, "q35m_up");
         q35m_down_buf = DeviceBuffer::allocate(routes * H * 4, "q35m_down");

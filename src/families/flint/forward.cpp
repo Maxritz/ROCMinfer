@@ -226,6 +226,8 @@ void GenericRuntime::Impl::init_flint() {
             workspace_bytes += f_router_logits.bytes() + f_route_ids_dev.bytes() +
                                f_route_weights_dev.bytes() + f_group_ids_dev.bytes() +
                                f_group_weights_dev.bytes();
+            // Grouped-MoE metadata buffers for the shared active-only executor (O-09).
+            configure_grouped_moe(routes);
         }
         kv_bytes_total = kv_bytes;
         workspace_bytes_total = workspace_bytes;

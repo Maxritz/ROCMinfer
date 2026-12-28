@@ -62,23 +62,37 @@ void TieredWeightCache::configure(const std::vector<int>& vram_slots_per_layer,
         throw std::invalid_argument("TieredWeightCache: host slot vector size mismatch");
 
     std::vector<int> experts_per_layer(static_cast<std::size_t>(L));
+    std::vector<int> residency_slots(static_cast<std::size_t>(L), 1);
+    layer_active_.assign(static_cast<std::size_t>(L), 0);
+    vram_slots_.assign(static_cast<std::size_t>(L), 0);
     for (int l = 0; l < L; ++l) {
-        if (vram_slots_per_layer[static_cast<std::size_t>(l)] <= 0)
-            throw std::invalid_argument("TieredWeightCache: every layer needs a VRAM slot");
-        experts_per_layer[static_cast<std::size_t>(l)] = store_.experts(l);
+        const std::size_t li = static_cast<std::size_t>(l);
+        if (store_.experts(l) <= 0 || store_.slot_bytes(l) == 0) {
+            // Dense-only layer: no experts. ExpertResidency still needs positive dummy
+            // geometry; TieredWeightCache refuses access to inactive layers.
+            experts_per_layer[li] = 1;
+            residency_slots[li] = 1;
+            continue;
+        }
+        if (vram_slots_per_layer[li] <= 0)
+            throw std::invalid_argument("TieredWeightCache: active layer needs a VRAM slot");
+        layer_active_[li] = 1;
+        experts_per_layer[li] = store_.experts(l);
+        vram_slots_[li] = vram_slots_per_layer[li];
+        residency_slots[li] = vram_slots_[li];
     }
-    residency_ = ExpertResidency(L, experts_per_layer, vram_slots_per_layer);
+    residency_ = ExpertResidency(L, experts_per_layer, residency_slots);
 
     layer_vram_base_.assign(static_cast<std::size_t>(L), 0);
     layer_vram_bytes_.assign(static_cast<std::size_t>(L), 0);
     layer_vram_version_.assign(static_cast<std::size_t>(L), 0);
-    vram_slots_ = vram_slots_per_layer;
     std::uint64_t cursor = 0;
     for (int l = 0; l < L; ++l) {
         const std::size_t li = static_cast<std::size_t>(l);
+        if (!layer_active_[li]) continue;
         layer_vram_base_[li] = cursor;
         layer_vram_bytes_[li] = store_.slot_bytes(l);
-        cursor += std::uint64_t(vram_slots_per_layer[li]) * layer_vram_bytes_[li];
+        cursor += std::uint64_t(vram_slots_[li]) * layer_vram_bytes_[li];
     }
     if (cursor > vram_arena_bytes_)
         throw std::invalid_argument("TieredWeightCache: VRAM slots exceed the arena");
@@ -98,6 +112,7 @@ void TieredWeightCache::configure(const std::vector<int>& vram_slots_per_layer,
     host_slabs_.resize(static_cast<std::size_t>(L));
     for (int l = 0; l < L; ++l) {
         const std::size_t li = static_cast<std::size_t>(l);
+        if (!layer_active_[li]) host_slots_[li] = 0;
         const std::size_t ex = static_cast<std::size_t>(store_.experts(l));
         const std::size_t hs = static_cast<std::size_t>(std::max(0, host_slots_[li]));
         host_map_[li].assign(ex, -1);
@@ -265,7 +280,10 @@ bool TieredWeightCache::admit_host(int layer, int expert) { return prefetch_host
 
 const void* TieredWeightCache::acquire(int layer, int expert) {
     if (!configured_) throw std::runtime_error("TieredWeightCache: acquire before configure");
-    if (layer < 0 || layer >= store_.layers() || expert < 0 || expert >= store_.experts(layer))
+    if (layer < 0 || layer >= store_.layers() ||
+        static_cast<std::size_t>(layer) >= layer_active_.size() ||
+        !layer_active_[static_cast<std::size_t>(layer)] || expert < 0 ||
+        expert >= store_.experts(layer))
         throw std::out_of_range("TieredWeightCache: expert out of range");
     const bool was_resident = residency_.is_resident(layer, expert);
     const int slot = residency_.acquire(layer, expert);
@@ -345,6 +363,9 @@ const void* TieredWeightCache::acquire(int layer, int expert) {
 
 void TieredWeightCache::begin_layer_pass(int layer, const int* active_experts, int count) {
     if (!configured_) return;
+    if (layer < 0 || static_cast<std::size_t>(layer) >= layer_active_.size() ||
+        !layer_active_[static_cast<std::size_t>(layer)])
+        return;
     residency_.begin_layer_pass(layer, active_experts, count);
     ++host_pass_epoch_;
     if (host_pass_epoch_ == 0) host_pass_epoch_ = 1;
@@ -360,6 +381,9 @@ void TieredWeightCache::begin_layer_pass(int layer, const int* active_experts, i
 
 void TieredWeightCache::begin_host_pass(int layer, const int* active_experts, int count) {
     if (!configured_) return;
+    if (layer < 0 || static_cast<std::size_t>(layer) >= layer_active_.size() ||
+        !layer_active_[static_cast<std::size_t>(layer)])
+        return;
     // Advance the VRAM epoch without protecting any VRAM slot: the grouped batch loop pins
     // each expert it has acquired, and the active set can exceed the VRAM quota.
     residency_.begin_layer_pass(layer, nullptr, 0);
@@ -386,6 +410,9 @@ void TieredWeightCache::end_layer_pass() {
 
 void TieredWeightCache::consume(int layer, int expert) {
     if (!configured_) return;
+    if (layer < 0 || static_cast<std::size_t>(layer) >= layer_active_.size() ||
+        !layer_active_[static_cast<std::size_t>(layer)])
+        return;
     residency_.consume(layer, expert);
     if (layer < 0 || static_cast<std::size_t>(layer) >= host_map_.size()) return;
     const int hs = host_find(layer, expert);
@@ -394,19 +421,34 @@ void TieredWeightCache::consume(int layer, int expert) {
 }
 
 void TieredWeightCache::pin(int layer, int expert) {
-    if (configured_) residency_.pin(layer, expert);
+    if (!configured_) return;
+    if (layer < 0 || static_cast<std::size_t>(layer) >= layer_active_.size() ||
+        !layer_active_[static_cast<std::size_t>(layer)])
+        return;
+    residency_.pin(layer, expert);
 }
 
 void TieredWeightCache::unpin(int layer, int expert) {
-    if (configured_) residency_.unpin(layer, expert);
+    if (!configured_) return;
+    if (layer < 0 || static_cast<std::size_t>(layer) >= layer_active_.size() ||
+        !layer_active_[static_cast<std::size_t>(layer)])
+        return;
+    residency_.unpin(layer, expert);
 }
 
 void TieredWeightCache::set_protected(int layer, int expert, bool flag) {
-    if (configured_) residency_.set_protected(layer, expert, flag);
+    if (!configured_) return;
+    if (layer < 0 || static_cast<std::size_t>(layer) >= layer_active_.size() ||
+        !layer_active_[static_cast<std::size_t>(layer)])
+        return;
+    residency_.set_protected(layer, expert, flag);
 }
 
 void TieredWeightCache::note_use(int layer, int expert, double amount) {
     if (!configured_) return;
+    if (layer < 0 || static_cast<std::size_t>(layer) >= layer_active_.size() ||
+        !layer_active_[static_cast<std::size_t>(layer)])
+        return;
     residency_.note_use(layer, expert, amount);
     if (layer < 0 || static_cast<std::size_t>(layer) >= host_map_.size()) return;
     const int hs = host_find(layer, expert);

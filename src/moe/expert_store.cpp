@@ -11,6 +11,10 @@ ExpertStore::ExpertStore(const artifact::GgufFile& gguf,
     : gguf_(gguf), files_(files), layers_(std::move(layers)) {
     if (layers_.empty()) throw std::invalid_argument("ExpertStore: no layers");
     for (const auto& layer : layers_) {
+        // Inactive (dense-only) layers carry no expert tensors: experts == 0, planes == 0
+        // and slot_bytes == 0. They occupy a slot in the layer table so layer ids stay
+        // aligned with the model's block indices.
+        if (layer.experts == 0 && layer.planes == 0 && layer.slot_bytes == 0) continue;
         if (layer.slot_bytes == 0 || layer.planes <= 0 || layer.experts <= 0)
             throw std::invalid_argument("ExpertStore: invalid layer layout");
         max_slot_bytes_ = std::max(max_slot_bytes_, layer.slot_bytes);
