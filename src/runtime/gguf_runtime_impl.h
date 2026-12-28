@@ -5178,6 +5178,14 @@ struct GenericRuntime::Impl {
     int autotune_best_start_ = -1;
     int autotune_best_end_ = -1;
     double autotune_best_score_ = -1.0; // logit divergence (higher = more refinement)
+    // Per-token adaptive looping (TaH2 arXiv:2609.35748, training-free via
+    // logit confidence). When enabled, the loop is applied only to tokens
+    // whose max softmax probability falls below loop_confidence_threshold_.
+    // Easy tokens skip the loop entirely (R=0), saving compute; hard tokens
+    // get the autotuned R for error correction.
+    bool per_token_loop_ = false;            // ROCMINFER_RDNA2_LOOP_PER_TOKEN=1
+    float loop_confidence_threshold_ = 0.5f; // ROCMINFER_RDNA2_LOOP_CONFIDENCE
+    int per_token_base_r_ = -1;  // R applied to hard tokens; -1 = not yet initialized
     DeviceBuffer pos_dev, inv_freq_dev;
     DeviceBuffer argmax_ids_dev;
     PinnedBuffer logits_pin, argmax_ids_pin;
@@ -18641,6 +18649,10 @@ struct GenericRuntime::Impl {
             inner_loop_reg_ = (!lr || !*lr || lr[0] == 'u') ? 0 : (lr[0] == 'm') ? 1 : 2;
             const char* eta = std::getenv("ROCMINFER_RDNA2_LOOP_ETA");
             inner_loop_eta_ = (eta && *eta) ? std::max(0.01f, std::min(0.99f, float(std::atof(eta)))) : 0.3f;
+            const char* ptl = std::getenv("ROCMINFER_RDNA2_LOOP_PER_TOKEN");
+            per_token_loop_ = (ptl && *ptl && ptl[0] != '0');
+            const char* lct = std::getenv("ROCMINFER_RDNA2_LOOP_CONFIDENCE");
+            loop_confidence_threshold_ = (lct && *lct) ? std::max(0.05f, std::min(0.95f, float(std::atof(lct)))) : 0.5f;
         }
         const bool q3_inner_loop = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_ &&
                                    inner_loop_end_ <= q3_layers_total;
@@ -19007,6 +19019,10 @@ struct GenericRuntime::Impl {
                              : (lr[0] == 'm') ? 1 : 2;
             const char* eta = std::getenv("ROCMINFER_RDNA2_LOOP_ETA");
             inner_loop_eta_ = (eta && *eta) ? std::max(0.01f, std::min(0.99f, float(std::atof(eta)))) : 0.3f;
+            const char* ptl = std::getenv("ROCMINFER_RDNA2_LOOP_PER_TOKEN");
+            per_token_loop_ = (ptl && *ptl && ptl[0] != '0');
+            const char* lct = std::getenv("ROCMINFER_RDNA2_LOOP_CONFIDENCE");
+            loop_confidence_threshold_ = (lct && *lct) ? std::max(0.05f, std::min(0.95f, float(std::atof(lct)))) : 0.5f;
         }
         const bool inner_loop_active = inner_loop_r_ > 0 && inner_loop_end_ > inner_loop_start_;
         if (inner_loop_active && loop_baseline_buf.bytes() < std::size_t(T) * H * 4u)
@@ -22024,6 +22040,20 @@ struct GenericRuntime::Impl {
         inner_loop_end_ = end;
         inner_loop_reg_ = reg;
         inner_loop_eta_ = eta;
+    }
+
+    // Max softmax probability over the first `count` logits — a scale-invariant
+    // confidence measure used for per-token adaptive looping (TaH2). Returns
+    // 1.0 when the model is certain (one token dominates), →0 when uniform.
+    static float max_softmax_confidence(const float* logits, int count) {
+        if (count <= 0) return 0.0f;
+        float mx = logits[0];
+        for (int i = 1; i < count; ++i)
+            if (logits[static_cast<std::size_t>(i)] > mx) mx = logits[static_cast<std::size_t>(i)];
+        double s = 0.0;
+        for (int i = 0; i < count; ++i)
+            s += std::exp(double(logits[static_cast<std::size_t>(i)]) - double(mx));
+        return s > 0.0 ? float(1.0 / s) : 0.0f;
     }
 
     // Inner-loop autotune / test cycle (arXiv:2602.14759):

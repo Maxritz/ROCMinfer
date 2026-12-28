@@ -652,11 +652,36 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             }
             im.trace.set_step("decode", decode_step++);
             im.dflash_capture_armed = true;
+            // Per-token adaptive looping (TaH2 arXiv:2609.35748, training-free):
+            // the first decode token is a probe (R=0); after each token we
+            // measure max-softmax confidence and set R for the next token —
+            // loop only when the model is uncertain (below threshold).
+            if (im.per_token_loop_ && im.per_token_base_r_ < 0) {
+                im.per_token_base_r_ = (im.autotune_best_r_ > 0)
+                    ? im.autotune_best_r_ : im.inner_loop_r_;
+                im.inner_loop_r_ = 0; // first token: probe, no loop
+            }
             im.forward({token}, pos);
             im.dflash_capture_armed = false;
             im.dflash_process_captured(1, pos);
             ++pos;
-            next = run_head(im.x_buf.as<float>());
+            if (im.per_token_loop_ && im.per_token_base_r_ > 0) {
+                // Single D2H copy gives us argmax + confidence for the gate.
+                im.logits_for_hidden(im.x_buf.as<float>());
+                im.copy_logits_to_host(logits.data(), im.vocab_size());
+                next = im.argmax_logits_host(logits.data(), valid_tokens);
+                const float conf =
+                    im.max_softmax_confidence(logits.data(), valid_tokens);
+                im.inner_loop_r_ = (conf < im.loop_confidence_threshold_)
+                    ? im.per_token_base_r_ : 0;
+                if (std::getenv("ROCMINFER_RDNA2_LOOP_DEBUG"))
+                    std::fprintf(stderr,
+                        "[loop-per-token] pos=%d conf=%.3f → R=%d%s\n",
+                        pos - 1, conf, im.inner_loop_r_,
+                        im.inner_loop_r_ > 0 ? " (loop)" : "");
+            } else {
+                next = run_head(im.x_buf.as<float>());
+            }
             continue;
         }
         if (spec_max > 0) {

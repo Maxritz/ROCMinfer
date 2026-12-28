@@ -2016,3 +2016,28 @@ to `include/engine/engine.h`. Wraps `GenericRuntime` equivalents.
 total_layers/hidden_size accessors), `src/runtime/gguf_runtime.{h,cpp}` (public
 interface), `src/runtime/engine.cpp` (autotune trigger + wrappers),
 `include/engine/engine.h` (public API).
+
+---
+
+### §44.18 Per-token adaptive looping — TaH2/GAR-inspired (2026-12-27)
+
+**Papers:** TaH2 (arXiv:2609.35748) — per-token adaptive loop depth via learned
+decider; GAR (arXiv:2610.16427) — confidence-gated answer resampling, training-
+free; SMELT (arXiv:2609.01343) — validates MoE middle-50% loop + ½ residual
+scale (matches our uniform regularization). Survey of 11 loop papers in
+`docs/research/INFERENCE_LOOP_SURVEY.md`.
+
+**Implementation — training-free per-token adaptive looping:**
+TaH2 needs a trained decider; we approximate it with max-softmax confidence.
+- First decode token is a probe (R=0) → measure confidence.
+- If confidence < threshold → next token gets the autotuned base R (loop to refine).
+- If confidence ≥ threshold → next token skips the loop (R=0, save compute).
+- 1-step lag avoids KV-cache corruption (no same-token re-forward).
+
+**Env vars:** ROCMINFER_RDNA2_LOOP_PER_TOKEN=1, ROCMINFER_RDNA2_LOOP_CONFIDENCE=0.5
+(default threshold). Works with autotune: base R = autotune_best_r_ when available.
+
+**Files:** src/runtime/gguf_runtime_impl.h (per_token_loop_, per_token_base_r_,
+loop_confidence_threshold_ fields + max_softmax_confidence() helper + env parsing
+in both forward_chunk blocks), src/runtime/gguf_runtime.cpp (decode-loop hook:
+probe init + confidence gate after each decode token).
