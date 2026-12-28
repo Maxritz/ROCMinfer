@@ -2218,3 +2218,39 @@ different (GDN-based) and would need a different filter point.
 (Device/DeviceBuffer/Stream/PinnedBuffer/memcpy CPU mode), src/runtime/
 gguf_runtime_impl.h (dense_forward_chunk_cpu stub + forward dispatch + q35m env),
 docs/research/CPU_BACKEND_DESIGN.md, docs/research/MODEL_FAMILY_QUANT_AUDIT.md.
+
+### §44.23 Complete CPU dense backend + prefill/decode audit (2026-12-27)
+
+**Commit `430369d`.** Replaced the stubbed `dense_forward_chunk_cpu()` with a
+full transformer forward pass implementation on host, and audited the
+prefill/decode flow for both HIP and CPU paths.
+
+**CPU dense forward (complete):**
+- Embedding lookup via `dequant_row_host` (all quant types).
+- Per-layer: RMSNorm → Q/K/V linear → Q/K biases (Qwen2) → Muse per-head QK
+  norm → RoPE (precomputed `inv_freq_dev`) → F32 KV cache → GQA attention
+  (causal + sliding window for Muse SWA) → Muse attention gate (sigmoid) →
+  attn_sub_norm → output projection → Muse post-attn norm / residual →
+  FFN RMSNorm → SwiGLU (or ReLU² BitNet) / MoE FFN → Muse post-FFN / residual.
+- MoE routing matches GPU `route_topk_kernel` (softmax-all → top-k → renorm).
+
+**CPU logits + argmax:** `dense_logits_rows()`, `copy_logits_rows_to_host()`,
+`argmax_logits_rows_to_host()` all have CPU branches.
+
+**CPU-safe device layer:** Event class (constructor/record/sync/ready/elapsed),
+Stream::wait_event, copy_tensor_f32_to_device, fill_ones_to_device,
+WeightCache::pin_tensor, inv_freq fill, reset_state — all use std::memcpy /
+std::memset / no-op in CPU mode.
+
+**CPU KV cache:** F32 (4 bytes/elem) in CPU mode vs bf16 (2 bytes/elem) GPU.
+
+**Prefill/decode audit:** Position tracking, KV cache pos0 indexing,
+token_dev_override/pos_dev_override null checks, decode_phase_active timing,
+chunk boundary — all verified correct for both HIP and CPU. RoPE and attention
+scale match between paths.
+
+**Files:** src/core/device.cpp (Event/Stream CPU-safe), src/families/dense/
+forward.cpp (CPU KV cache + inv_freq), src/ops/ggml_host.h (dequant_block_host,
+dequant_row_host, linear_host), src/runtime/gguf_runtime_impl.h (full
+dense_forward_chunk_cpu + CPU branches for logits/copy/argmax/init/reset/
+chain_ready), docs/research/CPU_BACKEND_DESIGN.md.
