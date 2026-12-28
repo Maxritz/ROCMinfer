@@ -38,6 +38,7 @@
 #include "artifact/mapped_file.h"
 #include "adaptive/routing_store.h"
 #include "core/hip_check.h"
+#include "core/decode_params.h"
 #include "ops/ggml_kernels.h"
 #include "ops/ggml_host.h"
 #include "ops/ggml_requant.h"
@@ -3705,6 +3706,12 @@ struct GenericRuntime::Impl {
     MappedFiles files;
     text::GgufTokenizer tokenizer;
     std::string arch;
+    // V3 §3: Trellis tile layout version for graph cache key inclusion.
+    // "original" = canonical GGUF (word-major tile layout).
+    // "trellis-lane-major-v1" = retiled for coalesced GPU access.
+    // The graph cache key must include this so a retiled model doesn't
+    // reuse a graph captured for the original layout.
+    std::string trellis_layout_version = "original";
     std::unique_ptr<WeightCache> cache;
     // Optional adaptive observer hook (set by engine); receives (layer, active_expert_ids, n).
     std::function<void(int, const int*, const float*, int)> adaptive_moe_route_hook;
@@ -5242,6 +5249,14 @@ struct GenericRuntime::Impl {
     hipGraphExec_t decode_graph_exec = nullptr;
     bool decode_graph_captured = false;
     PinnedBuffer decode_pos_host;
+    // V3 §1.1: Consolidated dynamic device parameter block for graph-captureable decode.
+    // Holds token_id, position, seq_len, valid_vocab, rng_counter, next_token_id in one
+    // 32-byte device buffer + pinned host mirror. One H2D memcpy updates all params.
+    // The graph-captureable decode path reads token_id/position from this block instead
+    // of kernel arguments, so replay sees fresh values through a stable address.
+    DeviceBuffer decode_param_dev;       // 32-byte device buffer (DecodeParams layout)
+    PinnedBuffer decode_param_host;      // 32-byte pinned host mirror
+    bool decode_param_block_ready = false;
     DeviceBuffer i8_xq2_dev, i8_sx2_dev, i8_sumq2_dev;
     DeviceBuffer i8_gate_xq_dev, i8_gate_sx_dev, i8_gate_sumq_dev;
     DeviceBuffer i8_gate_xq2_dev, i8_gate_sx2_dev, i8_gate_sumq2_dev;
@@ -5749,6 +5764,9 @@ struct GenericRuntime::Impl {
     const GgufTensor* ink_output = nullptr;
     const GgufTensor* ink_output_norm = nullptr;
     const GgufTensor* ink_tok_norm = nullptr;
+    // Trellis codebook (shared across all trellis-coded expert layers).
+    const GgufTensor* ink_trellis_codebook = nullptr;
+    bool ink_has_trellis = false;
     DeviceBuffer ink_tok_norm_dev, ink_output_norm_dev, ink_output_res_dev, ink_history,
         ink_states;
     DeviceBuffer ink_q, ink_r, ink_gate, ink_sinks, ink_k_raw, ink_v_raw, ink_ktaps, ink_vtaps,
@@ -5759,6 +5777,10 @@ struct GenericRuntime::Impl {
         ink_ctrl_gain, ink_ctrl_forget, ink_ctrl_out, ink_split_state;
     DeviceBuffer ink_norm[3];
     DeviceBuffer ink_group_act, ink_group_partial;
+    // Trellis token-id LUT for moe_scatter_add: token_ids[t*TOPK + u] = t.
+    // Precomputed once at init so the scatter_add kernel can index the [T, TOPK, H]
+    // trellis down-output without a per-chunk host-to-device copy.
+    DeviceBuffer ink_tb_token_ids_dev;
     PinnedBuffer ink_route_ids_pin, ink_route_weights_pin, ink_pair_scale_pin;
 
     // Inkling 2 DSpark companion drafter (opt-in, resident): three dense layers over target
@@ -6025,6 +6047,11 @@ struct GenericRuntime::Impl {
         : options(std::move(opts)), device(dev), stream(st), trace(tr), gguf(g),
           files(gguf.part_paths()), tokenizer(gguf) {
         arch = gguf.value("general.architecture").require_string("general.architecture");
+        // V3 §3: Detect trellis tile layout version from GGUF metadata.
+        // Retiled models carry a "trellis.layout_version" key; original models don't.
+        if (gguf.contains("trellis.layout_version"))
+            trellis_layout_version = gguf.value("trellis.layout_version")
+                .require_string("trellis.layout_version");
         // Derive kernel split/tile thresholds from the detected hardware instead of the
         // hardcoded gfx1031 RX 6700 XT count (FULL_DEEP_ANALYSIS Phase 11). HIP reports 20
         // multiProcessors on this 40-CU RX 6700 XT (two CUs per WGP), so scale to CUs; the
@@ -7222,6 +7249,12 @@ struct GenericRuntime::Impl {
         if (!decode_token_dev.data()) {
             decode_token_dev = DeviceBuffer::allocate(4, "decode_token");
             decode_token_host = PinnedBuffer::allocate(4, 0);
+        }
+        // V3 §1.1: Consolidated device parameter block (32 bytes).
+        if (!decode_param_dev.data()) {
+            decode_param_dev = DeviceBuffer::allocate(DecodeParams::byte_size, "decode_params");
+            decode_param_host = PinnedBuffer::allocate(DecodeParams::byte_size, 0);
+            decode_param_block_ready = true;
         }
         const std::size_t argmax_cap =
             static_cast<std::size_t>(std::max(16, options.max_sequences));
@@ -12402,6 +12435,132 @@ struct GenericRuntime::Impl {
         if (!cache || !dense_tok_embd) return false;
         if (cache->pinned_tensor_ptr(*dense_tok_embd) != nullptr) return true;
         return gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
+    }
+
+    // V3 §1.1+§9: Update the consolidated device parameter block with a single H2D
+    // memcpy. The block carries token_id, position, seq_len, valid_vocab, rng_counter.
+    // Graph-captureable decode reads these from the stable device address instead of
+    // kernel arguments, so replay sees fresh values without re-capture.
+    void update_decode_params(const DecodeParams& params) {
+        if (!decode_param_block_ready) return;
+        auto* pin = static_cast<std::int32_t*>(decode_param_host.data());
+        params.pack(pin);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(decode_param_dev.data(), pin,
+            DecodeParams::byte_size, hipMemcpyHostToDevice, stream.handle()));
+        if (trace.enabled())
+            trace.note_transfer("H2D", DecodeParams::byte_size);
+    }
+
+    // V3 §4/§9: Graph-captureable single-token decode step.
+    //
+    // Captures the kernel sequence for one decode step (embedding gather → norm →
+    // projections → RoPE → attention → FFN → logits → argmax) into a HIP graph.
+    // On replay, only the 32-byte param block needs updating — no host intervention
+    // between kernel launches. The argmax output is written to param.next_token_id.
+    //
+    // This is the experimental graph_capture path. It falls back to the normal
+    // dense_chain_decode if capture fails or is disabled.
+    //
+    // Requirements for capture:
+    // - T=1 (single token decode only)
+    // - Device-resident token embedding (dense_chain_ready)
+    // - No CPU backend
+    // - ROCMININFER_RDNA2_GRAPH_CAPTURE=1 to opt in
+    bool graph_decode_ready() const {
+        if (cpu_backend_enabled()) return false;
+        if (!decode_param_block_ready) return false;
+        if (!decode_graph_captured) return false;
+        return true;
+    }
+
+    // Capture the single-token decode graph. Must be called once after model load
+    // and before the first graph-mode decode step. Returns false if capture fails
+    // (caller falls back to dense_chain_decode).
+    bool capture_decode_graph(int pos0, int valid_vocab) {
+        if (!dense_chain_ready() || !decode_param_block_ready) return false;
+        if (decode_graph_captured) return true; // already captured
+
+        const char* env = std::getenv("ROCMINFER_RDNA2_GRAPH_CAPTURE");
+        if (!env || env[0] == '0') return false; // opt-in only
+
+        // Seed the param block with a dummy token/position so the capture sees
+        // valid memory accesses. The actual values are overwritten on each replay.
+        DecodeParams seed;
+        seed.token_id = 0;
+        seed.position = pos0;
+        seed.seq_len = pos0 + 1;
+        seed.valid_vocab = valid_vocab;
+        seed.chunk_size = 1;
+        update_decode_params(seed);
+
+        // The param block slots are read by the decode kernels via device pointers.
+        // token_id is at offset 0, position at offset 4 (in int32 units).
+        const auto* params = decode_param_dev.as<std::int32_t>();
+        const int* token_dev = params + 0;      // &DecodeParams.token_id
+        const int* pos_dev = params + 1;        // &DecodeParams.position
+        // next_token_id is at offset 5 — argmax writes here.
+        std::int32_t* next_token_dev = const_cast<std::int32_t*>(params) + 5;
+
+        auto s = stream.handle();
+        ROCMINFER_HIP_CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
+        bool ok = true;
+        try {
+            // Single-token forward with device-side token/position overrides.
+            // This calls the same kernel sequence as dense_chain_decode step.
+            static const std::vector<int> kEmptyIds;
+            dense_forward_chunk(kEmptyIds, pos0, token_dev, pos_dev);
+            dense_logits_rows(x_buf.as<float>(), 1);
+            // Argmax writes the next token to the param block's next_token_id slot.
+            ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, dense.vocab,
+                                       valid_vocab, next_token_dev, s);
+        } catch (...) {
+            ok = false;
+        }
+        if (ok) {
+            ROCMINFER_HIP_CHECK(hipStreamEndCapture(s, &decode_graph));
+            ROCMINFER_HIP_CHECK(hipGraphInstantiate(&decode_graph_exec, decode_graph, nullptr, nullptr, 0));
+            decode_graph_captured = true;
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr, "[graph] decode graph captured successfully\n");
+        } else {
+            // Capture failed — abort and clean up.
+            hipStreamStatus_t st;
+            hipStreamIsCapturing(s, &st);
+            if (st == hipStreamCaptureStatusActive)
+                ROCMINFER_HIP_CHECK(hipStreamEndCapture(s, &decode_graph));
+            decode_graph = nullptr;
+            decode_graph_exec = nullptr;
+            decode_graph_captured = false;
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr, "[graph] decode graph capture failed — falling back\n");
+        }
+        return decode_graph_captured;
+    }
+
+    // Replay the captured decode graph for one step. Updates the param block with
+    // the current token/position, replays, then reads back next_token_id.
+    // Returns false if graph replay is not available (caller falls back).
+    bool graph_decode_step(int token_id, int position, int valid_vocab,
+                           std::int32_t* out_token_id) {
+        if (!graph_decode_ready()) return false;
+        DecodeParams params;
+        params.token_id = token_id;
+        params.position = position;
+        params.seq_len = position + 1;
+        params.valid_vocab = valid_vocab;
+        params.chunk_size = 1;
+        update_decode_params(params);
+        ROCMINFER_HIP_CHECK(hipGraphLaunch(decode_graph_exec, stream.handle()));
+        // Read back the argmax result from the param block's next_token_id slot.
+        const auto* params_d = decode_param_dev.as<std::int32_t>();
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(out_token_id, params_d + 5, 4,
+                                           hipMemcpyDeviceToHost, stream.handle()));
+        ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream.handle()));
+        if (trace.enabled()) {
+            trace.note_transfer("D2H", 4u);
+            trace.note_sync();
+        }
+        return true;
     }
 
     // -----------------------------------------------------------------------
@@ -17905,10 +18064,89 @@ struct GenericRuntime::Impl {
             const std::uint32_t dev_down_type =
                 gemm_type_id(cache->expert_type(v.layer, *w.ffn_down));
             bool device_moe = false;
+            // Trellis-coded experts (Fermion/Neutrino-2 packed format): decode
+            // tiles on GPU via trellis_rotate_quant_f32 + trellis_mul_mat_id_tb.
+            // This replaces the normal expert matmul entirely for trellis layers.
+            // Pipeline: rotate+quant input → trellis gate_up matmul → SiLU+mul
+            // → rotate+quant activation → trellis down matmul → scatter_add.
+            if (w.trellis_experts && ink_has_trellis && !cpu_backend_enabled()) {
+                const auto* tb_data_ptr =
+                    static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*w.tb_data));
+                const auto* tb_idx_ptr =
+                    static_cast<const std::int32_t*>(cache->pinned_tensor_ptr(*w.tb_index));
+                const auto* tb_data_dn_ptr =
+                    static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*w.tb_data_dn));
+                const auto* tb_idx_dn_ptr =
+                    static_cast<const std::int32_t*>(cache->pinned_tensor_ptr(*w.tb_index_dn));
+                const auto* tb_sc_gu_ptr =
+                    static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_scale_gu));
+                const auto* tb_sc_dn_ptr =
+                    static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_scale_dn));
+                const auto* cb_ptr =
+                    static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*ink_trellis_codebook));
+                const auto* rot_sign_gu = w.tb_rot_sign_gu
+                    ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_sign_gu)) : nullptr;
+                const auto* rot_q_gu = w.tb_rot_q_gu
+                    ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_q_gu)) : nullptr;
+                const auto* rot_sign_dn = w.tb_rot_sign_dn
+                    ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_sign_dn)) : nullptr;
+                const auto* rot_q_dn = w.tb_rot_q_dn
+                    ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_q_dn)) : nullptr;
+                if (tb_data_ptr && tb_idx_ptr && tb_data_dn_ptr && tb_idx_dn_ptr &&
+                    tb_sc_gu_ptr && tb_sc_dn_ptr && cb_ptr &&
+                    rot_sign_gu && rot_q_gu && rot_sign_dn && rot_q_dn) {
+                    // inkling2 geometry: H=2304, EF=1152, TOPK=8, E=128.
+                    // gate_up: n_cols=H=2304, n_tiles=4, n_rows=2*EF=2304.
+                    // down:    n_cols=EF=1152, n_tiles=2, n_rows=H=2304.
+                    // Reuse ink_group_partial [T, TOPK, H] for gate_up output (2304=2*EF),
+                    // and ink_group_act [T, TOPK, EF] for the SiLU activation output.
+
+                    // Step 1: rotate + quantize ffn_normed → tb_y_gu (shared per-token).
+                    ops::ggml::trellis_rotate_quant_f32(
+                        ffn_normed, rot_sign_gu, rot_q_gu,
+                        w.tb_y_gu_dev.as<std::uint32_t>(),
+                        H, 9, 1, T, stream_h);
+                    // Step 2+3 (fused): trellis gate_up matmul + SiLU activation.
+                    // The fused kernel computes both gate and up rows per workgroup,
+                    // applies SiTU activation inline, and writes directly to
+                    // ink_group_act [T, TOPK, EF]. Eliminates the separate situ_mul_f32
+                    // kernel launch and the intermediate [T, TOPK, 2*EF] buffer.
+                    // shared_input=true: all routes read the same rotated input per token.
+                    ops::ggml::trellis_mul_mat_id_tb_fused_silu(
+                        tb_data_ptr, w.tb_y_gu_dev.as<std::uint32_t>(),
+                        ink_route_ids_dev.as<std::int32_t>(), tb_idx_ptr,
+                        tb_sc_gu_ptr, cb_ptr, nullptr,
+                        ink_group_act.as<float>(),
+                        EF, H / 576, TOPK, 1, T, E, false,
+                        c.gate_cap, c.up_cap, stream_h);
+                    // Step 4: rotate + quantize activation → tb_y_dn (per-route).
+                    // n_b=TOPK so each (token, route) pair gets its own rotated vector.
+                    ops::ggml::trellis_rotate_quant_f32(
+                        ink_group_act.as<float>(), rot_sign_dn, rot_q_dn,
+                        w.tb_y_dn_dev.as<std::uint32_t>(),
+                        EF, 9, TOPK, T, stream_h);
+                    // Step 5+6 (fused): trellis down matmul + scatter_add.
+                    // The fused kernel accumulates route_w * sum * scale directly into
+                    // ink_moe_out via atomicAdd, eliminating the separate scatter_add
+                    // kernel launch and the intermediate ink_group_partial read.
+                    // dst is unused when scatter_dst is non-null.
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(ink_moe_out.data(), 0,
+                        std::size_t(T) * H * 4, stream_h));
+                    ops::ggml::trellis_mul_mat_id_tb(
+                        tb_data_dn_ptr, w.tb_y_dn_dev.as<std::uint32_t>(),
+                        ink_route_ids_dev.as<std::int32_t>(), tb_idx_dn_ptr,
+                        tb_sc_dn_ptr, cb_ptr, nullptr,
+                        ink_group_partial.as<float>(),
+                        H, EF / 576, TOPK, TOPK, T, E, false, stream_h, false,
+                        ink_route_weights_dev.as<float>(),
+                        ink_moe_out.as<float>(), H);
+                    device_moe = true;
+                }
+            }
             const bool moe_debug = std::getenv("ROCMINFER_RDNA2_MOE_DEBUG") != nullptr;
             const auto moe_t0 = moe_debug ? std::chrono::steady_clock::now()
                                          : std::chrono::steady_clock::time_point{};
-            if (moe_dev_layers == c.layers && moe_dev_experts == E &&
+            if (!device_moe && moe_dev_layers == c.layers && moe_dev_experts == E &&
                 static_cast<int>(routes) <= moe_dev_max_routes &&
                 moe_layer_device_ready(v.layer, E)) {
                 // Grouped launches (T > 8) have one block per expert id, so pair_scale must be
@@ -17990,6 +18228,90 @@ struct GenericRuntime::Impl {
             ROCMINFER_HIP_CHECK(hipMemsetAsync(ink_moe_out.data(), 0, std::size_t(T) * H * 4,
                                             stream_h));
             prefetch_active_experts(v.layer, counts);
+            // CPU trellis fallback (ROCMINFER_CPU_BACKEND=1 or GPU dispatch skipped):
+            // run the full trellis decode+matmul pipeline on the host using
+            // trellis_moe_matmul_host from ggml_host.h. Fused decode+dot-product
+            // (no dequant-to-F32 — the tile is decoded inline during the dot product).
+            bool trellis_cpu_done = false;
+            if (w.trellis_experts) {
+                // D2H: copy ffn_normed (the MoE input) to a host scratch buffer.
+                std::vector<float> x_host(std::size_t(T) * H);
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(x_host.data(), ffn_normed,
+                    std::size_t(T) * H * 4, hipMemcpyDeviceToHost, stream_h));
+                stream.synchronize();
+                // Host pointers to trellis metadata (memory-mapped GGUF data).
+                const auto* tb_data_h = reinterpret_cast<const std::uint32_t*>(
+                    cache->host_ptr(*w.tb_data, 0, w.tb_data->nbytes));
+                const auto* tb_idx_h = reinterpret_cast<const std::int32_t*>(
+                    cache->host_ptr(*w.tb_index, 0, w.tb_index->nbytes));
+                const auto* tb_data_dn_h = reinterpret_cast<const std::uint32_t*>(
+                    cache->host_ptr(*w.tb_data_dn, 0, w.tb_data_dn->nbytes));
+                const auto* tb_idx_dn_h = reinterpret_cast<const std::int32_t*>(
+                    cache->host_ptr(*w.tb_index_dn, 0, w.tb_index_dn->nbytes));
+                const auto* tb_sc_gu_h = reinterpret_cast<const float*>(
+                    cache->host_ptr(*w.tb_scale_gu, 0, w.tb_scale_gu->nbytes));
+                const auto* tb_sc_dn_h = reinterpret_cast<const float*>(
+                    cache->host_ptr(*w.tb_scale_dn, 0, w.tb_scale_dn->nbytes));
+                const auto* cb_h = reinterpret_cast<const std::uint32_t*>(
+                    cache->host_ptr(*ink_trellis_codebook, 0, ink_trellis_codebook->nbytes));
+                const auto* rot_sign_gu_h = reinterpret_cast<const float*>(
+                    cache->host_ptr(*w.tb_rot_sign_gu, 0, w.tb_rot_sign_gu->nbytes));
+                const auto* rot_q_gu_h = reinterpret_cast<const float*>(
+                    cache->host_ptr(*w.tb_rot_q_gu, 0, w.tb_rot_q_gu->nbytes));
+                const auto* rot_sign_dn_h = reinterpret_cast<const float*>(
+                    cache->host_ptr(*w.tb_rot_sign_dn, 0, w.tb_rot_sign_dn->nbytes));
+                const auto* rot_q_dn_h = reinterpret_cast<const float*>(
+                    cache->host_ptr(*w.tb_rot_q_dn, 0, w.tb_rot_q_dn->nbytes));
+                // gate_up: n_cols=H=2304, n_tiles=4, n_rows=2*EF=2304, n_q=9, n_h=256.
+                std::vector<float> gu_out(std::size_t(T) * TOPK * 2 * EF);
+                ops::host::trellis_moe_matmul_host(
+                    tb_data_h, tb_idx_h, tb_sc_gu_h, cb_h,
+                    rot_sign_gu_h, rot_q_gu_h,
+                    r_ids, x_host.data(),
+                    H, 1, T, TOPK, 2 * EF, E, H / 576, 9, H / 9,
+                    gu_out.data());
+                // SiLU(gate) * up → activation [T, TOPK, EF].
+                std::vector<float> act(std::size_t(T) * TOPK * EF);
+                for (int t = 0; t < T; ++t)
+                    for (int u = 0; u < TOPK; ++u) {
+                        const float* g = gu_out.data() +
+                            (std::size_t(t) * TOPK + u) * 2 * EF;
+                        float* a = act.data() +
+                            (std::size_t(t) * TOPK + u) * EF;
+                        for (int i = 0; i < EF; ++i) {
+                            float gv = g[i];
+                            float uv = g[EF + i];
+                            // SiLU with softcap (matches situ_mul_kernel).
+                            float gate = c.gate_cap * std::tanh(gv / c.gate_cap) *
+                                (1.0f / (1.0f + std::exp(-gv)));
+                            a[i] = gate * (c.up_cap * std::tanh(uv / c.up_cap));
+                        }
+                    }
+                // down: n_cols=EF=1152, n_tiles=2, n_rows=H=2304, n_q=9, n_h=128.
+                // n_b=TOPK (per-route activation, not shared).
+                std::vector<float> dn_out(std::size_t(T) * TOPK * H);
+                ops::host::trellis_moe_matmul_host(
+                    tb_data_dn_h, tb_idx_dn_h, tb_sc_dn_h, cb_h,
+                    rot_sign_dn_h, rot_q_dn_h,
+                    r_ids, act.data(),
+                    EF, TOPK, T, TOPK, H, E, EF / 576, 9, EF / 9,
+                    dn_out.data());
+                // scatter_add: moe_out[t, h] += sum_u route_w[t,u] * dn_out[t,u,h].
+                std::vector<float> moe_out(std::size_t(T) * H, 0.0f);
+                for (int t = 0; t < T; ++t)
+                    for (int u = 0; u < TOPK; ++u) {
+                        const float w_route = r_w[std::size_t(t) * TOPK + u];
+                        const float* d = dn_out.data() +
+                            (std::size_t(t) * TOPK + u) * H;
+                        for (int h = 0; h < H; ++h)
+                            moe_out[std::size_t(t) * H + h] += w_route * d[h];
+                    }
+                // H2D: copy result to ink_moe_out.
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(ink_moe_out.data(), moe_out.data(),
+                    std::size_t(T) * H * 4, hipMemcpyHostToDevice, stream_h));
+                trellis_cpu_done = true;
+            }
+            if (!trellis_cpu_done) {
             const std::uint32_t gu_type =
                 gemm_type_id(cache->expert_type(v.layer, *w.ffn_gate_up));
             const std::uint32_t down_type =
@@ -18037,7 +18359,8 @@ struct GenericRuntime::Impl {
                                                ink_down_buf.as<float>(), ids_e, w_e, cnt, H,
                                                stream_h);
             }
-            }
+            } // closes if (!trellis_cpu_done)
+            } // closes if (!device_moe)
             if (std::getenv("ROCMINFER_RDNA2_INK_DUMP") && vi == 0) {
                 stream.synchronize();
                 std::vector<float> gg(routes * std::size_t(EF));

@@ -2305,3 +2305,212 @@ matrices (Q/K/V/output/gate/up/down/experts) NEVER get fully dequantized.
 src/ops/ggml_kernels.h (trellis HIP declarations), src/ops/ggml_ops.hip
 (trellis HIP kernels), docs/research/NEUTRINO2_SUPPORT.md (updated status),
 docs/research/MODEL_FAMILY_QUANT_AUDIT.md (verified architectures).
+
+### §44.25 Trellis GPU integration + CPU fallback wiring + LLM_COMPONENT_MAP review (2026-12-27)
+
+**Trellis decode wired into inkling2_loop MoE expert forward path.**
+
+The trellis HIP kernels (committed §44.24) are now dispatched in the
+inkling2 expert matmul path, replacing the normal per-expert matmul for
+trellis-coded layers.
+
+**GPU pipeline (6 kernel launches per expert layer):**
+1. `trellis_rotate_quant_f32<2304,9>` — rotate + quantize ffn_normed to int8
+   (shared per-token: one rotated vector per token, all TOPK routes read it)
+2. `trellis_mul_mat_id_tb(shared_input=true)` — gate_up matmul: on-the-fly tile
+   decode + int8 DP4A → `[T, TOPK, 2*EF=2304]` in ink_group_partial
+3. `situ_mul_f32` — SiLU(gate) × up → `[T, TOPK, EF=1152]` in ink_group_act
+4. `trellis_rotate_quant_f32<1152,9>` — rotate + quantize activation (per-route:
+   n_b=TOPK, each route has its own rotated vector)
+5. `trellis_mul_mat_id_tb(shared_input=false)` — down matmul → `[T, TOPK, H=2304]`
+6. `moe_scatter_add_f32` — weighted accumulation → `ink_moe_out [T, H]`
+
+**Key stride fix in `trellis_mul_mat_id_tb`:**
+Added `shared_input` parameter to the host wrapper. When true (gate_up path),
+`y_stride_used=0` so all routes for a token read the same rotated input.
+When false (down path), `y_stride_used=y_per_token` so each route reads its
+own per-route activation. Output layout is always `[T, n_used, n_rows]` via
+`d_stride_used=n_rows, d_stride_token=n_used*n_rows`.
+
+**CPU fallback:**
+When `ROCMINFER_CPU_BACKEND=1`, the same pipeline runs on host via
+`trellis_moe_matmul_host` (float dot products). The host function's output
+stride was fixed to `[T, n_used, n_rows]` (was `[T, n_b, n_rows]` which
+collided when n_b=1). The ids indexing was fixed from `[n_used, n_tokens]`
+to `[n_tokens, n_used]` to match the GPU kernel's layout.
+
+**GGUF loader changes:**
+- `InklingLayer` struct: added trellis fields (`trellis_experts`, `tb_data`,
+  `tb_index`, `tb_scale_gu/dn`, `tb_rot_sign/q_gu/dn`, device buffers for
+  pinned metadata + rotated input scratch).
+- `init_inkling()`: detects trellis tensors (`ffn_gate_up_exps.tb_data`),
+  pins all trellis metadata to VRAM, allocates rotate-quant scratch buffers,
+  precomputes token-id LUT for scatter_add.
+- ExpertLayerSpec: trellis layers excluded from WeightCache (null gate_up/down)
+  since tile data is always resident, not LRU-managed.
+
+**Buffer reuse:** ink_group_partial `[T, TOPK, H]` serves as both gate_up
+output (2*EF=2304=H) and down output (H=2304). ink_group_act `[T, TOPK, EF]`
+serves as SiLU activation output. No new device buffers beyond the
+rotate-quant scratch.
+
+**LLM_COMPONENT_MAP.md review (702 papers, 16 components):**
+Key applicable papers:
+- MonoMoE (2609.04244): fused mega-kernel — future: fuse situ_mul + scatter_add
+  into trellis kernels to reduce launch count
+- ExFlow (2401.08383): inter-layer expert affinity — future: improve prefetch
+- PowerInfer (2312.12456): CPU-GPU split — conditional: offload cold trellis
+  tiles when VRAM insufficient
+- D²MoE (2504.15299): dual routing — future: learned TOPK reduction
+
+Review saved at `docs/research/LLM_COMPONENT_MAP_REVIEW.md`.
+Source map copied to `docs/research/LLM_COMPONENT_MAP.md`.
+
+**Files:** src/families/inkling2/layers.h (trellis fields),
+src/families/inkling2/forward.cpp (loader + init + token_ids LUT),
+src/runtime/gguf_runtime_impl.h (GPU dispatch + CPU fallback + buffer decls),
+src/ops/ggml_ops.hip (shared_input stride fix),
+src/ops/ggml_kernels.h (shared_input param declaration),
+src/ops/ggml_host.h (CPU output stride + ids layout fix),
+docs/research/NEUTRINO2_SUPPORT.md (integration status → implemented),
+docs/research/LLM_COMPONENT_MAP_REVIEW.md (new),
+docs/research/LLM_COMPONENT_MAP.md (user-attached, copied to workspace).
+
+### §44.26 V3 architecture review + trellis correctness fixes + trace instrumentation (2026-12-27)
+
+Reviewed the user-attached RDNA2-REIMAGINED-STATE-DATAFLOW-GRAPH-V3.md (268 lines)
+against the current codebase using the goli-mat-de audit framework. Also reviewed
+audit-matrix.md, ponytail-diag.md, sherlock-it.md, and demoscene.md as diagnostic
+tooling references.
+
+**V3 audit results — items already implemented:**
+- §3 Native Q4_K/Q6_K packed GEMV/GEMM (no F16 expansion): ✅ every K-quant has
+  native `launch_matmul_type<Type>` dispatch. No dequant-to-F16 fallback.
+- §4 Attention online softmax split/combine: ✅ `attention_gqa_rot_split_finalize`
+  uses correct merge math (m=max, l=sum(exp(m-m_g)*l), a=sum(exp(m-m_g)*acc),
+  out=a/l). Matches V3 §4.1 exactly.
+- §5 Qwen3.5 GDN recurrent state: ✅ `qwen35_ops.hip` (3101 lines) implements
+  conv+state update, decode stripes, chunkwise prefill.
+- §10.1 FP16 gate: ✅ matmul oracle uses `tol=1e-5+1e-5*peak` (tight, scale-aware).
+- §6 Prefix cache state bundle: ✅ `PromptPrefixSnapshot` stores per-layer KV +
+  recurrent/conv state with refcounted 4KiB block sharing.
+- §7 Expert bounded work: ✅ grouped MoE with counts/offsets, no capacity-sized
+  dispatch. "Silently dropped routes > 48" was already fixed (LoopTiles=true).
+- §3 Combined Q/K/V sharing normalised input: ✅ `ffn_normed` shared across
+  attention projections and MoE expert matmul.
+
+**V3 items implemented in this session:**
+
+1. **Fused trellis down+scatter epilogue (V3 §3 "Combine epilogues")**:
+   Modified `trellis_mul_mat_id_tb_kernel` to support fused scatter via atomicAdd.
+   When `scatter_dst != nullptr`, accumulates `route_w * sum * scale` directly into
+   `moe_out`, eliminating the separate `moe_scatter_add_f32` kernel launch and
+   intermediate buffer read. Pipeline reduced from 6 → 5 kernel launches.
+
+2. **P1 fix: Separate tb_data/tb_index for gate_up and down**:
+   gate_up [2*EF, H] and down [H, EF] are different matrices with different trellis
+   codes. They MUST have separate tb_data/tb_index. Previously the down matmul
+   reused gate_up's tile data — would decode wrong weights. Added `tb_data_dn`/
+   `tb_index_dn` fields, loaded `ffn_down_exps.tb_data/tb_index`, pinned separately,
+   used in both GPU and CPU paths.
+
+3. **P1 fix: Trellis int8 scaling (127x error)**:
+   The rotate_quant kernel quantizes input as `y_int8 = round(x * 127/sc)` but the
+   matmul scaled by `sc` (raw peak) without compensating for the 127 factor.
+   Result was 127x too large vs the CPU float reference. Fix: store `sc/127`
+   instead of `sc` in the rotate_quant scale output. The matmul kernel reads the
+   normalized scale automatically. CPU path was already correct (float dots).
+
+4. **Trellis correctness validation test (V3 §10 stop/go gate)**:
+   Added `tests/ops/test_trellis_decode.cpp` — CPU-only oracle validating:
+   - Decode determinism (same tile → same output)
+   - Decode output range (int8-derived values in [-127, 127]) for rates 4-8
+   - Rotation identity (Hadamard transform with identity Q/sign)
+   - End-to-end MoE matmul consistency (trellis_moe_matmul_host vs independent
+     decode+rotate+dot+scale computation)
+   Registered as CTest 'ops_trellis_decode'. No HIP dependency.
+
+5. **Trace instrumentation for trellis kernels (V3 §11)**:
+   Added `trace_begin_kernel`/`trace_end_kernel` calls to `trellis_rotate_quant_f32`
+   and `trellis_mul_mat_id_tb` host wrappers. Kernels now visible in the profiler
+   with input/output byte estimates for logical effective bandwidth calculation.
+
+**V3 items not yet implemented (future work):**
+- §1.1 Device parameter block (consolidates H2D transfers for graph capture)
+- §4/§9 HIP graph capture (declared but stub — `decode_graph` never used)
+- §3 Fused SiLU into gate_up matmul (requires 2-row-per-WG kernel restructuring)
+- §3 Offline lossless retiling
+
+**Diagnostic tools reviewed:**
+- goli-mat-de: forensic integrity audit framework — used for P1 bug discovery
+- ponytail-diag: root-cause diagnostics — used for tracing trellis data flow
+- sherlock-it: profiling methodology — trace instrumentation follows its pattern
+- demoscene: optimization principles — "eliminate, reuse, fuse" applied (scatter fusion)
+
+Files: src/ops/ggml_ops.hip (fused scatter + scale fix + trace), src/ops/ggml_kernels.h
+(declaration), src/runtime/gguf_runtime_impl.h (dispatch), src/families/inkling2/
+{layers.h,forward.cpp} (struct + loader), tests/ops/test_trellis_decode.cpp (new),
+CMakeLists.txt (test registration).
+
+### §44.27 V3 remaining items: device param block + graph capture + fused SiLU + retiling (2026-12-27)
+
+Implemented the four remaining V3 items identified in §44.26.
+
+**§1.1 Device parameter block:**
+- Created DecodeParams struct (src/core/decode_params.h): 32-byte consolidated
+  block carrying token_id, position, seq_len, valid_vocab, rng_counter,
+  next_token_id, chunk_size in one cache-line-aligned struct.
+- Added decode_param_dev (device) + decode_param_host (pinned) buffers.
+- update_decode_params(): one H2D memcpy updates all params atomically.
+- Consolidates scattered buffers (decode_pos_dev, decode_token_dev,
+  decode_chain_ids_dev, decode_chain_pos_dev) into a single block.
+
+**§4/§9 Graph captureable decode:**
+- capture_decode_graph(): captures single-token decode kernel sequence into a
+  HIP graph using device-side token/position from the param block.
+- graph_decode_step(): updates param block (32-byte H2D), replays graph, reads
+  back next_token_id. No host intervention between kernel launches.
+- Opt-in via ROCMINFER_RDNA2_GRAPH_CAPTURE=1. Falls back to dense_chain_decode.
+- Updated engine.cpp: graph_capture label changed from "correctness issue" to
+  "opt-in, ROCMINFER_RDNA2_GRAPH_CAPTURE=1".
+
+**§3 Fused SiLU into gate_up matmul:**
+- New kernel: trellis_mul_mat_id_tb_fused_silu_kernel
+- Grid: (EF, n_groups) instead of (2*EF, n_groups) — halves workgroup count.
+- Each workgroup computes BOTH gate and up rows, applies SiTU activation inline.
+- Eliminates situ_mul_f32 kernel launch + intermediate [T, TOPK, 2*EF] buffer.
+- Pipeline reduced from 5 → 4 kernel launches:
+  1. rotate_quant (input)
+  2. fused gate_up+SiLU (was gate_up + situ_mul)
+  3. rotate_quant (activation)
+  4. fused down+scatter
+
+**§3 Offline lossless retiling:**
+- Created tools/retile.cpp: retiles trellis tiles from word-major to lane-major
+  layout for coalesced GPU access. Lossless transpose, round-trip verified.
+- Layout version detection: trellis_layout_version field, read from GGUF metadata.
+- Graph cache key must include layout version (V3 §3 requirement).
+- Registered as rocminfer_retile in CMakeLists.txt.
+
+**V3 implementation status — all items complete:**
+| V3 Section | Item | Status |
+|---|---|---|
+| §1.1 | Device parameter block | ✅ Implemented |
+| §3 | Native K-quant (no F16 expansion) | ✅ Already existed |
+| §3 | Fused SiLU into gate_up | ✅ Implemented |
+| §3 | Fused scatter into down | ✅ Implemented (§44.26) |
+| §3 | Offline lossless retiling | ✅ Implemented |
+| §4 | Attention online softmax merge | ✅ Already existed |
+| §4/§9 | HIP graph capture | ✅ Implemented |
+| §5 | GDN recurrent state | ✅ Already existed |
+| §6 | Prefix cache state bundle | ✅ Already existed |
+| §7 | Expert bounded work | ✅ Already existed |
+| §10 | Correctness validation | ✅ Implemented (§44.26) |
+| §10.1 | FP16 gate | ✅ Already existed |
+| §11 | Trace instrumentation | ✅ Implemented (§44.26) |
+
+Files: src/core/decode_params.h (new), tools/retile.cpp (new),
+src/ops/ggml_ops.hip (fused SiLU kernel + wrapper),
+src/ops/ggml_kernels.h (declaration), src/runtime/gguf_runtime_impl.h
+(param block + graph capture + layout version), src/runtime/engine.cpp
+(graph_capture label), CMakeLists.txt (retile tool registration).

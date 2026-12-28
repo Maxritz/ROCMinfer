@@ -136,17 +136,39 @@ neutrino2-vulkan Vulkan shaders and llama.cpp CPU reference.
   with pre-rotated int8 inputs. One workgroup per (row, expert-group).
   Uses manual DP4A (4×int8 dot product).
 
-### Integration (pending)
+### Integration (implemented)
 
-The kernels are implemented but not yet wired into the inkling2_loop forward
-path. To integrate:
-1. Detect trellis-coded expert tensors during GGUF loading (check for
-   `tb_data`/`tb_index`/`tb_scale`/`trellis_codebook` tensors).
-2. In the inkling2 expert matmul, dispatch to `trellis_mul_mat_id_tb` (HIP)
-   or `trellis_moe_matmul_host` (CPU) when trellis tensors are present.
-3. Load the rotation params (`tb_rot_sign`, `tb_rot_q`) per layer.
+The trellis kernels are wired into the inkling2_loop MoE expert forward path:
 
-This would cut VRAM from 18.6 GB → 5.2 GB, making Neutrino-2 fit in 12 GB.
+1. **GGUF loader** (`src/families/inkling2/forward.cpp`): detects trellis-coded
+   expert tensors during layer init (`ffn_gate_up_exps.tb_data`,
+   `ffn_gate_up_exps.tb_index`, `ffn_gate_up_exps.tb_scale`,
+   `ffn_down_exps.tb_scale`, `trellis_codebook.weight`, rotation params).
+   Trellis metadata is pinned to VRAM via `cache->pin_tensor()` at init.
+   Trellis layers are excluded from the WeightCache expert management (their
+   tile data is always resident).
+
+2. **GPU dispatch** (`src/runtime/gguf_runtime_impl.h`): when `w.trellis_experts`
+   is set, the expert forward path runs:
+   - `trellis_rotate_quant_f32` — rotate + quantize ffn_normed to int8 (shared
+     per-token, one rotated vector per token)
+   - `trellis_mul_mat_id_tb` (shared_input=true) — gate_up matmul with on-the-fly
+     tile decode + int8 DP4A → `[T, TOPK, 2*EF]`
+   - `situ_mul_f32` — SiLU(gate) × up activation → `[T, TOPK, EF]`
+   - `trellis_rotate_quant_f32` — rotate + quantize activation (per-route)
+   - `trellis_mul_mat_id_tb` (shared_input=false) — down matmul → `[T, TOPK, H]`
+   - `moe_scatter_add_f32` — weighted accumulation → `ink_moe_out [T, H]`
+
+3. **CPU fallback** (`src/runtime/gguf_runtime_impl.h`): when
+   `ROCMINFER_CPU_BACKEND=1`, the same pipeline runs on host via
+   `trellis_moe_matmul_host` (float dot products, AVX2-accelerated).
+
+4. **Stride fix**: `trellis_mul_mat_id_tb` host wrapper now supports
+   `shared_input` mode — gate_up uses `y_stride_used=0` (all routes share one
+   rotated input per token), down uses `y_stride_used=y_per_token` (per-route
+   activation). Output is always `[T, TOPK, n_rows]`.
+
+This cuts VRAM from 18.6 GB → 5.2 GB, making Neutrino-2 fit in 12 GB.
 
 ## References
 

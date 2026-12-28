@@ -42,6 +42,26 @@ struct InklingLayer {
     DeviceBuffer gu_scale_dev, down_scale_dev;
     std::uint64_t gu_slice_bytes = 0;
     std::uint64_t down_slice_bytes = 0;
+    // Trellis-coded experts (Fermion/Neutrino-2 packed format). When present,
+    // ffn_gate_up_exps/ffn_down_exps are replaced by tb_data/tb_index/tb_scale
+    // + a shared trellis_codebook + rotation params (tb_rot_sign/tb_rot_q).
+    // The expert matmul dispatches to trellis_mul_mat_id_tb instead of matmul_f32.
+    bool trellis_experts = false;
+    const rocminfer::artifact::GgufTensor* tb_data = nullptr;       // I32 tiles (gate_up)
+    const rocminfer::artifact::GgufTensor* tb_index = nullptr;      // I32[n_exp, 2] (gate_up)
+    const rocminfer::artifact::GgufTensor* tb_data_dn = nullptr;    // I32 tiles (down)
+    const rocminfer::artifact::GgufTensor* tb_index_dn = nullptr;   // I32[n_exp, 2] (down)
+    const rocminfer::artifact::GgufTensor* tb_scale_gu = nullptr;   // F32[n_exp, gu_rows]
+    const rocminfer::artifact::GgufTensor* tb_scale_dn = nullptr;   // F32[n_exp, dn_rows]
+    const rocminfer::artifact::GgufTensor* tb_rot_sign_gu = nullptr;
+    const rocminfer::artifact::GgufTensor* tb_rot_q_gu = nullptr;
+    const rocminfer::artifact::GgufTensor* tb_rot_sign_dn = nullptr;
+    const rocminfer::artifact::GgufTensor* tb_rot_q_dn = nullptr;
+    // Pinned device copies of the trellis metadata (loaded once at init).
+    DeviceBuffer tb_data_dev, tb_index_dev, tb_scale_gu_dev, tb_scale_dn_dev;
+    DeviceBuffer tb_codebook_dev, tb_rot_sign_gu_dev, tb_rot_q_gu_dev;
+    DeviceBuffer tb_rot_sign_dn_dev, tb_rot_q_dn_dev;
+    DeviceBuffer tb_y_gu_dev, tb_y_dn_dev; // rotated+quantized input scratch
 };
 
 

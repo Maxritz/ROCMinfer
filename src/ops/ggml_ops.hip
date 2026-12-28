@@ -20113,7 +20113,10 @@ void trellis_rotate_quant_kernel(const float* __restrict__ x,
     for (int t = id; t < N_TILES; t += WG) {
         float sc = peak[t]; if (sc == 0.0f) sc = 1.0f;
         const float inv = 127.0f / sc;
-        y[y_off + t] = __float_as_uint(sc);
+        // Store sc/127 (not sc) so the matmul kernel's isum * stored_scale cancels
+        // the 127 factor from int8 quantization (y_int8 = round(x * 127/sc)).
+        // Without this, the GPU result is 127x the CPU float reference.
+        y[y_off + t] = __float_as_uint(sc * (1.0f / 127.0f));
         for (int w = 0; w < 144; ++w) {
             if (w * 4 >= 576) break;
             std::uint32_t packed = 0;
@@ -20139,6 +20142,13 @@ void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
     const int b_stride_token = n_b * n_cols;
     const int n_tiles = n_cols / 576;
     const int y_stride = n_tiles + n_cols / 4;
+    // Trace: input = x (n_b*n_tokens*n_cols*4) + sign (n_cols*4) + q (n_q*n_q*4)
+    //        output = y (total * y_stride * 4)
+    const std::uint64_t in_bytes = std::uint64_t(total) * n_cols * 4ull +
+        std::uint64_t(n_cols) * 4ull + std::uint64_t(n_q) * n_q * 4ull;
+    const std::uint64_t out_bytes = std::uint64_t(total) * y_stride * 4ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "trellis_rotate_quant", total, 1, 1, 256, 1, 1, 0, in_bytes, out_bytes);
     if (n_cols == 2304 && n_q == 9)
         trellis_rotate_quant_kernel<2304, 9><<<total, 256, 0, stream>>>(
             x, sign, q, y, n_b, n_tokens, b_stride_used, b_stride_token, y_stride);
@@ -20151,6 +20161,7 @@ void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
     else
         throw std::invalid_argument("trellis_rotate_quant_f32: unsupported n_cols=" +
                                     std::to_string(n_cols) + " n_q=" + std::to_string(n_q));
+    ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 
@@ -20168,21 +20179,24 @@ void trellis_mul_mat_id_tb_kernel(
     int n_rows, int n_tiles, int n_used, int n_b,
     int n_tokens, int n_as, bool grouped,
     int ids_stride, int y_stride_used, int y_stride_token,
-    int d_stride_used, int d_stride_token, int map_rows) {
+    int d_stride_used, int d_stride_token, int map_rows,
+    const float* __restrict__ route_w,
+    float* __restrict__ scatter_dst,
+    int scatter_stride) {
     const int row   = static_cast<int>(blockIdx.x);
     const int group = static_cast<int>(blockIdx.y);
     if (row >= n_rows) return;
 
-    int a, y_off, d_off;
+    int a, y_off, d_off, token, used;
     if (grouped) {
         if (group >= static_cast<int>(map[0])) return;
         a = static_cast<int>(map[1 + 2 * group]);
         const int id = static_cast<int>(map[map_rows + group]);
-        const int used = id & 0xFFFF, token = id >> 16;
+        used = id & 0xFFFF; token = id >> 16;
         y_off = token * y_stride_token + used * y_stride_used;
         d_off = token * d_stride_token + used * d_stride_used;
     } else {
-        const int token = group / n_used, used = group - token * n_used;
+        token = group / n_used; used = group - token * n_used;
         if (token >= n_tokens) return;
         a = ids[token * ids_stride + used];
         y_off = token * y_stride_token + used * y_stride_used;
@@ -20227,7 +20241,117 @@ void trellis_mul_mat_id_tb_kernel(
         sum += static_cast<float>(isum) * __uint_as_float(y[y_off + tile]);
         base += 32 * n_words;
     }
-    dst[d_off + row] = sum * scale[a * n_rows + row];
+    const float result = sum * scale[a * n_rows + row];
+    if (scatter_dst) {
+        // Fused scatter-add: accumulate weighted result directly into moe_out.
+        // Eliminates the separate moe_scatter_add_f32 kernel + intermediate buffer.
+        // Non-deterministic reduction order (atomicAdd), equivalent to the existing
+        // scatter_add kernel which also uses += accumulation.
+        atomicAdd(scatter_dst + token * scatter_stride + row,
+                  route_w[token * n_used + used] * result);
+    } else {
+        dst[d_off + row] = result;
+    }
+}
+
+// V3 §3: Fused gate_up + SiLU activation variant.
+// Each workgroup computes BOTH the gate row and the up row for the same index,
+// applies the SiTU activation (gate_cap*tanh(g/gate_cap)*sigmoid(g) * up_cap*tanh(u/up_cap)),
+// and writes one activation value. This eliminates the separate situ_mul_f32 kernel
+// launch and the intermediate [T, TOPK, 2*EF] buffer — output is directly [T, TOPK, EF].
+//
+// Grid: (n_rows_act, n_groups) where n_rows_act = n_rows/2 (EF instead of 2*EF).
+// Each workgroup reads row=blockIdx.x (gate) and row+n_rows_act (up) from the
+// trellis tile data, decodes both, dot-products both, applies SiLU, writes one value.
+__launch_bounds__(64) __global__
+void trellis_mul_mat_id_tb_fused_silu_kernel(
+    const std::uint32_t* __restrict__ data,
+    const std::uint32_t* __restrict__ y,
+    const std::int32_t* __restrict__ ids,
+    const std::int32_t* __restrict__ index,
+    const float* __restrict__ scale,
+    const std::uint32_t* __restrict__ codebook,
+    const std::uint32_t* __restrict__ map,
+    float* __restrict__ dst,
+    int n_rows_act, int n_tiles, int n_used, int n_b,
+    int n_tokens, int n_as, bool grouped,
+    int ids_stride, int y_stride_used, int y_stride_token,
+    int d_stride_used, int d_stride_token, int map_rows,
+    float gate_cap, float up_cap) {
+    const int row_act = static_cast<int>(blockIdx.x);  // activation row [0, EF)
+    const int group   = static_cast<int>(blockIdx.y);
+    if (row_act >= n_rows_act) return;
+
+    int a, y_off, d_off, token, used;
+    if (grouped) {
+        if (group >= static_cast<int>(map[0])) return;
+        a = static_cast<int>(map[1 + 2 * group]);
+        const int id = static_cast<int>(map[map_rows + group]);
+        used = id & 0xFFFF; token = id >> 16;
+        y_off = token * y_stride_token + used * y_stride_used;
+        d_off = token * d_stride_token + used * d_stride_used;
+    } else {
+        token = group / n_used; used = group - token * n_used;
+        if (token >= n_tokens) return;
+        a = ids[token * ids_stride + used];
+        y_off = token * y_stride_token + used * y_stride_used;
+        d_off = token * d_stride_token + used * d_stride_used;
+    }
+
+    const int rate    = index[2 * a + 1];
+    const int n_words = (144 * rate + 31) / 32;
+    const int lead    = (rate & 1) * 16;
+
+    // Compute gate row (row_act) and up row (row_act + n_rows_act).
+    float gate_val = 0.0f, up_val = 0.0f;
+    for (int which = 0; which < 2; ++which) {
+        const int row = which == 0 ? row_act : (row_act + n_rows_act);
+        int base = index[2 * a] + (row / 32) * 32 * n_tiles * n_words + row % 32;
+        float sum = 0.0f;
+        for (int tile = 0; tile < n_tiles; ++tile) {
+            std::uint32_t w2 = data[base + 32 * (n_words - 2)];
+            std::uint32_t w1 = data[base + 32 * (n_words - 1)];
+            std::uint32_t w0 = data[base];
+            int k = 0, end = lead, isum = 0;
+            for (int t = 0; t < 144; t += 4) {
+                end += 4 * rate;
+                if (end > 32 * (k + 1)) { ++k; w2 = w1; w1 = w0; w0 = data[base + 32 * k]; }
+                for (int i = 0; i < 4; ++i) {
+                    const int shift = 32 * (k + 1) - end - i * rate;
+                    std::uint32_t lo = (shift <= 0) ? w0 : ((shift >= 32) ? 0 : ((w1 << (32 - shift)) | (w0 >> shift)));
+                    std::uint32_t hi = (shift <= 0) ? w1 : ((shift >= 32) ? w0 : ((w2 << (32 - shift)) | (w1 >> shift)));
+                    const int es = (3 - i) * rate;
+                    std::uint32_t m = (es == 0) ? (lo & 0xFFFF) : (((hi << (32 - es)) | (lo >> es)) & 0xFFFF);
+                    m ^= m >> 8; m = (m * 0x88B5) & 0xFFFF; m ^= m >> 7;
+                    m = (m * 0xDB2D) & 0xFFFF; m ^= m >> 9;
+                    const std::uint32_t c = codebook[m & 1023];
+                    const std::uint32_t neg = ((m >> 10) & 0xF) * 0x00204081u & 0x01010101u;
+                    const int rot = (m >> 14) & 3;
+                    std::uint32_t rotated = (rot == 0) ? c : ((c >> (rot * 8)) | (c << (32 - rot * 8)));
+                    const int w = static_cast<int>(rotated ^ (neg * 255));
+                    const std::uint32_t yval = y[y_off + n_tiles + tile * 144 + t + i];
+                    const int8_t* wp = reinterpret_cast<const int8_t*>(&w);
+                    const int8_t* yp = reinterpret_cast<const int8_t*>(&yval);
+                    for (int b = 0; b < 4; ++b) isum += wp[b] * yp[b];
+                    const int8_t* np = reinterpret_cast<const int8_t*>(&neg);
+                    for (int b = 0; b < 4; ++b) isum -= np[b] * yp[b];
+                }
+            }
+            sum += static_cast<float>(isum) * __uint_as_float(y[y_off + tile]);
+            base += 32 * n_words;
+        }
+        const float result = sum * scale[a * (2 * n_rows_act) + row];
+        if (which == 0) gate_val = result;
+        else up_val = result;
+    }
+
+    // SiTU activation: gate_cap*tanh(g/gate_cap)*sigmoid(g) * up_cap*tanh(u/up_cap)
+    // Matches situ_mul_kernel exactly (pair_scale=1.0 since trellis scale is pre-applied).
+    const float g = gate_val;
+    const float u = up_val;
+    const float gate = gate_cap * tanhf(g / gate_cap) * (1.0f / (1.0f + expf(-g)));
+    const float activation = gate * (up_cap * tanhf(u / up_cap));
+    dst[d_off + row_act] = activation;
 }
 
 void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
@@ -20236,17 +20360,78 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
                             const std::uint32_t* map, float* dst,
                             int n_rows, int n_tiles, int n_used, int n_b,
                             int n_tokens, int n_as, bool grouped,
-                            hipStream_t stream) {
+                            hipStream_t stream, bool shared_input,
+                            const float* route_w, float* scatter_dst,
+                            int scatter_stride) {
     if (n_tokens <= 0 || n_rows <= 0) return;
     const int n_groups = grouped ? (map ? static_cast<int>(map[0]) : 0) : n_tokens * n_used;
     if (n_groups <= 0) return;
-    const int y_stride_used = n_tiles + (576 * n_tiles) / 4;
+    // y stride: shared_input=true → one rotated vector per token (gate_up path,
+    //   input is ffn_normed, same for all routes). y_stride_used=0.
+    // shared_input=false → one rotated vector per (token, route) pair (down path,
+    //   input is per-route activation). y_stride_used=y_per_token.
+    // dst layout: always [n_tokens, n_used, n_rows].
+    const int y_per_token = n_tiles + (576 * n_tiles) / 4;
+    const int y_stride_used = shared_input ? 0 : y_per_token;
+    const int y_stride_token = shared_input ? y_per_token : (n_b * y_per_token);
+    const int d_stride_used = n_rows;
+    const int d_stride_token = n_used * n_rows;
+    // Trace: input = y (quantized input, shared or per-route) + tile data (decoded on-the-fly)
+    //        output = dst or scatter_dst (n_tokens * n_used * n_rows * 4)
+    const std::uint64_t y_bytes = shared_input
+        ? std::uint64_t(n_tokens) * y_per_token * 4ull
+        : std::uint64_t(n_tokens) * n_b * y_per_token * 4ull;
+    const std::uint64_t out_bytes = scatter_dst
+        ? std::uint64_t(n_tokens) * scatter_stride * 4ull
+        : std::uint64_t(n_tokens) * n_used * n_rows * 4ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "trellis_mul_mat_id_tb", n_rows, n_groups, 1, 64, 1, 1, 0, y_bytes, out_bytes);
     dim3 grid(n_rows, n_groups, 1);
     trellis_mul_mat_id_tb_kernel<<<grid, 64, 0, stream>>>(
         data, y, ids, index, scale, codebook, map, dst,
         n_rows, n_tiles, n_used, n_b, n_tokens, n_as, grouped,
-        n_used, y_stride_used, n_b * y_stride_used, n_rows, n_b * n_rows,
-        grouped && map ? static_cast<int>(map[0]) : 0);
+        n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token,
+        grouped && map ? static_cast<int>(map[0]) : 0,
+        route_w, scatter_dst, scatter_stride);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+// V3 §3: Fused gate_up + SiLU host wrapper.
+// Computes the gate_up matmul and applies SiTU activation in one kernel launch,
+// eliminating the separate situ_mul_f32 kernel. Output is [T, n_used, n_rows_act]
+// (n_rows_act = EF, half of 2*EF) instead of [T, n_used, 2*EF].
+// Always shared_input=true (gate_up path: input is ffn_normed, shared per-token).
+void trellis_mul_mat_id_tb_fused_silu(
+    const std::uint32_t* data, const std::uint32_t* y,
+    const std::int32_t* ids, const std::int32_t* index,
+    const float* scale, const std::uint32_t* codebook,
+    const std::uint32_t* map, float* dst,
+    int n_rows_act, int n_tiles, int n_used, int n_b,
+    int n_tokens, int n_as, bool grouped,
+    float gate_cap, float up_cap,
+    hipStream_t stream) {
+    if (n_tokens <= 0 || n_rows_act <= 0) return;
+    const int n_groups = grouped ? (map ? static_cast<int>(map[0]) : 0) : n_tokens * n_used;
+    if (n_groups <= 0) return;
+    const int y_per_token = n_tiles + (576 * n_tiles) / 4;
+    const int y_stride_used = 0;  // shared_input=true
+    const int y_stride_token = y_per_token;
+    const int d_stride_used = n_rows_act;
+    const int d_stride_token = n_used * n_rows_act;
+    const std::uint64_t y_bytes = std::uint64_t(n_tokens) * y_per_token * 4ull;
+    const std::uint64_t out_bytes = std::uint64_t(n_tokens) * n_used * n_rows_act * 4ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "trellis_mul_mat_id_tb_fused_silu", n_rows_act, n_groups, 1, 64, 1, 1, 0,
+        y_bytes, out_bytes);
+    dim3 grid(n_rows_act, n_groups, 1);
+    trellis_mul_mat_id_tb_fused_silu_kernel<<<grid, 64, 0, stream>>>(
+        data, y, ids, index, scale, codebook, map, dst,
+        n_rows_act, n_tiles, n_used, n_b, n_tokens, n_as, grouped,
+        n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token,
+        grouped && map ? static_cast<int>(map[0]) : 0,
+        gate_cap, up_cap);
+    ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 

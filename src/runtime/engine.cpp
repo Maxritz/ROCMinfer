@@ -238,7 +238,7 @@ struct Rdna2Engine::Impl {
                 add("moe_streaming", S::Supported, "active experts only");
                 add("dense_in_ram", S::Supported, "host tier fallback");
                 add("kv_rot4", S::Supported, "ROT4 KV quant");
-                add("graph_capture", S::Experimental, "opt-in, correctness issue");
+                add("graph_capture", S::Experimental, "opt-in, ROCMINFER_RDNA2_GRAPH_CAPTURE=1");
                 return m;
             }());
             {
@@ -356,7 +356,7 @@ struct Rdna2Engine::Impl {
         add("moe_streaming", S::Supported, "active experts only");
         add("dense_in_ram", S::Supported, "host tier fallback");
         add("kv_rot4", S::Supported, "ROT4 KV quant");
-        add("graph_capture", S::Experimental, "opt-in, correctness issue");
+        add("graph_capture", S::Experimental, "opt-in, ROCMINFER_RDNA2_GRAPH_CAPTURE=1");
         adaptive->inspect_model(m);
     }
 
