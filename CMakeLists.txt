@@ -432,6 +432,15 @@ if(ROCMINFER_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
   rocminfer_stage_runtime(rocminfer_test_tiered_cache)
   add_test(NAME moe_tiered_cache COMMAND rocminfer_test_tiered_cache)
+
+  # Trellis decode correctness oracle (V3 §10 stop/go gate).
+  # CPU-only: validates the Fermion/Neutrino-2 trellis code decoder against an
+  # independent reference. No HIP dependency — includes ggml_host.h inline.
+  add_executable(rocminfer_test_trellis_decode tests/ops/test_trellis_decode.cpp)
+  target_include_directories(rocminfer_test_trellis_decode PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  add_test(NAME ops_trellis_decode COMMAND rocminfer_test_trellis_decode)
+
   add_test(NAME pure_rocm COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_pure_rocm.cmake)
 endif()
 

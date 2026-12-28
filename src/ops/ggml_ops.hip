@@ -20113,7 +20113,10 @@ void trellis_rotate_quant_kernel(const float* __restrict__ x,
     for (int t = id; t < N_TILES; t += WG) {
         float sc = peak[t]; if (sc == 0.0f) sc = 1.0f;
         const float inv = 127.0f / sc;
-        y[y_off + t] = __float_as_uint(sc);
+        // Store sc/127 (not sc) so the matmul kernel's isum * stored_scale cancels
+        // the 127 factor from int8 quantization (y_int8 = round(x * 127/sc)).
+        // Without this, the GPU result is 127x the CPU float reference.
+        y[y_off + t] = __float_as_uint(sc * (1.0f / 127.0f));
         for (int w = 0; w < 144; ++w) {
             if (w * 4 >= 576) break;
             std::uint32_t packed = 0;
