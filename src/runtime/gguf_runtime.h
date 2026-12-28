@@ -57,6 +57,9 @@ public:
     // Inference boundary hook: called at generate_tokens start/end with cache
     // VRAM/host usage so the adaptive engine can publish events and sync URIM.
     void set_inference_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> hook);
+    // IVAC correctness hook: called from device-vs-host MoE comparison with the
+    // two output vectors. Returns max error, or -1 when no adaptive engine.
+    void set_ivac_callback(std::function<double(int, const float*, const float*, std::size_t)> hook);
     // Push device-side routing histograms to the counts sink (finalize time only).
     void flush_adaptive_route_counts();
 

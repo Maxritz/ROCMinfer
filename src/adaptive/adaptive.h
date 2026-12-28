@@ -342,6 +342,11 @@ public:
     // Set URIM budget from device facts (called once at model load).
     void configure_urim(std::uint64_t vram_total, std::uint64_t host_total,
                         std::uint64_t nvme_total = 0, int cpu_threads = 4);
+    // IVAC correctness verification: compares two float vectors (device vs host
+    // MoE output) and reports failures to AIRS when max error exceeds tolerance.
+    // Returns the max absolute error, or -1 when vectors are empty/mismatched.
+    double verify_output(int layer, const float* host, const float* dev, std::size_t count,
+                         double tol = 1e-3);
     void finalize(const std::string& out_path);
     void inspect_model(const CapabilityManifest& m);
 private:

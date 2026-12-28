@@ -752,6 +752,21 @@ void AdaptiveEngine::configure_urim(std::uint64_t vram_total, std::uint64_t host
     urim_ = URIM(b);
 }
 
+double AdaptiveEngine::verify_output(int layer, const float* host, const float* dev,
+                                      std::size_t count, double tol) {
+    if (!host || !dev || count == 0) return -1.0;
+    std::vector<float> a(host, host + count);
+    std::vector<float> b(dev, dev + count);
+    IVAC::CheckResult r = ivac_.check_f32(a, b, tol);
+    if (!r.ok) {
+        // Report to AIRS: device output diverged from host reference.
+        report_error(ErrorClass::Numerical,
+                     "MoE device-vs-host divergence max_err=" + std::to_string(r.max_err),
+                     layer, -1);
+    }
+    return r.max_err;
+}
+
 bool AdaptiveEngine::load_hot(const std::string& path_prefix) {
     RoutingProfile prof;
     if (!RoutingStore::load(path_prefix, path_prefix + ".mdbx", prof, nullptr)) return false;

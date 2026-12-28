@@ -269,6 +269,12 @@ struct Rdna2Engine::Impl {
                                              ",\"host_used\":" + std::to_string(host) +
                                              ",\"vram_pressure\":" + std::to_string(pressure) + "}");
                     });
+                // IVAC correctness verification: device-vs-host MoE comparison
+                // feeds IVAC::check_f32. Failures are reported to AIRS.
+                generic->set_ivac_callback(
+                    [a](int layer, const float* host, const float* dev, std::size_t count) {
+                        return a->verify_output(layer, host, dev, count);
+                    });
                 // Device-side routing histogram: opt-in (`ROCMINFER_ADAPTIVE_ROUTE_OBS=1`)
                 // because it adds one tiny atomic kernel per layer per token. No host sync.
                 if (std::getenv("ROCMINFER_ADAPTIVE_ROUTE_OBS") != nullptr) {
@@ -1394,9 +1400,13 @@ void Rdna2Engine::write_trace() {
                 kiae.add(kc);
             }
         }
-        // Finalize to a sidecar next to the model.
+        // Finalize to a sidecar next to the model. Offload to the AsyncWorker
+        // pool so file I/O (JSON + MDBX writes) does not block the caller.
+        // The AdaptiveEngine destructor calls worker_.stop(), which joins all
+        // pending tasks, so the engine outlives any submitted work.
         std::string base = impl_->options.model_path.string();
-        impl_->adaptive->finalize(base + ".adaptive.json");
+        impl_->adaptive->worker().submit(
+            [a = impl_->adaptive.get(), base]() { a->finalize(base + ".adaptive.json"); });
     }
 }
 

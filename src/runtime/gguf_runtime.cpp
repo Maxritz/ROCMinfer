@@ -98,6 +98,10 @@ void GenericRuntime::set_inference_callback(
     std::function<void(bool, std::uint64_t, std::uint64_t)> hook) {
     impl_->adaptive_inference_hook = std::move(hook);
 }
+void GenericRuntime::set_ivac_callback(
+    std::function<double(int, const float*, const float*, std::size_t)> hook) {
+    impl_->adaptive_ivac_hook = std::move(hook);
+}
 void GenericRuntime::flush_adaptive_route_counts() {
     impl_->flush_adaptive_route_hist();
 }

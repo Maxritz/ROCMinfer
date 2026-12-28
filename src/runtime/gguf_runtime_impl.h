@@ -3725,6 +3725,12 @@ struct GenericRuntime::Impl {
     // sync URIM resource telemetry from cache stats.
     std::function<void(bool /*started*/, std::uint64_t /*vram_used*/,
                        std::uint64_t /*host_used*/)> adaptive_inference_hook;
+    // Optional IVAC correctness hook: called from device-vs-host MoE comparison
+    // with the two float output vectors. Returns the max error found, or -1 when
+    // no adaptive engine is active. When the error exceeds tolerance, the
+    // adaptive engine records an AIRS Numerical error.
+    std::function<double(int /*layer*/, const float* /*host*/, const float* /*dev*/,
+                         std::size_t /*count*/)> adaptive_ivac_hook;
 
     int chunk_capacity = 1;
     int max_context = 1;
@@ -15187,6 +15193,12 @@ struct GenericRuntime::Impl {
                                      "[moe-compare] layer=%d dev_ok=%d max_abs=%.6g mean_abs=%.6g "
                                      "bad=%d\n",
                                      l, int(dev_ok), max_abs, sum_abs / host_ref.size(), bad);
+                        // IVAC: independent verification of device-vs-host output.
+                        // The hook calls IVAC::check_f32 and reports failures to AIRS
+                        // (ErrorClass::Numerical) when max error exceeds tolerance.
+                        if (adaptive_ivac_hook)
+                            (void)adaptive_ivac_hook(l, host_ref.data(), dev_ref.data(),
+                                                     host_ref.size());
                         // AIRS: report non-finite MoE comparison results.
                         // ErrorClass::Numerical = 0.
                         if (bad > 0 && adaptive_error_hook)
