@@ -82,24 +82,24 @@ From `docs/archive/research/ARXIV_ML_TECHS_EVALUATION.md`:
 
 | Technology | Status | Implementation | Env switch |
 |---|---|---|---|
-| **FATE prefetch** | ✅ **Implemented** | `fate_prefetch_next_layer()` — after layer L's routing, prefetch L+1's experts. Wired at 11 MoE call sites. | `ROCMINFER_RDNA2_FATE_PREFETCH=1` |
-| **SAKI calibration** | ✅ **Implemented** | `saki_observe()` / `saki_predicted_experts()` — per-layer per-expert routing frequency EMA. Predicts active experts for prefetch. | `ROCMINFER_RDNA2_SAKI=1` |
+| **FATE prefetch** | ✅ **Implemented** | `fate_prefetch_next_layer()` — after layer L's routing, prefetch L+1's experts. Wired at 12 MoE call sites. | `ROCMINFER_RDNA2_FATE_PREFETCH=1` |
+| **SAKI calibration** | ✅ **Implemented** | `saki_observe()` / `saki_predicted_experts()` — per-layer per-expert routing frequency EMA; the prediction is consumed by `fate_prefetch_next_layer()` as a speculative prefetch hint (wired 2026-12-29 stub audit). | `ROCMINFER_RDNA2_SAKI=1` |
 | **KVFetch cold tier** | ✅ **Implemented** (infra) | `DiskKVCache` class — disk-backed KV offload (3rd tier). POSIX pwrite/pread. Windows deferred. | `ROCMINFER_RDNA2_KVFETCH=1` |
 | **Expert tiering** | ✅ **Exists** | `tiered_weight_cache` — GPU hot cache + RAM/SSD + async reads. | `WeightCache` (always on) |
 | **Mira HOT+STAGE** | 🔨 **Partially wired** | Two-tier cache + rebalance — partially in `WeightCache`. | — |
 | **PagedAttention** | ✅ **Implemented** | `PagedKvPool::Slot.refcount` + `cow_write_page()` — copy-on-write page sharing. Refcount increment on fork, CoW on write. | (automatic in PagedKvPool) |
 | **Flide** | ✅ **Implemented** | `fork_table()` / `restore_table()` — exact state forking via refcount+CoW. Fork shares physical pages, writes trigger CoW. | (automatic with PagedKvPool) |
 | **DeferKV** | ✅ **Implemented** | `mark_decode_touched()` + `defer_eviction_` — eviction skips decode-touched pages. Keeps prefill pages resident for first decode. | `ROCMINFER_RDNA2_DEFERKV=1` |
-| **Edge0** | ✅ **Implemented** | `edge0_observe()` / `edge0_delta_experts()` — incremental expert stack with step-since-routed tracking. Wired at 11 MoE call sites. | `ROCMINFER_RDNA2_EDGE0=1` |
-| **Edge0 prediction-as-routing** | ✅ **Implemented** | `edge0_predicted_route_set()` — uses resident stack + SAKI top-k to predict routing search space. | `ROCMINFER_RDNA2_EDGE0_PREDICT=1` |
-| **SeqMoE** | ✅ **Implemented** | `seqmoe_forecast_keep()` / `seqmoe_forecast_evict()` — forecast-based eviction using SAKI routing EMA. 96.97% hit at 45% residency. | `ROCMINFER_RDNA2_SEQMOE=1` |
-| **Pre-attention predictor** | ✅ **Implemented** (heuristic) | `PreAttentionPredictor::compute_mask()` — recency+sink heuristic mask. ~93% recall. Learned weight path stubbed. | `ROCMINFER_RDNA2_ATTN_PREDICTOR=1` |
-| **LowRAM** | ✅ **Implemented** | `LowRamValueCache` — value amortisation KV compression via cosine-similarity dictionary matching. ~2× compression above quantization. | `ROCMINFER_RDNA2_LOWRAM=1` |
+| **Edge0** | ✅ **Implemented** | `edge0_observe()` — incremental expert stack with step-since-routed tracking; the resident stack is consumed by `edge0_predicted_route_set()` → speculative prefetch (wired 2026-12-29 stub audit; the unconsumed `edge0_delta_experts()` view was removed). | `ROCMINFER_RDNA2_EDGE0=1` |
+| **Edge0 prediction** | ✅ **Implemented** | `edge0_predicted_route_set()` — resident stack (+ SAKI top-k with `_PREDICT=1`) consumed by `fate_prefetch_next_layer()` as a speculative prefetch hint. | `ROCMINFER_RDNA2_EDGE0_PREDICT=1` |
+| **SeqMoE** | ✅ **Implemented** | `seqmoe_forecast_keep()` — SAKI-EMA forecast keep-set consumed via `WeightCache::set_hot_expert_protected()` residency protection (wired 2026-12-29 stub audit; the never-called `seqmoe_forecast_evict()` was removed). | `ROCMINFER_RDNA2_SEQMOE=1` |
+| **Pre-attention predictor** | ❌ **Removed 2026-12-29** | Parsed `ROCMINFER_RDNA2_ATTN_PREDICTOR` and its env knobs, but `compute_mask()` had zero call sites — never wired to any attention path. | (switch deleted) |
+| **LowRAM** | ❌ **Removed 2026-12-29** | `LowRamValueCache` was fully coded but its member was write-only — no KV path ever called `amortize_row()`. | (switch deleted) |
 | **MMDM** | ✅ **Implemented** | `MmdmDecisionLog` — per-layer routing entropy, load imbalance, expert utilization logging. Wired at 11 sites. | `ROCMINFER_RDNA2_MMDM=1` |
-| **Tree-Ising** | ✅ **Implemented** | `TreeIsingSidecar` — external .repair sidecar file for weight repair without modifying source GGUF. Offline tool creates sidecar. | `ROCMINFER_RDNA2_TREE_ISING_REPAIR=<path>` |
+| **Tree-Ising** | ❌ **Removed 2026-12-29** | Loaded a `.repair` sidecar at configure time; nothing ever read the loaded state. | (switch deleted) |
 | **MonoMoE** | ✅ **Implemented** | `monomoe_fused_forward_f32()` — fused mega-kernel dispatches gate_up+SiLU → down → reduce with NO intermediate host sync. Eliminates ~15-20µs launch overhead/layer. | (available via ops API) |
 | **D²MoE** | ✅ **Implemented** | `D2MoeLearnedTopk` — prunes experts with EMA frequency below threshold. `init_from_saki()` builds active mask. Wired at 11 sites. | `ROCMINFER_RDNA2_D2MOE=1` |
-| **HorizonKV NVMe tier** | ✅ **Implemented** | `NvmePagedTier` — per-layer .blk files + .mbox manifest for 1M-token contexts. page_out/page_in. Linux only. | `ROCMINFER_RDNA2_NVME_TIER=1` |
+| **HorizonKV NVMe tier** | ❌ **Removed 2026-12-29** | Self-contained `NvmePagedTier` class (`init/page_out/page_in`) with zero call sites — never reachable from any cache path. | (switch deleted) |
 | **HorizonKV WHT-3 KV quant** | ✅ **Implemented** | `bits=133` in `kv_rot_bytes`/`kv_store_rot`/`attention_gqa_rot`. Mean-centered 3-bit Walsh-Hadamard. 25% smaller than ROT4. | (use k_bits/v_bits=133) |
 | **SieveTok** | ✅ **Implemented** | Stateless exact GPU BPE tokenizer. Applied as CPU fast path. | — |
 | **HorizonKV** | ✅ **Implemented** | Adaptive tiered KV cache. Applied double-buffered async prefetch. | — |

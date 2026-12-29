@@ -73,10 +73,6 @@ verified with identical greedy token IDs before merging.
   dot-product attention using `dot2_f16` for QK and PV.
 - **Sparse attention** (`ROCMINFER_RDNA2_SPARSE_ATTN=1`) — sliding window + global
   sinks + block-sparse mask compiled into the attention inner loop.
-- **ATFlash** (`ROCMINFER_RDNA2_ATFLASH=1`) — adaptive tile-level sparse
-  attention that skips irrelevant QK tiles.
-- **Pre-attention predictor** (`ROCMINFER_RDNA2_ATTN_PREDICTOR=1`) — learned
-  weights predict which KV positions to attend to, reducing the attention width.
 
 ### KV cache
 
@@ -393,8 +389,6 @@ $env:ROCMINFER_RDNA2_CACHE_DEBUG = "1"       # print hit/miss stats
 | `ROCMINFER_RDNA2_ELBOW_ROUTING=1` | Dynamic top-K per token | Variable difficulty |
 | `ROCMINFER_RDNA2_DEVICE_MOE=1` | Device-routed MoE decode | Decode-bound (avoids host readback) |
 | `ROCMINFER_RDNA2_COPY_STREAM=1` | Dedicated async copy stream | Expert streaming |
-| `ROCMINFER_RDNA2_CECAR=1` | Reuse-distance-aware routing | Large expert count |
-| `ROCMINFER_RDNA2_LAYERSCOPE=1` | Cross-layer expert scheduling | Multi-layer prefetch |
 | `ROCMINFER_RDNA2_ACCEPTMOE=1` | Residency-aware expert sizing | Limited VRAM |
 
 #### Long-context models (Laguna, K2, HY4)
@@ -406,9 +400,7 @@ attention width.
 # Long context with host-backed KV
 $env:ROCMINFER_RDNA2_KV_HOST = "1"
 $env:ROCMINFER_RDNA2_KV_INT8 = "1"           # INT8 KV quantization
-$env:ROCMINFER_RDNA2_ANCHORKV = "1"          # anchor KV retention
 $env:ROCMINFER_RDNA2_HISPARSE = "1"          # HiSparse attention
-$env:ROCMINFER_RDNA2_ATFLASH = "1"           # adaptive tile sparse attention
 ```
 
 | Knob | Effect | When to use |
@@ -416,10 +408,7 @@ $env:ROCMINFER_RDNA2_ATFLASH = "1"           # adaptive tile sparse attention
 | `ROCMINFER_RDNA2_KV_HOST=1` | KV offload to host RAM | VRAM-constrained |
 | `ROCMINFER_RDNA2_KV_INT8=1` | INT8 KV quant | 50% KV reduction |
 | `ROCMINFER_RDNA2_KV_PAGED=1` | Paged KV pool (4 KiB pages) | Multi-sequence |
-| `ROCMINFER_RDNA2_ANCHORKV=1` | Retain anchor positions | Long context quality |
 | `ROCMINFER_RDNA2_HISPARSE=1` | HiSparse sliding window attention | Long context |
-| `ROCMINFER_RDNA2_ATFLASH=1` | Adaptive tile sparse attention | Long context |
-| `ROCMINFER_RDNA2_ATTN_PREDICTOR=1` | Pre-attention position prediction | Very long context |
 | `ROCMINFER_RDNA2_KVFETCH=1` | Disk KV spill | Extreme low VRAM |
 
 #### Ternary / low-bit models (BitNet 1.58b, Ternary Bonsai)
@@ -433,12 +422,6 @@ Ternary (-1/0/+1) and 2-bit models use dedicated LUT-based GEMV kernels.
 # The engine auto-detects ternary format and dispatches ternary_lut_gemv
 # No special env vars needed — the LUT kernel is the default for type 201
 ```
-
-| Knob | Effect | When to use |
-|------|--------|-------------|
-| `ROCMINFER_RDNA2_CASCADE_LUT=1` | Cascade LUT decode | Ternary decode |
-| `ROCMINFER_RDNA2_EXAGEMM=1` | Exact GEMM for small tokens | Prefill T≤8 |
-| `ROCMINFER_RDNA2_BITNEST=1` | Nested bit-packed attention | Ternary models |
 
 #### Trellis-coded models (Neutrino-2, inkling2)
 
@@ -852,6 +835,9 @@ leaderboard. Full results in
 
 The full index with every paper, what was taken, and env switch is in
 [`docs/CONSOLIDATED_PAPER_ANALYSIS.md`](docs/CONSOLIDATED_PAPER_ANALYSIS.md).
+> Note: the 2026-12-29 stub audit ([`docs/STUB_DEBATE_2026-12-29.md`](docs/STUB_DEBATE_2026-12-29.md))
+> deleted a number of never-wired "paper" switches that only parsed an env var and
+> did nothing. Only the papers with a real consumption path remain below.
 Key papers by category:
 
 **MoE routing & expert prefetch:**
@@ -859,14 +845,10 @@ Key papers by category:
 | Paper | arXiv | Implementation |
 |-------|-------|----------------|
 | FATE | 2502.12224 | Inter-layer expert prefetch |
-| SAKI | 2608.03228 | Score-aware routing frequency EMA |
-| SeqMoE | 2609.12978 | Forecast eviction |
-| Mira HOT+STAGE | 2609.38090 | Two-tier cache + telemetry rebalance |
-| ExpertFlow | 2410.17954 | Eviction with correction |
+| SAKI | 2608.03228 | Score-aware routing frequency EMA → speculative prefetch hint |
+| SeqMoE | 2609.12978 | Forecast keep-set → residency protection |
 | AcceptMoE | 2608.02989 | Residency-aware expert sizing |
-| LayerScope | 2509.23638 | Cross-layer scheduling |
-| CECAR | 2611.20119 | Reuse-distance-aware routing |
-| Edge0 | 2609.18063 | Trained prerouter + recovery |
+| Edge0 | 2609.18063 | Resident-stack prediction → speculative prefetch hint |
 | Elbow routing | 2608.04401 | Dynamic top-K (Kneedle criterion) |
 | FreeToken | 2608.16157 | Bandwidth-adaptive CPU/GPU MoE split |
 | MonoMoE | 2609.04244 | Fused mega-kernel MoE |
@@ -875,11 +857,7 @@ Key papers by category:
 
 | Paper | arXiv | Implementation |
 |-------|-------|----------------|
-| AnchorKV | 2608.02901 | Anchor position retention |
-| QEvict | 2608.05326 | Quantization-aware eviction |
 | ReadKV | 2610.11245 | Read-aware KV management |
-| TempoKV | 2609.35065 | Temporal KV scheduling |
-| OasisKV | 2608.08097 | Oasis KV cache |
 | DeferKV | — | Deferred KV eviction (host-backed) |
 | PagedAttention | 2309.06180 | Paged KV pool (vLLM) |
 | KIVI | 2402.02750 | INT8 K + BF16 V KV quantization |
@@ -890,30 +868,19 @@ Key papers by category:
 |-------|-------|----------------|
 | HiSparse | 2608.07009 | Hierarchical sparse attention |
 | LongCat | 2608.01662 | Long-context sparse attention |
-| ATFlash | 2608.02947 | Adaptive tile sparse attention |
-| LLM in a Flash | 2609.16161 | Flash as compute tier |
 | Dual-QK | — | Dual query-key attention |
 
 **Quantization:**
 
 | Paper | arXiv | Implementation |
 |-------|-------|----------------|
-| Duorate | 2610.13328 | Dual-rate quantization |
-| PolyQ | 2607.14618 | Polynomial quantization |
-| VLCQ | 2610.15092 | Variable-length code quantization |
-| ArcQuant | 2608.14150 | Arc quantization |
 | ResidualQuant | — | Residual quantization |
-| RotaryQuant | — | Rotary quantization |
 
 **Speculative decoding:**
 
 | Paper | arXiv | Implementation |
 |-------|-------|----------------|
-| SpecStream | 2609.33184 | Speculative streaming |
-| AMTP | 2610.28619 | Adaptive multi-token prediction |
-| BitNest | 2610.02800 | Nested bit-level speculation |
-| SwitchSD | 2609.20186 | Smart copy/retrieval speculative decoding |
-| BoleTree | 2608.01651 | Tree speculation for hybrids |
+| AMTP | 2610.28619 | Adaptive multi-token prediction horizon |
 | DLoop | 2610.07659 | Verify less often |
 
 **Tokenization:**

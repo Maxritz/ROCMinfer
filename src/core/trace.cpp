@@ -1,10 +1,12 @@
 #include "core/trace.h"
+#include "core/device.h"
 #include "core/hip_check.h"
 #include "core/trace_slot.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -114,7 +116,12 @@ Trace::Trace(const TraceOptions& options, const Device& device, hipStream_t stre
     block_ends_base_ = static_cast<unsigned char*>(block_ends_dev_.data());
     if (!slots_base_ || !block_ends_base_)
         throw std::runtime_error("trace: failed to allocate timestamp buffers");
-    if (last_stream_) {
+    if (cpu_backend_enabled() || vulkan_backend_enabled()) {
+        // CPU/Vulkan backends: buffers are host memory and HIP is bypassed,
+        // so zero them directly (identical all-zero initial state).
+        std::memset(slots_base_, 0, slot_capacity_ * sizeof(TraceSlot));
+        std::memset(block_ends_base_, 0, block_capacity_ * sizeof(unsigned int));
+    } else if (last_stream_) {
         ROCMINFER_HIP_CHECK(hipMemsetAsync(slots_base_, 0, slot_capacity_ * sizeof(TraceSlot),
                                         last_stream_));
         ROCMINFER_HIP_CHECK(hipMemsetAsync(block_ends_base_, 0,
@@ -204,6 +211,14 @@ std::size_t Trace::begin_transfer(const char* kind, std::uint64_t bytes, hipStre
     note_transfer(kind, bytes, -1.0);
     TimedTransfer tt;
     tt.record = transfers_.size() - 1;
+    if (cpu_backend_enabled() || vulkan_backend_enabled()) {
+        // CPU/Vulkan backends: no device events (HIP bypassed / dispatch is
+        // synchronous). The transfer is still timed — with the host clock, so
+        // the trace contract (measured duration, no -1 placeholder) holds.
+        tt.host_start = std::chrono::steady_clock::now();
+        timed_transfers_.push_back(tt);
+        return timed_transfers_.size() - 1;
+    }
     ROCMINFER_HIP_CHECK(hipEventCreate(&tt.start));
     ROCMINFER_HIP_CHECK(hipEventCreate(&tt.stop));
     ROCMINFER_HIP_CHECK(hipEventRecord(tt.start, stream));
@@ -214,6 +229,16 @@ std::size_t Trace::begin_transfer(const char* kind, std::uint64_t bytes, hipStre
 void Trace::end_transfer(std::size_t token, hipStream_t stream) {
     if (!options_.enabled || token >= timed_transfers_.size()) return;
     TimedTransfer& tt = timed_transfers_[token];
+    if (cpu_backend_enabled() || vulkan_backend_enabled()) {
+        if (tt.record < transfers_.size()) {
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - tt.host_start).count();
+            transfers_[tt.record].duration_us = static_cast<double>(us);
+        }
+        // Keep the entry pending with null events: resolve_transfer_timings()
+        // skips entries without device events (already host-timed above).
+        return;
+    }
     if (tt.stop) ROCMINFER_HIP_CHECK(hipEventRecord(tt.stop, stream));
 }
 
@@ -424,7 +449,10 @@ void Trace::resolve_pending() {
     next_slot_ = 0;
     next_block_end_ = 0;
     // Zero only the used slice so reuse starts from the same all-zero inactive-block state.
-    if (last_stream_ && block_ends_base_ && used_block_ends > 0) {
+    if (cpu_backend_enabled() || vulkan_backend_enabled()) {
+        if (block_ends_base_ && used_block_ends > 0)
+            std::memset(block_ends_base_, 0, used_block_ends * sizeof(unsigned int));
+    } else if (last_stream_ && block_ends_base_ && used_block_ends > 0) {
         (void)hipMemsetAsync(block_ends_base_, 0, used_block_ends * sizeof(unsigned int),
                              last_stream_);
     }

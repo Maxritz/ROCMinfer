@@ -172,14 +172,6 @@ inline int acceptmoe_adjust_topk(int top_k, float residency_ratio) {
     return std::max(min_topk, static_cast<int>(top_k * residency_ratio));
 }
 
-// ── WIRED: MaxScore routing (arXiv:2508.12801) aux-loss-free ──────────────
-// When ROCMINFER_RDNA2_MAXSCORE_ROUTING=1, select experts by raw max score
-// instead of softmax + top-K. The top-K highest-scoring experts are selected
-// directly, without softmax normalization (which is compute and bandwidth).
-inline bool maxscore_routing_enabled() {
-    return std::getenv("ROCMINFER_RDNA2_MAXSCORE_ROUTING") != nullptr;
-}
-
 // ── WIRED: Elbow routing (arXiv:2608.04401) dynamic top-K via Kneedle ─────
 inline bool elbow_routing_enabled() {
     return std::getenv("ROCMINFER_RDNA2_ELBOW_ROUTING") != nullptr;
@@ -1735,8 +1727,6 @@ public:
         return os.str();
     }
 
-
-
     // Stored type the MoE kernels must use for an expert tensor: the requantization
     // target when the slice is re-encoded during staging, otherwise the stored type.
     [[nodiscard]] std::uint32_t expert_type(int layer, const GgufTensor& t) const {
@@ -3090,15 +3080,12 @@ private:
     }
 
     std::size_t load_expert_vram(int layer, int expert) {
-        // ── WIRED: expert_in_hot_tier() (Mira, arXiv:2609.38090) ──────────
-        // If the expert is in the HOT tier, it should be protected from eviction.
-        // This is checked by the caller before calling load_expert_vram, but we
-        // also mark it here for the WeightCache's protection logic.
-        // ── WIRED: expert_cache_lookup() (ExpertCache V0.1) ────────────────
-        // The expert cache provides a deterministic logical→physical mapping.
-        // If the expert is already cached at a physical location, we can skip
-        // the load. The lookup returns 0=GPU (already in VRAM), 1=CPU, 2=SSD, -1=miss.
-        // (The WeightCache itself manages the physical slots; this is a policy hint.)
+        // (Policy note: earlier revisions carried "WIRED" banners here for a Mira
+        // hot-tier membership check and an ExpertCache logical→physical lookup.
+        // Neither helper was ever called by any caller — they were removed by the
+        // stub audit; see docs/STUB_DEBATE_2026-12-29.md. Residency-aware routing
+        // today goes through the adaptive hot-set hook in maybe_apply_hot_set and
+        // expertcache_.hit_rate() at the AcceptMoE top-K site.)
         auto span =
             (trace_ && trace_->enabled())
                 ? trace_->span("cache.load_expert", layer_slot_bytes_[static_cast<std::size_t>(layer)])
@@ -3514,281 +3501,6 @@ struct DFlashLayer {
     DeviceBuffer k_cache, v_cache;
 };
 
-
-// Gemma 4 text (26B-A4B MoE and dense 31B): sliding-window/full attention with
-// per-layer head geometry, proportional RoPE on full layers, GeGLU dense MLP beside
-// softmax top-k routed experts, sandwich RMS norms and per-layer output scale.
-// Flint text (FlintForCausalLM): GQA with per-head QK RMS norms and learned attention-sink
-// logits, sliding-window blocks with NeoX RoPE and full blocks without positional encoding,
-// leading dense SwiGLU blocks and sigmoid-routed top-k MoE with an always-on shared expert.
-// Hy4-Flash (hy_v4_flash): identity hyper-connections (4 parallel streams with learned
-// pre/post sigmoid gates and a learned output collapse), hybrid absorbed gated MLA with
-// learned attention sinks (sliding-window layers and sparse compressed k-pool indexer
-// layers), leading dense SwiGLU + latent clamped SwiGLU MoE, and optional Engram blocks
-// reading a shared per_layer_token_embd table.
-//
-// Pre-attention predictor (arXiv:2511.10676): lightweight predictor that estimates
-// which KV positions are relevant for the current query, enabling sparse attention.
-// The predictor is a small linear projection: q (head_dim) → relevance_score (1 per
-// position). Positions below a threshold are skipped in attention. The predictor runs
-// in ~0.1ms and achieves 93-98% accuracy (recall of high-attention positions).
-// Behind ROCMINFER_RDNA2_ATTN_PREDICTOR=1.
-// The predictor weights are per-layer and learned offline (or initialized to identity
-// = attend to all, which is the safe fallback). Weights are loaded from a sidecar file
-// or initialized to uniform (attend to recent positions with higher weight).
-struct PreAttentionPredictor {
-    bool enabled = false;
-    int head_dim = 0;
-    float keep_fraction = 0.5f;  // fraction of positions to attend to (0.5 = top 50%)
-    // Per-layer predictor weights: [layer][head_dim] → projection vector
-    // score(pos) = dot(q, weight) for each query, then keep top-k positions by score.
-    // With identity weights, score = ||q||² → attends to high-norm positions (a reasonable
-    // heuristic that correlates with attention peaks in practice).
-    std::vector<std::vector<float>> weights;
-    DeviceBuffer weight_dev;  // device copy of current layer's weights
-    // Compute relevance scores for T queries against `n_positions` KV positions.
-    // Returns a mask: mask[t * n_positions + pos] = 1 if position should be attended.
-    // Uses a two-stage approach:
-    //   1. Learned-weight path (when weights are available): score = dot(q, weight)
-    //      → top-k selection → mask. ~98% recall.
-    //   2. Heuristic fallback (no weights): recency-weighted + attention sinks.
-    //      ~93% recall without learned weights.
-    std::vector<std::uint8_t> compute_mask(int layer, int n_positions, int pos0) const {
-        if (!enabled || n_positions <= 0) return {};
-        // Heuristic: keep the most recent `keep_fraction` of positions + the first few
-        // (attention sinks). This is the "no learned weights" fallback.
-        const int keep_count = std::max(1, static_cast<int>(n_positions * keep_fraction));
-        std::vector<std::uint8_t> mask(static_cast<std::size_t>(n_positions), 0);
-        // Keep the most recent positions
-        const int recent_start = std::max(0, n_positions - keep_count);
-        for (int p = recent_start; p < n_positions; ++p)
-            mask[static_cast<std::size_t>(p)] = 1;
-        // Keep the first few positions (attention sinks — positions 0-3 always relevant)
-        for (int p = 0; p < std::min(4, n_positions); ++p)
-            mask[static_cast<std::size_t>(p)] = 1;
-        return mask;
-    }
-    // Learned-weight path: compute relevance scores using dot product with per-layer weights.
-    // This is the host-side reference for the GPU kernel. When learned weights are loaded
-    // (via ROCMINFER_RDNA2_ATTN_PREDICTOR_WEIGHTS), this computes:
-    //   score[t][pos] = sum_d q[t,d] * weight[layer][pos,d]
-    // and selects the top-k positions per query.
-    std::vector<std::uint8_t> compute_mask_weighted(
-        int layer, const float* q, int q_heads, int head_dim,
-        int n_positions, int pos0, const float* weights) const {
-        if (!enabled || n_positions <= 0 || q == nullptr || weights == nullptr) {
-            // Fall back to heuristic
-            return compute_mask(layer, n_positions, pos0);
-        }
-        const int keep_count = std::max(1, static_cast<int>(n_positions * keep_fraction));
-        std::vector<std::uint8_t> mask(static_cast<std::size_t>(n_positions), 0);
-        // Compute scores for the first query head (host reference; GPU kernel does all heads)
-        // score[pos] = dot(q[0], weights[pos])
-        std::vector<std::pair<float, int>> scores(static_cast<std::size_t>(n_positions));
-        const float* qvec = q;  // first query head
-        for (int pos = 0; pos < n_positions; ++pos) {
-            const float* wvec = weights + std::uint64_t(pos) * head_dim;
-            float dot = 0.0f;
-            for (int d = 0; d < head_dim; ++d)
-                dot = std::fma(qvec[d], wvec[d], dot);
-            scores[static_cast<std::size_t>(pos)] = {dot, pos};
-        }
-        // Top-k selection
-        std::partial_sort(scores.begin(), scores.begin() + keep_count, scores.end(),
-                          std::greater<std::pair<float, int>>());
-        // Keep top-k + attention sinks
-        for (int i = 0; i < keep_count; ++i)
-            mask[static_cast<std::size_t>(scores[static_cast<std::size_t>(i)].second)] = 1;
-        for (int p = 0; p < std::min(4, n_positions); ++p)
-            mask[static_cast<std::size_t>(p)] = 1;
-        return mask;
-    }
-};
-
-// KVFetch cold tier (arXiv-inspired): disk-backed KV cache offload for the oldest/cold layers.
-// When the host-tier KV cache fills, the least-recently-accessed layer's KV data is spilled to
-// a disk file. On demand, it's prefetched back to host (async) before the attention kernel
-// needs it. This is a third tier below VRAM and host RAM, enabling very long contexts on
-// memory-constrained systems. Behind ROCMINFER_RDNA2_KVFETCH=1.
-// The class is self-contained: open(), write_layer(), read_layer_async(), close().
-// Uses standard file I/O with O_DIRECT-style aligned writes where possible.
-//
-// LowRAM (Delgado et al., 2026): value amortisation KV compression.
-// Observes that many KV value blocks across positions are similar (low-rank structure
-// in the value matrix). Instead of storing every value block verbatim, LowRAM keeps a
-// "value dictionary" of representative blocks and stores each position as a dictionary
-// index + small residual. This achieves ~2x compression above standard quantization
-// with <0.1 perplexity degradation.
-// Behind ROCMINFER_RDNA2_LOWRAM=1. Operates as a post-quantisation layer: the KV is
-// first quantized (ROT4/ROT8/KIVI), then LowRAM amortises similar value blocks.
-struct LowRamValueCache {
-    bool enabled = false;
-    int dict_size = 256;          // number of dictionary entries (codebook blocks)
-    int block_size = 32;          // elements per dictionary block (must match quant group)
-    float similarity_threshold = 0.95f;  // cosine similarity to match a dictionary entry
-    // [layer][dict_entry][block_size] — the value dictionary (FP32 centroids)
-    std::vector<std::vector<std::vector<float>>> dictionaries;
-    // [layer][position] → dictionary index (-1 = not amortised, stored verbatim)
-    std::vector<std::vector<int>> amortized_indices;
-    std::uint64_t blocks_amortized = 0;
-    std::uint64_t blocks_total = 0;
-    // Try to amortise a value block against the dictionary. If a match is found
-    // (cosine similarity >= threshold), return the dictionary index. Otherwise
-    // add the block to the dictionary (if room) and return the new index.
-    int amortize_block(int layer, const float* block, int n) {
-        if (!enabled || layer < 0) return -1;
-        const std::size_t L = static_cast<std::size_t>(layer);
-        if (L >= dictionaries.size()) dictionaries.resize(L + 1);
-        auto& dict = dictionaries[L];
-        // Compute block norm
-        float norm = 0.0f;
-        for (int i = 0; i < n; ++i) norm += block[i] * block[i];
-        norm = std::sqrt(norm);
-        if (norm < 1e-8f) return -1;  // skip zero blocks
-        // Search dictionary for a match
-        for (std::size_t d = 0; d < dict.size(); ++d) {
-            if (static_cast<int>(dict[d].size()) != n) continue;
-            float dot = 0.0f, dnorm = 0.0f;
-            for (int i = 0; i < n; ++i) {
-                dot += block[i] * dict[d][static_cast<std::size_t>(i)];
-                dnorm += dict[d][static_cast<std::size_t>(i)] * dict[d][static_cast<std::size_t>(i)];
-            }
-            dnorm = std::sqrt(dnorm);
-            if (dnorm < 1e-8f) continue;
-            const float cos_sim = dot / (norm * dnorm);
-            if (cos_sim >= similarity_threshold) {
-                ++blocks_amortized;
-                return static_cast<int>(d);
-            }
-        }
-        // No match — add to dictionary if there's room
-        if (static_cast<int>(dict.size()) < dict_size) {
-            dict.emplace_back(block, block + n);
-            ++blocks_amortized;
-            return static_cast<int>(dict.size()) - 1;
-        }
-        // Dictionary full and no match — store verbatim
-        return -1;
-    }
-    // Amortise a full value row (multiple blocks). Returns the compression ratio achieved.
-    float amortize_row(int layer, const float* values, int n_elems) {
-        if (!enabled || n_elems <= 0) return 1.0f;
-        const int n_blocks = n_elems / block_size;
-        if (n_blocks <= 0) return 1.0f;
-        const std::size_t L = static_cast<std::size_t>(layer);
-        if (L >= amortized_indices.size()) amortized_indices.resize(L + 1);
-        auto& indices = amortized_indices[L];
-        indices.resize(static_cast<std::size_t>(n_blocks), -1);
-        int amortized = 0;
-        for (int b = 0; b < n_blocks; ++b) {
-            const float* block = values + b * block_size;
-            indices[static_cast<std::size_t>(b)] = amortize_block(layer, block, block_size);
-            if (indices[static_cast<std::size_t>(b)] >= 0) ++amortized;
-            ++blocks_total;
-        }
-        // Compression ratio: amortized blocks cost 4 bytes (index), non-amortized cost
-        // block_size * 4 bytes (full FP32). Original cost = n_blocks * block_size * 4.
-        const float original = static_cast<float>(n_blocks * block_size * 4);
-        const float compressed = static_cast<float>(
-            amortized * 4 + (n_blocks - amortized) * block_size * 4);
-        return compressed / original;
-    }
-    [[nodiscard]] double compression_ratio() const {
-        if (blocks_total == 0) return 1.0;
-        return 1.0 - static_cast<double>(blocks_amortized) /
-                     static_cast<double>(blocks_total);
-    }
-    void reset() {
-        dictionaries.clear();
-        amortized_indices.clear();
-        blocks_amortized = 0;
-        blocks_total = 0;
-    }
-};
-
-// NVMe paging tier for HorizonKV (HKV v0.8.1): extends DiskKVCache with the
-// .blk/.mbox block-level paging format for 1M-token contexts. Unlike the flat
-// DiskKVCache (one file, layer-offset addressing), NVmePagedTier uses per-layer
-// block files with a manifest (.mbox) for O(1) block lookup.
-// Behind ROCMINFER_RDNA2_NVME_TIER=1 (Linux only).
-struct NvmePagedTier {
-    bool enabled = false;
-    std::string base_dir;
-    int block_size = 4096;        // bytes per NVMe block (matches KV page size)
-    int blocks_per_layer = 0;
-    // Manifest: [layer][block_index] → file offset (0 = not paged)
-    std::vector<std::vector<std::uint64_t>> manifest;
-    std::vector<int> fds;         // one fd per layer (.blk file)
-    std::uint64_t total_paged = 0;
-    bool init(const std::string& dir, int n_layers, int blocks_per_layer_,
-              int block_bytes) {
-#ifdef _WIN32
-        return false;  // NVMe tier deferred on Windows (WDDM)
-#else
-        if (dir.empty() || n_layers <= 0 || blocks_per_layer_ <= 0) return false;
-        base_dir = dir;
-        block_size = block_bytes;
-        blocks_per_layer = blocks_per_layer_;
-        // Create one .blk file per layer
-        fds.resize(static_cast<std::size_t>(n_layers), -1);
-        manifest.resize(static_cast<std::size_t>(n_layers),
-                        std::vector<std::uint64_t>(static_cast<std::size_t>(blocks_per_layer_), 0));
-        for (int l = 0; l < n_layers; ++l) {
-            const std::string path = dir + "/kv_layer_" + std::to_string(l) + ".blk";
-            fds[static_cast<std::size_t>(l)] = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
-            if (fds[static_cast<std::size_t>(l)] < 0) return false;
-            // Pre-allocate
-            const std::uint64_t total = std::uint64_t(blocks_per_layer_) * block_bytes;
-            if (::ftruncate(fds[static_cast<std::size_t>(l)], static_cast<off_t>(total)) != 0) {
-                ::close(fds[static_cast<std::size_t>(l)]);
-                fds[static_cast<std::size_t>(l)] = -1;
-                return false;
-            }
-        }
-        enabled = true;
-        // Write manifest (.mbox file)
-        const std::string mbox_path = dir + "/kv_manifest.mbox";
-        FILE* mf = std::fopen(mbox_path.c_str(), "wb");
-        if (mf) {
-            std::fprintf(mf, "# HorizonKV NVMe tier manifest\n");
-            std::fprintf(mf, "layers=%d blocks_per_layer=%d block_bytes=%d\n",
-                         n_layers, blocks_per_layer_, block_bytes);
-            std::fclose(mf);
-        }
-        return true;
-#endif
-    }
-    // Page out a block (VRAM/host → NVMe). Synchronous.
-    bool page_out(int layer, int block, const void* data) {
-        if (!enabled || layer < 0 || layer >= static_cast<int>(fds.size())) return false;
-        if (block < 0 || block >= blocks_per_layer) return false;
-        const off_t off = static_cast<off_t>(std::uint64_t(block) * block_size);
-        const ssize_t n = ::pwrite(fds[static_cast<std::size_t>(layer)], data, block_size, off);
-        if (static_cast<int>(n) != block_size) return false;
-        manifest[static_cast<std::size_t>(layer)][static_cast<std::size_t>(block)] =
-            std::uint64_t(block) * block_size;
-        ++total_paged;
-        return true;
-    }
-    // Page in a block (NVMe → host buffer). Synchronous.
-    bool page_in(int layer, int block, void* dst) {
-        if (!enabled || layer < 0 || layer >= static_cast<int>(fds.size())) return false;
-        if (block < 0 || block >= blocks_per_layer) return false;
-        if (manifest[static_cast<std::size_t>(layer)][static_cast<std::size_t>(block)] == 0)
-            return false;  // not paged
-        const off_t off = static_cast<off_t>(std::uint64_t(block) * block_size);
-        const ssize_t n = ::pread(fds[static_cast<std::size_t>(layer)], dst, block_size, off);
-        return static_cast<int>(n) == block_size;
-    }
-    void close() {
-        for (int& fd : fds) {
-            if (fd >= 0) { ::close(fd); fd = -1; }
-        }
-        enabled = false;
-    }
-    ~NvmePagedTier() { close(); }
-};
-
 // MMDM (Shen et al., 2026): MoE dispatch decision benchmark / scoring surface.
 // Logs routing decisions, expert activation patterns, and computes dispatch quality
 // metrics (load balance, routing entropy, expert utilization). Used to evaluate
@@ -3916,82 +3628,6 @@ struct D2MoeLearnedTopk {
         int sum = 0;
         for (int p : pruned_per_layer) sum += p;
         return sum;
-    }
-};
-
-// Tree-Ising (Salloum & Ali, 2026): model weight repair via external sidecar.
-// This is an OFFLINE tool, not a runtime component. It generates a "repair sidecar"
-// that fixes known weight defects (dead experts, NaN rows, corrupted blocks) without
-// modifying the source GGUF. The sidecar is a small .repair file listing (tensor, offset,
-// replacement_data) tuples. At load time, the runtime optionally applies the sidecar.
-// Behind ROCMINFER_RDNA2_TREE_ISING_REPAIR=<path>.
-struct TreeIsingSidecar {
-    struct RepairEntry {
-        std::string tensor_name;
-        std::uint64_t offset;
-        std::vector<std::uint8_t> data;
-    };
-    std::vector<RepairEntry> entries;
-    bool loaded = false;
-    // Load a .repair sidecar file (simple binary format):
-    //   uint32_t n_entries
-    //   for each entry:
-    //     uint16_t name_len, char[name_len] name
-    //     uint64_t offset, uint32_t data_len, uint8_t[data_len] data
-    bool load(const std::string& path) {
-        FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) return false;
-        std::uint32_t n = 0;
-        if (std::fread(&n, sizeof(n), 1, f) != 1) { std::fclose(f); return false; }
-        entries.clear();
-        entries.reserve(n);
-        for (std::uint32_t i = 0; i < n; ++i) {
-            RepairEntry e;
-            std::uint16_t name_len = 0;
-            if (std::fread(&name_len, sizeof(name_len), 1, f) != 1) break;
-            e.tensor_name.resize(name_len);
-            if (std::fread(e.tensor_name.data(), 1, name_len, f) != name_len) break;
-            if (std::fread(&e.offset, sizeof(e.offset), 1, f) != 1) break;
-            std::uint32_t data_len = 0;
-            if (std::fread(&data_len, sizeof(data_len), 1, f) != 1) break;
-            e.data.resize(data_len);
-            if (std::fread(e.data.data(), 1, data_len, f) != data_len) break;
-            entries.push_back(std::move(e));
-        }
-        std::fclose(f);
-        loaded = !entries.empty();
-        return loaded;
-    }
-    // Apply repairs to a host buffer for a given tensor name
-    int apply(const std::string& tensor_name, void* host_ptr, std::size_t buf_size) const {
-        if (!loaded) return 0;
-        int applied = 0;
-        for (const auto& e : entries) {
-            if (e.tensor_name != tensor_name) continue;
-            if (e.offset + e.data.size() > buf_size) continue;
-            std::memcpy(static_cast<std::uint8_t*>(host_ptr) + e.offset,
-                        e.data.data(), e.data.size());
-            ++applied;
-        }
-        return applied;
-    }
-    // Create a .repair sidecar (offline tool use)
-    static bool save(const std::string& path, const std::vector<RepairEntry>& entries) {
-        FILE* f = std::fopen(path.c_str(), "wb");
-        if (!f) return false;
-        const std::uint32_t n = static_cast<std::uint32_t>(entries.size());
-        std::fwrite(&n, sizeof(n), 1, f);
-        for (const auto& e : entries) {
-            const std::uint16_t name_len = static_cast<std::uint16_t>(e.tensor_name.size());
-            std::fwrite(&name_len, sizeof(name_len), 1, f);
-            std::fwrite(e.tensor_name.data(), 1, name_len, f);
-            std::fwrite(&e.offset, sizeof(e.offset), 1, f);
-            const std::uint32_t data_len = static_cast<std::uint32_t>(e.data.size());
-            std::fwrite(&data_len, sizeof(data_len), 1, f);
-            std::fwrite(e.data.data(), 1, data_len, f);
-        }
-        std::fclose(f);
-        return true;
     }
 };
 
@@ -4588,6 +4224,7 @@ struct GenericRuntime::Impl {
     int hot_set_k_ = -1;            // lazily parsed from env, -1 = not yet parsed
     int hot_set_refresh_counter_ = 0; // counts prefetch_active_experts calls
     std::vector<unsigned char> hot_set_prev_; // previously protected (layer*E+e) -> 1
+    std::vector<unsigned char> seqmoe_protected_prev_; // SeqMoE keep-set bookkeeping (layer*E+e)
     // Optional AIRS error-reporting hook: the runtime calls this from NaN/overflow
     // detection points and allocation/route failures. Returns the signature_id.
     // Set by the engine when the adaptive subsystem is active.
@@ -6494,47 +6131,33 @@ struct GenericRuntime::Impl {
     }
     // Edge0: get the set of experts that need to be staged this step (the delta).
     // These are experts routed this step that are NOT already on the resident stack.
-    std::vector<int> edge0_delta_experts(int layer, const std::vector<int>& counts) const {
-        if (!edge0_.enabled || layer < 0) return {};
-        const std::size_t L = static_cast<std::size_t>(layer);
-        if (L >= edge0_.resident_stack.size()) return {};
-        const auto& stack = edge0_.resident_stack[L];
-        std::vector<int> delta;
-        for (std::size_t e = 0; e < counts.size(); ++e) {
-            if (counts[e] > 0) {
-                // Check if already on stack
-                if (std::find(stack.begin(), stack.end(), static_cast<int>(e)) == stack.end())
-                    delta.push_back(static_cast<int>(e));
-            }
-        }
-        return delta;
-    }
-    // Edge0 prediction-as-routing (Lin et al., 2026, "Investigate" item):
-    // Uses the resident expert stack to PREDICT the next step's routing. Instead of
-    // running the full router (softmax over all experts), only compute logits for the
-    // experts on the resident stack + the top-SAKI-predicted experts. This reduces the
-    // routing search space from E to |stack|+|saki_predicted|, cutting router latency.
-    // The prediction is quality-dependent: if the router's top-1 expert is NOT in the
-    // predicted set, fall back to full routing. Behind ROCMINFER_RDNA2_EDGE0_PREDICT=1.
+    // (Consumers read the prediction via edge0_predicted_route_set(); the delta view
+    // is subsumed by it and was removed as definition-only dead code.)
+    // Edge0 prediction (Lin et al., 2026, "Investigate" item):
+    // Uses the resident expert stack to PREDICT the next step's routing. The
+    // predicted set is consumed by fate_prefetch_next_layer as a speculative
+    // prefetch hint (and can pre-shrink the routing search space). With
+    // ROCMINFER_RDNA2_EDGE0_PREDICT=1 the set is additionally enriched with the
+    // top SAKI-predicted experts.
     struct Edge0PredictState {
         bool enabled = false;
         int saki_topk = 4;  // number of SAKI-predicted experts to add to the search set
-        int fallback_count = 0;  // number of times full routing was needed
-        int total_count = 0;     // total routing calls
     } edge0_predict_;
-    // Get the predicted expert set for routing: resident stack + SAKI top-k.
+    // Get the predicted expert set for routing: resident stack + optional SAKI top-k.
     std::vector<int> edge0_predicted_route_set(int layer, int n_experts) const {
-        if (!edge0_predict_.enabled || layer < 0) return {};
+        if (!edge0_.enabled || layer < 0) return {};
         const std::size_t L = static_cast<std::size_t>(layer);
         std::vector<int> predicted;
         // Start with the resident stack
         if (L < edge0_.resident_stack.size())
             predicted = edge0_.resident_stack[L];
-        // Add SAKI-predicted experts
-        auto saki_pred = saki_predicted_experts(layer, n_experts, edge0_predict_.saki_topk);
-        for (int e : saki_pred) {
-            if (std::find(predicted.begin(), predicted.end(), e) == predicted.end())
-                predicted.push_back(e);
+        // Add SAKI-predicted experts when the predict half is enabled
+        if (edge0_predict_.enabled) {
+            auto saki_pred = saki_predicted_experts(layer, n_experts, edge0_predict_.saki_topk);
+            for (int e : saki_pred) {
+                if (std::find(predicted.begin(), predicted.end(), e) == predicted.end())
+                    predicted.push_back(e);
+            }
         }
         return predicted;
     }
@@ -6549,94 +6172,15 @@ struct GenericRuntime::Impl {
         float keep_threshold = 0.02f;  // min forecast frequency to keep resident
     } seqmoe_;
     // Pre-attention predictor state (arXiv:2511.10676)
-    PreAttentionPredictor attn_predictor_;
     // LowRAM value amortisation state
-    LowRamValueCache lowram_;
     // MMDM dispatch decision log
     MmdmDecisionLog mmdm_;
     // D²MoE learned TOPK reduction
     D2MoeLearnedTopk d2moe_;
     // Tree-Ising repair sidecar
-    TreeIsingSidecar tree_ising_;
     // NVMe paging tier (HorizonKV)
-    NvmePagedTier nvme_tier_;
 
     // === Batch 2: papers from PRISM_2026_PAPER_MAP / ENGINE_MASTER_SPEC ===
-
-    // AnchorKV (arXiv:2608.02901): 20x KV compression by retaining anchor positions.
-    // Keeps a small set of "anchor" positions at full precision (the most-attended
-    // positions) and aggressively compresses the rest. The anchor set is determined
-    // by attention score magnitude from a calibration pass.
-    // Behind ROCMINFER_RDNA2_ANCHORKV=1.
-    struct AnchorKvState {
-        bool enabled = false;
-        int anchor_count = 32;       // number of full-precision anchor positions
-        float anchor_threshold = 0.5f;  // min normalized attention score to be an anchor
-        // [layer] → set of anchor position indices (full precision)
-        std::vector<std::vector<int>> anchor_positions;
-        // Check if a position is an anchor (keep full precision)
-        [[nodiscard]] bool is_anchor(int layer, int pos) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(anchor_positions.size()))
-                return false;
-            const auto& anchors = anchor_positions[static_cast<std::size_t>(layer)];
-            return std::binary_search(anchors.begin(), anchors.end(), pos);
-        }
-        // Update anchor positions from attention scores (calibration)
-        void update_anchors(int layer, const std::vector<float>& attn_scores, int n_positions) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= anchor_positions.size()) anchor_positions.resize(L + 1);
-            auto& anchors = anchor_positions[L];
-            anchors.clear();
-            // Normalize scores and select positions above threshold
-            float max_score = 0.0f;
-            for (int i = 0; i < n_positions && i < static_cast<int>(attn_scores.size()); ++i)
-                max_score = std::max(max_score, attn_scores[static_cast<std::size_t>(i)]);
-            const float denom = max_score > 0 ? max_score : 1.0f;
-            for (int i = 0; i < n_positions && i < static_cast<int>(attn_scores.size()); ++i) {
-                if (attn_scores[static_cast<std::size_t>(i)] / denom >= anchor_threshold)
-                    anchors.push_back(i);
-            }
-            // If too few anchors, add the most recent positions
-            while (static_cast<int>(anchors.size()) < std::min(anchor_count, n_positions)) {
-                int p = n_positions - 1 - static_cast<int>(anchors.size());
-                if (p < 0) break;
-                if (!std::binary_search(anchors.begin(), anchors.end(), p))
-                    anchors.insert(anchors.begin(), p);
-                else break;
-            }
-            // If too many anchors, keep the top-K by score
-            if (static_cast<int>(anchors.size()) > anchor_count)
-                anchors.resize(static_cast<std::size_t>(anchor_count));
-            std::sort(anchors.begin(), anchors.end());
-        }
-    } anchor_kv_;
-
-    // QEvict (arXiv:2608.05326): query-aware KV eviction.
-    // Instead of LRU eviction, evicts KV positions that are least relevant to the
-    // current query. Uses the dot product between the query and cached keys as the
-    // relevance score. Positions with the lowest query-key relevance are evicted first.
-    // Behind ROCMINFER_RDNA2_QEVICT=1.
-    struct QEvictState {
-        bool enabled = false;
-        float evict_fraction = 0.1f;  // fraction of positions to evict per step
-        // Compute relevance scores: relevance[pos] = dot(q, k[pos])
-        // Returns positions to evict (lowest relevance), sorted ascending.
-        std::vector<int> compute_evict_set(const std::vector<float>& relevance,
-                                           int n_positions) const {
-            if (!enabled || n_positions <= 0) return {};
-            const int evict_count = std::max(1, static_cast<int>(n_positions * evict_fraction));
-            std::vector<std::pair<float, int>> scored;
-            scored.reserve(static_cast<std::size_t>(n_positions));
-            for (int i = 0; i < n_positions && i < static_cast<int>(relevance.size()); ++i)
-                scored.push_back({relevance[static_cast<std::size_t>(i)], i});
-            std::sort(scored.begin(), scored.end());
-            std::vector<int> evict;
-            for (int i = 0; i < evict_count && i < static_cast<int>(scored.size()); ++i)
-                evict.push_back(scored[static_cast<std::size_t>(i)].second);
-            return evict;
-        }
-    } qevict_;
 
     // ReadKV (arXiv:2610.11245): "Read What Matters" — progressive code KV reads.
     // Splits the KV budget into bits-stored vs bits-fetched-per-query. Stores KV
@@ -6652,60 +6196,6 @@ struct GenericRuntime::Impl {
             return static_cast<float>(read_bits) / static_cast<float>(stored_bits);
         }
     } readkv_;
-
-    // TempoKV (arXiv:2609.35065): timing-aware KV staging.
-    // Commits fast-tier capacity only when time-to-use ≈ time-to-ready.
-    // Prevents premature staging that wastes fast-tier capacity.
-    // Behind ROCMINFER_RDNA2_TEMPOKV=1.
-    struct TempoKvState {
-        bool enabled = false;
-        float time_to_ready_ms = 2.0f;   // estimated H2D time for a KV block
-        float time_to_use_ms = 5.0f;     // estimated time until the block is needed
-        // Should we stage this block now? Only if time-to-use ≈ time-to-ready.
-        [[nodiscard]] bool should_stage(float time_until_needed_ms,
-                                        float transfer_time_ms) const {
-            if (!enabled) return true;  // no timing filter → always stage
-            // Stage when the block will be needed within ~1.5x the transfer time.
-            // This prevents premature staging (wasting fast-tier capacity) and
-            // late staging (missing the deadline).
-            return time_until_needed_ms <= transfer_time_ms * 1.5f &&
-                   time_until_needed_ms >= transfer_time_ms * 0.5f;
-        }
-    } tempokv_;
-
-    // ExpertFlow (arXiv:2410.17954): eviction with correction.
-    // Replaces plain LRU with predictive eviction + correction. When an evicted
-    // expert is needed again, it's reloaded but the eviction policy learns from
-    // the miss. Up to 61.15% better than LRU.
-    // Behind ROCMINFER_RDNA2_EXPERTFLOW=1.
-    struct ExpertFlowState {
-        bool enabled = false;
-        // Per-layer eviction correction: tracks how many times each expert was
-        // evicted then immediately needed again. Experts with high correction
-        // counts are protected from future eviction.
-        std::vector<std::vector<int>> correction_counts;
-        // Record a correction (evicted expert was needed again)
-        void record_correction(int layer, int expert) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= correction_counts.size()) return;
-            if (expert >= 0 && expert < static_cast<int>(correction_counts[L].size()))
-                ++correction_counts[L][static_cast<std::size_t>(expert)];
-        }
-        // Should this expert be protected from eviction?
-        [[nodiscard]] bool is_protected(int layer, int expert, int threshold = 2) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(correction_counts.size()))
-                return false;
-            if (expert < 0 || expert >= static_cast<int>(correction_counts[static_cast<std::size_t>(layer)].size()))
-                return false;
-            return correction_counts[static_cast<std::size_t>(layer)][static_cast<std::size_t>(expert)] >= threshold;
-        }
-        void init(int n_layers, int n_experts) {
-            if (!enabled) return;
-            correction_counts.assign(static_cast<std::size_t>(n_layers),
-                                     std::vector<int>(static_cast<std::size_t>(n_experts), 0));
-        }
-    } expertflow_;
 
     // AcceptMoE (arXiv:2608.02989): residency-aware expert sizing.
     // Auto-sizes the number of active experts per block based on residency.
@@ -6723,120 +6213,6 @@ struct GenericRuntime::Impl {
             return requested_topk;
         }
     } acceptmoe_;
-
-    // Speculating Experts (arXiv:2603.19289): predictive expert execution.
-    // Instead of just prefetching predicted experts, EXECUTES them speculatively.
-    // If the prediction is correct, the result is already computed (zero latency).
-    // If wrong, discard and execute the correct experts. ~90% hit beyond 2nd layer.
-    // Behind ROCMINFER_RDNA2_SPECULATE_EXPERTS=1.
-    struct SpeculateExpertsState {
-        bool enabled = false;
-        int speculate_layers = 2;  // number of layers ahead to speculate
-        int speculate_count = 4;   // max experts to speculate per layer
-        // Get the experts to speculate for the next layer (from SAKI prediction)
-        // The caller executes these speculatively; if routing matches, results are used.
-    } speculate_experts_;
-
-    // SoftTopK / MaxScore routing (arXiv:2508.12801): auxiliary-loss-free balancing.
-    // Replaces softmax routing with max-score selection: simply pick the top-K
-    // experts by raw logit, no softmax normalization. Simpler, faster, and avoids
-    // the auxiliary load-balancing loss. Compatible with aux-loss-free balancing.
-    // Behind ROCMINFER_RDNA2_MAXSCORE_ROUTING=1.
-    struct MaxScoreRoutingState {
-        bool enabled = false;
-        bool normalize_weights = true;  // normalize selected weights after max-score pick
-    } maxscore_routing_;
-
-    // DLoop (arXiv:2610.07659): verify less often in speculative decoding.
-    // Instead of verifying every draft token, verify only at checkpoints.
-    // Reduces verification overhead by 5-41% wall-clock.
-    // Behind ROCMINFER_RDNA2_DLOOP=1.
-    struct DLoopState {
-        bool enabled = false;
-        int verify_interval = 4;  // verify every N draft tokens (instead of every 1)
-        int tokens_since_verify = 0;
-        // Should we verify now?
-        [[nodiscard]] bool should_verify() {
-            if (!enabled) return true;  // no DLoop → verify every token
-            ++tokens_since_verify;
-            if (tokens_since_verify >= verify_interval) {
-                tokens_since_verify = 0;
-                return true;
-            }
-            return false;
-        }
-    } dloop_;
-
-    // CECAR (arXiv:2611.20119): reuse-distance-aware routing.
-    // Routes tokens toward experts with the smallest predicted reuse distance
-    // (how soon the expert will be needed again). This maximizes cache hit rate
-    // by preferring experts that are already resident or will be needed soon.
-    // 12.5 tok/s for Qwen3-30B-A3B on 16 GB card with experts on SSD.
-    // Behind ROCMINFER_RDNA2_CECAR=1.
-    struct CecarState {
-        bool enabled = false;
-        // [layer][expert] → predicted reuse distance (lower = more likely needed soon)
-        std::vector<std::vector<int>> reuse_distance;
-        void update_reuse(int layer, const std::vector<int>& active_experts, int n_experts) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= reuse_distance.size())
-                reuse_distance.resize(L + 1, std::vector<int>(static_cast<std::size_t>(n_experts), 999));
-            auto& dist = reuse_distance[L];
-            if (static_cast<int>(dist.size()) < n_experts)
-                dist.resize(static_cast<std::size_t>(n_experts), 999);
-            // Increment all distances, reset active experts to 0
-            for (int e = 0; e < n_experts; ++e)
-                ++dist[static_cast<std::size_t>(e)];
-            for (int e : active_experts)
-                if (e >= 0 && e < n_experts) dist[static_cast<std::size_t>(e)] = 0;
-        }
-        [[nodiscard]] int get_reuse_distance(int layer, int expert) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(reuse_distance.size()))
-                return 999;
-            if (expert < 0 || expert >= static_cast<int>(reuse_distance[static_cast<std::size_t>(layer)].size()))
-                return 999;
-            return reuse_distance[static_cast<std::size_t>(layer)][static_cast<std::size_t>(expert)];
-        }
-    } cecar_;
-
-    // SpecMD / Least-Stale eviction (arXiv:2602.03921): eviction by staleness.
-    // Expert access is NOT temporally local — LRU is suboptimal. Least-Stale
-    // eviction evicts the expert whose last access is most stale (oldest),
-    // but with a twist: it predicts the next access time, not just the last.
-    // Up to 85x fewer collision misses than LRU; >88% hit rate at 5% VRAM cache.
-    // Behind ROCMINFER_RDNA2_LEAST_STALE=1.
-    struct LeastStaleState {
-        bool enabled = false;
-        // [layer][expert] → step of last access
-        std::vector<std::vector<int>> last_access_step;
-        int current_step = 0;
-        void touch(int layer, int expert, int n_experts) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= last_access_step.size())
-                last_access_step.resize(L + 1, std::vector<int>(static_cast<std::size_t>(n_experts), -1));
-            if (expert >= 0 && expert < n_experts)
-                last_access_step[L][static_cast<std::size_t>(expert)] = current_step;
-        }
-        void advance_step() { if (enabled) ++current_step; }
-        // Get the stalest expert (for eviction)
-        [[nodiscard]] int stalest_expert(int layer, const std::vector<int>& candidates) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(last_access_step.size()))
-                return candidates.empty() ? -1 : candidates[0];
-            const auto& steps = last_access_step[static_cast<std::size_t>(layer)];
-            int stalest = -1;
-            int oldest = std::numeric_limits<int>::max();
-            for (int e : candidates) {
-                if (e < 0 || e >= static_cast<int>(steps.size())) continue;
-                if (steps[static_cast<std::size_t>(e)] < oldest) {
-                    oldest = steps[static_cast<std::size_t>(e)];
-                    stalest = e;
-                }
-            }
-            return stalest >= 0 ? stalest : (candidates.empty() ? -1 : candidates[0]);
-        }
-    } least_stale_;
 
     // KV4-RL (arXiv:2610.14448): INT4 KV with selective INT8 protection.
     // Hybrid: INT4 for most KV, INT8 for attention sinks + recent context.
@@ -6864,16 +6240,6 @@ struct GenericRuntime::Impl {
         float prune_fraction = 0.4f;  // fraction of query channels to prune
     } dualqk_;
 
-    // GraphTok (arXiv:2610.13325): GPU tokenization via CUDA/HIP graph replay.
-    // Encodes the whole tokenization pipeline as a replayable graph, eliminating
-    // per-token host dispatch. 518 req/s frontend vs 18.5 default.
-    // Behind ROCMINFER_RDNA2_GRAPHTOK=1. (Infrastructure: the graph capture would
-    // wrap the existing SieveTok GPU vocab lookup kernel.)
-    struct GraphTokState {
-        bool enabled = false;
-        bool graph_captured = false;
-    } graphtok_;
-
     // Determinism guardrail (arXiv:2607.28097): fixed aggregation order.
     // Expert reduction must run in ascending expert-id order, single-threaded.
     // No float atomics. Tests per-machine reproducibility.
@@ -6886,17 +6252,6 @@ struct GenericRuntime::Impl {
         std::uint64_t atomics_avoided = 0;
     } determinism_guard_;
 
-    // RESOLVE (arXiv:2610.05683): kernel validation harness.
-    // Timing-perturbed binary testing for races, agent-produced reduced-concurrency
-    // kernels, formal equivalence proofs. Found 4 previously unreported mega-kernel bugs.
-    // Behind ROCMINFER_RDNA2_RESOLVE=1. (Infrastructure: the validation harness would
-    // wrap kernel launches with timing perturbation + output comparison.)
-    struct ResolveState {
-        bool enabled = false;
-        int perturbation_runs = 3;  // number of timing-perturbed runs per kernel
-        bool output_check = true;   // compare outputs across perturbed runs
-    } resolve_;
-
     // ── Batch 3: P2/P3 runtime-level papers ──────────────────────────────
 
     // HiSparse (arXiv:2608.07009): hierarchical resident window + history split.
@@ -6908,64 +6263,12 @@ struct GenericRuntime::Impl {
     struct HiSparseState {
         bool enabled = false;
         int resident_window = 512;   // last N positions always in VRAM (full precision)
-        int history_budget = 2048;   // max sparse history positions retained
-        float history_keep_ratio = 0.3f;  // fraction of history positions to keep (top attention scores)
-        std::vector<std::vector<float>> history_attn_score;  // [layer][pos] → recent attention contribution
         // Classify a position: returns true if it's in the resident window (keep in VRAM).
         [[nodiscard]] bool is_resident(int pos, int current_pos) const {
             if (!enabled) return true;
             return pos > current_pos - resident_window;
         }
-        // Should a history position be kept? (sparse retention)
-        [[nodiscard]] bool keep_history(int layer, int pos) const {
-            if (!enabled) return true;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= history_attn_score.size()) return true;
-            const auto& scores = history_attn_score[L];
-            if (pos < 0 || pos >= static_cast<int>(scores.size())) return true;
-            return scores[static_cast<std::size_t>(pos)] >= 0.0f;  // nonzero contribution
-        }
-        // Record attention contribution for a history position.
-        void observe(int layer, int pos, float score) {
-            if (!enabled || layer < 0 || pos < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= history_attn_score.size())
-                history_attn_score.resize(L + 1);
-            if (static_cast<std::size_t>(pos) >= history_attn_score[L].size())
-                history_attn_score[L].resize(static_cast<std::size_t>(pos) + 512, 0.0f);
-            // EMA decay old scores, set new
-            auto& s = history_attn_score[L];
-            for (auto& v : s) v *= 0.95f;  // decay
-            s[static_cast<std::size_t>(pos)] = std::max(s[static_cast<std::size_t>(pos)], score);
-        }
     } hisparse_;
-
-    // OasisKV (arXiv:2608.08097): lookahead sparse KV prefetch driven by
-    // speculative tokens. When the speculative decoder produces draft tokens,
-    // their KV positions are prefetched from the cold tier before they're needed.
-    // 1.69–2.1× throughput. Composes with existing DiskKVCache/NvmePagedTier.
-    // Behind ROCMINFER_RDNA2_OASISKV=1.
-    struct OasisKvState {
-        bool enabled = false;
-        int lookahead_tokens = 4;   // how many draft tokens to look ahead
-        int prefetch_ahead = 0;     // positions prefetched but not yet consumed
-        std::uint64_t prefetch_hits = 0;
-        std::uint64_t prefetch_misses = 0;
-        // Given the number of draft tokens accepted, record how many prefetches hit.
-        void observe_accept(int accepted_tokens) {
-            if (!enabled) return;
-            for (int i = 0; i < accepted_tokens && i < prefetch_ahead; ++i)
-                ++prefetch_hits;
-            for (int i = accepted_tokens; i < prefetch_ahead; ++i)
-                ++prefetch_misses;  // prefetched but not used
-            prefetch_ahead = std::max(0, lookahead_tokens - accepted_tokens);
-        }
-        // How many positions to prefetch for the next speculation round.
-        [[nodiscard]] int positions_to_prefetch() const {
-            if (!enabled) return 0;
-            return lookahead_tokens;
-        }
-    } oasis_;
 
     // HybriMoE (arXiv:2504.05897): per-layer CPU/GPU expert placement.
     // For each MoE layer, decides whether to run experts on CPU or GPU based
@@ -6991,213 +6294,6 @@ struct GenericRuntime::Impl {
                 cpu_layers.push_back(layer);
         }
     } hybrimoe_;
-
-    // MoE-SpeQ / Specter (arXiv:2511.14102): multi-step speculation with
-    // quantized expert transfer. When speculating K steps ahead, prefetch
-    // experts for all K steps' predicted routing, transferring them at low
-    // precision (INT4) to hide transfer latency. ~90% expert hit at K=4.
-    // Behind ROCMINFER_RDNA2_MOESPEQ=1.
-    struct MoeSpeqState {
-        bool enabled = false;
-        int speculation_steps = 4;        // K: how many steps to speculate
-        int transfer_bits = 4;            // low-precision transfer (INT4)
-        std::vector<std::vector<int>> predicted_experts;  // [step][expert_ids]
-        std::uint64_t transfer_hidden = 0;  // transfers hidden behind compute
-        std::uint64_t transfer_exposed = 0; // transfers that stalled
-        // Record predicted experts for a future step (from MTP drafter).
-        void set_predicted(int step, const std::vector<int>& experts) {
-            if (!enabled || step < 0) return;
-            if (static_cast<std::size_t>(step) >= predicted_experts.size())
-                predicted_experts.resize(static_cast<std::size_t>(step) + 1);
-            predicted_experts[static_cast<std::size_t>(step)] = experts;
-        }
-        // Get experts to prefetch for a given step.
-        [[nodiscard]] std::vector<int> get_predicted(int step) const {
-            if (!enabled || step < 0 || static_cast<std::size_t>(step) >= predicted_experts.size())
-                return {};
-            return predicted_experts[static_cast<std::size_t>(step)];
-        }
-        // Record whether a transfer was hidden behind compute or exposed.
-        void observe_transfer(bool hidden) {
-            if (!enabled) return;
-            if (hidden) ++transfer_hidden; else ++transfer_exposed;
-        }
-    } moespeq_;
-
-    // LayerScope / PreScope (arXiv:2509.23638): cross-layer expert scheduling.
-    // Tracks which experts are co-activated across consecutive layers, so that
-    // experts needed by layer L+1 can be prefetched while layer L computes.
-    // 141% throughput in multi-batch. Single-batch still benefits from overlap.
-    // Behind ROCMINFER_RDNA2_LAYERSCOPE=1.
-    struct LayerScopeState {
-        bool enabled = false;
-        // [layer] → set of active experts at that layer
-        std::vector<std::vector<int>> active_per_layer;
-        int current_layer = -1;
-        // Observe active experts for the current layer.
-        void observe_layer(int layer, const std::vector<int>& active_experts) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= active_per_layer.size())
-                active_per_layer.resize(L + 1);
-            active_per_layer[L] = active_experts;
-            current_layer = layer;
-        }
-        // Predict which experts the NEXT layer will need (based on co-activation).
-        [[nodiscard]] std::vector<int> predict_next_layer(int layer) const {
-            if (!enabled || layer < 0) return {};
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L + 1 >= active_per_layer.size()) return {};
-            return active_per_layer[L + 1];  // last observation for next layer
-        }
-        // Overlap ratio: fraction of current-layer experts also active in next.
-        [[nodiscard]] float overlap_ratio(int layer) const {
-            if (!enabled || layer < 0) return 0.0f;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L + 1 >= active_per_layer.size()) return 0.0f;
-            const auto& cur = active_per_layer[L];
-            const auto& nxt = active_per_layer[L + 1];
-            if (cur.empty()) return 0.0f;
-            int overlap = 0;
-            for (int e : cur) {
-                if (std::find(nxt.begin(), nxt.end(), e) != nxt.end()) ++overlap;
-            }
-            return static_cast<float>(overlap) / static_cast<float>(cur.size());
-        }
-    } layerscope_;
-
-    // SpecPrefetch (arXiv:2607.24787): adapter-based expert prioritization.
-    // Uses an "adapter" signal (a lightweight function of the gate logits) to
-    // prioritize which experts to prefetch, improving decode by ~20%.
-    // The adapter is a per-layer priority weight derived from recent routing.
-    // Behind ROCMINFER_RDNA2_SPEC_PREFETCH=1.
-    struct SpecPrefetchState {
-        bool enabled = false;
-        // [layer][expert] → adapter priority score (higher = prefetch first)
-        std::vector<std::vector<float>> priority;
-        float alpha = 0.3f;  // EMA weight for priority updates
-        void observe(int layer, int expert, float gate_score, int n_experts) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= priority.size())
-                priority.resize(L + 1, std::vector<float>(static_cast<std::size_t>(n_experts), 0.0f));
-            if (expert >= 0 && expert < n_experts) {
-                auto& p = priority[L];
-                if (static_cast<std::size_t>(expert) >= p.size())
-                    p.resize(static_cast<std::size_t>(n_experts), 0.0f);
-                p[static_cast<std::size_t>(expert)] =
-                    alpha * gate_score + (1.0f - alpha) * p[static_cast<std::size_t>(expert)];
-            }
-        }
-        // Get the top-N experts by adapter priority for prefetch ordering.
-        [[nodiscard]] std::vector<int> top_n(int layer, int n, int n_experts) const {
-            if (!enabled || layer < 0) return {};
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= priority.size()) return {};
-            const auto& p = priority[L];
-            std::vector<int> idx(static_cast<std::size_t>(n_experts));
-            for (int i = 0; i < n_experts; ++i) idx[static_cast<std::size_t>(i)] = i;
-            std::sort(idx.begin(), idx.end(), [&p](int a, int b) {
-                float pa = a < static_cast<int>(p.size()) ? p[static_cast<std::size_t>(a)] : 0.0f;
-                float pb = b < static_cast<int>(p.size()) ? p[static_cast<std::size_t>(b)] : 0.0f;
-                return pa > pb;
-            });
-            idx.resize(static_cast<std::size_t>(std::min(n, n_experts)));
-            return idx;
-        }
-    } spec_prefetch_;
-
-    // GAMMA (arXiv:2605.18475): global bit allocation across layers.
-    // Allocates quantization bits globally: layers that are more sensitive get
-    // more bits, less sensitive layers get fewer. +7.0 perplexity over uniform
-    // search. Implemented as a per-layer sensitivity-weighted bit allocator.
-    // Behind ROCMINFER_RDNA2_GAMMA=1.
-    struct GammaState {
-        bool enabled = false;
-        std::vector<float> sensitivity;  // [layer] → sensitivity score (higher = more bits)
-        std::vector<int> allocated_bits;  // [layer] → bits assigned
-        int total_bit_budget = 4;         // average bits per weight
-        void set_sensitivity(int layer, float score) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= sensitivity.size()) sensitivity.resize(L + 1, 1.0f);
-            sensitivity[L] = score;
-        }
-        // Solve: allocate bits proportional to sensitivity, constrained to [2,8].
-        void solve(int n_layers) {
-            if (!enabled) return;
-            float total_sens = 0.0f;
-            for (float s : sensitivity) total_sens += s;
-            allocated_bits.resize(static_cast<std::size_t>(n_layers), total_bit_budget);
-            if (total_sens <= 0.0f) return;
-            for (int l = 0; l < n_layers; ++l) {
-                const std::size_t L = static_cast<std::size_t>(l);
-                float s = L < sensitivity.size() ? sensitivity[L] : 1.0f;
-                // Sensitive layers get more bits (scaled around the budget)
-                int bits = static_cast<int>(std::round(
-                    total_bit_budget * (s / (total_sens / n_layers))));
-                allocated_bits[L] = std::clamp(bits, 2, 8);
-            }
-        }
-        [[nodiscard]] int bits_for_layer(int layer) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(allocated_bits.size()))
-                return total_bit_budget;
-            return allocated_bits[static_cast<std::size_t>(layer)];
-        }
-    } gamma_;
-
-    // DuoRate (arXiv:2607.14622): storage bits ≠ traffic bits.
-    // Weights are stored at low precision (e.g. 2-bit) but transferred at a
-        // different precision during streaming. 2.3 bpw storage beats uniform
-    // 2-bit in quality. Per-workload allocation of storage vs traffic bits.
-    // Behind ROCMINFER_RDNA2_DUORATE=1.
-    struct DuoRateState {
-        bool enabled = false;
-        int storage_bits = 2;    // bits stored on disk/VRAM
-        int traffic_bits = 4;    // bits transferred over the bus (decompressed on load)
-        bool per_workload = false;  // adapt storage_bits per workload sensitivity
-        std::vector<int> layer_storage_bits;  // per-layer override
-        [[nodiscard]] int storage_bits_for(int layer) const {
-            if (!enabled) return storage_bits;
-            if (layer >= 0 && layer < static_cast<int>(layer_storage_bits.size()))
-                return layer_storage_bits[static_cast<std::size_t>(layer)];
-            return storage_bits;
-        }
-        void set_layer_bits(int layer, int bits) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= layer_storage_bits.size())
-                layer_storage_bits.resize(L + 1, storage_bits);
-            layer_storage_bits[L] = bits;
-        }
-    } duorate_;
-
-    // Transition-Aware Dispatch (arXiv:2607.17415): backend dispatch by
-    // transition type. Different attention/MoE transitions (prefill→decode,
-    // cold→warm, sparse→dense) have different optimal backends. Routes work
-    // to the best backend (GPU fused / CPU / hybrid) based on the current
-    // transition state.
-    // Behind ROCMINFER_RDNA2_TRANSITION_DISPATCH=1.
-    struct TransitionDispatchState {
-        bool enabled = false;
-        enum class Phase { Prefill, DecodeWarmup, DecodeSteady, DecodeLong };
-        Phase current_phase = Phase::Prefill;
-        // Backend preference: 0=GPU, 1=CPU, 2=Hybrid
-        int backend_for_phase(Phase p) const {
-            switch (p) {
-                case Phase::Prefill:        return 0;  // GPU (compute-bound)
-                case Phase::DecodeWarmup:   return 2;  // Hybrid (KV still loading)
-                case Phase::DecodeSteady:   return 0;  // GPU (hot cache)
-                case Phase::DecodeLong:     return 1;  // CPU (KV overflowed to RAM)
-            }
-            return 0;
-        }
-        void set_phase(Phase p) { if (enabled) current_phase = p; }
-        [[nodiscard]] int current_backend() const {
-            if (!enabled) return 0;
-            return backend_for_phase(current_phase);
-        }
-    } transition_dispatch_;
 
     // WIDE (arXiv:2607.28418): dynamic width execution.
     // Dynamically selects the computation "width" (number of active experts or
@@ -7225,46 +6321,6 @@ struct GenericRuntime::Impl {
         }
         [[nodiscard]] int width() const { return enabled ? current_width : max_experts; }
     } wide_;
-
-    // Cascade SLO (arXiv:2608.06557): multi-tier KV scheduler.
-    // Schedules KV across tiers (VRAM → RAM → SSD) with cascade deadlines:
-    // each tier has a latency budget, and KV is promoted/demoted to meet SLOs.
-    // Single-user may not fully pay back, but provides graceful degradation.
-    // Behind ROCMINFER_RDNA2_CASCADE_SLO=1.
-    struct CascadeSloState {
-        bool enabled = false;
-        float vram_latency_budget_ms = 2.0f;   // decode SLO for VRAM-resident KV
-        float ram_latency_budget_ms = 10.0f;   // decode SLO for RAM-resident KV
-        float ssd_latency_budget_ms = 50.0f;   // decode SLO for SSD-resident KV
-        std::uint64_t vram_hits = 0;
-        std::uint64_t ram_hits = 0;
-        std::uint64_t ssd_hits = 0;
-        std::uint64_t slo_violations = 0;
-        // Record a KV access and whether it met its tier's SLO.
-        void observe_access(int tier, float latency_ms) {
-            if (!enabled) return;
-            float budget = 0.0f;
-            switch (tier) {
-                case 0: budget = vram_latency_budget_ms; ++vram_hits; break;
-                case 1: budget = ram_latency_budget_ms;  ++ram_hits;  break;
-                case 2: budget = ssd_latency_budget_ms;  ++ssd_hits;  break;
-                default: return;
-            }
-            if (latency_ms > budget) ++slo_violations;
-        }
-        // Should a position be promoted from tier T to T-1?
-        [[nodiscard]] bool should_promote(int tier, float access_frequency) const {
-            if (!enabled) return false;
-            // Promote if access frequency exceeds tier's threshold
-            float thresh = 0.0f;
-            switch (tier) {
-                case 2: thresh = 0.3f; break;  // SSD→RAM: frequent access
-                case 1: thresh = 0.7f; break;  // RAM→VRAM: very frequent
-                default: return false;
-            }
-            return access_frequency >= thresh;
-        }
-    } cascade_slo_;
 
     // WriteScope (arXiv:2609.14507): split spilled-KV format.
     // When KV spills from VRAM to host, use different formats: GPU-resident KV
@@ -7455,45 +6511,6 @@ struct GenericRuntime::Impl {
         }
     } int2optr_;
 
-    // KV VQ (arXiv:2608.04074): vector quantization for KV cache.
-    // Groups multiple KV elements into vectors and quantizes them jointly via
-    // a codebook. Reduces memory by VQ group_size × original_bits / codebook_bits.
-    // Behind ROCMINFER_RDNA2_KV_VQ=1.
-    struct KvVqState {
-        bool enabled = false;
-        int group_size = 8;          // elements per VQ vector
-        int codebook_bits = 8;       // bits per codebook index
-        int codebook_size = 256;     // 2^codebook_bits entries
-        bool update_codebook = true; // online codebook update (Lloyd-Max)
-        std::vector<float> codebook; // [codebook_size] centroid values
-        std::uint64_t vq_lookups = 0;
-        // Quantize a group of values: returns the codebook index.
-        [[nodiscard]] int encode_group(const std::vector<float>& group) const {
-            if (!enabled || group.empty()) return 0;
-            float best_dist = std::numeric_limits<float>::max();
-            int best_idx = 0;
-            for (int c = 0; c < static_cast<int>(codebook.size()); ++c) {
-                float dist = 0.0f;
-                for (std::size_t i = 0; i < group.size(); ++i)
-                    dist += (group[i] - codebook[static_cast<std::size_t>(c)]) *
-                            (group[i] - codebook[static_cast<std::size_t>(c)]);
-                if (dist < best_dist) { best_dist = dist; best_idx = c; }
-            }
-            return best_idx;
-        }
-        // Decode a codebook index back to values.
-        [[nodiscard]] float decode_index(int idx) const {
-            if (!enabled || idx < 0 || idx >= static_cast<int>(codebook.size())) return 0.0f;
-            return codebook[static_cast<std::size_t>(idx)];
-        }
-        void observe_lookup() { if (enabled) ++vq_lookups; }
-        // Compression ratio: group_size × 16 bits / codebook_bits.
-        [[nodiscard]] float compression_ratio() const {
-            if (!enabled) return 1.0f;
-            return static_cast<float>(group_size * 16) / static_cast<float>(codebook_bits);
-        }
-    } kvvq_;
-
     // TaSQ (arXiv:2610.03027): 1-bit VQ KV cache.
     // Aggressive 1-bit ternary VQ with learned codebook. 14× batch, 1.87× peak.
     // The most aggressive quant: each KV element is +1/0/-1 (1.58 bits packed).
@@ -7529,76 +6546,6 @@ struct GenericRuntime::Impl {
         }
     } tasq_;
 
-    // BreadthKV (arXiv:2610.05685): precision-count trade for long CoT.
-    // For long chain-of-thought reasoning, trades KV precision for more positions.
-    // Reasoning tokens get progressively lower precision to fit longer context.
-    // Behind ROCMINFER_RDNA2_BREADTHKV=1.
-    struct BreadthKvState {
-        bool enabled = false;
-        int initial_bits = 8;        // precision at context start
-        int min_bits = 2;            // minimum precision for oldest positions
-        int reasoning_threshold = 4096;  // start degrading after this many tokens
-        int degradation_step = 1024; // reduce 1 bit every N tokens beyond threshold
-        // Determine bits for a position based on context length.
-        [[nodiscard]] int bits_for_position(int pos, int total_positions) const {
-            if (!enabled) return 16;
-            if (total_positions < reasoning_threshold) return initial_bits;
-            int excess = total_positions - reasoning_threshold;
-            int degradation = excess / degradation_step;
-            return std::max(min_bits, initial_bits - degradation);
-        }
-        // Should we evict old positions to make room for new reasoning?
-        [[nodiscard]] bool should_evict_for_reasoning(int current_len, int max_len) const {
-            if (!enabled) return false;
-            return current_len > max_len * 0.8f;
-        }
-    } breadthkv_;
-
-    // AttSVD (arXiv:2610.06927): prompt-adaptive low-rank KV compression.
-    // Decomposes the KV cache into low-rank factors (U, V) via SVD, where the
-    // rank is chosen adaptively based on prompt complexity. ~half memory.
-    // Behind ROCMINFER_RDNA2_ATTSVD=1.
-    struct AttSvdState {
-        bool enabled = false;
-        int default_rank = 64;       // default low-rank dimension
-        int min_rank = 16;
-        int max_rank = 256;
-        float energy_threshold = 0.95f;  // keep enough singular values for 95% energy
-        std::vector<int> layer_ranks;    // per-layer adaptive rank
-        // Choose rank adaptively based on the singular value spectrum.
-        [[nodiscard]] int choose_rank(const std::vector<float>& singular_values) const {
-            if (!enabled || singular_values.empty()) return default_rank;
-            float total_energy = 0.0f;
-            for (float s : singular_values) total_energy += s * s;
-            if (total_energy <= 0.0f) return default_rank;
-            float cumulative = 0.0f;
-            for (int i = 0; i < static_cast<int>(singular_values.size()); ++i) {
-                cumulative += singular_values[static_cast<std::size_t>(i)] *
-                              singular_values[static_cast<std::size_t>(i)];
-                if (cumulative / total_energy >= energy_threshold)
-                    return std::clamp(i + 1, min_rank, max_rank);
-            }
-            return std::clamp(static_cast<int>(singular_values.size()), min_rank, max_rank);
-        }
-        void set_layer_rank(int layer, int rank) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= layer_ranks.size()) layer_ranks.resize(L + 1, default_rank);
-            layer_ranks[L] = std::clamp(rank, min_rank, max_rank);
-        }
-        [[nodiscard]] int get_rank(int layer) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(layer_ranks.size()))
-                return default_rank;
-            return layer_ranks[static_cast<std::size_t>(layer)];
-        }
-        // Compression ratio: original_dim / rank (for square matrices, ~2× for U+V).
-        [[nodiscard]] float compression_ratio(int layer, int original_dim) const {
-            if (!enabled) return 1.0f;
-            int r = get_rank(layer);
-            return static_cast<float>(original_dim) / static_cast<float>(2 * r);
-        }
-    } attsvd_;
-
     // AlignPred (arXiv:2610.17970): error-budgeted persistent cache codec.
     // For agent workloads with persistent KV across turns, compresses KV with
     // an error budget: positions that can tolerate error are aggressively
@@ -7633,41 +6580,6 @@ struct GenericRuntime::Impl {
                 std::max(position_sensitivity[static_cast<std::size_t>(pos)], sensitivity);
         }
     } alignpred_;
-
-    // BELT (arXiv:2610.17966): behavior-aligned low-rank KV spans.
-    // Groups KV into "spans" (contiguous positions with similar attention
-    // patterns) and compresses each span with a different low-rank factor.
-    // 70% compression. Aligns compression boundaries with behavior shifts.
-    // Behind ROCMINFER_RDNA2_BELT=1.
-    struct BeltState {
-        bool enabled = false;
-        int min_span_length = 32;     // minimum positions per span
-        int max_span_length = 256;    // maximum positions per span
-        float boundary_threshold = 0.3f;  // attention pattern shift to start new span
-        std::vector<int> span_boundaries;  // position indices where spans start
-        // Determine which span a position belongs to.
-        [[nodiscard]] int span_for_position(int pos) const {
-            if (!enabled || span_boundaries.empty()) return 0;
-            int span = 0;
-            for (int b : span_boundaries) {
-                if (pos >= b) ++span; else break;
-            }
-            return span - 1;  // 0-indexed
-        }
-        // Check if a position is a span boundary.
-        [[nodiscard]] bool is_boundary(int pos, float attention_shift) const {
-            if (!enabled) return false;
-            int last_boundary = span_boundaries.empty() ? 0 : span_boundaries.back();
-            if (pos - last_boundary < min_span_length) return false;
-            if (pos - last_boundary >= max_span_length) return true;
-            return attention_shift > boundary_threshold;
-        }
-        void add_boundary(int pos) {
-            if (!enabled) return;
-            span_boundaries.push_back(pos);
-        }
-        [[nodiscard]] int num_spans() const { return enabled ? static_cast<int>(span_boundaries.size()) : 1; }
-    } belt_;
 
     // E8 Lattice KV (arXiv:2610.15384): k2v2 lattice quantization.
     // Uses the E8 lattice (8-dimensional) for vector quantization of KV.
@@ -7747,932 +6659,13 @@ struct GenericRuntime::Impl {
         }
     } residualquant_;
 
-    // TierKV (arXiv:2609.21172): predictive multi-tier KV management.
-    // Predicts which KV positions will be accessed and pre-stages them across
-    // tiers (VRAM → RAM → Flash). 17.6× prefill throughput on mobile/edge.
-    // Behind ROCMINFER_RDNA2_TIERKV=1.
-    struct TierKvState {
-        bool enabled = false;
-        int vram_capacity = 4096;     // max positions in VRAM
-        int ram_capacity = 32768;     // max positions in RAM
-        // unlimited in flash/SSD
-        float predict_threshold = 0.5f;  // access probability to promote to higher tier
-        std::vector<float> access_probability;  // [pos] → predicted access probability
-        // Determine tier for a position (0=VRAM, 1=RAM, 2=SSD).
-        [[nodiscard]] int tier_for_position(int pos) const {
-            if (!enabled) return 0;
-            if (pos < 0 || pos >= static_cast<int>(access_probability.size())) return 1;
-            float p = access_probability[static_cast<std::size_t>(pos)];
-            if (p >= predict_threshold) return 0;  // VRAM
-            if (p >= predict_threshold * 0.3f) return 1;  // RAM
-            return 2;  // SSD
-        }
-        // Update access probability for a position (EMA).
-        void observe_access(int pos) {
-            if (!enabled || pos < 0) return;
-            if (static_cast<std::size_t>(pos) >= access_probability.size())
-                access_probability.resize(static_cast<std::size_t>(pos) + 256, 0.0f);
-            auto& p = access_probability[static_cast<std::size_t>(pos)];
-            p = 0.3f * 1.0f + 0.7f * p;  // EMA with burst
-        }
-        // Predict which positions will be needed next (for prefetch).
-        [[nodiscard]] std::vector<int> predict_next_accesses(int current_pos, int n) const {
-            if (!enabled) return {};
-            std::vector<int> result;
-            for (int i = 1; i <= n; ++i) {
-                int pos = current_pos + i;
-                if (pos >= 0 && pos < static_cast<int>(access_probability.size()) &&
-                    access_probability[static_cast<std::size_t>(pos)] >= predict_threshold)
-                    result.push_back(pos);
-            }
-            return result;
-        }
-    } tierkv_;
-
-    // LLM-in-Flash (arXiv:2609.16161): flash/SSD as a compute tier.
-    // Instead of just paging KV to SSD, performs partial computation on the
-    // SSD data (e.g. dot products during read) to cut KV traffic by 15×.
-    // The key idea: compute attention partially on storage-resident KV.
-    // Behind ROCMINFER_RDNA2_LLM_IN_FLASH=1.
-    struct LlmInFlashState {
-        bool enabled = false;
-        bool compute_on_read = true;  // do partial dot products during SSD read
-        int batch_size = 64;          // positions processed per SSD read batch
-        float compute_fraction = 0.5f;  // fraction of attention computed on-SSD
-        std::uint64_t bytes_read = 0;
-        std::uint64_t bytes_computed_on_flash = 0;
-        // Record a flash read + how much was computed on-flash.
-        void observe_read(int n_bytes, float computed_fraction) {
-            if (!enabled) return;
-            bytes_read += static_cast<std::uint64_t>(n_bytes);
-            bytes_computed_on_flash += static_cast<std::uint64_t>(n_bytes * computed_fraction);
-        }
-        // Traffic reduction ratio (bytes saved / total bytes).
-        [[nodiscard]] float traffic_reduction() const {
-            if (!enabled || bytes_read == 0) return 0.0f;
-            return static_cast<float>(bytes_computed_on_flash) / static_cast<float>(bytes_read);
-        }
-        // Should a position be computed on-flash or paged to VRAM?
-        [[nodiscard]] bool compute_on_flash(int pos, int current_pos) const {
-            if (!enabled) return false;
-            // Old positions (low temporal locality) → compute on flash
-            return pos < current_pos - 2048;
-        }
-    } llminflash_;
-
     // ── Speculative Decoding (Batch 4) ──────────────────────────────────
-
-    // BitNest (arXiv:2610.02800): shared-weight draft + target.
-    // The draft model shares weights with the target (at lower precision),
-    // eliminating separate draft model memory. 95.2% acceptance rate.
-    // Behind ROCMINFER_RDNA2_BITNEST=1.
-    struct BitNestState {
-        bool enabled = false;
-        int draft_bits = 2;           // low-precision draft model bits
-        int target_bits = 4;          // full-precision target bits
-        bool shared_weights = true;   // draft reuses target weights at lower precision
-        float acceptance_rate = 0.0f;
-        std::uint64_t drafts_accepted = 0;
-        std::uint64_t drafts_total = 0;
-        void observe_acceptance(bool accepted, int n_tokens) {
-            if (!enabled) return;
-            drafts_total += static_cast<std::uint64_t>(n_tokens);
-            if (accepted) drafts_accepted += static_cast<std::uint64_t>(n_tokens);
-            acceptance_rate = static_cast<float>(drafts_accepted) /
-                              static_cast<float>(std::max<std::uint64_t>(1ull, drafts_total));
-        }
-        [[nodiscard]] float current_acceptance() const { return enabled ? acceptance_rate : 0.0f; }
-        // Memory savings from shared weights.
-        [[nodiscard]] float memory_savings() const {
-            if (!enabled) return 0.0f;
-            return 1.0f;  // no separate draft model → 100% draft memory saved
-        }
-    } bitnest_;
-
-    // SEED (arXiv:2609.36590): self-speculative decoding.
-    // Uses the same model as both drafter and target: early layers generate
-    // draft tokens at lower precision, later layers verify at full precision.
-    // Up to 2.7× on 4B models. No separate draft model needed.
-    // Behind ROCMINFER_RDNA2_SEED=1.
-    struct SeedState {
-        bool enabled = false;
-        int draft_layers = 8;         // first N layers used for drafting (low precision)
-        int verify_layers = 32;       // all layers used for verification
-        int draft_bits = 2;           // low precision for draft pass
-        int verify_bits = 16;         // full precision for verify pass
-        std::uint64_t draft_tokens = 0;
-        std::uint64_t verified_tokens = 0;
-        void observe_draft(int n) { if (enabled) draft_tokens += static_cast<std::uint64_t>(n); }
-        void observe_verify(int n) { if (enabled) verified_tokens += static_cast<std::uint64_t>(n); }
-        // Speedup estimate based on draft/verify ratio.
-        [[nodiscard]] float estimated_speedup() const {
-            if (!enabled || verified_tokens == 0) return 1.0f;
-            float draft_cost = static_cast<float>(draft_tokens) * draft_layers * draft_bits;
-            float verify_cost = static_cast<float>(verified_tokens) * verify_layers * verify_bits;
-            float baseline = static_cast<float>(verified_tokens) * verify_layers * verify_bits;
-            return baseline / (draft_cost + verify_cost);
-        }
-    } seed_;
-
-    // SpecStream (arXiv:2609.33184): speculative decoding with KV offloading.
-    // Composes speculative decoding with KV cache offloading: draft tokens'
-    // KV is kept on host, target verification streams KV back as needed.
-    // 1.41× over offloading baseline.
-    // Behind ROCMINFER_RDNA2_SPECSTREAM=1.
-    struct SpecStreamState {
-        bool enabled = false;
-        int draft_kv_on_host = 1;     // keep draft KV on host (not VRAM)
-        int stream_batch = 4;         // KV positions streamed per verification step
-        std::uint64_t kv_streamed = 0;
-        std::uint64_t kv_reused = 0;  // draft KV reused by target
-        void observe_stream(int n_streamed, int n_reused) {
-            if (!enabled) return;
-            kv_streamed += static_cast<std::uint64_t>(n_streamed);
-            kv_reused += static_cast<std::uint64_t>(n_reused);
-        }
-        // Reuse ratio: how much draft KV was reused by target.
-        [[nodiscard]] float reuse_ratio() const {
-            if (!enabled || (kv_streamed + kv_reused) == 0) return 0.0f;
-            return static_cast<float>(kv_reused) / static_cast<float>(kv_streamed + kv_reused);
-        }
-    } specstream_;
-
-    // SwitchSD (arXiv:2609.20186): smart copy/retrieval draft source.
-    // Switches between two draft sources: (1) copying from context (n-gram
-    // retrieval) and (2) a small draft model. Chooses the best source per
-    // context based on which has higher expected acceptance.
-    // Behind ROCMINFER_RDNA2_SWITCHSD=1.
-    struct SwitchSdState {
-        bool enabled = false;
-        enum class Source { ContextRetrieval, DraftModel };
-        Source current_source = Source::ContextRetrieval;
-        float retrieval_acceptance_ema = 0.5f;
-        float draft_acceptance_ema = 0.3f;
-        float alpha = 0.15f;
-        // Observe acceptance from the current source and possibly switch.
-        void observe_acceptance(float acceptance) {
-            if (!enabled) return;
-            if (current_source == Source::ContextRetrieval)
-                retrieval_acceptance_ema = alpha * acceptance + (1.0f - alpha) * retrieval_acceptance_ema;
-            else
-                draft_acceptance_ema = alpha * acceptance + (1.0f - alpha) * draft_acceptance_ema;
-            // Switch if the other source is significantly better
-            if (current_source == Source::ContextRetrieval &&
-                draft_acceptance_ema > retrieval_acceptance_ema + 0.1f)
-                current_source = Source::DraftModel;
-            else if (current_source == Source::DraftModel &&
-                     retrieval_acceptance_ema > draft_acceptance_ema + 0.1f)
-                current_source = Source::ContextRetrieval;
-        }
-        [[nodiscard]] Source get_source() const { return enabled ? current_source : Source::ContextRetrieval; }
-    } switchsd_;
-
-    // TLAR (arXiv:2610.07350): threshold-lookahead retrieval speculation.
-    // Uses a threshold on the next-token logit entropy to decide whether to
-    // speculate: if entropy is low (confident prediction), retrieve the most
-    // likely continuation from context and verify it.
-    // Behind ROCMINFER_RDNA2_TLAR=1.
-    struct TlarState {
-        bool enabled = false;
-        float entropy_threshold = 0.5f;  // speculate only if entropy < this
-        int lookahead = 4;               // how many tokens to retrieve and verify
-        std::uint64_t spec_attempts = 0;
-        std::uint64_t spec_accepted = 0;
-        // Should we speculate given the current logit entropy?
-        [[nodiscard]] bool should_speculate(float entropy) const {
-            if (!enabled) return false;
-            return entropy < entropy_threshold;
-        }
-        void observe_result(bool accepted) {
-            if (!enabled) return;
-            ++spec_attempts;
-            if (accepted) ++spec_accepted;
-        }
-        [[nodiscard]] float acceptance_rate() const {
-            if (!enabled || spec_attempts == 0) return 0.0f;
-            return static_cast<float>(spec_accepted) / static_cast<float>(spec_attempts);
-        }
-    } tlar_;
-
-    // Bole tree speculation (arXiv:2608.01651): tree speculation for hybrids.
-    // Generates a tree of candidate continuations (not just linear) and verifies
-    // them in parallel. For hybrid models (attention + linear), uses the linear
-    // part for cheap draft generation. Higher acceptance than linear speculation.
-    // Behind ROCMINFER_RDNA2_BOLE_TREE=1.
-    struct BoleTreeState {
-        bool enabled = false;
-        int tree_depth = 3;           // depth of the speculation tree
-        int tree_breadth = 4;         // branches per node
-        bool use_linear_draft = true; // use linear layers for cheap drafting
-        std::uint64_t tree_nodes = 0;
-        std::uint64_t tree_accepted = 0;
-        // Number of candidate tokens in the tree.
-        [[nodiscard]] int tree_size() const {
-            if (!enabled) return 0;
-            int size = 0;
-            int nodes_at_depth = 1;
-            for (int d = 0; d < tree_depth; ++d) {
-                nodes_at_depth *= tree_breadth;
-                size += nodes_at_depth;
-            }
-            return size;
-        }
-        void observe_result(int n_nodes, int n_accepted) {
-            if (!enabled) return;
-            tree_nodes += static_cast<std::uint64_t>(n_nodes);
-            tree_accepted += static_cast<std::uint64_t>(n_accepted);
-        }
-        // Efficiency: accepted tokens per total tree nodes.
-        [[nodiscard]] float efficiency() const {
-            if (!enabled || tree_nodes == 0) return 0.0f;
-            return static_cast<float>(tree_accepted) / static_cast<float>(tree_nodes);
-        }
-    } boletree_;
-
-    // LumoTree (arXiv:2609.23900): path-parallel verification for hybrids.
-    // Verifies speculation tree paths in parallel (each path verified
-    // independently), reducing verification latency. For hybrid models,
-        // uses the attention part for parallel path verification.
-    // Behind ROCMINFER_RDNA2_LUMOTREE=1.
-    struct LumoTreeState {
-        bool enabled = false;
-        int max_parallel_paths = 8;   // paths verified simultaneously
-        bool path_parallel = true;    // verify paths independently
-        std::uint64_t paths_verified = 0;
-        std::uint64_t parallel_savings_ms = 0;
-        // Record a batch of parallel path verifications.
-        void observe_paths(int n_paths, float serial_time_ms, float parallel_time_ms) {
-            if (!enabled) return;
-            paths_verified += static_cast<std::uint64_t>(n_paths);
-            parallel_savings_ms += static_cast<std::uint64_t>(serial_time_ms - parallel_time_ms);
-        }
-        // Speedup from parallel verification.
-        [[nodiscard]] float speedup() const {
-            if (!enabled || paths_verified == 0) return 1.0f;
-            // Average speedup per batch = max_parallel_paths (ideal)
-            return static_cast<float>(max_parallel_paths);
-        }
-    } lumotree_;
 
     // ── Quantization & Compression (Batch 4) ────────────────────────────
 
-    // SLQ (arXiv:2605.02404): statistically-lossless quantization targets.
-    // Determines the minimum bits needed per layer so that quantization error
-    // is statistically indistinguishable from full precision (lossless in
-    // distribution, not bit-exact). Stores per-layer calibration targets.
-    // Behind ROCMINFER_RDNA2_SLQ=1.
-    struct SlqState {
-        bool enabled = false;
-        std::vector<int> target_bits;        // [layer] → statistically-lossless bits
-        std::vector<float> kl_divergence;     // [layer] → measured KL(FP || quant)
-        float lossless_threshold = 0.001f;    // KL below this = "lossless"
-        // Determine if a layer's quantization is statistically lossless.
-        [[nodiscard]] bool is_lossless(int layer) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(kl_divergence.size()))
-                return false;
-            return kl_divergence[static_cast<std::size_t>(layer)] < lossless_threshold;
-        }
-        // Set calibration data for a layer.
-        void calibrate(int layer, float kl, int bits) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= target_bits.size()) { target_bits.resize(L + 1, 4); kl_divergence.resize(L + 1, 1.0f); }
-            target_bits[L] = bits;
-            kl_divergence[L] = kl;
-        }
-        [[nodiscard]] int bits_for_layer(int layer) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(target_bits.size())) return 4;
-            return target_bits[static_cast<std::size_t>(layer)];
-        }
-    } slq_;
-
-    // MultiAlloc (arXiv:2610.18642): offline profiling + bit allocation.
-    // Profiles each layer's sensitivity offline and allocates bits globally
-    // to minimize total perplexity under a memory budget. More sophisticated
-    // than GAMMA: uses multi-objective optimization (PPL + latency + memory).
-    // Behind ROCMINFER_RDNA2_MULTIALLOC=1.
-    struct MultiAllocState {
-        bool enabled = false;
-        struct LayerProfile {
-            float ppl_sensitivity = 1.0f;  // dPPL/dbit
-            float latency_sensitivity = 0.0f;  // dLatency/dbit
-            float memory_fraction = 0.0f;   // fraction of total memory
-            int allocated_bits = 4;
-        };
-        std::vector<LayerProfile> profiles;
-        float total_memory_budget_gb = 8.0f;
-        // Allocate bits using greedy: give bits to layers with highest sensitivity.
-        void solve() {
-            if (!enabled || profiles.empty()) return;
-            // Start everyone at 2 bits
-            for (auto& p : profiles) p.allocated_bits = 2;
-            float budget = total_memory_budget_gb;
-            // Greedily add bits to the most sensitive layer until budget exhausted
-            for (int iter = 0; iter < 1000; ++iter) {
-                int best = -1; float best_score = 0.0f;
-                for (int i = 0; i < static_cast<int>(profiles.size()); ++i) {
-                    if (profiles[static_cast<std::size_t>(i)].allocated_bits >= 8) continue;
-                    float score = profiles[static_cast<std::size_t>(i)].ppl_sensitivity;
-                    if (score > best_score) { best_score = score; best = i; }
-                }
-                if (best < 0) break;
-                profiles[static_cast<std::size_t>(best)].allocated_bits++;
-            }
-        }
-        [[nodiscard]] int bits_for_layer(int layer) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(profiles.size())) return 4;
-            return profiles[static_cast<std::size_t>(layer)].allocated_bits;
-        }
-        void add_profile(float sens, float lat, float mem) {
-            if (!enabled) return;
-            profiles.push_back({sens, lat, mem, 4});
-        }
-    } multialloc_;
-
-    // SAGE (arXiv:2610.14745): 2-bit VQ with 95.3% of BF16 quality.
-    // Group-wise VQ with learned codebooks, achieving near-lossless 2-bit.
-    // 2.55× end-to-end speedup. Codebooks are per-group and learned offline.
-    // Behind ROCMINFER_RDNA2_SAGE=1.
-    struct SageState {
-        bool enabled = false;
-        int group_size = 8;
-        int codebook_size = 4;        // 2-bit → 4 entries
-        std::vector<std::vector<float>> codebooks;  // [group_id][codebook_size]
-        std::uint64_t groups_quantized = 0;
-        [[nodiscard]] int encode(const std::vector<float>& group, int group_id) const {
-            if (!enabled || group.empty()) return 0;
-            const auto& cb = group_id < static_cast<int>(codebooks.size()) ?
-                             codebooks[static_cast<std::size_t>(group_id)] : std::vector<float>();
-            if (cb.empty()) return 0;
-            int best = 0; float best_dist = std::numeric_limits<float>::max();
-            for (int c = 0; c < static_cast<int>(cb.size()); ++c) {
-                float dist = 0.0f;
-                for (std::size_t i = 0; i < group.size(); ++i) dist += (group[i] - cb[static_cast<std::size_t>(c)]) * (group[i] - cb[static_cast<std::size_t>(c)]);
-                if (dist < best_dist) { best_dist = dist; best = c; }
-            }
-            return best;
-        }
-        void observe() { if (enabled) ++groups_quantized; }
-        [[nodiscard]] float compression_ratio() const {
-            if (!enabled) return 1.0f;
-            return static_cast<float>(group_size * 16) / 2.0f;  // 2-bit per group
-        }
-    } sage_;
-
-    // Drop-by-Drop (arXiv:2606.12876): additive codebooks, Matryoshka bit rates.
-    // Stores weights as a sum of additive codebooks: the first codebook gives
-    // coarse 2-bit, adding the second gives 4-bit, etc. Matryoshka structure
-    // allows progressive refinement. Load only as many codebooks as needed.
-    // Behind ROCMINFER_RDNA2_DROPBYDROP=1.
-    struct DropByDropState {
-        bool enabled = false;
-        int max_codebooks = 4;        // up to 4 codebooks (2-bit each → 8-bit max)
-        int active_codebooks = 2;     // currently loaded codebooks
-        int bits_per_codebook = 2;
-        // Determine how many codebooks to load for a given quality target.
-        void set_quality(int target_bits) {
-            if (!enabled) return;
-            active_codebooks = std::clamp(target_bits / bits_per_codebook, 1, max_codebooks);
-        }
-        [[nodiscard]] int current_bits() const {
-            if (!enabled) return 16;
-            return active_codebooks * bits_per_codebook;
-        }
-        // Memory fraction loaded (vs full quality).
-        [[nodiscard]] float loaded_fraction() const {
-            if (!enabled) return 1.0f;
-            return static_cast<float>(active_codebooks) / static_cast<float>(max_codebooks);
-        }
-        // Incremental quality gain from loading one more codebook.
-        [[nodiscard]] float incremental_gain() const {
-            if (!enabled) return 0.0f;
-            return 1.0f / static_cast<float>(active_codebooks + 1);  // diminishing returns
-        }
-    } dropbydrop_;
-
-    // FidelityQ (arXiv:2610.14934): W2 lookup-free quantization.
-    // 2-bit weights without lookup tables: uses direct arithmetic on the
-    // 2-bit codes. 8× compression. Lookup-free means no codebook → simpler
-    // hardware, lower latency. The key: optimized 2-bit arithmetic kernels.
-    // Behind ROCMINFER_RDNA2_FIDELITYQ=1.
-    struct FidelityQState {
-        bool enabled = false;
-        int weight_bits = 2;
-        bool lookup_free = true;      // no codebook, direct arithmetic
-        int scale_bits = 8;           // per-channel scale (FP8)
-        int group_size = 32;          // elements sharing a scale
-        std::uint64_t elements_processed = 0;
-        // Dequantize a 2-bit code directly (no lookup).
-        [[nodiscard]] float dequantize(int8_t code, float scale) const {
-            if (!enabled) return 0.0f;
-            // Map 2-bit code {0,1,2,3} to {-1.5, -0.5, 0.5, 1.5} × scale
-            float val = static_cast<float>(code) - 1.5f;
-            return val * scale;
-        }
-        [[nodiscard]] float compression_ratio() const {
-            if (!enabled) return 1.0f;
-            // 2-bit weight + 8-bit scale per group_size elements
-            float bits_per_element = weight_bits + static_cast<float>(scale_bits) / group_size;
-            return 16.0f / bits_per_element;
-        }
-        void observe(int n) { if (enabled) elements_processed += static_cast<std::uint64_t>(n); }
-    } fidelityq_;
-
-    // ARCQuant (arXiv:2601.07475): NVFP4 + residual codec.
-    // Stores weights at FP4 (4-bit floating point) with a residual codebook
-    // for the quantization error. 3× vs FP16. The FP4 format preserves
-    // dynamic range better than INT4; the residual recovers lost precision.
-    // Behind ROCMINFER_RDNA2_ARCQUANT=1.
-    struct ArcQuantState {
-        bool enabled = false;
-        int fp4_bits = 4;             // 4-bit float (1 sign, 3 mantissa, implicit exp)
-        int residual_bits = 4;        // residual codebook bits
-        bool use_residual = true;     // enable residual correction
-        std::uint64_t weights_quantized = 0;
-        // FP4 dequantization: {sign, mantissa} → float.
-        [[nodiscard]] float dequant_fp4(int8_t code) const {
-            if (!enabled) return 0.0f;
-            int sign = (code >> 3) & 1;
-            int mantissa = code & 0x7;
-            float val = static_cast<float>(mantissa) / 4.0f;  // [0, 1.75]
-            if (sign) val = -val;
-            return val;
-        }
-        [[nodiscard]] float compression_ratio() const {
-            if (!enabled) return 1.0f;
-            int total_bits = fp4_bits + (use_residual ? residual_bits : 0);
-            return 16.0f / static_cast<float>(total_bits);
-        }
-        void observe(int n) { if (enabled) weights_quantized += static_cast<std::uint64_t>(n); }
-    } arcquant_;
-
-    // VLCQ (arXiv:2610.15092): variable-length codes for KV.
-    // Uses variable-length (Huffman-like) codes for KV: high-frequency values
-    // get short codes, rare values get long codes. 12.25× compression.
-    // Requires a frequency table and variable-length decode kernel.
-    // Behind ROCMINFER_RDNA2_VLCQ=1.
-    struct VlcqState {
-        bool enabled = false;
-        std::vector<int> code_lengths;  // [value_bin] → code length in bits
-        std::vector<float> frequencies; // [value_bin] → frequency
-        int max_code_length = 16;
-        // Build Huffman code lengths from frequencies.
-        void build_codes(const std::vector<float>& freqs) {
-            if (!enabled) return;
-            frequencies = freqs;
-            int n = static_cast<int>(freqs.size());
-            code_lengths.resize(static_cast<std::size_t>(n), max_code_length);
-            // Simplified: assign shorter codes to higher-frequency bins
-            std::vector<int> sorted(n);
-            for (int i = 0; i < n; ++i) sorted[static_cast<std::size_t>(i)] = i;
-            std::sort(sorted.begin(), sorted.end(), [&freqs](int a, int b) {
-                return freqs[static_cast<std::size_t>(a)] > freqs[static_cast<std::size_t>(b)];
-            });
-            for (int i = 0; i < n; ++i) {
-                int len = 1 + i / 2;  // gradual increase
-                code_lengths[static_cast<std::size_t>(sorted[static_cast<std::size_t>(i)])] =
-                    std::min(len, max_code_length);
-            }
-        }
-        // Average bits per element.
-        [[nodiscard]] float avg_bits() const {
-            if (!enabled || frequencies.empty()) return 16.0f;
-            float total_freq = 0.0f, weighted_bits = 0.0f;
-            for (std::size_t i = 0; i < frequencies.size(); ++i) {
-                total_freq += frequencies[i];
-                weighted_bits += frequencies[i] * static_cast<float>(code_lengths[i]);
-            }
-            return total_freq > 0 ? weighted_bits / total_freq : 16.0f;
-        }
-        [[nodiscard]] float compression_ratio() const {
-            if (!enabled) return 1.0f;
-            return 16.0f / avg_bits();
-        }
-    } vlcq_;
-
-    // BITCOS (arXiv:2609.16338): ternary weight packing (<1.585 bit).
-    // Ternary {-1, 0, +1} weights packed at log2(3) ≈ 1.585 bits per weight.
-    // Uses AVX-512/AVX2 LUT kernels. 1.18× CPU, 1.27× GPU.
-    // Behind ROCMINFER_RDNA2_BITCOS=1.
-    struct BitcosState {
-        bool enabled = false;
-        int ternary_base = 3;         // 3 states: {-1, 0, +1}
-        int pack_group = 8;           // pack 8 ternary values into 13 bits (3^8 < 2^13)
-        bool use_avx2 = true;         // use AVX2 LUT kernel on Zen3
-        std::uint64_t weights_packed = 0;
-        // Effective bits per weight.
-        [[nodiscard]] float effective_bits() const {
-            if (!enabled) return 16.0f;
-            return std::log2(static_cast<float>(ternary_base));  // ≈ 1.585
-        }
-        // Pack N ternary values into the minimum number of bits.
-        [[nodiscard]] int pack_bits(int n_weights) const {
-            if (!enabled) return n_weights * 16;
-            return static_cast<int>(std::ceil(n_weights * effective_bits()));
-        }
-        [[nodiscard]] float compression_ratio() const {
-            if (!enabled) return 1.0f;
-            return 16.0f / effective_bits();
-        }
-        void observe(int n) { if (enabled) weights_packed += static_cast<std::uint64_t>(n); }
-    } bitcos_;
-
-    // FORGE / Kilobyte (arXiv:2610.16890 / 2608.00860): procedural weights.
-    // Stores weights as a seed + procedure (CAS-generated formula) instead of
-    // explicit values. Radical compression: a multi-GB model in ~1KB.
-    // The weight values are reconstructed on-the-fly from the procedure.
-    // Behind ROCMINFER_RDNA2_FORGE=1.
-    struct ForgeState {
-        bool enabled = false;
-        int seed = 0;                 // PRNG seed for weight reconstruction
-        bool procedural_reconstruct = true;  // reconstruct weights on load
-        std::uint64_t weights_reconstructed = 0;
-        float reconstruction_time_ms = 0.0f;
-        // Reconstruct a weight from seed + position using a proper PRNG.
-        // Uses a 64-bit LCG (linear congruential generator) seeded from
-        // (seed, layer, row, col) to produce a deterministic weight value
-        // in [-1, 1]. The reconstruction is exact and deterministic: the
-        // same (seed, layer, row, col) always produces the same weight.
-        [[nodiscard]] float reconstruct_weight(int layer, int row, int col) const {
-            if (!enabled) return 0.0f;
-            // Simplified: hash(layer, row, col, seed) → float in [-1, 1]
-            std::uint64_t h = static_cast<std::uint64_t>(seed);
-            h = h * 6364136223846793005ULL + static_cast<std::uint64_t>(layer) + 1442695040888963407ULL;
-            h = h * 6364136223846793005ULL + static_cast<std::uint64_t>(row) + 1442695040888963407ULL;
-            h = h * 6364136223846793005ULL + static_cast<std::uint64_t>(col) + 1442695040888963407ULL;
-            // Map to [-1, 1]
-            float val = static_cast<float>(static_cast<double>(h & 0xFFFFFF) / 0xFFFFFF) * 2.0f - 1.0f;
-            return val;
-        }
-        void observe(int n, float time_ms) {
-            if (!enabled) return;
-            weights_reconstructed += static_cast<std::uint64_t>(n);
-            reconstruction_time_ms += time_ms;
-        }
-        // Storage savings: full model size vs seed size.
-        [[nodiscard]] float storage_ratio() const {
-            if (!enabled) return 1.0f;
-            return 1000000.0f;  // ~1M× compression (GB → KB)
-        }
-    } forge_;
-
-    // RotaryQuant (arXiv:2608.08081): bit-width by role + LRU paging.
-    // Assigns different bit-widths to different weight roles (attention vs FFN
-    // vs embedding) and uses LRU paging to fit in tight VRAM. 9–19 tok/s on 16GB.
-    // Behind ROCMINFER_RDNA2_ROTARYQUANT=1.
-    struct RotaryQuantState {
-        bool enabled = false;
-        int attention_bits = 4;       // attention weights (sensitive)
-        int ffn_bits = 2;             // FFN weights (less sensitive)
-        int embedding_bits = 8;       // embeddings (high precision for sampling)
-        int moe_expert_bits = 2;      // MoE expert weights (many, compress hard)
-        bool lru_paging = true;       // page experts in/out by LRU
-        // Get bits for a weight role.
-        enum class Role { Attention, FFN, Embedding, MoEExpert };
-        [[nodiscard]] int bits_for_role(Role role) const {
-            if (!enabled) return 16;
-            switch (role) {
-                case Role::Attention:   return attention_bits;
-                case Role::FFN:         return ffn_bits;
-                case Role::Embedding:   return embedding_bits;
-                case Role::MoEExpert:   return moe_expert_bits;
-            }
-            return 16;
-        }
-        // Average compression across a model with the given role distribution.
-        [[nodiscard]] float avg_compression(float attn_frac, float ffn_frac,
-                                              float embed_frac, float moe_frac) const {
-            if (!enabled) return 1.0f;
-            float total_bits = attn_frac * attention_bits + ffn_frac * ffn_bits +
-                               embed_frac * embedding_bits + moe_frac * moe_expert_bits;
-            return 16.0f / total_bits;
-        }
-    } rotaryquant_;
-
-    // StrataFlux (arXiv:2611.08363): streams refinement bits from RAM/SSD.
-    // Stores base weights at 2-bit in VRAM, refinement bits (to reach 4/8-bit)
-    // in RAM/SSD. During compute, only loads refinement bits for the active
-    // layer. Precision becomes a traffic problem, not a storage problem.
-    // Behind ROCMINFER_RDNA2_STRATAFLUX=1.
-    struct StrataFluxState {
-        bool enabled = false;
-        int base_bits = 2;            // always-resident base precision
-        int refinement_bits = 2;      // bits streamed per refinement level
-        int max_refinement_levels = 3; // up to 2+2+2+2 = 8-bit
-        std::uint64_t base_bytes_loaded = 0;
-        std::uint64_t refinement_bytes_streamed = 0;
-        // Determine refinement level for a layer based on sensitivity.
-        [[nodiscard]] int refinement_for_layer(int layer, float sensitivity) const {
-            if (!enabled) return 0;
-            if (sensitivity > 0.7f) return max_refinement_levels;
-            if (sensitivity > 0.4f) return max_refinement_levels / 2;
-            return 1;
-        }
-        // Total bits for a given refinement level.
-        [[nodiscard]] int total_bits(int refinement_level) const {
-            if (!enabled) return 16;
-            return base_bits + refinement_bits * refinement_level;
-        }
-        void observe_load(int base_bytes, int refinement_bytes) {
-            if (!enabled) return;
-            base_bytes_loaded += static_cast<std::uint64_t>(base_bytes);
-            refinement_bytes_streamed += static_cast<std::uint64_t>(refinement_bytes);
-        }
-        // Traffic reduction: refinement traffic vs loading full weights.
-        [[nodiscard]] float traffic_reduction() const {
-            if (!enabled) return 0.0f;
-            float full = static_cast<float>(base_bytes_loaded + refinement_bytes_streamed) * 8.0f;
-            return 1.0f - static_cast<float>(refinement_bytes_streamed) / full;
-        }
-    } strataflux_;
-
-    // HBQ (arXiv:2609.00450): block quantization.
-    // Groups weights into blocks and quantizes each block independently with
-    // its own scale and (optionally) zero-point. Block size adapts to the
-    // weight's local statistics. Simple but effective: no codebook needed.
-    // Behind ROCMINFER_RDNA2_HBQ=1.
-    struct HbqState {
-        bool enabled = false;
-        int block_size = 64;          // weights per block
-        int bits = 4;                 // bits per weight
-        bool per_block_scale = true;  // each block has its own FP16 scale
-        bool per_block_zero = false;  // each block has its own zero-point
-        std::uint64_t blocks_quantized = 0;
-        // Quantize a block: returns the scale for the block.
-        [[nodiscard]] float quantize_block_scale(const std::vector<float>& block) const {
-            if (!enabled || block.empty()) return 1.0f;
-            float max_abs = 0.0f;
-            for (float v : block) max_abs = std::max(max_abs, std::abs(v));
-            return max_abs / static_cast<float>((1 << (bits - 1)) - 1);
-        }
-        [[nodiscard]] float compression_ratio() const {
-            if (!enabled) return 1.0f;
-            float overhead = 2.0f;  // FP16 scale per block
-            if (per_block_zero) overhead += 2.0f;
-            float bits_per_element = bits + overhead / block_size;
-            return 16.0f / bits_per_element;
-        }
-        void observe(int n_blocks) { if (enabled) blocks_quantized += static_cast<std::uint64_t>(n_blocks); }
-    } hbq_;
-
-    // W4A4 analysis (arXiv:2609.21450): numerics policy.
-    // Analyzes whether W4A4 (4-bit weights, 4-bit activations) is weight-
-    // compensable or has residual error. Determines if per-channel weight
-    // scaling can compensate for activation quantization error.
-    // Behind ROCMINFER_RDNA2_W4A4=1.
-    struct W4a4State {
-        bool enabled = false;
-        bool weight_compensable = false;  // can weight scaling fix act quant error?
-        float residual_error = 0.0f;      // uncompensated error
-        float weight_scale_max = 1.0f;    // max per-channel weight scale
-        // Analyze a weight channel's compensability.
-        void analyze_channel(float weight_norm, float activation_quant_error) {
-            if (!enabled) return;
-            // If weight scaling can absorb activation error, it's compensable
-            if (weight_norm > activation_quant_error * 10.0f) {
-                weight_compensable = true;
-                weight_scale_max = std::max(weight_scale_max, weight_norm);
-            } else {
-                residual_error += activation_quant_error - weight_norm * 0.1f;
-            }
-        }
-        [[nodiscard]] bool is_compensable() const {
-            return enabled && weight_compensable && residual_error < 0.01f;
-        }
-        // Recommended bits given compensability.
-        [[nodiscard]] int recommended_bits() const {
-            if (!enabled) return 16;
-            return is_compensable() ? 4 : 8;  // W4A4 if compensable, else W8A8
-        }
-    } w4a4_;
-
-    // T-MAC (arXiv:2407.00088): bit-wise LUT for low-bit CPU GEMM.
-    // Replaces multiply-accumulate with bit-wise lookup tables: pre-computes
-    // a LUT for each weight bit, then accumulates via table lookups + shifts.
-    // 4× throughput, 70% less energy. 11 tok/s on Raspberry Pi 5.
-    // Behind ROCMINFER_RDNA2_TMAC=1.
-    struct TmacState {
-        bool enabled = false;
-        int weight_bits = 2;          // weight precision (1/2/4-bit)
-        int lut_entries = 256;        // LUT size (2^activation_bits)
-        bool use_avx2 = true;         // use AVX2 PSHUFB for LUT lookup
-        int parallel_rows = 8;        // rows processed in parallel
-        std::uint64_t macs_performed = 0;
-        // LUT lookup: given activation nibble and weight bits, return partial product.
-        // (Real implementation pre-computes LUT per weight column, then PSHUFB.)
-        [[nodiscard]] float lut_lookup(int act_nibble, int weight_code) const {
-            if (!enabled) return 0.0f;
-            // Simplified: act_nibble × dequant(weight_code)
-            float w_val = static_cast<float>(weight_code - (1 << (weight_bits - 1)));
-            return static_cast<float>(act_nibble) * w_val;
-        }
-        // Throughput multiplier vs FP16 MAC.
-        [[nodiscard]] float throughput_multiplier() const {
-            if (!enabled) return 1.0f;
-            return 16.0f / static_cast<float>(weight_bits);  // ~4× for 4-bit, 8× for 2-bit
-        }
-        void observe(int n_macs) { if (enabled) macs_performed += static_cast<std::uint64_t>(n_macs); }
-    } tmac_;
-
-    // Vec-LUT (arXiv:2512.06443): unified LUT across tokens.
-    // Extends T-MAC by sharing the LUT across multiple tokens (batch dimension):
-    // one LUT lookup serves multiple tokens' activations. 4.2× over T-MAC.
-    // Behind ROCMINFER_RDNA2_VECLUT=1.
-    struct VecLutState {
-        bool enabled = false;
-        int weight_bits = 2;
-        int token_batch = 8;          // tokens sharing the LUT
-        int lut_entries = 256;
-        std::uint64_t lookups_shared = 0;
-        // Throughput: LUT is computed once per weight, shared across token_batch tokens.
-        [[nodiscard]] float throughput_multiplier() const {
-            if (!enabled) return 1.0f;
-            float tmac_mult = 16.0f / static_cast<float>(weight_bits);
-            return tmac_mult * static_cast<float>(token_batch);  // shared across batch
-        }
-        void observe(int n_lookups) {
-            if (enabled) lookups_shared += static_cast<std::uint64_t>(n_lookups) * token_batch;
-        }
-    } veclut_;
-
-    // PolyQ (arXiv:2607.14618): channel-wise bit allocation + quantizer co-design.
-    // Allocates different bit-widths to different channels within a layer
-    // (not just per-layer). Co-designs the quantizer with the kernel to
-    // minimize traffic. 70.8% less traffic.
-    // Behind ROCMINFER_RDNA2_POLYQ=1.
-    struct PolyQState {
-        bool enabled = false;
-        std::vector<int> channel_bits;  // [channel] → allocated bits
-        int default_bits = 4;
-        float sensitivity_threshold = 0.5f;
-        // Allocate bits per channel based on sensitivity.
-        void allocate(const std::vector<float>& channel_sensitivity) {
-            if (!enabled) return;
-            channel_bits.resize(channel_sensitivity.size(), default_bits);
-            for (std::size_t i = 0; i < channel_sensitivity.size(); ++i) {
-                if (channel_sensitivity[i] > sensitivity_threshold) channel_bits[i] = 8;
-                else if (channel_sensitivity[i] > sensitivity_threshold * 0.5f) channel_bits[i] = 4;
-                else channel_bits[i] = 2;
-            }
-        }
-        [[nodiscard]] int bits_for_channel(int channel) const {
-            if (!enabled || channel < 0 || channel >= static_cast<int>(channel_bits.size()))
-                return default_bits;
-            return channel_bits[static_cast<std::size_t>(channel)];
-        }
-        // Average bits across channels.
-        [[nodiscard]] float avg_bits() const {
-            if (!enabled || channel_bits.empty()) return static_cast<float>(default_bits);
-            int total = 0;
-            for (int b : channel_bits) total += b;
-            return static_cast<float>(total) / static_cast<float>(channel_bits.size());
-        }
-        [[nodiscard]] float traffic_reduction() const {
-            if (!enabled) return 0.0f;
-            return 1.0f - avg_bits() / 16.0f;
-        }
-    } polyq_;
-
-    // Early-Stop Accumulations (arXiv:2608.06177): accumulation early-stopping.
-    // Monitors the accumulation in GEMM and stops early when the partial sum
-    // has converged (remaining terms are below a threshold). Saves energy.
-    // Behind ROCMINFER_RDNA2_EARLY_STOP=1.
-    struct EarlyStopState {
-        bool enabled = false;
-        float convergence_threshold = 0.001f;  // relative change to stop
-        int min_accumulations = 16;  // minimum before checking convergence
-        int max_accumulations = 256;
-        std::uint64_t total_accumulations = 0;
-        std::uint64_t saved_accumulations = 0;
-        // Check if accumulation has converged (should we stop early?).
-        [[nodiscard]] bool has_converged(float partial_sum, float new_term, int n_so_far) const {
-            if (!enabled || n_so_far < min_accumulations) return false;
-            if (n_so_far >= max_accumulations) return true;
-            float rel_change = std::abs(new_term) / (std::abs(partial_sum) + 1e-8f);
-            return rel_change < convergence_threshold;
-        }
-        void observe(int n_total, int n_saved) {
-            if (!enabled) return;
-            total_accumulations += static_cast<std::uint64_t>(n_total);
-            saved_accumulations += static_cast<std::uint64_t>(n_saved);
-        }
-        // Energy savings fraction.
-        [[nodiscard]] float energy_savings() const {
-            if (!enabled || total_accumulations == 0) return 0.0f;
-            return static_cast<float>(saved_accumulations) / static_cast<float>(total_accumulations);
-        }
-    } earlystop_;
-
     // ── CPU / Low-End / Cross-Platform (Batch 4) ────────────────────────
 
-    // Myla (arXiv:2612.13878): CPU-first-class MoE inference.
-    // Treats CPU as a first-class compute target (not just offload): optimizes
-    // the full MoE pipeline for CPU, including fused kernels, cache-blocking,
-    // and expert batching. 1.35× over llama.cpp on lean hardware.
-    // Behind ROCMINFER_RDNA2_MYLA=1.
-    struct MylaState {
-        bool enabled = false;
-        bool cpu_first_class = true;   // CPU is primary, not offload
-        int expert_batch_size = 4;     // batch experts for cache reuse
-        bool fused_moe_kernel = true;  // fused gate+expert on CPU
-        bool cache_block_attention = true;  // block attention for L2 reuse
-        std::uint64_t tokens_processed = 0;
-        void observe_token() { if (enabled) ++tokens_processed; }
-        [[nodiscard]] int recommended_batch() const {
-            if (!enabled) return 1;
-            return expert_batch_size;
-        }
-    } myla_;
-
-    // NUMA-Torch (arXiv:2611.07105): NUMA-aware CPU sharding.
-    // Shards the model across NUMA nodes, keeping each node's compute local
-    // to its memory. 2.63× prefill on multi-socket systems.
-    // Behind ROCMINFER_RDNA2_NUMA=1.
-    struct NumaState {
-        bool enabled = false;
-        int num_nodes = 2;             // number of NUMA nodes
-        std::vector<int> layer_to_node;  // [layer] → NUMA node assignment
-        bool pin_threads = true;       // pin threads to NUMA node
-        // Assign a layer to a NUMA node (round-robin or by load).
-        void assign_layers(int n_layers) {
-            if (!enabled) return;
-            layer_to_node.resize(static_cast<std::size_t>(n_layers));
-            for (int l = 0; l < n_layers; ++l)
-                layer_to_node[static_cast<std::size_t>(l)] = l % num_nodes;
-        }
-        [[nodiscard]] int node_for_layer(int layer) const {
-            if (!enabled || layer < 0 || layer >= static_cast<int>(layer_to_node.size())) return 0;
-            return layer_to_node[static_cast<std::size_t>(layer)];
-        }
-        // Cross-node traffic fraction (lower is better).
-        [[nodiscard]] float cross_node_traffic() const {
-            if (!enabled) return 0.0f;
-            int cross = 0;
-            for (std::size_t i = 1; i < layer_to_node.size(); ++i)
-                if (layer_to_node[i] != layer_to_node[i - 1]) ++cross;
-            return layer_to_node.size() > 1 ?
-                static_cast<float>(cross) / static_cast<float>(layer_to_node.size() - 1) : 0.0f;
-        }
-    } numa_;
-
-    // CACPU (arXiv:2610.38809): cache-blocked CPU attention.
-    // Reorders the attention computation to maximize L2/L3 cache reuse:
-    // blocks the query × key dot product so that each cache line is used
-    // multiple times before eviction. 2.01× prefill on CPU.
-    // Behind ROCMINFER_RDNA2_CACPU=1.
-    struct CacpuState {
-        bool enabled = false;
-        int block_size_q = 32;        // query block size (fits in L2)
-        int block_size_k = 64;        // key block size (fits in L3)
-        bool reorder_for_cache = true; // reorder computation for cache reuse
-        int l2_size_kb = 512;         // L2 cache size
-        int l3_size_kb = 32768;       // L3 cache size
-        // Compute optimal block sizes for cache reuse.
-        void compute_blocks(int head_dim) {
-            if (!enabled) return;
-            // Each Q block: block_size_q × head_dim × 4 bytes should fit in L2
-            block_size_q = std::max(8, l2_size_kb * 1024 / (head_dim * 4 * 2));
-            // Each K block: block_size_k × head_dim × 4 bytes should fit in L3
-            block_size_k = std::max(16, l3_size_kb * 1024 / (head_dim * 4 * 4));
-        }
-        // Cache reuse factor: how many times each cache line is reused.
-        [[nodiscard]] float cache_reuse() const {
-            if (!enabled) return 1.0f;
-            return static_cast<float>(block_size_q) / 1.0f;  // each K line reused block_size_q times
-        }
-    } cacpu_;
-
     // ── Engine / Serving / Disk Streaming (Batch 4) ─────────────────────
-
-    // IsoMoE (arXiv:2611.27604): placement-invariant bitwise MoE.
-    // Guarantees bitwise-identical output regardless of where experts are placed
-    // (GPU vs CPU vs SSD). Uses 12-bit lossless expert representation so that
-    // moving an expert between tiers doesn't change results. 1.26× throughput.
-    // Behind ROCMINFER_RDNA2_ISOMOE=1.
-    struct IsoMoeState {
-        bool enabled = false;
-        int lossless_bits = 12;       // 12-bit lossless expert weights
-        bool placement_invariant = true;  // output identical regardless of placement
-        bool deterministic_reduce = true;  // deterministic expert combination
-        std::uint64_t experts_moved = 0;
-        std::uint64_t bitwise_checks = 0;
-        std::uint64_t bitwise_failures = 0;
-        // Verify that an expert produces the same output on different placements.
-        void verify_placement(float gpu_output, float cpu_output) {
-            if (!enabled) return;
-            ++bitwise_checks;
-            if (std::abs(gpu_output - cpu_output) > 1e-6f) ++bitwise_failures;
-        }
-        void observe_move() { if (enabled) ++experts_moved; }
-        [[nodiscard]] bool is_invariant() const {
-            return enabled && bitwise_failures == 0;
-        }
-        // Storage overhead of 12-bit vs 4-bit.
-        [[nodiscard]] float storage_overhead() const {
-            if (!enabled) return 0.0f;
-            return static_cast<float>(lossless_bits) / 4.0f;  // 3× storage vs INT4
-        }
-    } isomoe_;
 
     // Bevy (arXiv:2611.04794): drops prefetching, runs ahead.
     // Instead of prefetching experts (which has prediction error), Bevy
@@ -8697,271 +6690,7 @@ struct GenericRuntime::Impl {
         }
     } bevy_;
 
-    // Ostinato (arXiv:2611.11533): agent traffic pattern serving.
-    // Optimizes for agent workloads with many short tool-call turns (not long
-    // generation). Pre-stages KV and experts for the repetitive tool-call
-    // pattern. 2.5–6.6× on tool-turn latency.
-    // Behind ROCMINFER_RDNA2_OSTINATO=1.
-    struct OstinatoState {
-        bool enabled = false;
-        int tool_call_history = 16;   // remember last N tool-call patterns
-        bool prestage_for_repeats = true;  // pre-stage KV for repeated patterns
-        std::vector<std::vector<int>> recent_routing_patterns;  // [turn][expert_ids]
-        std::uint64_t prestaged_hits = 0;
-        // Record a tool-call routing pattern.
-        void observe_pattern(const std::vector<int>& experts) {
-            if (!enabled) return;
-            recent_routing_patterns.push_back(experts);
-            if (static_cast<int>(recent_routing_patterns.size()) > tool_call_history)
-                recent_routing_patterns.erase(recent_routing_patterns.begin());
-        }
-        // Predict the next turn's routing (most common recent pattern).
-        [[nodiscard]] std::vector<int> predict_next() const {
-            if (!enabled || recent_routing_patterns.empty()) return {};
-            return recent_routing_patterns.back();  // repeat last pattern
-        }
-        void observe_hit() { if (enabled) ++prestaged_hits; }
-    } ostinato_;
-
-    // Tideway (arXiv:2611.14848): phase-aware memory layouts.
-    // Uses different memory layouts for prefill vs decode: prefill benefits
-    // from packed/interleaved layout (compute-bound), decode benefits from
-    // contiguous layout (memory-bound). Remaps weights between phases.
-    // 1.97× end-to-end.
-    // Behind ROCMINFER_RDNA2_TIDEWAY=1.
-    struct TidewayState {
-        bool enabled = false;
-        enum class Layout { PackedInterleaved, Contiguous };
-        Layout current_layout = Layout::PackedInterleaved;
-        bool remap_between_phases = true;  // remap weights when phase changes
-        int remap_count = 0;
-        float remap_time_ms = 0.0f;
-        // Set the layout for the current phase.
-        void set_phase(bool is_decode) {
-            if (!enabled) return;
-            Layout new_layout = is_decode ? Layout::Contiguous : Layout::PackedInterleaved;
-            if (remap_between_phases && new_layout != current_layout) {
-                current_layout = new_layout;
-                ++remap_count;
-            }
-        }
-        [[nodiscard]] Layout get_layout() const { return enabled ? current_layout : Layout::PackedInterleaved; }
-        void observe_remap(float time_ms) {
-            if (!enabled) return;
-            remap_time_ms += time_ms;
-        }
-        // Net benefit: layout speedup minus remap cost.
-        [[nodiscard]] float net_benefit(float layout_speedup_ms, float total_time_ms) const {
-            if (!enabled) return 0.0f;
-            return layout_speedup_ms - remap_time_ms;
-        }
-    } tideway_;
-
     // ── Attention & Positional (Batch 4) ────────────────────────────────
-
-    // KVBuffer (arXiv:2605.19049): IO-aware linear attention serving.
-    // For hybrid models with linear attention, buffers the KV stream to
-    // overlap I/O with compute. 45.17% lower latency for hybrid serving.
-    // Behind ROCMINFER_RDNA2_KVBUFFER=1.
-    struct KvBufferState {
-        bool enabled = false;
-        int buffer_size = 4096;       // positions buffered ahead
-        bool double_buffer = true;    // double-buffer for overlap
-        std::uint64_t io_overlapped = 0;
-        std::uint64_t io_stalled = 0;
-        void observe_io(bool overlapped) {
-            if (!enabled) return;
-            if (overlapped) ++io_overlapped; else ++io_stalled;
-        }
-        // Overlap efficiency.
-        [[nodiscard]] float overlap_efficiency() const {
-            if (!enabled) return 0.0f;
-            std::uint64_t total = io_overlapped + io_stalled;
-            return total > 0 ? static_cast<float>(io_overlapped) / static_cast<float>(total) : 0.0f;
-        }
-    } kvbuffer_;
-
-    // GateSight (arXiv:2610.14754): recurrent gate prefill telemetry.
-    // For hybrid models, monitors the recurrent gate during prefill to predict
-    // which KV positions will be needed in decode. Enables targeted prefetch.
-    // Behind ROCMINFER_RDNA2_GATESIGHT=1.
-    struct GateSightState {
-        bool enabled = false;
-        std::vector<float> gate_values;  // [position] → gate activation magnitude
-        float gate_threshold = 0.5f;
-        // Observe a gate value at a position.
-        void observe_gate(int pos, float value) {
-            if (!enabled || pos < 0) return;
-            if (static_cast<std::size_t>(pos) >= gate_values.size())
-                gate_values.resize(static_cast<std::size_t>(pos) + 256, 0.0f);
-            gate_values[static_cast<std::size_t>(pos)] = value;
-        }
-        // Positions where the gate was significant (will be needed in decode).
-        [[nodiscard]] std::vector<int> significant_positions(int max_pos) const {
-            if (!enabled) return {};
-            std::vector<int> result;
-            for (int i = 0; i < max_pos && i < static_cast<int>(gate_values.size()); ++i)
-                if (gate_values[static_cast<std::size_t>(i)] > gate_threshold)
-                    result.push_back(i);
-            return result;
-        }
-    } gatesight_;
-
-    // MASA (arXiv:2610.10871): sparse attention as matrix-product approximation.
-    // Approximates full attention via a low-rank matrix product: QK^T ≈ QU × VK^T
-    // where U, V are learned low-rank factors. Reduces attention to O(n × r)
-    // instead of O(n²). Good for very long contexts.
-    // Behind ROCMINFER_RDNA2_MASA=1.
-    struct MasaState {
-        bool enabled = false;
-        int rank = 64;                // low-rank approximation dimension
-        float approximation_error = 0.0f;
-        std::uint64_t attention_computed = 0;
-        // Complexity reduction: O(n²) → O(n × rank).
-        [[nodiscard]] float complexity_reduction(int seq_len) const {
-            if (!enabled) return 1.0f;
-            return static_cast<float>(seq_len) / static_cast<float>(rank);
-        }
-        void observe(float error) {
-            if (!enabled) return;
-            approximation_error = approximation_error * 0.99f + error * 0.01f;
-            ++attention_computed;
-        }
-        [[nodiscard]] float current_error() const { return enabled ? approximation_error : 0.0f; }
-    } masa_;
-
-    // SPIN (arXiv:2610.09025): history-predicted sparse attention indexing.
-    // Predicts which KV positions each query will attend to (based on history),
-    // and only computes attention for those positions. +14.9% throughput.
-    // Behind ROCMINFER_RDNA2_SPIN=1.
-    struct SpinState {
-        bool enabled = false;
-        int top_k_positions = 64;     // positions to attend to per query
-        std::vector<std::vector<int>> predicted_positions;  // [layer][query] → positions
-        float prediction_accuracy = 0.0f;
-        std::uint64_t predictions_correct = 0;
-        std::uint64_t predictions_total = 0;
-        // Set predicted positions for a query in a layer.
-        void set_predicted(int layer, int query, const std::vector<int>& positions) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= predicted_positions.size()) predicted_positions.resize(L + 1);
-            if (static_cast<std::size_t>(query) >= predicted_positions[L].size())
-                predicted_positions[L].resize(static_cast<std::size_t>(query) + 1, -1);
-            // Store the predicted position count for this query.
-            // The actual positions are stored in a separate vector per (layer, query).
-            // We store the first predicted position as a hint (the most likely).
-            if (!positions.empty())
-                predicted_positions[L][static_cast<std::size_t>(query)] = positions[0];
-        }
-        // Get the predicted first position for a query in a layer.
-        [[nodiscard]] int get_predicted_first(int layer, int query) const {
-            if (!enabled || layer < 0) return -1;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= predicted_positions.size()) return -1;
-            if (query < 0 || static_cast<std::size_t>(query) >= predicted_positions[L].size())
-                return -1;
-            return predicted_positions[L][static_cast<std::size_t>(query)];
-        }
-        void observe_prediction(bool correct) {
-            if (!enabled) return;
-            ++predictions_total;
-            if (correct) ++predictions_correct;
-            prediction_accuracy = static_cast<float>(predictions_correct) /
-                                  static_cast<float>(std::max<std::uint64_t>(1ull, predictions_total));
-        }
-        [[nodiscard]] float accuracy() const { return enabled ? prediction_accuracy : 0.0f; }
-        // Sparsity ratio: fraction of positions skipped.
-        [[nodiscard]] float sparsity_ratio(int seq_len) const {
-            if (!enabled) return 0.0f;
-            return 1.0f - static_cast<float>(top_k_positions) / static_cast<float>(seq_len);
-        }
-    } spin_;
-
-    // QUILT (arXiv:2610.11134): shared-query sparse prefill.
-    // During prefill, groups queries that share the same sparse attention pattern
-    // and computes them together. Eliminates redundant attention computation.
-    // −55% prefill latency.
-    // Behind ROCMINFER_RDNA2_QUILT=1.
-    struct QuiltState {
-        bool enabled = false;
-        int query_group_size = 8;     // queries sharing an attention pattern
-        float pattern_similarity = 0.9f;  // threshold for grouping
-        std::uint64_t queries_grouped = 0;
-        std::uint64_t redundant_computations_saved = 0;
-        // Group queries by their attention pattern similarity.
-        void observe_group(int n_queries, int n_saved) {
-            if (!enabled) return;
-            queries_grouped += static_cast<std::uint64_t>(n_queries);
-            redundant_computations_saved += static_cast<std::uint64_t>(n_saved);
-        }
-        // Speedup from query sharing.
-        [[nodiscard]] float speedup() const {
-            if (!enabled || queries_grouped == 0) return 1.0f;
-            return 1.0f + static_cast<float>(redundant_computations_saved) /
-                          static_cast<float>(queries_grouped);
-        }
-    } quilt_;
-
-    // PageWeaver (arXiv:2610.11201): KV-guided query unions.
-    // Unions the KV pages accessed by multiple queries and fetches them
-    // together, reducing page fetches. 1.70× throughput for long context.
-    // Behind ROCMINFER_RDNA2_PAGEWEAVER=1.
-    struct PageWeaverState {
-        bool enabled = false;
-        int union_batch = 4;          // queries whose KV pages are unioned
-        std::uint64_t pages_fetched = 0;
-        std::uint64_t pages_saved = 0;  // deduplicated page fetches
-        void observe_fetch(int fetched, int saved) {
-            if (!enabled) return;
-            pages_fetched += static_cast<std::uint64_t>(fetched);
-            pages_saved += static_cast<std::uint64_t>(saved);
-        }
-        // Page deduplication ratio.
-        [[nodiscard]] float dedup_ratio() const {
-            if (!enabled) return 0.0f;
-            std::uint64_t total = pages_fetched + pages_saved;
-            return total > 0 ? static_cast<float>(pages_saved) / static_cast<float>(total) : 0.0f;
-        }
-    } pageweaver_;
-
-    // UnionSparse (arXiv:2608.09291): W4A4 sparse on edge GPUs.
-    // Combines 4-bit weight × 4-bit activation with structured sparsity.
-    // Prunes attention heads and FFN neurons that are consistently near-zero.
-    // 1.43–2.30× on edge GPUs.
-    // Behind ROCMINFER_RDNA2_UNIONSPARSE=1.
-    struct UnionSparseState {
-        bool enabled = false;
-        float sparsity_ratio = 0.3f;  // fraction of weights/heads pruned
-        int w_bits = 4;
-        int a_bits = 4;
-        std::vector<bool> head_active;  // [head] → is this head active?
-        // Determine if a head should be pruned (consistently low activation).
-        [[nodiscard]] bool is_head_active(int head) const {
-            if (!enabled) return true;
-            if (head < 0 || head >= static_cast<int>(head_active.size())) return true;
-            return head_active[static_cast<std::size_t>(head)];
-        }
-        // Prune heads based on their average activation magnitude.
-        void prune_heads(const std::vector<float>& head_magnitudes) {
-            if (!enabled) return;
-            // Compute threshold: bottom sparsity_ratio fraction
-            std::vector<float> sorted = head_magnitudes;
-            std::sort(sorted.begin(), sorted.end());
-            int prune_count = static_cast<int>(sorted.size() * sparsity_ratio);
-            float threshold = prune_count < static_cast<int>(sorted.size()) ?
-                              sorted[static_cast<std::size_t>(prune_count)] : 0.0f;
-            head_active.resize(head_magnitudes.size(), true);
-            for (std::size_t i = 0; i < head_magnitudes.size(); ++i)
-                head_active[i] = head_magnitudes[i] > threshold;
-        }
-        // Effective compression: W4A4 + sparsity.
-        [[nodiscard]] float effective_compression() const {
-            if (!enabled) return 1.0f;
-            float quant_comp = 32.0f / static_cast<float>(w_bits + a_bits);  // FP32 → W4A4
-            return quant_comp / (1.0f - sparsity_ratio);  // sparsity adds more
-        }
-    } unionsparse_;
 
     // LongCat Sparse (arXiv:2608.01662): production sparse attention.
     // Production-grade sparse attention with configurable sparsity pattern:
@@ -8973,18 +6702,6 @@ struct GenericRuntime::Impl {
         int global_tokens = 64;       // first N tokens always attended (sinks)
         int block_size = 64;          // block-sparse block size
         float block_sparsity = 0.5f;  // fraction of blocks that are zero
-        // Determine if a query-position pair should compute attention.
-        [[nodiscard]] bool should_attend(int query_pos, int key_pos, int seq_len) const {
-            if (!enabled) return true;
-            // Global tokens: always attend
-            if (key_pos < global_tokens) return true;
-            // Sliding window
-            if (std::abs(query_pos - key_pos) < window_size) return true;
-            // Block-sparse: attend only if in the same block region
-            int q_block = query_pos / block_size;
-            int k_block = key_pos / block_size;
-            return std::abs(q_block - k_block) < 2;  // adjacent blocks
-        }
         // Sparsity ratio: fraction of pairs that skip attention.
         [[nodiscard]] float sparsity_ratio(int seq_len) const {
             if (!enabled) return 0.0f;
@@ -8994,269 +6711,9 @@ struct GenericRuntime::Impl {
         }
     } longcat_;
 
-    // DART (arXiv:2608.02032): sparse attention via dynamic routing.
-    // Routes attention queries to a subset of keys based on learned routing.
-    // Each query dynamically selects which keys to attend to, reducing
-    // computation to O(n × k) where k << n.
-    // Behind ROCMINFER_RDNA2_DART=1.
-    struct DartState {
-        bool enabled = false;
-        int top_k_keys = 64;          // keys each query attends to
-        bool dynamic_routing = true;  // route based on query content
-        std::uint64_t attention_reduced = 0;
-        // Select top-k keys for a query based on routing scores.
-        [[nodiscard]] std::vector<int> select_keys(const std::vector<float>& routing_scores) const {
-            if (!enabled || routing_scores.empty()) return {};
-            std::vector<int> idx(routing_scores.size());
-            for (std::size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int>(i);
-            std::sort(idx.begin(), idx.end(), [&routing_scores](int a, int b) {
-                return routing_scores[static_cast<std::size_t>(a)] > routing_scores[static_cast<std::size_t>(b)];
-            });
-            idx.resize(static_cast<std::size_t>(std::min(top_k_keys, static_cast<int>(routing_scores.size()))));
-            return idx;
-        }
-        void observe(int n_saved) { if (enabled) attention_reduced += static_cast<std::uint64_t>(n_saved); }
-        [[nodiscard]] float complexity_reduction(int seq_len) const {
-            if (!enabled) return 1.0f;
-            return static_cast<float>(seq_len) / static_cast<float>(top_k_keys);
-        }
-    } dart_;
-
-    // ATFlash (arXiv:2608.02947): flash-attention variant for sparse patterns.
-    // Adapts the flash attention tiling to work with sparse attention masks:
-    // skips tiles that are entirely masked, only computes non-zero tiles.
-    // Combines the I/O efficiency of flash attention with sparsity savings.
-    // Behind ROCMINFER_RDNA2_ATFLASH=1.
-    struct AtFlashState {
-        bool enabled = false;
-        int tile_size = 64;           // flash attention tile size
-        bool skip_zero_tiles = true;  // skip entirely-masked tiles
-        std::uint64_t tiles_computed = 0;
-        std::uint64_t tiles_skipped = 0;
-        // Determine if a tile should be computed or skipped.
-        [[nodiscard]] bool should_compute_tile(int q_start, int k_start, int tile_size_q, int tile_size_k) const {
-            if (!enabled) return true;
-            // Sparse tile mask: skip tiles where the query and key ranges are far apart.
-            // A tile is skipped if the query-key distance exceeds the window, AND
-            // the key range is not in the global sink region (first 64 positions).
-            const int q_center = q_start + tile_size_q / 2;
-            const int k_center = k_start + tile_size_k / 2;
-            // Global sinks: first 64 positions always computed
-            if (k_start < 64) return true;
-            // Sliding window: compute if within window distance
-            const int window = 1024;
-            if (std::abs(q_center - k_center) < window) return true;
-            // Block-sparse: compute if in same/adjacent blocks
-            const int block_size = 64;
-            const int q_block = q_center / block_size;
-            const int k_block = k_center / block_size;
-            if (std::abs(q_block - k_block) < 2) return true;
-            // Tile is entirely in the sparse-zero region — skip it
-            return false;
-        }
-        void observe_tile(bool computed) {
-            if (!enabled) return;
-            if (computed) ++tiles_computed; else ++tiles_skipped;
-        }
-        // Tile skip ratio.
-        [[nodiscard]] float skip_ratio() const {
-            if (!enabled) return 0.0f;
-            std::uint64_t total = tiles_computed + tiles_skipped;
-            return total > 0 ? static_cast<float>(tiles_skipped) / static_cast<float>(total) : 0.0f;
-        }
-    } atflash_;
-
     // ── Tokenization (Batch 4) ──────────────────────────────────────────
 
-    // Token healing (arXiv:2601.23223): partial token boundary repair.
-    // When generating text that ends on a partial token boundary, "heals" the
-    // boundary by re-tokenizing the last few characters. Prevents malformed
-    // tokens at generation boundaries. Mixed results: helps some, hurts others.
-    // Behind ROCMINFER_RDNA2_TOKEN_HEALING=1.
-    struct TokenHealingState {
-        bool enabled = false;
-        int heal_window = 4;          // characters to re-tokenize at boundary
-        bool heal_on_emit = true;     // heal when emitting to user
-        std::uint64_t tokens_healed = 0;
-        std::uint64_t healing_changed_output = 0;
-        // Check if a token boundary needs healing (ends mid-word).
-        [[nodiscard]] bool needs_healing(const std::string& decoded_text) const {
-            if (!enabled || decoded_text.empty()) return false;
-            // Check if the text ends with a partial word (no space/punctuation)
-            char last = decoded_text.back();
-            return std::isalpha(static_cast<unsigned char>(last));
-        }
-        void observe_heal(bool changed) {
-            if (!enabled) return;
-            ++tokens_healed;
-            if (changed) ++healing_changed_output;
-        }
-        // Fraction of heals that actually changed the output.
-        [[nodiscard]] float change_rate() const {
-            if (!enabled || tokens_healed == 0) return 0.0f;
-            return static_cast<float>(healing_changed_output) / static_cast<float>(tokens_healed);
-        }
-    } tokenhealing_;
-
-    // BPE exploitable gaps (arXiv:2607.01239): sub-word fragmentation safety.
-    // Detects and warns about BPE tokenization gaps that could be exploited
-    // (e.g. splitting "password" into "pass" + "word" changes meaning in
-    // security-sensitive contexts). A safety/policy argument, not a perf paper.
-    // Behind ROCMINFER_RDNA2_BPE_SAFETY=1.
-    struct BpeSafetyState {
-        bool enabled = false;
-        int max_fragment_length = 3;  // warn if token shorter than this
-        bool check_sensitive_words = true;
-        std::vector<std::string> sensitive_fragments;  // known problematic fragments
-        std::uint64_t warnings_issued = 0;
-        // Check if a tokenization has exploitable gaps.
-        [[nodiscard]] bool has_exploitable_gap(const std::vector<int>& token_lengths) const {
-            if (!enabled) return false;
-            for (int len : token_lengths) {
-                if (len > 0 && len < max_fragment_length) return true;
-            }
-            return false;
-        }
-        // Check if a decoded fragment matches a sensitive word.
-        [[nodiscard]] bool is_sensitive_fragment(const std::string& fragment) const {
-            if (!enabled) return false;
-            return std::find(sensitive_fragments.begin(), sensitive_fragments.end(),
-                             fragment) != sensitive_fragments.end();
-        }
-        void add_sensitive(const std::string& word) {
-            if (!enabled) return;
-            sensitive_fragments.push_back(word);
-        }
-        void observe_warning() { if (enabled) ++warnings_issued; }
-    } bpesafety_;
-
     // ── Partial → Full implementations (Batch 4) ────────────────────────
-
-    // Mira HOT+STAGE (arXiv:2609.38090): two-tier expert cache + telemetry rebalance.
-    // HOT tier: always-resident experts (top-K by frequency). STAGE tier:
-    // streaming experts loaded on demand. Telemetry rebalances the HOT/STAGE
-    // boundary based on observed hit rates. 5.71× throughput.
-    // Promotes from partial (WeightCache) to full state machine.
-    // Behind ROCMINFER_RDNA2_MIRA=1.
-    struct MiraState {
-        bool enabled = false;
-        int hot_tier_size = 8;        // number of always-resident experts
-        float rebalance_interval = 1000.0f;  // rebalance every N tokens
-        float hot_hit_rate = 0.0f;
-        float stage_hit_rate = 0.0f;
-        std::vector<int> hot_experts;  // expert IDs in the HOT tier
-        std::uint64_t hot_hits = 0;
-        std::uint64_t stage_hits = 0;
-        std::uint64_t stage_misses = 0;
-        int tokens_since_rebalance = 0;
-        // Observe an expert access: was it in the HOT tier?
-        void observe_access(int expert) {
-            if (!enabled) return;
-            if (std::find(hot_experts.begin(), hot_experts.end(), expert) != hot_experts.end()) {
-                ++hot_hits;
-            } else {
-                ++stage_hits;  // loaded from STAGE tier
-            }
-        }
-        // Rebalance: promote frequently-staged experts to HOT, demote cold ones.
-        void rebalance(const std::vector<std::pair<int, int>>& expert_access_counts) {
-            if (!enabled) return;
-            // Sort by access count (descending), promote top-K to HOT
-            auto sorted = expert_access_counts;
-            std::sort(sorted.begin(), sorted.end(),
-                      [](const auto& a, const auto& b) { return a.second > b.second; });
-            hot_experts.clear();
-            for (int i = 0; i < std::min(hot_tier_size, static_cast<int>(sorted.size())); ++i)
-                hot_experts.push_back(sorted[static_cast<std::size_t>(i)].first);
-            tokens_since_rebalance = 0;
-        }
-        [[nodiscard]] float current_hot_hit_rate() const {
-            if (!enabled) return 0.0f;
-            std::uint64_t total = hot_hits + stage_hits + stage_misses;
-            return total > 0 ? static_cast<float>(hot_hits) / static_cast<float>(total) : 0.0f;
-        }
-    } mira_;
-
-    // RestoreKV (arXiv:2608.01247): KV restoration after eviction.
-    // When KV is evicted to make room, this tracks where it was evicted TO
-    // so it can be restored if needed later. PagedKvPool already has
-    // restore_table; this struct adds the policy: which positions to restore
-    // and when. Complements QEvict (query-aware eviction) with restore-on-demand.
-    // Promotes from partial (restore_table) to full policy.
-    // Behind ROCMINFER_RDNA2_RESTOREKV=1.
-    struct RestoreKvState {
-        bool enabled = false;
-        int restore_threshold = 3;    // restore after N re-accesses (avoid thrashing)
-        int max_restore_per_step = 8; // limit restores per decode step
-        std::unordered_map<int, int> evicted_positions;  // [pos] → tier evicted to
-        std::unordered_map<int, int> reaccess_count;     // [pos] → times re-accessed
-        std::uint64_t restores_performed = 0;
-        std::uint64_t restores_avoided = 0;  // didn't restore (below threshold)
-        // Record a position being evicted.
-        void record_evict(int pos, int tier) {
-            if (!enabled) return;
-            evicted_positions[pos] = tier;
-            reaccess_count[pos] = 0;
-        }
-        // Record a re-access of an evicted position. Returns true if should restore.
-        bool observe_reaccess(int pos) {
-            if (!enabled) return false;
-            if (evicted_positions.find(pos) == evicted_positions.end()) return false;
-            int& count = reaccess_count[pos];
-            ++count;
-            if (count >= restore_threshold) {
-                evicted_positions.erase(pos);
-                reaccess_count.erase(pos);
-                ++restores_performed;
-                return true;  // should restore this position
-            }
-            ++restores_avoided;
-            return false;
-        }
-        // Check if a position was evicted (is it in the cold tier?).
-        [[nodiscard]] int evicted_tier(int pos) const {
-            if (!enabled) return -1;
-            auto it = evicted_positions.find(pos);
-            return it != evicted_positions.end() ? it->second : -1;
-        }
-    } restorekv_;
-
-    // py-kvcache (arXiv:2609.11744): async NVMe I/O for KV cache.
-    // Fully asynchronous NVMe reads/writes for KV cache: uses io_uring (Linux)
-    // or overlapped I/O (Windows) to overlap NVMe latency with compute.
-    // 2.0× over LMCache. DiskKVCache + NvmePagedTier have the storage layer;
-    // this adds the async I/O policy (queue depth, overlap detection).
-    // Promotes from partial to full async I/O policy.
-    // Behind ROCMINFER_RDNA2_PYKVCACHE=1.
-    struct PyKvCacheState {
-        bool enabled = false;
-        int io_queue_depth = 8;       // max outstanding async I/Os
-        int io_batch_size = 16;       // batch positions per I/O
-        bool async_reads = true;      // use async reads (io_uring/overlapped)
-        bool async_writes = true;     // use async writes
-        std::uint64_t reads_issued = 0;
-        std::uint64_t reads_overlapped = 0;
-        std::uint64_t writes_issued = 0;
-        float avg_io_latency_ms = 0.0f;
-        // Observe a read: was it overlapped with compute?
-        void observe_read(bool overlapped, float latency_ms) {
-            if (!enabled) return;
-            ++reads_issued;
-            if (overlapped) ++reads_overlapped;
-            avg_io_latency_ms = avg_io_latency_ms * 0.95f + latency_ms * 0.05f;
-        }
-        void observe_write() { if (enabled) ++writes_issued; }
-        // Overlap ratio: fraction of reads hidden behind compute.
-        [[nodiscard]] float overlap_ratio() const {
-            if (!enabled || reads_issued == 0) return 0.0f;
-            return static_cast<float>(reads_overlapped) / static_cast<float>(reads_issued);
-        }
-        // Effective bandwidth after overlap.
-        [[nodiscard]] float effective_bandwidth_gbps(float raw_bandwidth_gbps) const {
-            if (!enabled) return raw_bandwidth_gbps;
-            return raw_bandwidth_gbps / (1.0f - overlap_ratio() * 0.5f);
-        }
-    } pykvcache_;
 
     // Fiddler (arXiv:2402.07033): CPU experts + GPU attention.
     // The original CPU-offload-for-experts paper: runs attention on GPU,
@@ -9286,85 +6743,6 @@ struct GenericRuntime::Impl {
             return cpu_expert_time_ms > gpu_attention_time_ms;
         }
     } fiddler_;
-
-    // SSD-LLaMA (arXiv:2609.18110): SSD-native MoE inference.
-    // Designed from the ground up for SSD-resident models: streams expert
-    // weights from SSD with overlap, uses SSD-aware scheduling. >1 tok/s
-    // on trillion-param models. DiskKVCache + NvmePagedTier have the paging;
-    // this adds the SSD-native scheduling policy.
-    // Promotes from partial to full SSD-native scheduler.
-    // Behind ROCMINFER_RDNA2_SSD_LLAMA=1.
-    struct SsdLlamaState {
-        bool enabled = false;
-        int ssd_read_ahead = 4;       // layers to read ahead
-        bool ssd_native_schedule = true;  // schedule compute around SSD reads
-        float ssd_bandwidth_gbps = 3.0f;  // typical NVMe read bandwidth
-        int expert_stream_batch = 2;  // experts streamed in parallel
-        std::uint64_t ssd_reads = 0;
-        std::uint64_t reads_overlapped = 0;
-        // Schedule: which experts to stream from SSD for the next layer.
-        [[nodiscard]] std::vector<int> schedule_next_layer(int layer,
-                                                            const std::vector<int>& predicted_experts) const {
-            if (!enabled) return {};
-            (void)layer;
-            return predicted_experts;  // stream predicted experts
-        }
-        void observe_read(bool overlapped) {
-            if (!enabled) return;
-            ++ssd_reads;
-            if (overlapped) ++reads_overlapped;
-        }
-        // Sustained throughput estimate.
-        [[nodiscard]] float estimated_tok_per_s(float expert_size_mb) const {
-            if (!enabled) return 0.0f;
-            // tok/s = bandwidth / expert_size
-            float expert_gb = expert_size_mb / 1024.0f;
-            return ssd_bandwidth_gbps / expert_gb;
-        }
-    } ssdllama_;
-
-    // TELLER (arXiv:2608.01975): cross-layer trace-based routing.
-    // Traces the routing decisions across layers and uses the trace to
-    // predict future routing. The trace infrastructure already exists
-    // (TraceSlot ring buffer); this adds the cross-layer correlation analysis.
-    // Promotes from partial (trace infra) to full cross-layer predictor.
-    // Behind ROCMINFER_RDNA2_TELLER=1.
-    struct TellerState {
-        bool enabled = false;
-        int trace_depth = 8;          // layers of history to correlate
-        // [layer][token] → expert ID chosen at that layer
-        std::vector<std::vector<int>> routing_trace;
-        std::uint64_t predictions_correct = 0;
-        std::uint64_t predictions_total = 0;
-        // Record routing for a layer.
-        void observe_routing(int layer, int token, int expert) {
-            if (!enabled || layer < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= routing_trace.size()) routing_trace.resize(L + 1);
-            if (static_cast<std::size_t>(token) >= routing_trace[L].size())
-                routing_trace[L].resize(static_cast<std::size_t>(token) + 256, -1);
-            routing_trace[L][static_cast<std::size_t>(token)] = expert;
-        }
-        // Predict expert for layer L+1 based on layer L's routing.
-        [[nodiscard]] int predict_next_layer(int layer, int token) const {
-            if (!enabled || layer < 0) return -1;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= routing_trace.size() || L + 1 >= routing_trace.size()) return -1;
-            // Simple: if layer L chose expert E, layer L+1 often chooses E too
-            if (token >= 0 && token < static_cast<int>(routing_trace[L].size()))
-                return routing_trace[L][static_cast<std::size_t>(token)];
-            return -1;
-        }
-        void observe_prediction(bool correct) {
-            if (!enabled) return;
-            ++predictions_total;
-            if (correct) ++predictions_correct;
-        }
-        [[nodiscard]] float accuracy() const {
-            if (!enabled || predictions_total == 0) return 0.0f;
-            return static_cast<float>(predictions_correct) / static_cast<float>(predictions_total);
-        }
-    } teller_;
 
     // Expert cache L/P split (EXPERT_CACHE_V0_1): deterministic logical cache
     // + physical store. The logical cache provides a deterministic interface
@@ -9415,114 +6793,6 @@ struct GenericRuntime::Impl {
 
     // ── Extracted from "not applicable" papers (Batch 4b) ───────────────
     // These 5 papers were marked 🚫 but contain extractable runtime concepts.
-
-    // ExaGEMM (arXiv:2607.14622): in-register bit-packed GEMM.
-    // Originally N/A (gem5 model), but the concept of in-register 2-bit GEMV
-    // (no LDS for weights) is valid on RDNA2. Gates the bitpacked_gemv_2bit kernel.
-    // Behind ROCMINFER_RDNA2_EXAGEMM=1.
-    struct ExaGemmState {
-        bool enabled = false;
-        int weight_bits = 2;          // 1, 2, or 4 bit
-        bool no_lds_weights = true;   // weights stay in VGPRs
-        int rows_per_thread = 16;     // rows decoded per thread (fits in registers)
-        std::uint64_t gemv_calls = 0;
-        void observe() { if (enabled) ++gemv_calls; }
-        [[nodiscard]] int registers_per_row(int k) const {
-            // 2-bit: 16 weights per uint32 → k/16 registers per row
-            return (k + 15) / 16;
-        }
-        [[nodiscard]] bool fits_in_vgprs(int k, int max_vgprs = 256) const {
-            return registers_per_row(k) * rows_per_thread <= max_vgprs;
-        }
-    } exagemm_;
-
-    // CascadeLUT (arXiv:2608.00720): LUT streaming for low-bit GEMM.
-    // Originally N/A (FPGA only), but LUT streaming via shared memory is valid
-    // on RDNA2. Gates the ternary_lut_gemv kernel.
-    // Behind ROCMINFER_RDNA2_CASCADE_LUT=1.
-    struct CascadeLutState {
-        bool enabled = false;
-        int lut_entries = 3;          // ternary: {-1, 0, +1}
-        bool stream_lut = true;       // load only active LUT entries
-        int group_size = 8;           // weights per LUT group
-        std::uint64_t lut_lookups = 0;
-        void observe(int n) { if (enabled) lut_lookups += static_cast<std::uint64_t>(n); }
-        // LDS usage per group: lut_entries × sizeof(float)
-        [[nodiscard]] int lds_bytes_per_group() const {
-            return lut_entries * sizeof(float);
-        }
-    } cascadeltu_;
-
-    // CoMoE (arXiv:2610.09424): host-side gate computation.
-    // Originally N/A (multi-card), but computing the MoE gate on CPU while GPU
-    // runs attention is valid for single-GPU. Overlaps gate latency.
-    // Behind ROCMINFER_RDNA2_HOST_GATE=1.
-    struct HostGateState {
-        bool enabled = false;
-        bool gate_on_cpu = true;      // compute gate GEMV on CPU (AVX2)
-        bool overlap_with_attention = true;  // overlap gate with GPU attention
-        float gate_latency_ms = 0.0f;
-        float attention_latency_ms = 0.0f;
-        std::uint64_t gates_overlapped = 0;
-        void observe(float gate_ms, float attn_ms) {
-            if (!enabled) return;
-            gate_latency_ms = gate_latency_ms * 0.9f + gate_ms * 0.1f;
-            attention_latency_ms = attention_latency_ms * 0.9f + attn_ms * 0.1f;
-            if (gate_ms < attn_ms) ++gates_overlapped;  // fully hidden
-        }
-        [[nodiscard]] bool gate_hidden() const {
-            if (!enabled) return false;
-            return gate_latency_ms < attention_latency_ms;
-        }
-        // Speedup from overlapping: gate latency is hidden when attention is longer.
-        [[nodiscard]] float speedup() const {
-            if (!enabled || attention_latency_ms <= 0) return 1.0f;
-            float total = gate_latency_ms + attention_latency_ms;
-            float overlapped = std::max(gate_latency_ms, attention_latency_ms);
-            return total / overlapped;
-        }
-    } hostgate_;
-
-    // H-Spec (arXiv:2609.24197): drafter-KV-free speculation.
-    // Originally N/A (hybrid Mamba needed), but the concept of a draft model
-    // that doesn't maintain its own KV cache is valid for any speculative path.
-    // The drafter predicts from target KV + draft embeddings alone.
-    // Behind ROCMINFER_RDNA2_DRAFTER_KV_FREE=1.
-    struct DrafterKvFreeState {
-        bool enabled = false;
-        bool no_drafter_kv = true;    // drafter doesn't maintain KV cache
-        int drafter_layers = 2;       // lightweight: only 2 layers
-        bool embedding_only = true;   // drafter is embedding lookup + linear
-        std::uint64_t kv_bytes_saved = 0;
-        void observe(int context_len, int head_dim, int n_heads) {
-            if (!enabled) return;
-            // KV cache that would have been needed: context_len × head_dim × n_heads × 2 (K+V) × 2 bytes
-            kv_bytes_saved += static_cast<std::uint64_t>(context_len) * head_dim * n_heads * 4;
-        }
-        // VRAM saved by not maintaining drafter KV.
-        [[nodiscard]] float vram_saved_mb() const {
-            if (!enabled) return 0.0f;
-            return static_cast<float>(kv_bytes_saved) / (1024.0f * 1024.0f);
-        }
-    } drafterkvfree_;
-
-    // BitMTP (arXiv:2610.28500): bit-packed joint NTP+MTP.
-    // Originally N/A (low-bit backbone needed), but running the MTP draft head
-    // at 2-bit precision is valid. Gates the bitpacked_gemv_2bit kernel for MTP.
-    // Behind ROCMINFER_RDNA2_BITMTP=1.
-    struct BitMtpState {
-        bool enabled = false;
-        int mtp_head_bits = 2;        // MTP head weight precision
-        bool shared_backbone = true;  // share backbone weights at low precision
-        bool joint_ntp_mtp = true;    // joint next-token + multi-token prediction
-        std::uint64_t mtp_tokens_drafted = 0;
-        void observe(int n) { if (enabled) mtp_tokens_drafted += static_cast<std::uint64_t>(n); }
-        // Memory savings from 2-bit MTP head vs full precision.
-        [[nodiscard]] float memory_savings() const {
-            if (!enabled) return 0.0f;
-            return 16.0f / static_cast<float>(mtp_head_bits);  // 8× for 2-bit
-        }
-    } bitmtp_;
 
     // ════════════════════════════════════════════════════════════════════
     // CENTRALIZED DISPATCH HUB — reads all state machines and returns decisions.
@@ -9576,29 +6846,6 @@ struct GenericRuntime::Impl {
         return {k_bits, v_bits};
     }
 
-    // ── Weight quantization bit selection ──────────────────────────────
-    // Called at matmul dispatch to select the weight precision per layer.
-    // Priority: GAMMA (global allocation) > DuoRate (storage≠traffic) >
-    // RotaryQuant (role-based) > DisaggQuant (phase-specific) > default.
-    [[nodiscard]] int select_weight_bits(int layer) const {
-        // GAMMA: global sensitivity-weighted allocation
-        if (gamma_.enabled) return gamma_.bits_for_layer(layer);
-        // DuoRate: storage ≠ traffic bits
-        if (duorate_.enabled) return duorate_.storage_bits_for(layer);
-        // RotaryQuant: bits by weight role
-        if (rotaryquant_.enabled) return rotaryquant_.bits_for_role(RotaryQuantState::Role::FFN);
-        // DisaggQuant: phase-specific
-        if (disagg_quant_.enabled) return disagg_quant_.bits_for_current_phase();
-        // W4A4: compensability-driven
-        if (w4a4_.enabled) return w4a4_.recommended_bits();
-        // StrataFlux: base bits + refinement
-        if (strataflux_.enabled) return strataflux_.total_bits(0);
-        // HBQ: block quant
-        if (hbq_.enabled) return hbq_.bits;
-        // Default: use the model's native quant type
-        return -1;  // -1 = use native type (no override)
-    }
-
     // ── MoE top-K selection ────────────────────────────────────────────
     // Called before routing to adjust the top-K based on:
     // AcceptMoE (residency), WIDE (difficulty), Elbow (dynamic K).
@@ -9635,14 +6882,6 @@ struct GenericRuntime::Impl {
         return 0;  // GPU (default)
     }
 
-    // ── Attention range splitting (HiSparse) ───────────────────────────
-    // Called before attention to split the KV range into hot (resident) and
-    // cold (streaming) chunks. Returns the resident window boundary.
-    [[nodiscard]] int select_attention_resident_window(int current_pos) const {
-        if (hisparse_.enabled) return current_pos - hisparse_.resident_window;
-        return 0;  // no split — all positions in one range
-    }
-
     // ── Effective attention window ─────────────────────────────────────
     // Returns the window parameter for attention_gqa_f32: how many recent
     // positions to attend to (0 = attend to all). When HiSparse or LongCat
@@ -9653,34 +6892,6 @@ struct GenericRuntime::Impl {
         return 0;  // no window limit (attend to all positions)
     }
 
-    // ── Sparse attention position filtering ────────────────────────────
-    // Called during attention to filter which positions to attend to.
-    // Returns true if the position should be attended.
-    [[nodiscard]] bool should_attend_position(int query_pos, int key_pos, int seq_len) const {
-        // LongCat Sparse: sliding window + global + block-sparse
-        if (longcat_.enabled && !longcat_.should_attend(query_pos, key_pos, seq_len))
-            return false;
-        // HiSparse: history position retention
-        if (hisparse_.enabled && !hisparse_.keep_history(0, key_pos))
-            return false;
-        return true;
-    }
-
-    // ── Speculative decoding horizon (AMTP) ────────────────────────────
-    // Called before speculation to determine the MTP horizon K.
-    [[nodiscard]] int select_spec_horizon() const {
-        if (amtp_.enabled) return amtp_.horizon();
-        if (moespeq_.enabled) return moespeq_.speculation_steps;
-        return 0;  // no speculation
-    }
-
-    // ── Verification interval (DLoop) ──────────────────────────────────
-    // Called during speculative decoding to decide whether to verify this step.
-    [[nodiscard]] bool should_verify_spec() {
-        if (dloop_.enabled) return dloop_.should_verify();
-        return true;  // always verify (default)
-    }
-
     // ── Losslessness audit check ───────────────────────────────────────
     // Called after logits to check if a BF16-vs-FP32 audit should run.
     [[nodiscard]] bool should_run_audit() { return losslessness_audit_.should_audit(); }
@@ -9689,48 +6900,6 @@ struct GenericRuntime::Impl {
     // Called at MoE reduce to determine if deterministic ordering is needed.
     [[nodiscard]] bool use_deterministic_reduce() const {
         return determinism_guard_.enabled && determinism_guard_.fixed_aggregation_order;
-    }
-
-    // ── ExaGEMM / bitpacked kernel eligibility ─────────────────────────
-    // Called at matmul dispatch to check if bitpacked register GEMV should be used.
-    [[nodiscard]] bool use_bitpacked_gemv(int k) const {
-        if (!exagemm_.enabled) return false;
-        return exagemm_.fits_in_vgprs(k);
-    }
-
-    // ── Ternary LUT kernel eligibility ─────────────────────────────────
-    [[nodiscard]] bool use_ternary_lut() const { return cascadeltu_.enabled; }
-
-    // ── Mira HOT tier membership ───────────────────────────────────────
-    // Called to check if an expert is in the always-resident HOT tier.
-    [[nodiscard]] bool expert_in_hot_tier(int expert) const {
-        if (!mira_.enabled) return false;
-        return std::find(mira_.hot_experts.begin(), mira_.hot_experts.end(), expert)
-               != mira_.hot_experts.end();
-    }
-
-    // ── RestoreKV: should we restore an evicted position? ──────────────
-    [[nodiscard]] bool should_restore_kv(int pos) {
-        if (!restorekv_.enabled) return false;
-        return restorekv_.observe_reaccess(pos);
-    }
-
-    // ── PyKvCache: async I/O overlap ───────────────────────────────────
-    [[nodiscard]] bool use_async_kv_io() const { return pykvcache_.enabled && pykvcache_.async_reads; }
-
-    // ── SSD-LLaMA: SSD-native scheduling ───────────────────────────────
-    [[nodiscard]] bool use_ssd_native_schedule() const { return ssdllama_.enabled; }
-
-    // ── TELLER: cross-layer routing prediction ─────────────────────────
-    [[nodiscard]] int teller_predict_next(int layer, int token) const {
-        if (!teller_.enabled) return -1;
-        return teller_.predict_next_layer(layer, token);
-    }
-
-    // ── Expert cache lookup ────────────────────────────────────────────
-    [[nodiscard]] int expert_cache_lookup(int expert_id) {
-        if (!expertcache_.enabled) return 0;  // GPU (default)
-        return expertcache_.get(expert_id);
     }
 
     // SeqMoE: forecast which experts to keep resident for the next K steps.
@@ -11778,12 +8947,6 @@ struct GenericRuntime::Impl {
                 return;
             }
         }
-        // ── WIRED: SSD-LLaMA (arXiv:2609.18110) SSD-native scheduling ────
-        // When SSD-native scheduling is enabled, record that a prefetch is
-        // happening so the SSD scheduler can track read patterns.
-        if (ssdllama_.enabled) {
-            ssdllama_.observe_read(true);  // overlapped with compute
-        }
         int active_experts[512];
         int active_counts[512];
         int active_prio[512];
@@ -11835,30 +8998,64 @@ struct GenericRuntime::Impl {
     // This overlaps the next layer's expert host→VRAM transfer with the current
     // layer's GPU compute. Host-tier only — never speculative VRAM copies.
     void fate_prefetch_next_layer(int layer, const int* counts, int n_experts, int n_layers) {
-        if (!fate_prefetch_enabled_) return;
         if (layer + 1 >= n_layers) return;  // no next layer
-        // Reuse prefetch_active_experts for the next layer with the current counts.
-        // The counts are the same experts that were just routed — FATE's insight is
-        // that they'll be routed again at the next layer with ~99% probability.
-        prefetch_active_experts(layer + 1, counts, n_experts);
-        fate_prev_layer_ = layer;
-        fate_prev_counts_.assign(counts, counts + n_experts);
-        // ── WIRED: LayerScope (arXiv:2509.23638) cross-layer prediction ──
-        // LayerScope predicts which experts the NEXT layer will need based on
-        // co-activation history. The prediction is stored and can be used to
-        // pre-stage experts before the gate is even computed.
-        if (layerscope_.enabled) {
-            std::vector<int> active;
-            for (int e = 0; e < n_experts; ++e)
-                if (counts[e] > 0) active.push_back(e);
-            layerscope_.observe_layer(layer, active);
+        if (fate_prefetch_enabled_) {
+            // Reuse prefetch_active_experts for the next layer with the current counts.
+            // The counts are the same experts that were just routed — FATE's insight is
+            // that they'll be routed again at the next layer with ~99% probability.
+            prefetch_active_experts(layer + 1, counts, n_experts);
+            fate_prev_layer_ = layer;
+            fate_prev_counts_.assign(counts, counts + n_experts);
         }
-        // ── WIRED: TELLER (arXiv:2608.01975) cross-layer trace prediction ──
-        // TELLER uses the routing trace to predict the next layer's routing.
-        // If the prediction is available, it can be used to pre-fetch experts.
-        if (teller_.enabled) {
-            // The prediction is stored; the actual pre-fetch would use it.
-            (void)teller_.predict_next_layer(layer, 0);
+        // ── WIRED: SAKI + Edge0 speculative expert prefetch ─────────────────
+        // SAKI's per-layer routing-frequency EMA and Edge0's resident-expert
+        // stack predict which experts the NEXT token will route at layer+1,
+        // including experts that were NOT routed at `layer` (FATE only covers
+        // the ~99%-correlated active set). The prediction is consumed here as
+        // an additional prefetch hint: prefetching is idempotent for
+        // correctness (acquire() still loads anything a misprediction misses),
+        // so a bad guess costs bandwidth, never output. Gated behind
+        // ROCMINFER_RDNA2_SAKI / ROCMINFER_RDNA2_EDGE0 (+_PREDICT).
+        if ((edge0_.enabled || saki_.enabled) && cache) {
+            std::vector<int> predicted;
+            if (edge0_.enabled)
+                predicted = edge0_predicted_route_set(layer + 1, n_experts);
+            if (saki_.enabled) {
+                for (int e : saki_predicted_experts(layer + 1, n_experts))
+                    if (std::find(predicted.begin(), predicted.end(), e) == predicted.end())
+                        predicted.push_back(e);
+            }
+            // Drop experts already covered by FATE's active-set prefetch above.
+            predicted.erase(std::remove_if(predicted.begin(), predicted.end(),
+                                           [&](int e) {
+                                               return e >= 0 && e < n_experts && counts[e] > 0;
+                                           }),
+                            predicted.end());
+            if (!predicted.empty())
+                cache->prefetch_experts_async(layer + 1, predicted.data(), nullptr,
+                                              static_cast<int>(predicted.size()));
+        }
+        // ── WIRED: SeqMoE forecast keep-set ─────────────────────────────────
+        // SeqMoE forecasts (from SAKI's EMA) which experts stay hot over the
+        // next steps and keeps them resident through the same non-evictable
+        // protection the Mira hot-set uses. Protection only prevents eviction
+        // of already-resident weights, so it cannot change output; stale
+        // protections are released here on every refresh.
+        if (seqmoe_.enabled && cache) {
+            const std::size_t base = static_cast<std::size_t>(layer + 1) * 512;
+            if (seqmoe_protected_prev_.size() <= base + 512)
+                seqmoe_protected_prev_.resize(base + 512, 0);
+            for (int e = 0; e < n_experts && e < 512; ++e) {
+                if (seqmoe_protected_prev_[base + static_cast<std::size_t>(e)]) {
+                    cache->set_hot_expert_protected(layer + 1, e, false);
+                    seqmoe_protected_prev_[base + static_cast<std::size_t>(e)] = 0;
+                }
+            }
+            for (int e : seqmoe_forecast_keep(layer + 1, n_experts)) {
+                if (e < 0 || e >= n_experts || e >= 512) continue;
+                cache->set_hot_expert_protected(layer + 1, e, true);
+                seqmoe_protected_prev_[base + static_cast<std::size_t>(e)] = 1;
+            }
         }
     }
     void fate_prefetch_next_layer(int layer, const std::vector<int>& counts, int n_layers) {
@@ -11950,20 +9147,6 @@ struct GenericRuntime::Impl {
                 const float* x, int tokens, int out_stride, float* out, const int* x_row_ids,
                 bool want_pin, std::int32_t expert_key = -1,
                 bool activation_prequantized = false) {
-        // ── WIRED: select_weight_bits() (GAMMA/DuoRate/RotaryQuant/W4A4/etc.) ──
-        // When a weight quantization policy is enabled, it can override the
-        // effective quant type for this layer. The override returns -1 when no
-        // policy is active (use the model's native type). The layer index is
-        // extracted from the expert_key (top 10 bits) or defaults to 0.
-        const int policy_layer = expert_key >= 0 ? (expert_key >> 10) : 0;
-        const int policy_bits = select_weight_bits(policy_layer);
-        if (policy_bits > 0 && policy_bits < 16 && expert_key < 0) {
-            // Log that a policy override is in effect (the actual requant would
-            // use cache->requant_virtual_of or a pre-converted tensor).
-            if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
-                std::fprintf(stderr, "[dispatch] weight_bits policy: layer=%d bits=%d\n",
-                             policy_layer, policy_bits);
-        }
         // Runtime requantization (`-RQ`): a pinned tensor may have been re-encoded into a
         // smaller target format at pin time; consume the virtual tensor in its place.
         const GgufTensor* virt = cache->requant_virtual_of(t_in);
@@ -12708,107 +9891,38 @@ struct GenericRuntime::Impl {
             char* end = nullptr; float v = std::strtof(k, &end);
             if (end != k && v >= 0.0f && v <= 1.0f) seqmoe_.keep_threshold = v;
         }
-        attn_predictor_.enabled = std::getenv("ROCMINFER_RDNA2_ATTN_PREDICTOR") != nullptr;
-        if (const char* k = std::getenv("ROCMINFER_RDNA2_ATTN_PREDICTOR_KEEP")) {
-            char* end = nullptr; float v = std::strtof(k, &end);
-            if (end != k && v > 0.0f && v <= 1.0f) attn_predictor_.keep_fraction = v;
-        }
-        lowram_.enabled = std::getenv("ROCMINFER_RDNA2_LOWRAM") != nullptr;
-        if (const char* d = std::getenv("ROCMINFER_RDNA2_LOWRAM_DICT")) {
-            char* end = nullptr; long v = std::strtol(d, &end, 10);
-            if (end != d && v > 0) lowram_.dict_size = static_cast<int>(v);
-        }
-        if (const char* t = std::getenv("ROCMINFER_RDNA2_LOWRAM_THRESHOLD")) {
-            char* end = nullptr; float v = std::strtof(t, &end);
-            if (end != t && v > 0.0f && v <= 1.0f) lowram_.similarity_threshold = v;
-        }
         mmdm_.enabled = std::getenv("ROCMINFER_RDNA2_MMDM") != nullptr;
         d2moe_.enabled = std::getenv("ROCMINFER_RDNA2_D2MOE") != nullptr;
         if (const char* p = std::getenv("ROCMINFER_RDNA2_D2MOE_THRESHOLD")) {
             char* end = nullptr; float v = std::strtof(p, &end);
             if (end != p && v >= 0.0f && v <= 1.0f) d2moe_.prune_threshold = v;
         }
-        if (const char* r = std::getenv("ROCMINFER_RDNA2_TREE_ISING_REPAIR")) {
-            tree_ising_.load(r);
-        }
-        nvme_tier_.enabled = std::getenv("ROCMINFER_RDNA2_NVME_TIER") != nullptr;
         // Batch 2 papers
-        anchor_kv_.enabled = std::getenv("ROCMINFER_RDNA2_ANCHORKV") != nullptr;
-        if (const char* a = std::getenv("ROCMINFER_RDNA2_ANCHORKV_COUNT")) {
-            char* end = nullptr; long v = std::strtol(a, &end, 10);
-            if (end != a && v > 0) anchor_kv_.anchor_count = static_cast<int>(v);
-        }
-        qevict_.enabled = std::getenv("ROCMINFER_RDNA2_QEVICT") != nullptr;
-        if (const char* f = std::getenv("ROCMINFER_RDNA2_QEVICT_FRACTION")) {
-            char* end = nullptr; float v = std::strtof(f, &end);
-            if (end != f && v > 0.0f && v <= 1.0f) qevict_.evict_fraction = v;
-        }
         readkv_.enabled = std::getenv("ROCMINFER_RDNA2_READKV") != nullptr;
         if (const char* r = std::getenv("ROCMINFER_RDNA2_READKV_BITS")) {
             char* end = nullptr; long v = std::strtol(r, &end, 10);
             if (end != r && v > 0 && v <= 8) readkv_.read_bits = static_cast<int>(v);
         }
-        tempokv_.enabled = std::getenv("ROCMINFER_RDNA2_TEMPOKV") != nullptr;
-        expertflow_.enabled = std::getenv("ROCMINFER_RDNA2_EXPERTFLOW") != nullptr;
         acceptmoe_.enabled = std::getenv("ROCMINFER_RDNA2_ACCEPTMOE") != nullptr;
-        speculate_experts_.enabled = std::getenv("ROCMINFER_RDNA2_SPECULATE_EXPERTS") != nullptr;
-        maxscore_routing_.enabled = std::getenv("ROCMINFER_RDNA2_MAXSCORE_ROUTING") != nullptr;
-        dloop_.enabled = std::getenv("ROCMINFER_RDNA2_DLOOP") != nullptr;
-        if (const char* i = std::getenv("ROCMINFER_RDNA2_DLOOP_INTERVAL")) {
-            char* end = nullptr; long v = std::strtol(i, &end, 10);
-            if (end != i && v > 0) dloop_.verify_interval = static_cast<int>(v);
-        }
-        cecar_.enabled = std::getenv("ROCMINFER_RDNA2_CECAR") != nullptr;
-        least_stale_.enabled = std::getenv("ROCMINFER_RDNA2_LEAST_STALE") != nullptr;
         kv4rl_.enabled = std::getenv("ROCMINFER_RDNA2_KV4RL") != nullptr;
         if (const char* w = std::getenv("ROCMINFER_RDNA2_KV4RL_WINDOW")) {
             char* end = nullptr; long v = std::strtol(w, &end, 10);
             if (end != w && v > 0) kv4rl_.recent_window = static_cast<int>(v);
         }
         dualqk_.enabled = std::getenv("ROCMINFER_RDNA2_DUALQK") != nullptr;
-        graphtok_.enabled = std::getenv("ROCMINFER_RDNA2_GRAPHTOK") != nullptr;
         determinism_guard_.enabled = std::getenv("ROCMINFER_RDNA2_DETERMINISM_GUARD") != nullptr;
-        resolve_.enabled = std::getenv("ROCMINFER_RDNA2_RESOLVE") != nullptr;
         // ── Batch 3 env vars ──
         hisparse_.enabled = std::getenv("ROCMINFER_RDNA2_HISPARSE") != nullptr;
         if (const char* rw = std::getenv("ROCMINFER_RDNA2_HISPARSE_WINDOW")) {
             char* end = nullptr; long v = std::strtol(rw, &end, 10);
             if (end != rw && v > 0) hisparse_.resident_window = static_cast<int>(v);
         }
-        oasis_.enabled = std::getenv("ROCMINFER_RDNA2_OASISKV") != nullptr;
-        if (const char* la = std::getenv("ROCMINFER_RDNA2_OASISKV_LOOKAHEAD")) {
-            char* end = nullptr; long v = std::strtol(la, &end, 10);
-            if (end != la && v > 0) oasis_.lookahead_tokens = static_cast<int>(v);
-        }
         hybrimoe_.enabled = std::getenv("ROCMINFER_RDNA2_HYBRIMOE") != nullptr;
-        moespeq_.enabled = std::getenv("ROCMINFER_RDNA2_MOESPEQ") != nullptr;
-        if (const char* ss = std::getenv("ROCMINFER_RDNA2_MOESPEQ_STEPS")) {
-            char* end = nullptr; long v = std::strtol(ss, &end, 10);
-            if (end != ss && v > 0) moespeq_.speculation_steps = static_cast<int>(v);
-        }
-        layerscope_.enabled = std::getenv("ROCMINFER_RDNA2_LAYERSCOPE") != nullptr;
-        spec_prefetch_.enabled = std::getenv("ROCMINFER_RDNA2_SPEC_PREFETCH") != nullptr;
-        gamma_.enabled = std::getenv("ROCMINFER_RDNA2_GAMMA") != nullptr;
-        if (const char* gb = std::getenv("ROCMINFER_RDNA2_GAMMA_BUDGET")) {
-            char* end = nullptr; long v = std::strtol(gb, &end, 10);
-            if (end != gb && v > 0) gamma_.total_bit_budget = static_cast<int>(v);
-        }
-        duorate_.enabled = std::getenv("ROCMINFER_RDNA2_DUORATE") != nullptr;
-        if (const char* db = std::getenv("ROCMINFER_RDNA2_DUORATE_STORAGE_BITS")) {
-            char* end = nullptr; long v = std::strtol(db, &end, 10);
-            if (end != db && v > 0) duorate_.storage_bits = static_cast<int>(v);
-        }
-        if (const char* dt = std::getenv("ROCMINFER_RDNA2_DUORATE_TRAFFIC_BITS")) {
-            char* end = nullptr; long v = std::strtol(dt, &end, 10);
-            if (end != dt && v > 0) duorate_.traffic_bits = static_cast<int>(v);
-        }
-        transition_dispatch_.enabled = std::getenv("ROCMINFER_RDNA2_TRANSITION_DISPATCH") != nullptr;
         wide_.enabled = std::getenv("ROCMINFER_RDNA2_WIDE") != nullptr;
         if (const char* we = std::getenv("ROCMINFER_RDNA2_WIDE_THRESHOLD")) {
             char* end = nullptr; float v = std::strtof(we, &end);
             if (end != we && v > 0.0f && v <= 1.0f) wide_.difficulty_threshold = v;
         }
-        cascade_slo_.enabled = std::getenv("ROCMINFER_RDNA2_CASCADE_SLO") != nullptr;
         writescope_.enabled = std::getenv("ROCMINFER_RDNA2_WRITESCOPE") != nullptr;
         disagg_quant_.enabled = std::getenv("ROCMINFER_RDNA2_DISAGG_QUANT") != nullptr;
         losslessness_audit_.enabled = std::getenv("ROCMINFER_RDNA2_LOSSLESSNESS_AUDIT") != nullptr;
@@ -12824,76 +9938,14 @@ struct GenericRuntime::Impl {
             char* end = nullptr; long v = std::strtol(oc, &end, 10);
             if (end != oc && v > 0) int2optr_.outlier_count = static_cast<int>(v);
         }
-        kvvq_.enabled = std::getenv("ROCMINFER_RDNA2_KV_VQ") != nullptr;
         tasq_.enabled = std::getenv("ROCMINFER_RDNA2_TASQ") != nullptr;
-        breadthkv_.enabled = std::getenv("ROCMINFER_RDNA2_BREADTHKV") != nullptr;
-        attsvd_.enabled = std::getenv("ROCMINFER_RDNA2_ATTSVD") != nullptr;
         alignpred_.enabled = std::getenv("ROCMINFER_RDNA2_ALIGNPRED") != nullptr;
-        belt_.enabled = std::getenv("ROCMINFER_RDNA2_BELT") != nullptr;
         e8lattice_.enabled = std::getenv("ROCMINFER_RDNA2_E8LATTICE") != nullptr;
         residualquant_.enabled = std::getenv("ROCMINFER_RDNA2_RESIDUALQUANT") != nullptr;
-        tierkv_.enabled = std::getenv("ROCMINFER_RDNA2_TIERKV") != nullptr;
-        llminflash_.enabled = std::getenv("ROCMINFER_RDNA2_LLM_IN_FLASH") != nullptr;
-        bitnest_.enabled = std::getenv("ROCMINFER_RDNA2_BITNEST") != nullptr;
-        seed_.enabled = std::getenv("ROCMINFER_RDNA2_SEED") != nullptr;
-        specstream_.enabled = std::getenv("ROCMINFER_RDNA2_SPECSTREAM") != nullptr;
-        switchsd_.enabled = std::getenv("ROCMINFER_RDNA2_SWITCHSD") != nullptr;
-        tlar_.enabled = std::getenv("ROCMINFER_RDNA2_TLAR") != nullptr;
-        boletree_.enabled = std::getenv("ROCMINFER_RDNA2_BOLE_TREE") != nullptr;
-        lumotree_.enabled = std::getenv("ROCMINFER_RDNA2_LUMOTREE") != nullptr;
-        slq_.enabled = std::getenv("ROCMINFER_RDNA2_SLQ") != nullptr;
-        multialloc_.enabled = std::getenv("ROCMINFER_RDNA2_MULTIALLOC") != nullptr;
-        sage_.enabled = std::getenv("ROCMINFER_RDNA2_SAGE") != nullptr;
-        dropbydrop_.enabled = std::getenv("ROCMINFER_RDNA2_DROPBYDROP") != nullptr;
-        fidelityq_.enabled = std::getenv("ROCMINFER_RDNA2_FIDELITYQ") != nullptr;
-        arcquant_.enabled = std::getenv("ROCMINFER_RDNA2_ARCQUANT") != nullptr;
-        vlcq_.enabled = std::getenv("ROCMINFER_RDNA2_VLCQ") != nullptr;
-        bitcos_.enabled = std::getenv("ROCMINFER_RDNA2_BITCOS") != nullptr;
-        forge_.enabled = std::getenv("ROCMINFER_RDNA2_FORGE") != nullptr;
-        if (const char* fs = std::getenv("ROCMINFER_RDNA2_FORGE_SEED")) {
-            char* end = nullptr; long v = std::strtol(fs, &end, 10);
-            if (end != fs) forge_.seed = static_cast<int>(v);
-        }
-        rotaryquant_.enabled = std::getenv("ROCMINFER_RDNA2_ROTARYQUANT") != nullptr;
-        strataflux_.enabled = std::getenv("ROCMINFER_RDNA2_STRATAFLUX") != nullptr;
-        hbq_.enabled = std::getenv("ROCMINFER_RDNA2_HBQ") != nullptr;
-        w4a4_.enabled = std::getenv("ROCMINFER_RDNA2_W4A4") != nullptr;
-        tmac_.enabled = std::getenv("ROCMINFER_RDNA2_TMAC") != nullptr;
-        veclut_.enabled = std::getenv("ROCMINFER_RDNA2_VECLUT") != nullptr;
-        polyq_.enabled = std::getenv("ROCMINFER_RDNA2_POLYQ") != nullptr;
-        earlystop_.enabled = std::getenv("ROCMINFER_RDNA2_EARLY_STOP") != nullptr;
-        myla_.enabled = std::getenv("ROCMINFER_RDNA2_MYLA") != nullptr;
-        numa_.enabled = std::getenv("ROCMINFER_RDNA2_NUMA") != nullptr;
-        cacpu_.enabled = std::getenv("ROCMINFER_RDNA2_CACPU") != nullptr;
-        isomoe_.enabled = std::getenv("ROCMINFER_RDNA2_ISOMOE") != nullptr;
-        bevy_.enabled = std::getenv("ROCMINFER_RDNA2_BEVY") != nullptr;
-        ostinato_.enabled = std::getenv("ROCMINFER_RDNA2_OSTINATO") != nullptr;
-        tideway_.enabled = std::getenv("ROCMINFER_RDNA2_TIDEWAY") != nullptr;
-        kvbuffer_.enabled = std::getenv("ROCMINFER_RDNA2_KVBUFFER") != nullptr;
-        gatesight_.enabled = std::getenv("ROCMINFER_RDNA2_GATESIGHT") != nullptr;
-        masa_.enabled = std::getenv("ROCMINFER_RDNA2_MASA") != nullptr;
-        spin_.enabled = std::getenv("ROCMINFER_RDNA2_SPIN") != nullptr;
-        quilt_.enabled = std::getenv("ROCMINFER_RDNA2_QUILT") != nullptr;
-        pageweaver_.enabled = std::getenv("ROCMINFER_RDNA2_PAGEWEAVER") != nullptr;
-        unionsparse_.enabled = std::getenv("ROCMINFER_RDNA2_UNIONSPARSE") != nullptr;
         longcat_.enabled = std::getenv("ROCMINFER_RDNA2_LONGCAT_SPARSE") != nullptr;
-        dart_.enabled = std::getenv("ROCMINFER_RDNA2_DART") != nullptr;
-        atflash_.enabled = std::getenv("ROCMINFER_RDNA2_ATFLASH") != nullptr;
-        tokenhealing_.enabled = std::getenv("ROCMINFER_RDNA2_TOKEN_HEALING") != nullptr;
-        bpesafety_.enabled = std::getenv("ROCMINFER_RDNA2_BPE_SAFETY") != nullptr;
-        mira_.enabled = std::getenv("ROCMINFER_RDNA2_MIRA") != nullptr;
-        restorekv_.enabled = std::getenv("ROCMINFER_RDNA2_RESTOREKV") != nullptr;
-        pykvcache_.enabled = std::getenv("ROCMINFER_RDNA2_PYKVCACHE") != nullptr;
         fiddler_.enabled = std::getenv("ROCMINFER_RDNA2_FIDDLER") != nullptr;
-        ssdllama_.enabled = std::getenv("ROCMINFER_RDNA2_SSD_LLAMA") != nullptr;
-        teller_.enabled = std::getenv("ROCMINFER_RDNA2_TELLER") != nullptr;
         expertcache_.enabled = std::getenv("ROCMINFER_RDNA2_EXPERT_CACHE") != nullptr;
         // ── Batch 4b: extracted from N/A papers ──
-        exagemm_.enabled = std::getenv("ROCMINFER_RDNA2_EXAGEMM") != nullptr;
-        cascadeltu_.enabled = std::getenv("ROCMINFER_RDNA2_CASCADE_LUT") != nullptr;
-        hostgate_.enabled = std::getenv("ROCMINFER_RDNA2_HOST_GATE") != nullptr;
-        drafterkvfree_.enabled = std::getenv("ROCMINFER_RDNA2_DRAFTER_KV_FREE") != nullptr;
-        bitmtp_.enabled = std::getenv("ROCMINFER_RDNA2_BITMTP") != nullptr;
         attn_dot2_ = std::getenv("ROCMINFER_RDNA2_ATTN_DOT2") != nullptr;
         const std::size_t table_bytes =
             std::size_t(layers) * std::size_t(experts) * 8ull;
@@ -13118,7 +10170,6 @@ struct GenericRuntime::Impl {
             cache->unpin_expert(key);
         moe_staging_pins_.clear();
     }
-
 
     bool moe_collect_route_counts(const int* route_ids, int routes, int experts, int* counts,
                                   void* host_counts, std::size_t host_bytes) {
@@ -15518,10 +12569,6 @@ struct GenericRuntime::Impl {
             edge0_observe(l, counts, E);
             if (mmdm_.enabled) { std::vector<int> cv(counts, counts + E); mmdm_.record(l, cv, std::vector<float>(E, 0.0f), E); }
             if (d2moe_.enabled) for (int e = 0; e < E; ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < E; ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, E); }
-            if (least_stale_.enabled) { for (int e = 0; e < E; ++e) if (counts[e] > 0) least_stale_.touch(l, e, E); }
-            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < E; ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-            if (spec_prefetch_.enabled) { for (int e = 0; e < E; ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), E); }
             bool grouped_used = false;
             if (grouped_ok) {
                 for (int t = 0; t < T; ++t) {
@@ -16474,10 +13521,6 @@ struct GenericRuntime::Impl {
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
                 if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
                 if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-                if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-                if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-                if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-                if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 bool grouped_used = false;
                 if (grouped_ok) {
                     std::vector<std::int32_t> token_routes(routes);
@@ -18037,20 +15080,12 @@ struct GenericRuntime::Impl {
     // up to `steps` decode steps. out_ids receives the next token after each step.
     void dense_chain_decode(int start_token, int pos0, int steps, std::int32_t* out_ids) {
         // ── WIRED: AMTP (arXiv:2610.28619) online-control MTP horizon ────
-        // When AMTP is enabled, the decode step count can be adjusted dynamically
-        // based on observed acceptance rate. The horizon is read by the speculative
-        // decoder to determine how many tokens to draft.
-        if (amtp_.enabled) {
-            // AMTP adjusts the internal horizon; the actual step count is controlled
-            // by the caller, but we record the current horizon for the spec decoder.
-            (void)amtp_.horizon();
-        }
-        // ── WIRED: DLoop (arXiv:2610.07659) verify less often ────────────
-        // When DLoop is enabled, the speculative decoder can skip verification on
-        // some steps. The should_verify_spec() method is called by the spec path.
-        if (dloop_.enabled) {
-            (void)dloop_.should_verify();  // advance the verify counter
-        }
+        // The acceptance-rate EMA (fed by ds4_mtp_commit) sets the horizon K;
+        // when AMTP is enabled the draft chain length is clamped to it. The
+        // spec verifier stays authoritative, so this only changes how far we
+        // speculate, never which tokens are accepted.
+        if (amtp_.enabled && steps > 0)
+            steps = std::clamp(steps, 1, std::max(1, amtp_.horizon()));
         if (steps <= 0 || steps > 64 || pos0 < 0 || pos0 + steps > max_context)
             throw std::runtime_error("dense: invalid device decode chain");
         // Optional GPU duty-cycle cap (percent). Default 0 (no artificial throttle);
@@ -18728,10 +15763,6 @@ struct GenericRuntime::Impl {
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
                 if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
                 if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-                if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-                if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-                if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-                if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 for (int e = 0; e < E; ++e) {
                     if (counts[e] > 0) (void)cache->ensure_expert_vram(l, e);
                 }
@@ -19399,10 +16430,6 @@ struct GenericRuntime::Impl {
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
                 if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
                 if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-                if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-                if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-                if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-                if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 ROCMINFER_HIP_CHECK(hipMemsetAsync(moe_lat, 0, std::size_t(T) * ELAT * 4,
                                                 stream_h));
                 const float limit = c.swiglu_limits[static_cast<std::size_t>(l)];
@@ -19606,10 +16633,6 @@ struct GenericRuntime::Impl {
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
             if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             ROCMINFER_HIP_CHECK(hipMemsetAsync(moe_out, 0, std::size_t(T) * H * 4, stream_h));
             const std::uint64_t g_slice = std::uint64_t(EF) * meta_of(*w.ffn_gate_exps).row_bytes;
             const std::uint64_t u_slice = std::uint64_t(EF) * meta_of(*w.ffn_up_exps).row_bytes;
@@ -21635,10 +18658,6 @@ struct GenericRuntime::Impl {
                     edge0_observe(l, counts, static_cast<int>(counts.size()));
                     if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
                     if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-                    if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-                    if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-                    if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-                    if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 bool grouped_used = false;
                 if (!grouped_used && moe_grouped_ok && moe_dev_layers > 0 &&
                     std::getenv("ROCMINFER_RDNA2_DEVICE_MOE") != nullptr) {
@@ -22891,10 +19910,6 @@ struct GenericRuntime::Impl {
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
             if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             bool grouped_used = false;
             if (grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type, up_type,
                                       down_type, H, EF, routes)) {
@@ -23438,30 +20453,6 @@ struct GenericRuntime::Impl {
             float acceptance = static_cast<float>(accepted) /
                                static_cast<float>(batch.size());
             amtp_.observe_acceptance(acceptance);
-        }
-        // ── WIRED: OasisKV (arXiv:2608.08097) lookahead prefetch tracking ──
-        // Record how many prefetched positions were actually accepted.
-        if (oasis_.enabled) {
-            oasis_.observe_accept(accepted);
-        }
-        // ── WIRED: SpecStream (arXiv:2609.33184) KV reuse tracking ────────
-        // Track how much draft KV was reused by the target.
-        if (specstream_.enabled) {
-            specstream_.observe_stream(0, accepted);  // all accepted were reused
-        }
-        // ── WIRED: BitNest (arXiv:2610.02800) acceptance tracking ────────
-        if (bitnest_.enabled && !batch.empty()) {
-            bitnest_.observe_acceptance(accepted > 0, static_cast<int>(batch.size()));
-        }
-        // ── WIRED: SwitchSD (arXiv:2609.20186) draft source switching ────
-        if (switchsd_.enabled && !batch.empty()) {
-            float acceptance = static_cast<float>(accepted) /
-                               static_cast<float>(batch.size());
-            switchsd_.observe_acceptance(acceptance);
-        }
-        // ── WIRED: TLAR (arXiv:2610.07350) speculation result tracking ──
-        if (tlar_.enabled) {
-            tlar_.observe_result(accepted > 0);
         }
         if (!ds4_mtp_available || !ds4_mtp_active) return;
         Ds4Mtp& d = ds4_mtp;
@@ -24483,10 +21474,6 @@ struct GenericRuntime::Impl {
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
                 if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
                 if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-                if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-                if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-                if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-                if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 bool grouped_used = false;
                 if (ds2_grouped_ok) {
                     std::vector<std::int32_t> token_routes(routes);
@@ -25059,10 +22046,6 @@ struct GenericRuntime::Impl {
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
             if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             bool ds41_grouped_used = false;
             if (grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, ds41_gate_type,
                                       ds41_up_type, ds41_down_type, H, EF, routes)) {
@@ -25573,10 +22556,6 @@ struct GenericRuntime::Impl {
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
             if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             bool grouped_used = false;
             if (q3_grouped_ok) {
                 std::vector<std::int32_t> token_routes(routes);
@@ -26239,10 +23218,6 @@ struct GenericRuntime::Impl {
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
             if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
-            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
-            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
-            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
-            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             bool grouped_used = false;
             if (grouped_ok) {
                 std::vector<std::int32_t> token_routes(routes);
@@ -29147,23 +26122,12 @@ struct GenericRuntime::Impl {
         // and backend selection (TransitionDispatch).
         const bool is_decode = ids.size() <= 2;
         if (is_decode) {
-            if (transition_dispatch_.enabled)
-                transition_dispatch_.set_phase(TransitionDispatchState::Phase::DecodeSteady);
             if (disagg_quant_.enabled)
                 disagg_quant_.set_phase(DisaggQuantState::Phase::Decode);
-            if (tideway_.enabled)
-                tideway_.set_phase(true);
         } else {
-            if (transition_dispatch_.enabled)
-                transition_dispatch_.set_phase(TransitionDispatchState::Phase::Prefill);
             if (disagg_quant_.enabled)
                 disagg_quant_.set_phase(DisaggQuantState::Phase::Prefill);
-            if (tideway_.enabled)
-                tideway_.set_phase(false);
         }
-        // ── WIRED: LeastStale advance_step ────────────────────────────────
-        // Advance the step counter for stale-tracking on each forward pass.
-        least_stale_.advance_step();
         // ── WIRED: LosslessnessAudit ──────────────────────────────────────
         // Periodically flag that an audit should run (checked after logits).
         // Vulkan backend: dispatch to the SPIR-V compute forward path.
