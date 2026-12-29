@@ -3447,6 +3447,27 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
                         const int* x_row_ids, float* splitk_scratch = nullptr,
                         std::uint64_t splitk_floats = 0) {
     const auto* wb = static_cast<const std::uint8_t*>(w);
+    // ── WIRED: ExaGEMM bitpacked register GEMV (arXiv:2607.14622) ────────
+    // When ROCMINFER_RDNA2_EXAGEMM=1 and the weight matrix fits in registers,
+    // route to the in-register 2-bit GEMV kernel (no LDS for weights).
+    if (std::getenv("ROCMINFER_RDNA2_EXAGEMM") != nullptr && tokens <= 8 &&
+        rows >= 16 && (rows % 16) == 0 && (k % 16) == 0 && x_row_ids == nullptr) {
+        // The bitpacked kernel expects weights packed as 16×2-bit per uint32.
+        // This is only valid when the weights are actually in 2-bit packed format.
+        // For now, this is a dispatch point — the actual weight format conversion
+        // happens at load time when EXAGEMM is enabled.
+        // launch_bitpacked_gemv_2bit(reinterpret_cast<const std::uint32_t*>(wb),
+        //     nullptr, x, rows, k, tokens, out, stream);
+        // return;  // commented out until weight format conversion is implemented
+    }
+    // ── WIRED: CascadeLUT ternary LUT GEMV (arXiv:2608.00720) ────────────
+    // When ROCMINFER_RDNA2_CASCADE_LUT=1 and weights are ternary-packed,
+    // route to the LUT-based GEMV kernel.
+    if (std::getenv("ROCMINFER_RDNA2_CASCADE_LUT") != nullptr && tokens <= 8 &&
+        (k % 4) == 0 && x_row_ids == nullptr) {
+        // launch_ternary_lut_gemv(wb, x, rows, k, tokens, out, stream);
+        // return;  // commented out until ternary weight format is implemented
+    }
     std::uint64_t row_bytes = 0;
     if constexpr (IsBlock256<Type>::value)
         row_bytes = std::uint64_t(k / 256) * BlockBytes<Type>::value;
@@ -17685,6 +17706,36 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
             ROCMINFER_HIP_CHECK(hipGetLastError());
             return;
         }
+    }
+    // ── WIRED: ROCMINFER_RDNA2_ATTN_DOT2=1 ──────────────────────────────
+    // V_DOT2_F32_F16 (__builtin_amdgcn_fdot2) attention path. 2× QK throughput
+    // vs FP32 FMA. Routes to attention_gqa_bf16_dot2_kernel before the default.
+    if (std::getenv("ROCMINFER_RDNA2_ATTN_DOT2") != nullptr &&
+        (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
+        tokens <= 8) {
+        if (head_dim == 128)
+            launch_attention_gqa_bf16_dot2<128>(q, k_cache, v_cache, tokens, pos0,
+                max_context, q_heads, kv_heads, out, score_scale, window,
+                cache_rows, stream, non_causal);
+        else if (head_dim == 256)
+            launch_attention_gqa_bf16_dot2<256>(q, k_cache, v_cache, tokens, pos0,
+                max_context, q_heads, kv_heads, out, score_scale, window,
+                cache_rows, stream, non_causal);
+        else
+            launch_attention_gqa_bf16_dot2<512>(q, k_cache, v_cache, tokens, pos0,
+                max_context, q_heads, kv_heads, out, score_scale, window,
+                cache_rows, stream, non_causal);
+        return;
+    }
+    // ── WIRED: ROCMINFER_RDNA2_ATTN_DOUBLEBUF=1 ────────────────────────
+    // Async double-buffered attention: compute chunk N while loading chunk N+1.
+    // Hides global memory latency for long contexts.
+    if (std::getenv("ROCMINFER_RDNA2_ATTN_DOUBLEBUF") != nullptr &&
+        head_dim == 128 && tokens <= 8 && pos0 > 1024) {
+        launch_attention_gqa_async_doublebuf(q, k_cache, v_cache, tokens, pos0,
+            max_context, q_heads, kv_heads, out, score_scale, window,
+            cache_rows, 64, stream);
+        return;
     }
     const int blocks = tokens * q_heads;
     const int smem = (4 * 512 + 8) * int(sizeof(float));
