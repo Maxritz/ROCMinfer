@@ -11,6 +11,31 @@ tiled kernels have separate performance and parity checks. A bounded Qwen3.5
 the broader model matrix and controlled cold-versus-warm SSD study remain
 incomplete.
 
+## Latest same-command llama-bench comparison (user-reported)
+
+The latest comparison pasted into the project conversation used the same
+`llama-bench` command for the fast reference binary and ROCmInfer OFF route:
+
+| Llama 3.2 1B Q8_0 route | pp512 (tok/s) | tg128 (tok/s) |
+|---|---:|---:|
+| Fast reference `06a0bf671` | 6,851.34 | 109.40 |
+| ROCmInfer OFF | **7,082.61** | **108.58** |
+
+Against the separately user-provided llama.cpp reference (6,369 / 108.75), the
+OFF route is +11.2% in prefill and -0.2% in decode. Against the same-command
+fast reference it is +3.4% in prefill and -0.7% in decode. The requested
+thresholds against the supplied llama.cpp reference are 7,642.8 pp512 and
+163.13 tg128; this result misses both. The raw command output was pasted in
+conversation and is not currently checked in as a standalone log, so treat
+these figures as user-reported evidence rather than an independently rerun
+benchmark in this report.
+
+Do not merge these figures with the separate ROCmInfer-runner measurements
+below: those use a different timing path and prompt/context setup. The recorded
+runner log at `artifacts/benchmarks/benchmark-gfx1031-final-20261229/` reports
+5,742.2 prefill and 221.19 decode tok/s for its own five-run cases. The
+historical 224–225 tok/s recollection is not the latest matched result.
+
 ## Performance measured so far
 
 Llama 3.2 1B Instruct Q8_0, ROCMinfer runner, chunk 512, one warm-up and five
@@ -25,8 +50,8 @@ rather than controlled.
 | Previous ROCMinfer tiled schedule | 4,618.9 | 163.27 | 5 measured runs |
 | gfx1031 Q8 tile64 candidate | 5,760.2 | 163.38 | 5 measured runs |
 | Promoted auto tile64 (tokens >= 512), p512/n128 combined | 5,754.9 | 163.46 | 5 measured runs; prompt-conditioned decode, not standalone tg |
-| Standalone pp512, context 2048 | 5,799.9 | n/a | `benchmark-gfx1031-matched/pp512.log`, 5 measured runs |
-| Standalone tg128, context 512 | n/a | 221.51 | `benchmark-gfx1031-separated/tg128.log`, 5 measured runs |
+| Standalone pp512, context 2048 | 5,799.9 | n/a | `artifacts/benchmarks/benchmark-gfx1031-matched/pp512.log`, 5 measured runs |
+| Standalone tg128, context 512 | n/a | 221.51 | `artifacts/benchmarks/benchmark-gfx1031-separated/tg128.log`, 5 measured runs |
 | Supplied llama.cpp reference | 6,369 | 108.75 | User-provided baseline |
 | Requested +20% / +50% threshold | 7,642.8 | 163.125 | Arithmetic from supplied baseline |
 
@@ -42,8 +67,9 @@ The separated sweep measured these prompt-only prefill rates (context 2048 for
 p32–p2048; p4096 used context 8192): p32 3,437.0, p128 4,414.5, p512 5,799.9,
 p1024 5,379.2, p2048 4,594.1, and p4096 3,531.8 tok/s. Standalone decode at
 context 512 measured tg128 221.51, tg256 211.14, and tg512 194.66 tok/s.
-Full logs and exact command parameters are in `benchmark-gfx1031-matched/` and
-`benchmark-gfx1031-separated/`.
+Full logs and exact command parameters are in
+`artifacts/benchmarks/benchmark-gfx1031-matched/` and
+`artifacts/benchmarks/benchmark-gfx1031-separated/`.
 
 A separate short-context test (one prompt token, context 512, 128 generated
 tokens, warm-up plus five measured runs) reached 221.51 tok/s. That is near,
@@ -94,8 +120,10 @@ overrides, one route per process:
 
 The attention fallback and 32x32 dense tile are therefore rejected for this
 Llama p512 shape; no production dispatch was changed. Logs are in
-`benchmark-gfx1031-attn-default/`, `benchmark-gfx1031-attn-no-flash/`,
-`benchmark-gfx1031-attn-no-tile/`, and `benchmark-gfx1031-q8-tile32/`.
+`artifacts/benchmarks/benchmark-gfx1031-attn-default/`,
+`artifacts/benchmarks/benchmark-gfx1031-attn-no-flash/`,
+`artifacts/benchmarks/benchmark-gfx1031-attn-no-tile/`, and
+`artifacts/benchmarks/benchmark-gfx1031-q8-tile32/`.
 The large remaining prefill cost is still Q8 dense GEMM: the earlier trace
 attributed 94.22 ms of a 512-token prompt to 112 Q8 tiled GEMMs, compared with
 9.65 ms for attention. This screen establishes that dispatching to existing
@@ -124,7 +152,8 @@ below.
   sampled process peak was 2.68 GiB working set / 8.80 GiB private bytes. This
   demonstrates bounded host-tier expert loading from a mapped E: model, but
   does not prove physical disk reads (the Windows file cache may satisfy reads)
-  or cold-stream throughput. Logs are in `benchmark-gfx1031-streaming-current/`.
+  or cold-stream throughput. Logs are in
+  `artifacts/benchmarks/benchmark-gfx1031-streaming-current/`.
 - **Packed Neutrino target:** the 5.23-GB E: GGUF completed an actual p32
   target-only forward with the same 6-GiB VRAM / 8-GiB host limits and reported
   1.8 tok/s for this single-run prompt-only probe. Startup pinned 5,104 MiB in
@@ -144,7 +173,7 @@ below.
   reverse order gave 62.40 on and 62.01 off, with identical output IDs. The
   order-dependent first pair indicates cold/warm/cache effects dominate this
   tiny test; no transfer-stream speedup is accepted from it. Logs are in
-  `benchmark-gfx1031-copy-stream-current/`.
+  `artifacts/benchmarks/benchmark-gfx1031-copy-stream-current/`.
 
 ### Decode kernel/route follow-up (2026-12-29)
 
@@ -352,8 +381,9 @@ the non-graph device chain emitted identical IDs. The first sequential order
 (default then graph) measured 221.03 versus 229.85 tok/s; the reverse order
 (graph then default) measured 229.83 versus 221.30 tok/s. After adding the
 attention-geometry guard and rebuilding, the graph route still captured and
-measured 229.89 tok/s. Logs are in `benchmark-gfx1031-graph-chain-fixed/` and
-`benchmark-gfx1031-graph-chain-reverse/`.
+measured 229.89 tok/s. Logs are in
+`artifacts/benchmarks/benchmark-gfx1031-graph-chain-fixed/` and
+`artifacts/benchmarks/benchmark-gfx1031-graph-chain-reverse/`.
 
 This is a verified ~3.9% decode-route improvement over the adjacent default
 route, with exact token parity for this Llama test. It exceeds +50% relative to
@@ -373,13 +403,14 @@ greedy token for a basic end-to-end output check. The tiled64 route measured
 measured 2,877.8 tok/s, NT8 2,727.0 tok/s, and NT16 1,814.4 tok/s; all emitted
 token 220. NT8 is 5.2% slower than NT4 and NT16 is 36.9% slower. These schedules
 are rejected for this model/shape and remain opt-in; they do not replace the
-faster tiled64 default. Logs are in `benchmark-gfx1031-q8-nt512/`.
+faster tiled64 default. Logs are in
+`artifacts/benchmarks/benchmark-gfx1031-q8-nt512/`.
 
 The same tile64/tile128 comparison at p2048 (context 2048, chunk 512, one
 warm-up, five measured runs, prompt IDs `1..2048`) measured 4,566.3 tok/s for
 the normal tile64 route and 3,792.1 tok/s with `ROCMINFER_RDNA2_Q8_TILE64=0`.
 Tile64 retained a 20.4% lead at this longer shape. Logs are in
-`benchmark-gfx1031-q8-tile-pp2048/`.
+`artifacts/benchmarks/benchmark-gfx1031-q8-tile-pp2048/`.
 
 ### Fused RMSNorm/A8 and dual-A8 follow-up
 
@@ -393,13 +424,13 @@ produced first token 220. At standalone tg128 (one-token seed, context 512,
 same run policy), baseline/fused measured 221.30/220.94 tok/s and emitted
 identical 128-token outputs. The fused path is correct but showed no gain, so it
 remains opt-in and is not enabled by default. Logs are in
-`benchmark-gfx1031-fuse-norm-a8/`.
+`artifacts/benchmarks/benchmark-gfx1031-fuse-norm-a8/`.
 
 The existing A8_X2 option was also checked against its earlier p512 record:
 that run measured 1,690.4 tok/s, far below the ordinary tiled64 route near
 5,750 tok/s. No A8_X2 promotion is justified for dense Llama Q8_0 prefill;
 other model families/shapes remain unmeasured. Its log is
-`benchmark-gfx1031-a8x2/pp512.log`.
+`artifacts/benchmarks/benchmark-gfx1031-a8x2/pp512.log`.
 
 ### Dense decode graph group-size screen
 
@@ -417,7 +448,7 @@ measured runs: graph-8 measured 229.83 tok/s; graph-16 measured 231.12 and
 Generated IDs matched across all these routes. The roughly 0.6% graph-16 lead
 over graph-8 is too small to promote given run-order/thermal noise, so 8 remains
 the default and larger graphs are an opt-in experiment. Logs are in
-`benchmark-gfx1031-graph-steps/`.
+`artifacts/benchmarks/benchmark-gfx1031-graph-steps/`.
 
 The 64-step option also captured and preserved output IDs, but two sequential
 screenings measured 229.02 and 229.00 tok/s versus adjacent 32-step results of
@@ -433,7 +464,7 @@ for the generic HSACO kernel in isolated event timing. Whole-model tg128 A/B
 with identical output IDs measured 216.85 versus 215.71 tok/s in one order,
 then 217.46 versus 217.72 tok/s in reverse order. That is no repeatable
 end-to-end improvement, so the specialization and runtime knob were removed.
-Logs remain in `benchmark-gfx1031-q8-fixed-k2048/` as rejected-candidate
+Logs remain in `artifacts/benchmarks/benchmark-gfx1031-q8-fixed-k2048/` as rejected-candidate
 evidence; the standard HSACO route remains unchanged.
 
 ### Rejected 16-row large-vocabulary HSACO decode schedule
@@ -533,7 +564,7 @@ reported architecture `dflash` and are not counted as target failures; current
 script classification excludes them for the target sweep.
 
 Complete per-model rates, status, startup cache budgets, and log paths are in
-[`target-results.csv`](../../benchmark-gfx1031-model-matrix-p512-tg128/target-results.csv).
+[`target-results.csv`](../../artifacts/benchmarks/benchmark-gfx1031-model-matrix-p512-tg128/target-results.csv).
 Llama 3.2 1B Q8_0 measured 5,711.1 prefill / 165.58 decode tok/s in this
 single combined run. That p512 result is 10.3% below the supplied 6,369 tok/s
 reference and 25.3% below the 7,642.8 tok/s +20% target. Its combined-run
@@ -580,7 +611,7 @@ remained at its 8-GiB budget. This particular model/run stayed well below the
 24-GiB host-RAM ceiling and did not load the full 19.69-GB file into process
 memory. This is one model and a short prompt, not proof for every candidate or
 long-running cache-growth pattern. Logs and counter captures are under
-`benchmark-gfx1031-streaming-io-20261229/`.
+`artifacts/benchmarks/benchmark-gfx1031-streaming-io-20261229/`.
 
 ### Latest rebuilt-runner Llama repeat (2026-12-29)
 
@@ -592,7 +623,7 @@ measured runs. It measured 5,742.2 tok/s prefill (context 2048, chunk 512) and
 the +50% threshold against 108.75 tok/s (163.125 tok/s), but does not reach the
 user-recalled 225 tok/s result or the +50% target against the separate
 206.24 tok/s reference. Logs are in
-`benchmark-gfx1031-final-20261229/`.
+`artifacts/benchmarks/benchmark-gfx1031-final-20261229/`.
 
 ### Rebuilt-runner E: mapped streaming repeat (2026-12-29)
 
@@ -610,8 +641,8 @@ weights were routed through the host/VRAM tiers. The E: disk counter sampled
 zero during this quick repeat, so this run proves mapped-file/cache-tier
 streaming but not fresh physical SSD reads. Physical SSD reads were observed
 in the earlier first-pass test above. Logs are in
-`benchmark-gfx1031-streaming-current/qwen35-e-current-pp2-tg4.stdout.log` and
-`benchmark-gfx1031-streaming-current/qwen35-e-current-pp2-tg4.stderr.log`.
+`artifacts/benchmarks/benchmark-gfx1031-streaming-current/qwen35-e-current-pp2-tg4.stdout.log` and
+`artifacts/benchmarks/benchmark-gfx1031-streaming-current/qwen35-e-current-pp2-tg4.stderr.log`.
 
 ### Post-HSACO rebuild decode check (2026-12-29)
 

@@ -25,6 +25,9 @@ Read these first, in order:
 5. `docs/research/CPU_BACKEND_DESIGN.md`, `docs/MOE_STREAMING_REDESIGN.md`,
    and `docs/research/NEUTRINO2_SUPPORT.md` for the relevant portable and
    format-specific paths.
+6. `docs/archive/FULL_CODE_REVIEW_2026-12-27.md` only as historical audit
+   evidence. It is superseded and must not be treated as the current source of
+   truth.
 
 Other documents under `docs/research/` and `rdna2ref/` are references, design
 explorations, or historical notes. When they disagree, report the discrepancy;
@@ -128,6 +131,16 @@ Paste the following prompt into Arena.ai with this repository available:
 >    still missing. Use labels implemented, CPU-tested, GPU-test-required,
 >    unverified, or stale/contradicted. Prioritize correctness and resource
 >    safety before speculative performance work.
+>    Specifically reconcile every item from the archived full review's old
+>    remaining-work list: (a) MXFP4 grouped-MoE and dense small-N prefill,
+>    (b) bounded async `PrefillStager` integration and exact-ID streaming,
+>    (c) route readback/synchronization reduction, (d) missing attention/GDN/
+>    RoPE trace scopes and LDS accounting, (e) per-family A8/FP16-dot2 policy
+>    and prefill tiles, (f) attention tiling for non-BF16/family KV modes,
+>    (g) per-type Q4/Q5/Q6/MXFP4/Q8 decode kernels, and (h) DeepSeek4.1/Hy4
+>    artifact validation. For each, identify present implementation and tests,
+>    what changed since the archive, and what is still pending. Do not assume
+>    an old TODO is still missing or that a current implementation is proven.
 > 4. Identify one bounded, portable, CPU-testable pending item with clear
 >    acceptance criteria. Check whether it is already implemented. If it is
 >    genuinely missing and a safe implementation is possible, implement it and

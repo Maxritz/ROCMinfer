@@ -6,6 +6,15 @@
 **Review date:** 2026-12-27
 **Evidence convention:** `MEASURED` means a command was run and its output is quoted below; `STATIC` means confirmed from source; `PROBE NEEDED` means a conclusion requires a runtime/device test not yet performed; `FIXED` means changed in this working tree and verified by build/tests where possible.
 
+> **Historical snapshot — superseded.** This audit describes the repository as
+> reviewed on 2026-12-27, not the current checkout. It contains stale scores,
+> test counts, source-state conclusions, and pre-reorganization artifact paths.
+> Preserve it as audit history only. For current benchmark status use
+> `../research/GFX1031_VALIDATION_STATUS.md`; for current research/backlog use
+> `../research/IMPLEMENTATION_INDEX.md` and
+> `../research/REMAINING_IMPLEMENTATIONS.md`. The CPU-only reconciliation
+> instructions are in `../CPU_ONLY_AGENT_PACKET.md`.
+
 > This file is an audit plus the log of the fixes applied in this session. It is deliberately explicit about what is proven and what is not. Several correctness findings cannot be exercised by the currently available local artifacts; they are marked open and are not reported as tested.
 
 ---
