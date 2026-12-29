@@ -6,9 +6,18 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <filesystem>
+#include <system_error>
 
 int main(int argc, char** argv) {
-    const char* model = argc > 1 ? argv[1] : "D:/Llama-3.2-1B-Instruct-Q8_0.gguf";
+    const char* model = argc > 1 ? argv[1] : std::getenv("ROCMINFER_TEST_GGUF");
+    const bool explicit_path = model != nullptr;
+    if (model == nullptr) model = "D:/Llama-3.2-1B-Instruct-Q8_0.gguf";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(model, ec)) {
+        std::fprintf(stderr, "SKIP: GGUF model not found: %s\n", model);
+        return explicit_path ? 1 : 0;
+    }
     try {
         rocminfer::artifact::GgufFile gguf = rocminfer::artifact::parse_gguf_file(model);
         rocminfer::text::GgufTokenizer tok(gguf);

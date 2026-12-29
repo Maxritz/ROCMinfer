@@ -1,0 +1,38 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer XBuf { float xdata[]; };
+layout(std430, binding = 1) readonly buffer GainBuf { float gain[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float ydata[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+shared float sred[64];
+
+// RMSNorm rows: y[t][i] = x[t][i] * rsqrt(mean(x[t]^2) + eps) * gain[i].
+//   p0.x = tokens, p0.y = width, p2.x = eps bits. grid = (tokens, 1, 1).
+void main() {
+    const uint tokens = p0.x;
+    const uint width = p0.y;
+    const float eps = uintBitsToFloat(p2.x);
+    for (uint t = gl_WorkGroupID.x; t < tokens; t += gl_NumWorkGroups.x) {
+        const uint base = t * width;
+        float ss = 0.0;
+        for (uint i = gl_LocalInvocationID.x; i < width; i += 64u)
+            ss += xdata[base + i] * xdata[base + i];
+        sred[gl_LocalInvocationID.x] = ss;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (gl_LocalInvocationID.x < s)
+                sred[gl_LocalInvocationID.x] += sred[gl_LocalInvocationID.x + s];
+            barrier();
+        }
+        const float rinv = inversesqrt(sred[0] / float(width) + eps);
+        for (uint i = gl_LocalInvocationID.x; i < width; i += 64u)
+            ydata[base + i] = xdata[base + i] * rinv * gain[i];
+        barrier(); // reuse sred on the next strided token
+    }
+}

@@ -317,8 +317,8 @@ void GenericRuntime::Impl::init_qwen35d() {
             c.gdn_conv != 4)
             throw std::runtime_error("qwen35 dense: unsupported geometry");
         const int gdn_v_dim = c.gdn_v_heads * c.gdn_head_dim;
-        if ((c.hidden % 1024) != 0 || (gdn_v_dim % 1024) != 0 || (c.inter % 1024) != 0)
-            throw std::runtime_error("qwen35 dense: rotated widths must be multiples of 1024");
+        // (Rotated widths must be multiples of the Hadamard block; checked
+        // in the rotation-metadata branch below.)
         if (gguf.contains("prism.hadamard.gdn_v_grouped"))
             c.gdn_v_grouped =
                 gguf.value("prism.hadamard.gdn_v_grouped").require_bool("prism.hadamard.gdn_v_grouped");
@@ -331,44 +331,85 @@ void GenericRuntime::Impl::init_qwen35d() {
 
         // Hadamard metadata and signs. Prism-rotated artifacts carry them; a plain
         // GGUF of the same architecture runs without the activation rotations.
+        // Two artifact generations exist:
+        //  - block-1024 files (block_size 1024, sign_widths [hidden, gdn_v, inter]);
+        //  - Prism Bonsai-2B files (block_size 512, sign_widths [hidden, inter]):
+        //    only two sign tables because GDN_V == heads*head_dim == hidden for
+        //    that geometry, so the hidden table serves all three rotation sites.
+        // Both normalize to the unified device layout [hidden | gdn_v | inter]
+        // that qwen35d_forward_chunk reads via fixed offsets.
         if (gguf.contains("prism.hadamard.block_size") ||
             gguf.contains("prism.hadamard.sign_values")) {
             c.rotated = true;
-            if (!gguf.contains("prism.hadamard.block_size") ||
-                gguf.value("prism.hadamard.block_size").require_u64("prism.hadamard.block_size") !=
-                    1024)
-                throw std::runtime_error("qwen35 dense: expected Hadamard block 1024");
+            if (!gguf.contains("prism.hadamard.block_size"))
+                throw std::runtime_error("qwen35 dense: missing prism.hadamard.block_size");
+            const std::uint64_t blk =
+                gguf.value("prism.hadamard.block_size").require_u64("prism.hadamard.block_size");
+            if (blk != 512 && blk != 1024)
+                throw std::runtime_error("qwen35 dense: unsupported Hadamard block size");
+            c.hadamard_block = static_cast<int>(blk);
+            if ((c.hidden % c.hadamard_block) != 0 || (gdn_v_dim % c.hadamard_block) != 0 ||
+                (c.inter % c.hadamard_block) != 0)
+                throw std::runtime_error(
+                    "qwen35 dense: rotated widths must be multiples of the Hadamard block");
             {
             const auto& widths = gguf.value("prism.hadamard.sign_widths")
                                      .require_ints("prism.hadamard.sign_widths");
-            if (widths.size() != 3 || static_cast<int>(widths[0]) != c.hidden ||
-                static_cast<int>(widths[1]) != gdn_v_dim ||
-                static_cast<int>(widths[2]) != c.inter)
-                throw std::runtime_error("qwen35 dense: sign widths mismatch");
             const auto& signs = gguf.value("prism.hadamard.sign_values")
                                     .require_ints("prism.hadamard.sign_values");
-            const std::size_t sign_total =
-                static_cast<std::size_t>(c.hidden + gdn_v_dim + c.inter);
-            if (signs.size() != sign_total)
-                throw std::runtime_error("qwen35 dense: sign values length mismatch");
+            const std::size_t H = static_cast<std::size_t>(c.hidden);
+            const std::size_t GV = static_cast<std::size_t>(gdn_v_dim);
+            const std::size_t I = static_cast<std::size_t>(c.inter);
+            const std::size_t sign_total = H + GV + I;
             // The attention output Hadamard uses the GDN-V sign table in forward
             // (`signs_gdn`). Only widths equal to GDN_V have a valid sign region.
             if (c.heads * c.head_dim != gdn_v_dim)
                 throw std::runtime_error(
                     "qwen35 dense: rotated artifacts require heads*head_dim == gdn_v_dim");
             std::vector<float> host_signs(sign_total);
-            for (std::size_t i = 0; i < sign_total; ++i) {
-                const std::int64_t v = static_cast<std::int64_t>(signs[i]);
-                if (v != 1 && v != -1)
-                    throw std::runtime_error("qwen35 dense: sign values must be +-1");
-                host_signs[i] = static_cast<float>(v);
+            auto load_table = [&](std::size_t file_off, std::size_t dst_off, std::size_t n) {
+                if (file_off + n > signs.size())
+                    throw std::runtime_error("qwen35 dense: sign values length mismatch");
+                for (std::size_t i = 0; i < n; ++i) {
+                    const std::int64_t v = static_cast<std::int64_t>(signs[file_off + i]);
+                    if (v != 1 && v != -1)
+                        throw std::runtime_error("qwen35 dense: sign values must be +-1");
+                    host_signs[dst_off + i] = static_cast<float>(v);
+                }
+            };
+            if (widths.size() == 3) {
+                if (static_cast<int>(widths[0]) != c.hidden ||
+                    static_cast<int>(widths[1]) != gdn_v_dim ||
+                    static_cast<int>(widths[2]) != c.inter)
+                    throw std::runtime_error("qwen35 dense: sign widths mismatch");
+                if (signs.size() != sign_total)
+                    throw std::runtime_error("qwen35 dense: sign values length mismatch");
+                load_table(0, 0, H);
+                load_table(H, H, GV);
+                load_table(H + GV, H + GV, I);
+            } else if (widths.size() == 2) {
+                if (static_cast<int>(widths[0]) != c.hidden ||
+                    static_cast<int>(widths[1]) != c.inter || GV != H ||
+                    signs.size() != H + I)
+                    throw std::runtime_error(
+                        "qwen35 dense: two-table sign form requires sign_widths [hidden, inter] "
+                        "with gdn_v_dim == hidden");
+                load_table(0, 0, H);         // hidden table
+                load_table(0, H, GV);        // gdn_v aliases the hidden table (GV == H)
+                load_table(H, H + GV, I);    // inter table
+            } else {
+                throw std::runtime_error("qwen35 dense: sign widths mismatch");
             }
             q35d_sign_dev = DeviceBuffer::allocate(sign_total * 4, "q35d_signs");
-            PinnedBuffer pin = PinnedBuffer::allocate(sign_total * 4, 0);
-            std::memcpy(pin.data(), host_signs.data(), sign_total * 4);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(q35d_sign_dev.data(), pin.data(), sign_total * 4,
-                                            hipMemcpyHostToDevice, stream.handle()));
-            stream.synchronize();
+            if (cpu_backend_enabled() || vulkan_backend_enabled()) {
+                std::memcpy(q35d_sign_dev.data(), host_signs.data(), sign_total * 4);
+            } else {
+                PinnedBuffer pin = PinnedBuffer::allocate(sign_total * 4, 0);
+                std::memcpy(pin.data(), host_signs.data(), sign_total * 4);
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(q35d_sign_dev.data(), pin.data(), sign_total * 4,
+                                                hipMemcpyHostToDevice, stream.handle()));
+                stream.synchronize();
+            }
             }
         }
 
@@ -446,6 +487,14 @@ void GenericRuntime::Impl::init_qwen35d() {
                 w.k_cache = DeviceBuffer::allocate(kb, "q35d_k_cache");
                 w.v_cache = DeviceBuffer::allocate(vb, "q35d_v_cache");
                 kv_bytes += kb + vb;
+                // The Vulkan forward's attention shader reads F32 KV (the
+                // HIP path keeps the BF16 caches above).
+                if (vulkan_backend_enabled() && !generic_kv_rot4) {
+                    const std::size_t fb = std::size_t(max_context) * KV * sizeof(float);
+                    w.k_cache_f32 = DeviceBuffer::allocate(fb, "q35d_k_cache_f32");
+                    w.v_cache_f32 = DeviceBuffer::allocate(fb, "q35d_v_cache_f32");
+                    kv_bytes += 2 * fb;
+                }
             }
             w.ffn_gate = &tensor(p + "ffn_gate.weight");
             w.ffn_up = &tensor(p + "ffn_up.weight");
@@ -488,6 +537,8 @@ void GenericRuntime::Impl::init_qwen35d() {
             } else {
                 w.k_cache.zero(stream);
                 w.v_cache.zero(stream);
+                if (w.k_cache_f32.bytes()) w.k_cache_f32.zero(stream);
+                if (w.v_cache_f32.bytes()) w.v_cache_f32.zero(stream);
             }
         }
         stream.synchronize();

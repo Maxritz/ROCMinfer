@@ -5542,7 +5542,7 @@ void qsa_sparse_attention_int8_f32(const float* q, const std::uint8_t* k_cache,
 
 __launch_bounds__(256) __global__ void hadamard_f32_kernel(
     const float* __restrict__ in, const float* __restrict__ signs, float* __restrict__ out,
-    int tokens, int width, int blocks_per_row, bool inverse,
+    int tokens, int width, int block, int blocks_per_row, bool inverse,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     const int task = int(blockIdx.x);
@@ -5550,14 +5550,14 @@ __launch_bounds__(256) __global__ void hadamard_f32_kernel(
     const int b = task % blocks_per_row;
     if (t >= tokens) return;
     __shared__ float s[1024];
-    const int base_col = b * 1024;
-    for (int i = int(threadIdx.x); i < 1024; i += 256) {
+    const int base_col = b * block;
+    for (int i = int(threadIdx.x); i < block; i += 256) {
         float v = in[std::size_t(t) * width + base_col + i];
         if (!inverse) v *= signs[base_col + i];
         s[i] = v;
     }
     __syncthreads();
-    for (int len = 1; len < 1024; len <<= 1) {
+    for (int len = 1; len < block; len <<= 1) {
         for (int p = int(threadIdx.x); p < 512; p += 256) {
             const int blk = p / len;
             const int off = p % len;
@@ -5570,8 +5570,8 @@ __launch_bounds__(256) __global__ void hadamard_f32_kernel(
         }
         __syncthreads();
     }
-    const float inv = 1.0f / 32.0f;
-    for (int i = int(threadIdx.x); i < 1024; i += 256) {
+    const float inv = 1.0f / sqrtf(float(block));
+    for (int i = int(threadIdx.x); i < block; i += 256) {
         float v = s[i] * inv;
         if (inverse) v *= signs[base_col + i];
         out[std::size_t(t) * width + base_col + i] = v;
@@ -5595,15 +5595,17 @@ __launch_bounds__(256) __global__ void gdn_reorder_v_heads_kernel(
 }
 
 void hadamard_f32(const float* in, const float* signs, float* out, int tokens, int width,
-                  bool inverse, hipStream_t stream) {
+                  int block, bool inverse, hipStream_t stream) {
     if (tokens <= 0 || width <= 0) return;
-    if (width % 1024 != 0) throw std::invalid_argument("hadamard_f32: width % 1024 != 0");
-    const int blocks_per_row = width / 1024;
+    if (block <= 0 || (block & (block - 1)) != 0 || block > 1024)
+        throw std::invalid_argument("hadamard_f32: block must be a power of two <= 1024");
+    if (width % block != 0) throw std::invalid_argument("hadamard_f32: width % block != 0");
+    const int blocks_per_row = width / block;
     const unsigned grid = static_cast<unsigned>(tokens * blocks_per_row);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "qwen4_hadamard", grid, 1, 1, 256, 1, 1, 0,
         std::uint64_t(tokens) * width * 8ull, std::uint64_t(tokens) * width * 4ull);
-    hadamard_f32_kernel<<<grid, 256, 0, stream>>>(in, signs, out, tokens, width,
+    hadamard_f32_kernel<<<grid, 256, 0, stream>>>(in, signs, out, tokens, width, block,
                                                   blocks_per_row, inverse, ts.slot, ts.block_end);
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());

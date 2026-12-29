@@ -558,8 +558,9 @@ __launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_decode_kernel(
             }
         }
     } else if constexpr (Type == kQ2_0 || Type == kPQ2_0 || Type == kPTQ1_0 ||
+                         Type == kQ1_0 || Type == kPQ1_0 || Type == kPQ2_0M ||
                          Type == kIQ2_XXS_128 || Type == kIQ2_XS_128) {
-        constexpr int kBlockElems = Type == kQ2_0 ? 64 : 128;
+        constexpr int kBlockElems = (Type == kQ2_0 || Type == kPQ1_0) ? 64 : 128;
         constexpr int kBlockBytes = BlockBytes<Type>::value;
         if (row_active) {
             const int blocks = k / kBlockElems;
@@ -5985,20 +5986,19 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
 
     // Final merge across warps (warp 0)
     if (warp == 0) {
+        // Global max first, then rescale BOTH each warp's denominator share and
+        // its numerator accumulator by exp(part_m[w] - mm): part_out accumulators
+        // are expressed relative to their own warp max, so summing them raw
+        // (denominator rescaled only) corrupts the output whenever warp maxima
+        // differ.
         float mm = -INFINITY;
+        for (int w = 0; w < kMaxWarps; ++w)
+            if (part_l[w] > 0.0f) mm = fmaxf(mm, part_m[w]);
         float ll = 0.0f;
+        float wscale[kMaxWarps];
         for (int w = 0; w < kMaxWarps; ++w) {
-            if (part_l[w] > 0.0f) {
-                float w_scaled = part_m[w];
-                if (w_scaled > mm) {
-                    float alpha = expf(mm - w_scaled);
-                    ll = ll * alpha + part_l[w];
-                    mm = w_scaled;
-                } else {
-                    float ww = expf(w_scaled - mm);
-                    ll += part_l[w] * ww;
-                }
-            }
+            wscale[w] = (part_l[w] > 0.0f) ? expf(part_m[w] - mm) : 0.0f;
+            ll += part_l[w] * wscale[w];
         }
         float inv_l = (ll > 0.0f) ? (1.0f / ll) : 0.0f;
         const int d = lane;
@@ -6007,7 +6007,7 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
             if (dd < head_dim) {
                 float val = 0.0f;
                 for (int w = 0; w < kMaxWarps; ++w)
-                    val += part_out[w * kMaxD + dd];
+                    val += wscale[w] * part_out[w * kMaxD + dd];
                 out[(std::uint64_t(t) * q_heads + qh) * head_dim + dd] = val * inv_l;
             }
         }
@@ -10083,6 +10083,9 @@ void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const fl
     case kQ2_0: launch_matmul_type<kQ2_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kPQ2_0: launch_matmul_type<kPQ2_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kPTQ1_0: launch_matmul_type<kPTQ1_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
+    case kQ1_0: launch_matmul_type<kQ1_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
+    case kPQ1_0: launch_matmul_type<kPQ1_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
+    case kPQ2_0M: launch_matmul_type<kPQ2_0M>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kIQ2_XXS_128: launch_matmul_type<kIQ2_XXS_128>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kIQ2_XS_128: launch_matmul_type<kIQ2_XS_128>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kQ4_0_ROCMFP4: launch_matmul_type<kQ4_0_ROCMFP4>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
@@ -16837,6 +16840,9 @@ void dequant_rows_f32(std::uint32_t type, const void* src_dev, int rows, int row
     case kQ2_0: launch_dequant_rows<kQ2_0>(src_dev, rows, row_elems, out, stream); break;
     case kPQ2_0: launch_dequant_rows<kPQ2_0>(src_dev, rows, row_elems, out, stream); break;
     case kPTQ1_0: launch_dequant_rows<kPTQ1_0>(src_dev, rows, row_elems, out, stream); break;
+    case kQ1_0: launch_dequant_rows<kQ1_0>(src_dev, rows, row_elems, out, stream); break;
+    case kPQ1_0: launch_dequant_rows<kPQ1_0>(src_dev, rows, row_elems, out, stream); break;
+    case kPQ2_0M: launch_dequant_rows<kPQ2_0M>(src_dev, rows, row_elems, out, stream); break;
     case kIQ2_XXS_128: launch_dequant_rows<kIQ2_XXS_128>(src_dev, rows, row_elems, out, stream); break;
     case kIQ2_XS_128: launch_dequant_rows<kIQ2_XS_128>(src_dev, rows, row_elems, out, stream); break;
     case kQ4_0_ROCMFP4: launch_dequant_rows<kQ4_0_ROCMFP4>(src_dev, rows, row_elems, out, stream); break;
@@ -21469,20 +21475,19 @@ __launch_bounds__(128) __global__ void attention_gqa_async_doublebuf_kernel(
     __syncthreads();
 
     if (warp == 0) {
+        // Global max first, then rescale BOTH each warp's denominator share and
+        // its numerator accumulator by exp(part_m[w] - mm): part_out accumulators
+        // are expressed relative to their own warp max, so summing them raw
+        // (denominator rescaled only) corrupts the output whenever warp maxima
+        // differ.
         float mm = -INFINITY;
+        for (int w = 0; w < kMaxWarps; ++w)
+            if (part_l[w] > 0.0f) mm = fmaxf(mm, part_m[w]);
         float ll = 0.0f;
+        float wscale[kMaxWarps];
         for (int w = 0; w < kMaxWarps; ++w) {
-            if (part_l[w] > 0.0f) {
-                float w_scaled = part_m[w];
-                if (w_scaled > mm) {
-                    float alpha = expf(mm - w_scaled);
-                    ll = ll * alpha + part_l[w];
-                    mm = w_scaled;
-                } else {
-                    float ww = expf(w_scaled - mm);
-                    ll += part_l[w] * ww;
-                }
-            }
+            wscale[w] = (part_l[w] > 0.0f) ? expf(part_m[w] - mm) : 0.0f;
+            ll += part_l[w] * wscale[w];
         }
         float inv_l = (ll > 0.0f) ? (1.0f / ll) : 0.0f;
         const int d = lane;
@@ -21491,7 +21496,7 @@ __launch_bounds__(128) __global__ void attention_gqa_async_doublebuf_kernel(
             if (dd < head_dim) {
                 float val = 0.0f;
                 for (int w = 0; w < kMaxWarps; ++w)
-                    val += part_out[w * kMaxD + dd];
+                    val += wscale[w] * part_out[w * kMaxD + dd];
                 out[(std::uint64_t(t) * q_heads + qh) * head_dim + dd] = val * inv_l;
             }
         }

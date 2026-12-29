@@ -1,0 +1,124 @@
+#version 460
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer WBuf { uint wdata[]; };
+layout(std430, binding = 1) readonly buffer XBuf { float xdata[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float ydata[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+// Byte-exact little-endian loads from the weight buffer. wbase is the tensor's
+// byte offset inside the bound storage buffer (the allocator aligns it to 256).
+uint loadB8(uint base, uint i) {
+    uint word = wdata[(base + i) >> 2];
+    return (word >> (((base + i) & 3u) * 8u)) & 0xFFu;
+}
+uint loadB16(uint base, uint i) {
+    return loadB8(base, i) | (loadB8(base, i + 1u) << 8);
+}
+uint loadB32(uint base, uint i) {
+    return loadB8(base, i) | (loadB8(base, i + 1u) << 8) | (loadB8(base, i + 2u) << 16) |
+           (loadB8(base, i + 3u) << 24);
+}
+// IEEE half → float (matches host fp16_to_f32 incl. subnormals).
+float half2f(uint h) { return unpackHalf2x16(h).x; }
+
+shared float sA[32 * 32];
+shared float sW[32 * 33];
+
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 0u));
+    const float dmin = half2f(loadB16(wb, 2u));
+    const uint jj = j >> 6u;          // 0..3: 64-element group
+    const uint sub = (j >> 5u) & 1u;  // 0 = low nibbles, 1 = high nibbles
+    const uint l = j & 31u;
+    const uint j2 = 2u * jj + sub;
+    int sc, mn;
+    if (j2 < 4u) {
+        sc = int(loadB8(wb + 4u, j2) & 63u);
+        mn = int(loadB8(wb + 4u, j2 + 4u) & 63u);
+    } else {
+        sc = int((loadB8(wb + 4u, j2 + 4u) & 15u) | ((loadB8(wb + 4u, j2 - 4u) >> 6u) << 4u));
+        mn = int((loadB8(wb + 4u, j2 + 4u) >> 4u) | ((loadB8(wb + 4u, j2) >> 6u) << 4u));
+    }
+    const uint q = loadB8(wb + 48u + 32u * jj + l, 0u);
+    const uint hi = loadB8(wb + 16u + l, 0u);
+    const uint nib = (sub != 0u ? (q >> 4u) : (q & 15u)) +
+                     (((hi & (1u << (2u * jj + sub))) != 0u) ? 16u : 0u);
+    return d * float(sc) * float(nib) - dmin * float(mn);
+}
+
+// GEMM (prefill), the cooperative-matrix-free path: y[t][r] = dot(W[r], x[t])
+// for a block of 32 tokens x 32 weight rows. Weights are dequantized into
+// a shared tile ONCE per (row-block, K-block) and reused by all 32 tokens
+// in the block (the v1 GEMV re-read every weight from VRAM for every
+// token: prefill weight traffic = tokens * weights). Activations are
+// likewise staged once per K block. Each lane owns 1 token row x 8 weight
+// rows in registers (acc[8]) and FMAs over the K tile. No optional
+// extension is required: this is the fallback that runs when
+// VK_KHR_cooperative_matrix is absent, has no usable shape, or is
+// distrusted (AMD Windows driver on the RX 9070 XT).
+//   p0.x = weight base, p0.y = in_dim, p0.z = rows, p0.w = tokens,
+//   p1.x = blocks per row, p1.y = block bytes, p1.z = row stride,
+//   p1.w = elements per block, p3.x = log2(elements per block),
+//   p2.x = y row stride in floats (0 = compact rows).
+//   grid = (ceil(rows/32), ceil(tokens/32)). Edge tiles are zero-filled
+//   and epilogue stores are bounds-checked, so any rows/tokens/in_dim
+//   (in_dim a multiple of the block size, checked host-side) works.
+void main() {
+    const uint rows = p0.z;
+    const uint tokens = p0.w;
+    const uint in_dim = p0.y;
+    const uint bb = p1.y;
+    const uint stride = p1.z;
+    const uint be = p1.w;
+    const uint shift = p3.x;
+    const uint ystride = (p2.x != 0u) ? p2.x : rows;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint t0 = gl_WorkGroupID.y * 32u;
+    const uint r0 = gl_WorkGroupID.x * 32u;
+    const uint m = lane >> 2u;         // token row in tile (0..31)
+    const uint nbase = (lane & 3u) * 8u; // weight rows in tile (8 per lane)
+    float acc[8];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = 0.0;
+
+    for (uint k0 = 0u; k0 < in_dim; k0 += 32u) {
+        for (uint idx = lane; idx < 1024u; idx += 128u) {
+            const uint mm = idx >> 5u;
+            const uint kk = idx & 31u;
+            const uint tt = t0 + mm;
+            const uint kc = k0 + kk;
+            sA[idx] = (tt < tokens && kc < in_dim) ? xdata[tt * in_dim + kc] : 0.0;
+        }
+        for (uint idx = lane; idx < 1024u; idx += 128u) {
+            const uint nn = idx >> 5u;
+            const uint kk = idx & 31u;
+            const uint rr = r0 + nn;
+            const uint kc = k0 + kk;
+            float v = 0.0;
+            if (rr < rows && kc < in_dim) {
+                const uint wb = p0.x + rr * stride + ((kc >> shift) * bb);
+                v = dequant_elem(wb, kc & (be - 1u));
+            }
+            sW[nn * 33u + kk] = v;
+        }
+        barrier();
+        for (uint kk = 0u; kk < 32u; ++kk) {
+            const float a = sA[m * 32u + kk];
+            for (uint nn = 0u; nn < 8u; ++nn)
+                acc[nn] += a * sW[(nbase + nn) * 33u + kk];
+        }
+        barrier(); // tile reuse on the next K block
+    }
+
+    const uint tt = t0 + m;
+    if (tt < tokens) {
+        for (uint nn = 0u; nn < 8u; ++nn) {
+            const uint rr = r0 + nbase + nn;
+            if (rr < rows) ydata[tt * ystride + rr] = acc[nn];
+        }
+    }
+}

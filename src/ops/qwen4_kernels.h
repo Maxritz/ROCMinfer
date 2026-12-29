@@ -129,11 +129,12 @@ void scale_add_rows_f32(float* dst, const float* src, const float* scale, int to
 void mtp_stem_concat_f32(const float* e_norm, const float* h_norm, int tokens, int streams,
                          int hidden, float* out, hipStream_t stream);
 
-// Normalized 1024-block Sylvester Walsh-Hadamard with explicit signs, applied per width-channel
-// row. forward: out = H/32 * (signs * in); inverse: out = signs * (H/32 * in). width must be a
-// multiple of 1024.
+// Normalized block Sylvester Walsh-Hadamard with explicit signs, applied per width-channel
+// row over `block`-element segments (512 for Prism Bonsai-2B artifacts, 1024 for the
+// block-1024 Prism qwen35 artifacts). forward: out = H/sqrt(block) * (signs * in);
+// inverse: out = signs * (H/sqrt(block) * in). width must be a multiple of block.
 void hadamard_f32(const float* in, const float* signs, float* out, int tokens, int width,
-                  bool inverse, hipStream_t stream);
+                  int block, bool inverse, hipStream_t stream);
 // Reorder GDN value-head output from stored tiled order to grouped order for ssm_out columns:
 // grouped head h = (s % k_heads) * (v_heads / k_heads) + s / k_heads for stored tiled head s.
 void gdn_reorder_v_heads_f32(const float* in, float* out, int tokens, int k_heads, int v_heads,

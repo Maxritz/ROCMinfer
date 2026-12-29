@@ -50,6 +50,37 @@ constexpr const char* kRouteA16 = "a16-exact";
 
 } // namespace
 
+// Shared AdaptiveEngine construction for both the generic and registered qwen35
+// 2B paths: identical capability manifest, and URIM budget configured from
+// measured device facts instead of the factory-default guess.
+namespace {
+rocminfer::adaptive::CapabilityManifest default_capability_manifest(const std::string& fingerprint,
+                                                                    const std::string& arch) {
+    rocminfer::adaptive::CapabilityManifest m;
+    m.model_fingerprint = fingerprint;
+    m.arch = arch;
+    auto add = [&](const char* n, rocminfer::adaptive::CapabilityState st, const char* note) {
+        rocminfer::adaptive::Capability c; c.name = n; c.state = st; c.note = note; m.caps.push_back(c);
+    };
+    using S = rocminfer::adaptive::CapabilityState;
+    add("dense_matmul", S::Supported, "quantized i8/A8 path");
+    add("moe_streaming", S::Supported, "active experts only");
+    add("dense_in_ram", S::Supported, "host tier fallback");
+    add("kv_rot4", S::Supported, "ROT4 KV quant");
+    add("graph_capture", S::Experimental, "opt-in, ROCMINFER_RDNA2_GRAPH_CAPTURE=1");
+    return m;
+}
+
+void configure_urim_from_device(rocminfer::adaptive::AdaptiveEngine& adaptive, const Device& device) {
+    // Configure URIM budget from measured device facts (VRAM total,
+    // host RAM estimate, CPU threads). The default budget is a guess;
+    // this replaces it with the actual hardware envelope.
+    const auto& df = device.facts();
+    adaptive.configure_urim(df.vram_total, std::max<std::uint64_t>(df.vram_total * 4, 16ull << 30),
+                            0, static_cast<int>(std::thread::hardware_concurrency()));
+}
+} // namespace
+
 struct Rdna2Engine::Impl {
     EngineOptions options;
     Device device;
@@ -204,7 +235,12 @@ struct Rdna2Engine::Impl {
 
         const std::string arch =
             gguf.value("general.architecture").require_string("general.architecture");
+        // The registered Bonsai-2B engine is HIP-only; under the Vulkan
+        // backend the same file runs through the generic qwen35 path
+        // (qwen35d_forward_chunk_vulkan accepts the block-512 two-table
+        // Prism rotation form).
         const bool qwen35_registered_2b =
+            !vulkan_backend_enabled() &&
             families::family_kind(arch) == families::FamilyKind::qwen35 && gguf.contains("qwen35.block_count") &&
             gguf.value("qwen35.block_count").require_u64("qwen35.block_count") == 24 &&
             gguf.contains("qwen35.embedding_length") &&
@@ -218,29 +254,8 @@ struct Rdna2Engine::Impl {
             adaptive = std::make_unique<rocminfer::adaptive::AdaptiveEngine>(
                 options.model_path.string(), arch, fp);
             adaptive->load_hot(options.model_path.string() + ".adaptive.json");
-            // Configure URIM budget from measured device facts (VRAM total,
-            // host RAM estimate, CPU threads). The default budget is a guess;
-            // this replaces it with the actual hardware envelope.
-            {
-                const auto& df = device.facts();
-                adaptive->configure_urim(df.vram_total, std::max<std::uint64_t>(df.vram_total * 4, 16ull << 30),
-                                         0, static_cast<int>(std::thread::hardware_concurrency()));
-            }
-            adaptive->inspect_model([&]() {
-                rocminfer::adaptive::CapabilityManifest m;
-                m.model_fingerprint = fp;
-                m.arch = arch;
-                auto add = [&](const char* n, rocminfer::adaptive::CapabilityState s, const char* note) {
-                    rocminfer::adaptive::Capability c; c.name = n; c.state = s; c.note = note; m.caps.push_back(c);
-                };
-                using S = rocminfer::adaptive::CapabilityState;
-                add("dense_matmul", S::Supported, "quantized i8/A8 path");
-                add("moe_streaming", S::Supported, "active experts only");
-                add("dense_in_ram", S::Supported, "host tier fallback");
-                add("kv_rot4", S::Supported, "ROT4 KV quant");
-                add("graph_capture", S::Experimental, "opt-in, ROCMINFER_RDNA2_GRAPH_CAPTURE=1");
-                return m;
-            }());
+            configure_urim_from_device(*adaptive, device);
+            adaptive->inspect_model(default_capability_manifest(fp, arch));
             {
                 auto* a = adaptive.get();
                 generic->set_moe_route_observer([a](int layer, const int* experts, const float* scores, int n) {
@@ -342,22 +357,12 @@ struct Rdna2Engine::Impl {
 
         allocate_workspace();
         write_metadata();
+        const std::string fp = artifact::content_fingerprint(gguf);
         adaptive = std::make_unique<rocminfer::adaptive::AdaptiveEngine>(
-            options.model_path.string(), arch, artifact::content_fingerprint(gguf));
+            options.model_path.string(), arch, fp);
         adaptive->load_hot(options.model_path.string() + ".adaptive.json");
-        rocminfer::adaptive::CapabilityManifest m;
-        m.model_fingerprint = artifact::content_fingerprint(gguf);
-        m.arch = arch;
-        auto add = [&](const char* n, rocminfer::adaptive::CapabilityState s, const char* note) {
-            rocminfer::adaptive::Capability c; c.name = n; c.state = s; c.note = note; m.caps.push_back(c);
-        };
-        using S = rocminfer::adaptive::CapabilityState;
-        add("dense_matmul", S::Supported, "quantized i8/A8 path");
-        add("moe_streaming", S::Supported, "active experts only");
-        add("dense_in_ram", S::Supported, "host tier fallback");
-        add("kv_rot4", S::Supported, "ROT4 KV quant");
-        add("graph_capture", S::Experimental, "opt-in, ROCMINFER_RDNA2_GRAPH_CAPTURE=1");
-        adaptive->inspect_model(m);
+        configure_urim_from_device(*adaptive, device);
+        adaptive->inspect_model(default_capability_manifest(fp, arch));
     }
 
     ~Impl() {

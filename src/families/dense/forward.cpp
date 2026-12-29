@@ -170,7 +170,7 @@ void GenericRuntime::Impl::init_dense() {
                 inv[static_cast<std::size_t>(p)] /= factors[static_cast<std::size_t>(p)];
         }
         inv_freq_dev = DeviceBuffer::allocate(static_cast<std::size_t>(half) * 4, "inv_freq");
-        if (cpu_backend_enabled()) {
+        if (cpu_backend_enabled() || vulkan_backend_enabled()) {
             std::memcpy(inv_freq_dev.data(), inv.data(), inv.size() * 4);
         } else {
             PinnedBuffer pin = PinnedBuffer::allocate(inv.size() * 4, 0);
@@ -209,7 +209,9 @@ void GenericRuntime::Impl::init_dense() {
             dense_gather_w_dev = DeviceBuffer::allocate(routes * 4, "dense_gather_w");
         }
         std::uint64_t kv_bytes = 0;
-        const bool cpu_kv = cpu_backend_enabled();
+        // F32 KV cache in CPU and Vulkan modes (the Vulkan attention shader
+        // consumes F32, [pos][kv_heads][head_dim] layout).
+        const bool cpu_kv = cpu_backend_enabled() || vulkan_backend_enabled();
         for (int l = 0; l < c.layers; ++l) {
             rocminfer::families::dense::DenseLayer& w = dense_layers[static_cast<std::size_t>(l)];
             // CPU backend stores KV cache in F32 (4 bytes/elem) for accuracy and
@@ -290,6 +292,8 @@ void GenericRuntime::Impl::init_dense() {
         // Pre-pack every pinned Q8_0 weight tensor up front (one-time cost) instead
         // of lazily allocating + pre-packing on the first linear() call.
         auto prepack_tensor = [&](const GgufTensor* t) {
+            // Q8 prepacking only serves the HIP GEMM path.
+            if (vulkan_backend_enabled()) return;
             if (!t || t->dims.size() != 2) return;
             if (gemm_type_id(t->type) != 8u) return;
             const void* base = cache->pinned_tensor_ptr(*t);

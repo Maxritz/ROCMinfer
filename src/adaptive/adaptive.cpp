@@ -149,8 +149,11 @@ void Observer::routing_counts(std::vector<std::vector<int>>& out, int max_layers
 // ---------- MIP ----------
 namespace {
 std::string mip_basename(const std::string& value) {
-    std::string base = value;
-    try { base = std::filesystem::path(value).filename().string(); } catch (...) {}
+    // Handle both POSIX and Windows separators explicitly: the profile may
+    // carry a path produced on Windows while this runs on Linux (or vice
+    // versa), and std::filesystem::path only understands the native one.
+    const std::size_t cut = value.find_last_of("/\\");
+    std::string base = cut == std::string::npos ? value : value.substr(cut + 1);
     if (base.empty()) base = value;
     if (base.size() > 128) base.resize(128);
     return base;
@@ -742,14 +745,14 @@ void AdaptiveEngine::publish_event(const std::string& type, const std::string& p
 
 void AdaptiveEngine::configure_urim(std::uint64_t vram_total, std::uint64_t host_total,
                                     std::uint64_t nvme_total, int cpu_threads) {
-    // Replace the default budget with measured device facts. URIM's internal
-    // mutex protects budget_; we reconstruct with the new budget.
+    // Replace the default budget with measured device facts. URIM holds a mutex,
+    // so it is not move-assignable — reconfigure it in place.
     URIM::Budget b;
     b.vram = vram_total;
     b.host = host_total;
     b.nvme = nvme_total > 0 ? nvme_total : (256ull << 30);
     b.cpu_threads = cpu_threads;
-    urim_ = URIM(b);
+    urim_.reconfigure(b);
 }
 
 double AdaptiveEngine::verify_output(int layer, const float* host, const float* dev,

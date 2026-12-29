@@ -1,0 +1,97 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer WBuf { uint wdata[]; };
+layout(std430, binding = 1) readonly buffer XBuf { float xdata[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float ydata[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+// Byte-exact little-endian loads from the weight buffer. wbase is the tensor's
+// byte offset inside the bound storage buffer (the allocator aligns it to 256).
+uint loadB8(uint base, uint i) {
+    uint word = wdata[(base + i) >> 2];
+    return (word >> (((base + i) & 3u) * 8u)) & 0xFFu;
+}
+uint loadB16(uint base, uint i) {
+    return loadB8(base, i) | (loadB8(base, i + 1u) << 8);
+}
+uint loadB32(uint base, uint i) {
+    return loadB8(base, i) | (loadB8(base, i + 1u) << 8) | (loadB8(base, i + 2u) << 16) |
+           (loadB8(base, i + 3u) << 24);
+}
+// IEEE half → float (matches host fp16_to_f32 incl. subnormals).
+float half2f(uint h) { return unpackHalf2x16(h).x; }
+
+shared float sred[64];
+
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 208u));
+    const uint ip = j >> 7u;
+    const uint idx = 64u * ip + (j & 63u);
+    const uint b = loadB8(wb + idx, 0u);
+    const uint nib = ((j & 64u) != 0u) ? (b >> 4u) : (b & 15u);
+    const uint hi = (loadB8(wb + 128u + 32u * ip + (j & 31u), 0u) >> (2u * ((j >> 5u) & 3u))) & 3u;
+    const uint sb = loadB8(wb + 192u + (j >> 4u), 0u);
+    const int scale = int(sb) - ((sb >= 128u) ? 256 : 0);
+    return d * float(scale) * float(int(nib | (hi << 4u)) - 32);
+}
+
+// GEMV v2 (decode): y[t][r] = dot(weight_row_r, x[t]), element-parallel.
+//   One workgroup (64 lanes) per output row, strided over the grid. Lanes
+//   stride over K elements consecutively, so a warp touches ~2 weight
+//   cache lines instead of the v1 block-per-lane layout's 32 block-strided
+//   lines, and never re-reads a weight byte per token row it does not own.
+//   Activations are staged in shared memory once per K tile (1024 floats);
+//   each lane accumulates its strided elements via dequant_elem (the same
+//   per-element decode the dequant shaders use, so GEMV/GEMM/dequant agree
+//   bit-for-bit per element). Per-element block scale loads are uniform
+//   within a block, so they broadcast/L1-hit instead of costing a reload
+//   of the whole block per lane as in v1's block_dot.
+//   p0.x = weight base byte offset, p0.y = in_dim, p0.z = out rows,
+//   p1.x = blocks per row, p1.y = block bytes, p1.z = row stride bytes,
+//   p1.w = elements per block (32 or 256; both powers of two),
+//   p3.x = log2(elements per block), p2.x = y row stride in floats
+//   (0 = compact rows; nonzero writes y[t*ystride + r] for fused
+//   qkvz-style multi-projection buffers).
+//   grid.x = min(ceil(rows/64), 1024) workgroups striding over rows,
+//   grid.y = tokens.
+shared float sx[1024];
+
+void main() {
+    const uint rows = p0.z;
+    const uint bb = p1.y;
+    const uint stride = p1.z;
+    const uint be = p1.w;
+    const uint shift = p3.x;
+    const uint ystride = (p2.x != 0u) ? p2.x : rows;
+    const uint in_dim = p0.y;
+    const uint t = gl_GlobalInvocationID.y;
+    const uint lid = gl_LocalInvocationID.x;
+    for (uint r = gl_WorkGroupID.x; r < rows; r += gl_NumWorkGroups.x) {
+        float acc = 0.0;
+        for (uint k0 = 0u; k0 < in_dim; k0 += 1024u) {
+            const uint tile = min(1024u, in_dim - k0);
+            for (uint i = lid; i < tile; i += 64u)
+                sx[i] = xdata[t * in_dim + k0 + i];
+            barrier();
+            for (uint i = lid; i < tile; i += 64u) {
+                const uint k = k0 + i;
+                const uint wb = p0.x + r * stride + ((k >> shift) * bb);
+                acc += dequant_elem(wb, k & (be - 1u)) * sx[i];
+            }
+            barrier(); // sx reuse on the next K tile
+        }
+        sred[lid] = acc;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (lid < s) sred[lid] += sred[lid + s];
+            barrier();
+        }
+        if (lid == 0u) ydata[t * ystride + r] = sred[0];
+        barrier(); // reuse sred on the next strided row
+    }
+}

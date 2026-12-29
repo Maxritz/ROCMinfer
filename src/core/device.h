@@ -10,11 +10,24 @@
 
 namespace rocminfer {
 
+namespace vk {
+class Buffer;
+} // namespace vk
+
 // CPU backend mode: when ROCMINFER_CPU_BACKEND=1, all "device" allocations are
 // host memory, streams are no-ops, and HIP calls are bypassed. The forward path
 // uses the existing host (Zen3 AVX2) kernels for dequant + matmul. This enables
 // running models on CPU-only machines without a ROCm-capable GPU.
 [[nodiscard]] bool cpu_backend_enabled() noexcept;
+
+// Vulkan compute backend mode: when ROCMINFER_VULKAN_BACKEND=1, "device"
+// allocations live in Vulkan memory (host-visible + coherent on unified-memory
+// devices such as Intel Arc iGPUs, so DeviceBuffer::data() is a directly
+// addressable mapped pointer), streams/events are no-ops (every dispatch is
+// submitted and waited synchronously), and the dense forward path dispatches
+// SPIR-V compute kernels. Takes precedence over the CPU backend when both
+// environment variables are set.
+[[nodiscard]] bool vulkan_backend_enabled() noexcept;
 
 struct DeviceFacts {
     int device = 0;
@@ -50,7 +63,6 @@ public:
 
     [[nodiscard]] int id() const noexcept { return id_; }
     [[nodiscard]] const DeviceFacts& facts() const noexcept { return facts_; }
-    [[nodiscard]] hipStream_t raw_stream() const ;
 
     // Allocates a non-blocking stream owned by the caller through Stream.
     [[nodiscard]] std::unique_ptr<Stream> create_stream() const;
@@ -105,16 +117,29 @@ public:
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 
     static DeviceBuffer allocate(std::size_t bytes, const char* label);
+    // Vulkan discrete GPUs (RX 9070 XT class): device-local allocation that
+    // is NOT host-mapped (data() may be nullptr). Used for the weight pool,
+    // which is uploaded once through staging and only ever read by shaders.
+    // On UMA Vulkan devices and in CPU/HIP modes this is allocate().
+    static DeviceBuffer allocate_local(std::size_t bytes, const char* label);
     void release();
     void zero(const Stream& stream) const;
     [[nodiscard]] void* data() const noexcept { return ptr_; }
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
     [[nodiscard]] const std::string& label() const noexcept { return label_; }
     template <class T> [[nodiscard]] T* as() const noexcept { return static_cast<T*>(ptr_); }
+    // Vulkan backend: the backing Vulkan buffer when this allocation is
+    // Vulkan-resident (always in Vulkan mode), nullptr otherwise. Ordinary
+    // allocations are host-mapped (UMA or discrete BAR) so data() is a
+    // usable host pointer; allocate_local() on a discrete GPU is the one
+    // exception (data() == nullptr, shaders only).
+    [[nodiscard]] const vk::Buffer* vk_buffer() const noexcept { return vk_buf_.get(); }
+    [[nodiscard]] bool is_vulkan() const noexcept { return vk_buf_ != nullptr; }
 private:
     void* ptr_ = nullptr;
     std::size_t bytes_ = 0;
     std::string label_;
+    std::shared_ptr<vk::Buffer> vk_buf_;
 };
 
 // Pinned host buffer for bounded H2D staging / output ring probes.

@@ -985,63 +985,19 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                                const BpePipeline& pipeline, const TokenBytesMap& whole_tokens,
                                const BpeMergeTable& merge_rules,
                                const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
-                               BpeScratch& scratch, std::vector<std::size_t>* token_ends = nullptr,
-                               std::vector<BpeWordEnd>* word_ends = nullptr) {
+                               BpeScratch& scratch, std::vector<std::size_t>* token_ends,
+                               std::vector<BpeWordEnd>* word_ends, bool whole_token_fast_path) {
     if (normalized.empty()) { return true; }
     if (ids.size() == max_tokens) { return false; }
 
-    // Laguna's tokenizer first splits the text into newline runs and non-newline line
-    // bodies, then applies the word splitter to each piece. This keeps whitespace before a
-    // newline out of the newline token chunk exactly as the upstream pre-tokenizer does.
-    for (std::size_t seg_begin = 0; seg_begin < normalized.size();) {
-        std::size_t seg_end = normalized.size();
-        if (pipeline.split == BpeSplit::Laguna) {
-            if (normalized[seg_begin] == '\n') {
-                seg_end = seg_begin;
-                while (seg_end < normalized.size() && normalized[seg_end] == '\n') ++seg_end;
-            } else {
-                const std::size_t nl = normalized.find('\n', seg_begin);
-                if (nl != std::string_view::npos) seg_end = nl;
-            }
-        }
-        const std::string_view segment =
-            normalized.substr(seg_begin, seg_end - seg_begin);
-        for (std::size_t begin = 0; begin < segment.size();) {
-            const std::size_t end = next_word_end(pipeline.split, segment, begin);
-            const std::string_view word = segment.substr(begin, end - begin);
-            const std::size_t abs_begin = seg_begin + begin;
-            const std::size_t abs_end = seg_begin + end;
-            if (pipeline.ignore_merges) {
-                if (const auto found = whole_tokens.find(word); found != whole_tokens.end()) {
-                    ids.push_back(found->second);
-                    if (token_ends) token_ends->push_back(abs_end);
-                    if (ids.size() == max_tokens) return false;
-                    if (word_ends) word_ends->push_back({abs_end, ids.size()});
-                    begin = end;
-                    continue;
-                }
-            }
-            // SieveTok fast path (arXiv:2612.28884): >90% of regex-split pieces are
-            // already single vocabulary tokens. Try the whole-token lookup before
-            // entering the O(n log n) BPE merge loop. This is bit-exact for standard
-            // BPE: if the full word is in the vocab, the merge rules that created it
-            // during training will reproduce it via greedy rank-based merging, so the
-            // single-lookup ID matches the merge-loop output.
-            //
-            // The rare edge case (word in vocab but BPE splits it differently due to
-            // merge ordering) is caught by the verify_first_n mechanism below: the
-            // first N tokens of each encode are double-checked by running both paths
-            // and comparing. Mismatches disable the fast path for the rest of the call.
-            if (!pipeline.ignore_merges && whole_token_fast_path_) {
-                if (const auto found = whole_tokens.find(word); found != whole_tokens.end()) {
-                    ids.push_back(found->second);
-                    if (token_ends) token_ends->push_back(abs_end);
-                    if (ids.size() == max_tokens) return false;
-                    if (word_ends) word_ends->push_back({abs_end, ids.size()});
-                    begin = end;
-                    continue;
-                }
-            }
+    // Greedy BPE merge loop for one pre-split word. Extracted so the SieveTok fast path
+    // can verify itself against the merge loop (bit-exact by construction): the first
+    // sighting of a word runs both paths and caches the verdict per token id.
+    // Returns false when max_tokens is reached mid-word.
+    const auto merge_word = [&](std::string_view word, std::size_t abs_begin,
+                                std::size_t abs_end, std::vector<int>& out_ids,
+                                std::vector<std::size_t>* token_ends_out,
+                                std::vector<BpeWordEnd>* word_ends_out) {
         auto& nodes = scratch.nodes;
         nodes.clear();
         nodes.reserve(word.size());
@@ -1108,16 +1064,89 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
         }
         for (int node = nodes.empty() ? -1 : 0; node >= 0;
              node     = nodes[static_cast<std::size_t>(node)].next) {
-            ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
-            if (token_ends != nullptr) {
-                token_ends->push_back(abs_begin + nodes[static_cast<std::size_t>(node)].end);
+            out_ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
+            if (token_ends_out != nullptr) {
+                token_ends_out->push_back(abs_begin + nodes[static_cast<std::size_t>(node)].end);
             }
-            if (ids.size() == max_tokens) { return false; }
+            if (out_ids.size() == max_tokens) { return false; }
         }
-        if (word_ends != nullptr) {
-            word_ends->push_back(
-                BpeWordEnd{.normalized_offset = abs_end, .token_frontier = ids.size()});
+        if (word_ends_out != nullptr) {
+            word_ends_out->push_back(
+                BpeWordEnd{.normalized_offset = abs_end, .token_frontier = out_ids.size()});
         }
+        return true;
+    };
+
+    // Laguna's tokenizer first splits the text into newline runs and non-newline line
+    // bodies, then applies the word splitter to each piece. This keeps whitespace before a
+    // newline out of the newline token chunk exactly as the upstream pre-tokenizer does.
+    for (std::size_t seg_begin = 0; seg_begin < normalized.size();) {
+        std::size_t seg_end = normalized.size();
+        if (pipeline.split == BpeSplit::Laguna) {
+            if (normalized[seg_begin] == '\n') {
+                seg_end = seg_begin;
+                while (seg_end < normalized.size() && normalized[seg_end] == '\n') ++seg_end;
+            } else {
+                const std::size_t nl = normalized.find('\n', seg_begin);
+                if (nl != std::string_view::npos) seg_end = nl;
+            }
+        }
+        const std::string_view segment =
+            normalized.substr(seg_begin, seg_end - seg_begin);
+        for (std::size_t begin = 0; begin < segment.size();) {
+            const std::size_t end = next_word_end(pipeline.split, segment, begin);
+            const std::string_view word = segment.substr(begin, end - begin);
+            const std::size_t abs_begin = seg_begin + begin;
+            const std::size_t abs_end = seg_begin + end;
+            if (pipeline.ignore_merges) {
+                if (const auto found = whole_tokens.find(word); found != whole_tokens.end()) {
+                    ids.push_back(found->second);
+                    if (token_ends) token_ends->push_back(abs_end);
+                    if (ids.size() == max_tokens) return false;
+                    if (word_ends) word_ends->push_back({abs_end, ids.size()});
+                    begin = end;
+                    continue;
+                }
+            }
+            // SieveTok fast path (arXiv:2612.28884): >90% of regex-split pieces are
+            // already single vocabulary tokens. The whole-token lookup is only used when
+            // it is bit-exact with the greedy merge loop: the first sighting of a word
+            // on this thread runs both paths and caches the verdict per token id
+            // (0 = unknown, 1 = identical output, 2 = merge loop diverges). Verdicts are
+            // idempotent, so benign cross-thread races are impossible to observe: every
+            // thread computes the same verdict from the same immutable merge table.
+            // Any divergence (word in vocab but merge ordering produces a different
+            // sequence — legal for adversarial vocabs) permanently flips that token id to
+            // the merge loop, preserving bit-exactness by construction.
+            if (whole_token_fast_path && !pipeline.ignore_merges) {
+                if (const auto found = whole_tokens.find(word); found != whole_tokens.end()) {
+                    thread_local std::vector<unsigned char> verdict;
+                    const std::size_t vid = static_cast<std::size_t>(found->second);
+                    if (vid >= verdict.size()) verdict.resize(vid + 257, 0);
+                    unsigned char v = verdict[vid];
+                    if (v == 0) {
+                        std::vector<int> slow_ids;
+                        const bool complete =
+                            merge_word(word, abs_begin, abs_end, slow_ids, nullptr, nullptr);
+                        v = (complete && slow_ids.size() == 1 &&
+                             slow_ids.front() == found->second)
+                                ? 1
+                                : 2;
+                        verdict[vid] = v;
+                    }
+                    if (v == 1) {
+                        ids.push_back(found->second);
+                        if (token_ends) token_ends->push_back(abs_end);
+                        if (word_ends) word_ends->push_back({abs_end, ids.size()});
+                        if (ids.size() == max_tokens) { return false; }
+                        begin = end;
+                        continue;
+                    }
+                }
+            }
+            if (!merge_word(word, abs_begin, abs_end, ids, token_ends, word_ends)) {
+                return false;
+            }
         begin = end;
         }
         seg_begin = seg_end;
@@ -1135,7 +1164,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           const BpePipeline& pipeline, const TokenBytesMap& whole_tokens,
                           const BpeMergeTable& merge_rules,
                           const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
-                          BpeScratch& scratch) {
+                          BpeScratch& scratch, bool whole_token_fast_path) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
         for (const IndexedByteBoundary boundary : boundaries) {
@@ -1158,7 +1187,8 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     if (!append_normalized_bpe_ids(encoded.input_ids, normalized, pipeline, whole_tokens,
                                    merge_rules, byte_token_ids, max_tokens, scratch,
                                    has_internal_boundary ? &token_ends : nullptr,
-                                   has_internal_boundary ? &word_ends : nullptr)) {
+                                   has_internal_boundary ? &word_ends : nullptr,
+                                   whole_token_fast_path)) {
         return false;
     }
     const std::size_t token_end = encoded.input_ids.size();
@@ -1299,11 +1329,11 @@ Tokenizer::Tokenizer(TokenizerResources resources) try {
     }
     bpe_merge_rules_ = load_bpe_merge_rules(model, tokenizer_label, vocab_metadata.token_to_id);
     byte_token_ids_  = load_byte_token_ids(vocab_metadata.token_to_id);
-    if (pipeline_.ignore_merges) {
-        whole_token_ids_.reserve(vocab_metadata.occupied_ids.size());
-        for (const int id : vocab_metadata.occupied_ids)
-            whole_token_ids_.emplace(decoded_token_bytes_[static_cast<std::size_t>(id)], id);
-    }
+    // Whole-token lookup table: the ignore_merges (SPM-style) path uses it as the primary
+    // token source, and the SieveTok fast path uses it for standard BPE. Populated for both.
+    whole_token_ids_.reserve(vocab_metadata.occupied_ids.size());
+    for (const int id : vocab_metadata.occupied_ids)
+        whole_token_ids_.emplace(decoded_token_bytes_[static_cast<std::size_t>(id)], id);
 } catch (const Json::exception& error) {
 
     throw std::invalid_argument(std::string("invalid tokenizer resource: ") + error.what());
@@ -1353,7 +1383,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
                                  pipeline_, whole_token_ids_, bpe_merge_rules_, byte_token_ids_,
-                                 options.max_tokens, scratch);
+                                 options.max_tokens, scratch, whole_token_fast_path_);
         boundary_cursor = request_end;
         return complete;
     };

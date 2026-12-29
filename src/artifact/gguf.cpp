@@ -330,6 +330,7 @@ GgufTypeInfo gguf_type_info(std::uint32_t type) {
     case 34: return {"TQ1_0", 256, 54};
     case 35: return {"TQ2_0", 256, 66};
     case 40: return {"NVFP4", 64, 36};
+    case 41: return {"Q1_0", 128, 18};
     case 42: return {"Q2_0", 64, 18};
     case 100: return {"Q4_0_ROCMFP4", 32, 18};
     case 101: return {"Q4_0_ROCMFP4_FAST", 32, 17};
@@ -342,6 +343,8 @@ GgufTypeInfo gguf_type_info(std::uint32_t type) {
     case 117: return {"IQ2_XS_128", 128, 38};
     case 142: return {"PQ2_0", 128, 34};
     case 143: return {"PTQ1_0", 128, 28};
+    case 144: return {"PQ1_0", 64, 10};
+    case 145: return {"PQ2_0M", 128, 36};
     case 150: return {"Q4_K_NATIVE", 256, 148};
     default: return {"unknown", 0, 0};
     }
