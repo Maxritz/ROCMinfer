@@ -28,6 +28,10 @@ essentially flat versus the 108.75 tok/s reference (-0.2%). The targets are
 | ROCmInfer OFF route | **7,082.61** | **108.58** | User-reported same command; +3.4% / -0.7% vs fast reference |
 | Requested threshold vs llama.cpp reference | **7,642.8** | **163.13** | +20% prefill / +50% decode; neither met by the matched OFF result |
 
+The full readable **45-model results list** (42 successful screens, 3
+pre-inference failures), including per-model rates and caveats, is in
+[`artifacts/benchmarks/RESULTS_2026-12-29.md`](artifacts/benchmarks/RESULTS_2026-12-29.md).
+
 The `llama-bench` figures above were pasted into the project conversation; that
 exact output is not a standalone file under `artifacts/`. Separate ROCmInfer
 runner logs record 5,742.2 tok/s prefill and 221.19 tok/s decode for five-run
@@ -551,6 +555,7 @@ work-distribution experiment with an explicit fallback.
 | [`docs/CPU_ONLY_AGENT_PACKET.md`](docs/CPU_ONLY_AGENT_PACKET.md) | CPU test guidance, current doc map, Arena.ai review prompt |
 | [`docs/research/GFX1031_VALIDATION_STATUS.md`](docs/research/GFX1031_VALIDATION_STATUS.md) | Current evidence and GPU validation boundaries |
 | [`docs/research/REMAINING_IMPLEMENTATIONS.md`](docs/research/REMAINING_IMPLEMENTATIONS.md) | Research backlog; verify every item against source |
+| [`artifacts/benchmarks/RESULTS_2026-12-29.md`](artifacts/benchmarks/RESULTS_2026-12-29.md) | Readable 45-model screen, conditions, and caveats |
 | [`docs/research/IMPLEMENTATION_INDEX.md`](docs/research/IMPLEMENTATION_INDEX.md) | Full paper/project index — what was taken from each |
 | [`docs/RDNA2_OPTIMIZATION_WORKLOG.md`](docs/RDNA2_OPTIMIZATION_WORKLOG.md) | §43–44: per-kernel trace tables and measurements |
 | [`docs/MOE_STREAMING_REDESIGN.md`](docs/MOE_STREAMING_REDESIGN.md) | §8: shared MoE tier redesign |
