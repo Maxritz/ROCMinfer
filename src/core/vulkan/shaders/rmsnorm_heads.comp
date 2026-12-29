@@ -1,0 +1,38 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer HeadBuf { float xdata[]; };
+layout(std430, binding = 1) readonly buffer GainBuf { float gain[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+shared float sred[64];
+
+// Per-head RMSNorm (Muse QK norm), in place over [T][heads][head_dim].
+//   p0.x = tokens, p0.y = heads, p0.z = head_dim, p2.x = eps bits.
+void main() {
+    const uint heads = p0.y;
+    const uint head_dim = p0.z;
+    const float eps = uintBitsToFloat(p2.x);
+    const uint total = p0.x * heads;
+    for (uint idx = gl_WorkGroupID.x; idx < total; idx += gl_NumWorkGroups.x) {
+        const uint base = idx * head_dim;
+        float ss = 0.0;
+        for (uint i = gl_LocalInvocationID.x; i < head_dim; i += 64u)
+            ss += xdata[base + i] * xdata[base + i];
+        sred[gl_LocalInvocationID.x] = ss;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (gl_LocalInvocationID.x < s)
+                sred[gl_LocalInvocationID.x] += sred[gl_LocalInvocationID.x + s];
+            barrier();
+        }
+        const float rinv = inversesqrt(sred[0] / float(head_dim) + eps);
+        for (uint i = gl_LocalInvocationID.x; i < head_dim; i += 64u)
+            xdata[base + i] *= rinv * gain[i];
+        barrier(); // reuse sred on the next strided head
+    }
+}

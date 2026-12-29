@@ -1,0 +1,22 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer LBuf { float lg[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+// Logit post-processing over n elements: lg *= scale; lg = cap*tanh(lg/cap).
+//   p0.x = n, p2.x = scale bits, p2.y = softcap bits (0 = no cap).
+void main() {
+    const uint n = p0.x;
+    const float scale = uintBitsToFloat(p2.x);
+    const float cap = uintBitsToFloat(p2.y);
+    for (uint i = gl_GlobalInvocationID.x; i < n; i += gl_NumWorkGroups.x * 64u) {
+        float v = lg[i] * scale;
+        if (cap > 0.0) v = cap * tanh(v / cap);
+        lg[i] = v;
+    }
+}

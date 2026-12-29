@@ -1,5 +1,6 @@
 #include "core/device.h"
 #include "core/hip_check.h"
+#include "core/vulkan/vk_runtime.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -15,18 +16,39 @@ std::atomic<std::uint64_t> g_alloc_live_bytes{0};
 
 bool g_cpu_backend_initialized = false;
 bool g_cpu_backend = false;
+bool g_vulkan_backend_initialized = false;
+bool g_vulkan_backend = false;
 
-void init_cpu_backend() {
+bool env_truthy(const char* name) {
+    const char* env = std::getenv(name);
+    return env && *env && env[0] != '0';
+}
+
+void init_backends() {
     if (g_cpu_backend_initialized) return;
     g_cpu_backend_initialized = true;
-    const char* env = std::getenv("ROCMINFER_CPU_BACKEND");
-    g_cpu_backend = (env && *env && env[0] != '0');
+    g_vulkan_backend_initialized = true;
+    g_vulkan_backend = env_truthy("ROCMINFER_VULKAN_BACKEND");
+    // Vulkan takes precedence: its buffers are host-mapped like CPU mode, but
+    // the forward path must not take the CPU-only branches.
+    g_cpu_backend = !g_vulkan_backend && env_truthy("ROCMINFER_CPU_BACKEND");
+}
+
+// Everything is synchronous and host-addressable in both non-HIP backends.
+bool sync_backend() noexcept {
+    if (!g_cpu_backend_initialized) init_backends();
+    return g_cpu_backend || g_vulkan_backend;
 }
 } // namespace
 
 bool cpu_backend_enabled() noexcept {
-    if (!g_cpu_backend_initialized) init_cpu_backend();
+    if (!g_cpu_backend_initialized) init_backends();
     return g_cpu_backend;
+}
+
+bool vulkan_backend_enabled() noexcept {
+    if (!g_vulkan_backend_initialized) init_backends();
+    return g_vulkan_backend;
 }
 
 DeviceAllocationStats device_allocation_stats() noexcept {
@@ -39,6 +61,45 @@ DeviceAllocationStats device_allocation_stats() noexcept {
 }
 
 Device::Device(int device_id) : id_(device_id) {
+    if (vulkan_backend_enabled()) {
+        // Vulkan backend: bring up the compute runtime (throws with an
+        // actionable message when no usable device — e.g. no Vulkan driver —
+        // is present) and mirror its facts into DeviceFacts. Requires a
+        // host-visible coherent memory type (unified memory, as on Intel Arc
+        // iGPUs): DeviceBuffer::data() must be host-addressable.
+        vk::Runtime& rt = vk::Runtime::init();
+        const vk::RuntimeFacts& vf = rt.facts();
+        if (!vf.unified_memory)
+            throw std::runtime_error(
+                "Vulkan backend (v1) requires unified memory (a "
+                "DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT heap, e.g. Intel Arc "
+                "iGPU) but '" +
+                vf.device_name +
+                "' has none. Unset ROCMINFER_VULKAN_BACKEND to use the HIP "
+                "path, or set ROCMINFER_VK_DEVICE to a unified-memory device.");
+        facts_.device = 0;
+        facts_.name = vf.device_name;
+        facts_.gfx = "vulkan";
+        facts_.hip_runtime_version = 0;
+        facts_.hip_driver_version = int(vf.driver_version);
+        facts_.compute_units = 0;
+        facts_.warp_size = int(vf.subgroup_size ? vf.subgroup_size : 32u);
+        // UMA heap is shared system RAM; some drivers report 0 for iGPUs, in
+        // which case fall back to a conservative floor for budget planning.
+        facts_.vram_total = vf.local_heap_bytes ? vf.local_heap_bytes : (8ull << 30);
+        facts_.vram_free = facts_.vram_total;
+        facts_.l2_bytes = 0;
+        facts_.shared_block_bytes = 0;
+        facts_.max_threads_block = 0;
+        facts_.regs_block = 0;
+        facts_.can_map_host = true;
+        facts_.cooperative_launch = false;
+        facts_.clock_khz = 0;
+        facts_.mem_clock_khz = 0;
+        facts_.bus_width_bits = 0;
+        facts_.hsa_override = "";
+        return;
+    }
     if (cpu_backend_enabled()) {
         // CPU backend: no GPU required. Populate facts for a "virtual" device
         // so the rest of the engine (budget planning, trace) can proceed.
@@ -108,23 +169,23 @@ std::unique_ptr<Stream> Device::create_stream() const {
 }
 
 Stream::Stream(const Device&) {
-    if (!cpu_backend_enabled())
+    if (!sync_backend())
         ROCMINFER_HIP_CHECK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
 }
 Stream::~Stream() {
-    if (stream_ && !cpu_backend_enabled()) (void)hipStreamDestroy(stream_);
+    if (stream_ && !sync_backend()) (void)hipStreamDestroy(stream_);
 }
 void Stream::synchronize() const {
-    if (cpu_backend_enabled()) return; // everything is synchronous
+    if (sync_backend()) return; // everything is synchronous
     ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream_));
 }
 void Stream::wait_event(const Event& event) const {
-    if (cpu_backend_enabled()) return; // no-op
+    if (sync_backend()) return; // no-op
     ROCMINFER_HIP_CHECK(hipStreamWaitEvent(stream_, event.event_, 0));
 }
 
 Event::Event() {
-    if (cpu_backend_enabled()) {
+    if (sync_backend()) {
         event_ = nullptr; // CPU mode: events are no-ops (everything is synchronous)
     } else {
         ROCMINFER_HIP_CHECK(hipEventCreateWithFlags(&event_, hipEventDefault));
@@ -132,12 +193,12 @@ Event::Event() {
 }
 Event::Event(const Device&) : Event() {}
 Event::~Event() {
-    if (event_ && !cpu_backend_enabled()) (void)hipEventDestroy(event_);
+    if (event_ && !sync_backend()) (void)hipEventDestroy(event_);
 }
 Event::Event(Event&& other) noexcept : event_(other.event_) { other.event_ = nullptr; }
 Event& Event::operator=(Event&& other) noexcept {
     if (this != &other) {
-        if (event_ && !cpu_backend_enabled()) (void)hipEventDestroy(event_);
+        if (event_ && !sync_backend()) (void)hipEventDestroy(event_);
         event_ = other.event_;
         other.event_ = nullptr;
     }
@@ -145,22 +206,22 @@ Event& Event::operator=(Event&& other) noexcept {
 }
 void Event::record(const Stream& stream) const { record(stream.handle()); }
 void Event::record(hipStream_t stream) const {
-    if (cpu_backend_enabled()) return; // no-op
+    if (sync_backend()) return; // no-op
     ROCMINFER_HIP_CHECK(hipEventRecord(event_, stream));
 }
 void Event::synchronize() const {
-    if (cpu_backend_enabled()) return;
+    if (sync_backend()) return;
     ROCMINFER_HIP_CHECK(hipEventSynchronize(event_));
 }
 bool Event::ready() const {
-    if (cpu_backend_enabled()) return true;
+    if (sync_backend()) return true;
     hipError_t e = hipEventQuery(event_);
     if (e == hipSuccess) return true;
     if (e == hipErrorNotReady) return false;
     throw_hip(e, "hipEventQuery", __FILE__, __LINE__);
 }
 float Event::elapsed_ms(const Event& start) const {
-    if (cpu_backend_enabled()) return 0.0f;
+    if (sync_backend()) return 0.0f;
     float ms = 0.0f;
     ROCMINFER_HIP_CHECK(hipEventElapsedTime(&ms, start.event_, event_));
     return ms;
@@ -168,7 +229,8 @@ float Event::elapsed_ms(const Event& start) const {
 
 DeviceBuffer::~DeviceBuffer() { release(); }
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
-    : ptr_(other.ptr_), bytes_(other.bytes_), label_(std::move(other.label_)) {
+    : ptr_(other.ptr_), bytes_(other.bytes_), label_(std::move(other.label_)),
+      vk_buf_(std::move(other.vk_buf_)) {
     other.ptr_ = nullptr;
     other.bytes_ = 0;
 }
@@ -178,6 +240,7 @@ DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
         ptr_ = other.ptr_;
         bytes_ = other.bytes_;
         label_ = std::move(other.label_);
+        vk_buf_ = std::move(other.vk_buf_);
         other.ptr_ = nullptr;
         other.bytes_ = 0;
     }
@@ -188,7 +251,19 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
     b.label_ = label ? label : "";
     b.bytes_ = bytes;
     if (bytes) {
-        if (cpu_backend_enabled()) {
+        if (vulkan_backend_enabled()) {
+            // Vulkan backend: sub-allocate from the Vulkan allocator over
+            // unified memory; ptr_ is the persistently mapped host pointer.
+            vk::Runtime& rt = vk::Runtime::init();
+            vk::MemView view = rt.allocator().allocate(bytes, true, label);
+            if (!view.mapped)
+                throw std::runtime_error(
+                    "Vulkan backend: allocation is not host-mapped (requires a "
+                    "DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT memory type, e.g. "
+                    "Intel Arc iGPU unified memory)");
+            b.vk_buf_ = std::make_shared<vk::Buffer>(&rt.allocator(), view);
+            b.ptr_ = view.mapped;
+        } else if (sync_backend()) {
             // CPU backend: aligned host allocation (64-byte for AVX2 alignment).
             b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
             if (!b.ptr_) throw std::runtime_error("CPU backend: allocation failed");
@@ -203,8 +278,13 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
     return b;
 }
 void DeviceBuffer::release() {
-    if (ptr_) {
-        if (cpu_backend_enabled()) {
+    if (vk_buf_) {
+        // Vulkan backend: dropping the last handle returns the sub-allocation
+        // to the Vulkan allocator (the runtime singleton outlives us).
+        vk_buf_.reset();
+        ptr_ = nullptr;
+    } else if (ptr_) {
+        if (sync_backend()) {
             std::free(ptr_);
         } else {
             (void)hipFree(ptr_);
@@ -219,7 +299,7 @@ void DeviceBuffer::release() {
 }
 void DeviceBuffer::zero(const Stream& stream) const {
     if (ptr_ && bytes_) {
-        if (cpu_backend_enabled()) {
+        if (sync_backend()) {
             std::memset(ptr_, 0, bytes_);
         } else {
             ROCMINFER_HIP_CHECK(hipMemsetAsync(ptr_, 0, bytes_, stream.handle()));
@@ -252,7 +332,7 @@ PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
 }
 PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
     PinnedBuffer b;
-    if (cpu_backend_enabled()) {
+    if (sync_backend()) {
         b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
         if (!b.ptr_) throw std::runtime_error("CPU backend: pinned allocation failed");
         b.device_ptr_ = b.ptr_; // same pointer — no device/host split
@@ -270,7 +350,7 @@ PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
 }
 void PinnedBuffer::release() {
     if (ptr_) {
-        if (cpu_backend_enabled()) {
+        if (sync_backend()) {
             std::free(ptr_);
         } else {
             (void)hipHostFree(ptr_);
@@ -284,19 +364,19 @@ void PinnedBuffer::release() {
 
 void memcpy_h2d(void* dst, const void* src, std::size_t bytes, hipStream_t stream, bool async) {
     if (!bytes) return;
-    if (cpu_backend_enabled()) { std::memcpy(dst, src, bytes); return; }
+    if (sync_backend()) { std::memcpy(dst, src, bytes); return; }
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream));
     if (!async) ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream));
 }
 void memcpy_d2h(void* dst, const void* src, std::size_t bytes, hipStream_t stream, bool async) {
     if (!bytes) return;
-    if (cpu_backend_enabled()) { std::memcpy(dst, src, bytes); return; }
+    if (sync_backend()) { std::memcpy(dst, src, bytes); return; }
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, stream));
     if (!async) ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream));
 }
 void memcpy_d2d(void* dst, const void* src, std::size_t bytes, hipStream_t stream, bool async) {
     if (!bytes) return;
-    if (cpu_backend_enabled()) { std::memcpy(dst, src, bytes); return; }
+    if (sync_backend()) { std::memcpy(dst, src, bytes); return; }
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream));
     if (!async) ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream));
 }

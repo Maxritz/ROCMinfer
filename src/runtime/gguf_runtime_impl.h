@@ -38,6 +38,7 @@
 #include "artifact/mapped_file.h"
 #include "adaptive/routing_store.h"
 #include "core/hip_check.h"
+#include "core/vulkan/vk_ops.h"
 #include "core/decode_params.h"
 #include "ops/ggml_kernels.h"
 #include "ops/ggml_host.h"
@@ -692,7 +693,8 @@ public:
         while (done < t.nbytes) {
             const std::uint64_t chunk = std::min(stage_bytes, t.nbytes - done);
             files_.read_at(t.part, t.file_offset + done, stage.data(), chunk);
-            if (cpu_backend_enabled()) {
+            if (cpu_backend_enabled() || vulkan_backend_enabled()) {
+                // CPU and Vulkan (UMA) pools are host-mapped memory.
                 std::memcpy(dst + done, stage.data(), static_cast<std::size_t>(chunk));
             } else {
                 ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst + done, stage.data(), static_cast<std::size_t>(chunk),
@@ -764,9 +766,13 @@ public:
             if (!requant_blocks(src.type, dst_type, inbuf.data(),
                                 static_cast<std::uint8_t*>(outbuf.data()), n))
                 return false;
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst + out_off, outbuf.data(), out_len,
-                                            hipMemcpyHostToDevice, stream_.handle()));
-            stream_.synchronize();
+            if (cpu_backend_enabled() || vulkan_backend_enabled()) {
+                std::memcpy(dst + out_off, outbuf.data(), static_cast<std::size_t>(out_len));
+            } else {
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst + out_off, outbuf.data(), out_len,
+                                                hipMemcpyHostToDevice, stream_.handle()));
+                stream_.synchronize();
+            }
             done += n;
         }
         virt = src;
@@ -784,6 +790,9 @@ public:
         if (it == pinned_tensors_.end() || it->second.nbytes != t.nbytes) return nullptr;
         return it->second.ptr;
     }
+
+    // Backing pool of all pinned tensors (Vulkan backend views into it).
+    [[nodiscard]] const DeviceBuffer& pool_buffer() const noexcept { return pool_; }
 
     // True when `bytes` would still fit in the pinned dense region (256-byte aligned) without
     // evicting anything. Used to decide whether optional dense tensors can be pinned.
@@ -11805,7 +11814,7 @@ struct GenericRuntime::Impl {
                                         std::to_string(t.type));
         }
         dst = DeviceBuffer::allocate(host.size() * sizeof(float), t.name.c_str());
-        if (cpu_backend_enabled()) {
+        if (cpu_backend_enabled() || vulkan_backend_enabled()) {
             std::memcpy(dst.data(), host.data(), host.size() * sizeof(float));
             return;
         }
@@ -11845,7 +11854,7 @@ struct GenericRuntime::Impl {
         if (n <= 0) throw std::invalid_argument("invalid norm length");
         const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(float);
         dst = DeviceBuffer::allocate(bytes, "norm_ones");
-        if (cpu_backend_enabled()) {
+        if (cpu_backend_enabled() || vulkan_backend_enabled()) {
             std::vector<float> ones(static_cast<std::size_t>(n), 1.0f);
             std::memcpy(dst.data(), ones.data(), bytes);
             return;
@@ -16501,6 +16510,440 @@ struct GenericRuntime::Impl {
         }
     }
 
+    // --- Vulkan backend helpers -------------------------------------------
+    // View of a pinned weight tensor inside the pool (Vulkan buffer + byte
+    // offset); false when the tensor is not pinned or the pool is not
+    // Vulkan-resident.
+    [[nodiscard]] bool vk_pinned_view(const GgufTensor* t, const vk::Buffer*& buf,
+                                      std::uint32_t& byte_off) const {
+        buf = nullptr;
+        byte_off = 0;
+        if (!t || !cache) return false;
+        const void* p = cache->pinned_tensor_ptr(*t);
+        if (!p) return false;
+        const DeviceBuffer& pool = cache->pool_buffer();
+        if (!pool.is_vulkan() || !pool.vk_buffer()) return false;
+        const auto* base = static_cast<const std::uint8_t*>(pool.data());
+        const auto* ptr = static_cast<const std::uint8_t*>(p);
+        if (ptr < base || ptr >= base + pool.bytes()) return false;
+        buf = pool.vk_buffer();
+        byte_off = static_cast<std::uint32_t>(ptr - base);
+        return true;
+    }
+
+    // Host GEMV over the mmap with ggml_host.h kernels (identical math to the
+    // CPU backend's linear): used when a tensor is unpinned or has no shader.
+    // Activations live in mapped memory, so this composes with GPU ops.
+    void vk_linear_host(const GgufTensor* t, int rows, int in_dim, const float* input,
+                        int tokens, float* output) {
+        const auto* wgt = files.at(t->part, t->file_offset, t->nbytes);
+        const std::uint32_t wtype = gemm_type_id(t->type);
+        const auto info = artifact::gguf_type_info(wtype);
+        std::uint64_t row_bytes;
+        if (info.block_elems > 0)
+            row_bytes = std::uint64_t(in_dim / info.block_elems) * info.block_bytes;
+        else if (wtype == 1 || wtype == 30)
+            row_bytes = std::uint64_t(in_dim) * 2; // F16 / BF16
+        else
+            row_bytes = std::uint64_t(in_dim) * 4; // F32
+        std::vector<float> wvals(static_cast<std::size_t>(in_dim));
+        for (int tok = 0; tok < tokens; ++tok) {
+            const float* in_row = input + std::size_t(tok) * in_dim;
+            float* out_row = output + std::size_t(tok) * rows;
+            for (int r = 0; r < rows; ++r) {
+                const std::uint8_t* wrow = wgt + std::uint64_t(r) * row_bytes;
+                float val = 0.0f;
+                if (!ops::host::dot_stored_row(wtype, wrow, in_row, in_dim, val)) {
+                    if (ops::host::dequant_row_host(wtype, wrow, in_dim, wvals.data())) {
+                        for (int i = 0; i < in_dim; ++i)
+                            val += wvals[static_cast<std::size_t>(i)] * in_row[i];
+                    } else {
+                        throw std::runtime_error("Vulkan backend: unsupported weight quant type " +
+                                                 std::to_string(wtype) + " in linear layer");
+                    }
+                }
+                out_row[static_cast<std::size_t>(r)] = val;
+            }
+        }
+    }
+
+    // Vulkan-backend linear: out[t][r] = W[r] · x[t]. GPU GEMV when the tensor
+    // is pinned in the weight pool, has a shader, and fits the SSBO range
+    // limit; host dot over the mmap otherwise.
+    void vk_linear(const GgufTensor* t, int rows, int in_dim, const DeviceBuffer& xdb,
+                   std::uint32_t xoff, int tokens, const DeviceBuffer& ydb, std::uint32_t yoff) {
+        const std::uint32_t wtype = gemm_type_id(t->type);
+        vk::QuantInfo qi;
+        const std::uint64_t row_bytes = vk::vk_row_bytes(wtype, std::uint32_t(in_dim));
+        const vk::Buffer* wbuf = nullptr;
+        std::uint32_t woff = 0;
+        if (row_bytes > 0 && vk::vk_quant_info(wtype, qi) && t->nbytes <= (128ull << 20) &&
+            vk_pinned_view(t, wbuf, woff) && xdb.vk_buffer() && ydb.vk_buffer()) {
+            vk::Runtime& rt = vk::Runtime::init();
+            vk::op_gemv(rt, qi, *wbuf, woff, std::uint32_t(rows), std::uint32_t(in_dim),
+                        std::uint32_t(row_bytes), *xdb.vk_buffer(), xoff, std::uint32_t(tokens),
+                        *ydb.vk_buffer(), yoff);
+            return;
+        }
+        vk_linear_host(t, rows, in_dim, xdb.as<float>() + xoff, tokens, ydb.as<float>() + yoff);
+    }
+
+    // Dense-family forward on the Vulkan compute backend. Mirrors
+    // dense_forward_chunk_cpu op-for-op; hot ops (GEMV, norms, RoPE,
+    // attention, activations) dispatch SPIR-V kernels, and everything else
+    // (MoE routing/experts, unpinned or unsupported tensors) runs the host
+    // ggml_host.h kernels over the mapped buffers — valid because every
+    // dispatch is submitted and waited synchronously.
+    void dense_forward_chunk_vulkan(const std::vector<int>& ids, int pos0) {
+        const auto& c = dense;
+        const int T = static_cast<int>(ids.size());
+        if (T <= 0) return;
+        if (pos0 < 0 || pos0 + T > max_context)
+            throw std::runtime_error("dense_vulkan: position exceeds max_context");
+        const int H = c.hidden;
+        const int Q = c.heads * c.head_dim;
+        const int KV = c.kv_heads * c.head_dim;
+        const int FF = c.inter;
+        const int E = c.experts;
+        const int topk = c.top_k;
+        vk::Runtime& rt = vk::Runtime::init();
+
+        // --- Embedding lookup ---
+        {
+            const std::uint32_t emb_type = gemm_type_id(dense_tok_embd->type);
+            const int emb_elems = static_cast<int>(dense_tok_embd->dims[0]);
+            vk::QuantInfo qi;
+            const std::uint64_t row_bytes_vk = vk::vk_row_bytes(emb_type, std::uint32_t(emb_elems));
+            const vk::Buffer* ebuf = nullptr;
+            std::uint32_t eoff = 0;
+            const bool gpu_emb = row_bytes_vk > 0 && vk::vk_quant_info(emb_type, qi) &&
+                                 dense_tok_embd->nbytes <= (128ull << 20) &&
+                                 vk_pinned_view(dense_tok_embd, ebuf, eoff) && x_buf.vk_buffer();
+            if (gpu_emb) {
+                for (int t = 0; t < T; ++t) {
+                    const int id = ids[static_cast<std::size_t>(t)];
+                    if (id < 0) throw std::out_of_range("dense_vulkan: token id < 0");
+                    vk::op_dequant_one(rt, qi, *ebuf,
+                                       eoff + std::uint32_t(std::uint64_t(id) * row_bytes_vk),
+                                       std::uint32_t(emb_elems), std::uint32_t(row_bytes_vk),
+                                       *x_buf.vk_buffer(), std::uint32_t(t) * std::uint32_t(H));
+                }
+            } else {
+                const auto info = artifact::gguf_type_info(dense_tok_embd->type);
+                std::uint64_t row_bytes;
+                if (info.block_elems > 0)
+                    row_bytes = std::uint64_t(emb_elems / info.block_elems) * info.block_bytes;
+                else
+                    row_bytes = std::uint64_t(emb_elems) * (emb_type == 1 ? 2 : (emb_type == 30 ? 2 : 4));
+                auto* x = x_buf.as<float>();
+                for (int t = 0; t < T; ++t) {
+                    const int id = ids[static_cast<std::size_t>(t)];
+                    if (id < 0) throw std::out_of_range("dense_vulkan: token id < 0");
+                    const auto* row = files.at(dense_tok_embd->part,
+                        dense_tok_embd->file_offset + std::uint64_t(id) * row_bytes, row_bytes);
+                    float* xt = x + std::size_t(t) * H;
+                    if (!ops::host::dequant_row_host(emb_type, row, emb_elems, xt))
+                        throw std::runtime_error("Vulkan backend: unsupported embedding quant type " +
+                                                 std::to_string(emb_type));
+                }
+            }
+        }
+        // Muse embedding RMSNorm (weightless, uses ones)
+        if (c.muse) {
+            vk::op_rmsnorm(rt, *x_buf.vk_buffer(), 0, *dense_embed_ones_dev.vk_buffer(), 0,
+                           *x_buf.vk_buffer(), 0, std::uint32_t(T), std::uint32_t(H), c.eps);
+        }
+
+        // Host attention fallback (head_dim > 128 exceeds the shader's shared cap).
+        auto attention_host = [&](const float* q_in, const float* kc, const float* vc,
+                                  int T_tokens, int pos_start, int n_heads, int kv_heads,
+                                  int head_dim, float* out, int window) {
+            const int kv_group = n_heads / kv_heads;
+            for (int t = 0; t < T_tokens; ++t) {
+                for (int h = 0; h < n_heads; ++h) {
+                    const int kv_h = h / kv_group;
+                    const float* qt = q_in + std::size_t(t * n_heads + h) * head_dim;
+                    float* out_head = out + std::size_t(t * n_heads + h) * head_dim;
+                    const int max_pos = pos_start + t;
+                    const int min_pos = (window > 0) ? std::max(0, max_pos - window + 1) : 0;
+                    const int n_scores = max_pos - min_pos + 1;
+                    std::vector<float> scores(static_cast<std::size_t>(n_scores));
+                    float max_score = -INFINITY;
+                    for (int p = min_pos; p <= max_pos; ++p) {
+                        const float* kt = kc + std::size_t(p * kv_heads + kv_h) * head_dim;
+                        float s = 0.0f;
+                        for (int d = 0; d < head_dim; ++d) s += qt[d] * kt[d];
+                        s /= std::sqrt(float(head_dim));
+                        scores[static_cast<std::size_t>(p - min_pos)] = s;
+                        if (s > max_score) max_score = s;
+                    }
+                    float sum = 0.0f;
+                    for (int p = 0; p < n_scores; ++p) {
+                        scores[static_cast<std::size_t>(p)] =
+                            std::exp(scores[static_cast<std::size_t>(p)] - max_score);
+                        sum += scores[static_cast<std::size_t>(p)];
+                    }
+                    const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+                    for (int d = 0; d < head_dim; ++d) out_head[d] = 0.0f;
+                    for (int p = min_pos; p <= max_pos; ++p) {
+                        const float w = scores[static_cast<std::size_t>(p - min_pos)] * inv_sum;
+                        const float* vt = vc + std::size_t(p * kv_heads + kv_h) * head_dim;
+                        for (int d = 0; d < head_dim; ++d) out_head[d] += w * vt[d];
+                    }
+                }
+            }
+        };
+
+        // --- Layer loop ---
+        for (int l = 0; l < c.layers; ++l) {
+            const auto& w = dense_layers[static_cast<std::size_t>(l)];
+            const auto& xb = *x_buf.vk_buffer();
+            const auto& nb = *norm_buf.vk_buffer();
+            const auto& qb = *dense_q_buf.vk_buffer();
+            const auto& kb_buf = *dense_k_buf.vk_buffer();
+            const auto& vb_buf = *dense_v_buf.vk_buffer();
+            const auto& ab = *dense_attn_out_buf.vk_buffer();
+            const auto& pb = *proj_buf.vk_buffer();
+            const auto& gb = *dense_gate_buf.vk_buffer();
+            const auto& ub = *dense_up_buf.vk_buffer();
+            const auto& fb = *ffn_out_buf.vk_buffer();
+
+            // Attention RMSNorm
+            vk::op_rmsnorm(rt, xb, 0, *w.attn_norm_dev.vk_buffer(), 0, nb, 0,
+                           std::uint32_t(T), std::uint32_t(H), c.eps);
+
+            // Q/K/V projection
+            vk_linear(w.attn_q, Q, H, norm_buf, 0, T, dense_q_buf, 0);
+            vk_linear(w.attn_k, KV, H, norm_buf, 0, T, dense_k_buf, 0);
+            vk_linear(w.attn_v, KV, H, norm_buf, 0, T, dense_v_buf, 0);
+
+            // Q/K/V biases (Qwen2): tiny per-token adds on mapped memory.
+            if (c.has_q_bias && w.attn_q_bias && w.q_bias_dev.data()) {
+                const float* bias = w.q_bias_dev.as<float>();
+                float* q = dense_q_buf.as<float>();
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < Q; ++i) q[std::size_t(t) * Q + i] += bias[i];
+            }
+            if (c.has_k_bias && w.attn_k_bias && w.k_bias_dev.data()) {
+                const float* bias = w.k_bias_dev.as<float>();
+                float* k = dense_k_buf.as<float>();
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < KV; ++i) k[std::size_t(t) * KV + i] += bias[i];
+            }
+            if (c.has_v_bias && w.attn_v_bias && w.v_bias_dev.data()) {
+                const float* bias = w.v_bias_dev.as<float>();
+                float* v = dense_v_buf.as<float>();
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < KV; ++i) v[std::size_t(t) * KV + i] += bias[i];
+            }
+
+            // Muse per-head QK norm (before RoPE)
+            if (c.muse && w.attn_q_norm && w.attn_k_norm) {
+                vk::op_rmsnorm_heads(rt, qb, 0, *w.q_norm_dev.vk_buffer(), 0,
+                                     std::uint32_t(T), std::uint32_t(c.heads),
+                                     std::uint32_t(c.head_dim), c.eps);
+                vk::op_rmsnorm_heads(rt, kb_buf, 0, *w.k_norm_dev.vk_buffer(), 0,
+                                     std::uint32_t(T), std::uint32_t(c.kv_heads),
+                                     std::uint32_t(c.head_dim), c.eps);
+            }
+
+            // RoPE (Muse: SWA layers only)
+            const bool rope_interleaved = !(c.qwen2 || c.bitnet);
+            const bool muse_rope = !c.muse || w.swa;
+            if (muse_rope) {
+                vk::op_rope(rt, qb, 0, *inv_freq_dev.vk_buffer(), 0, std::uint32_t(T),
+                            std::uint32_t(c.heads), std::uint32_t(c.head_dim),
+                            std::uint32_t(pos0), std::uint32_t(c.rope_dim), rope_interleaved);
+                vk::op_rope(rt, kb_buf, 0, *inv_freq_dev.vk_buffer(), 0, std::uint32_t(T),
+                            std::uint32_t(c.kv_heads), std::uint32_t(c.head_dim),
+                            std::uint32_t(pos0), std::uint32_t(c.rope_dim), rope_interleaved);
+            }
+
+            // KV cache store (F32) + attention
+            {
+                const int window = (c.muse && w.swa) ? c.window : 0;
+                vk::op_scatter_kv(rt, kb_buf, 0, *w.k_cache.vk_buffer(), std::uint32_t(pos0),
+                                  std::uint32_t(KV), std::uint32_t(T));
+                vk::op_scatter_kv(rt, vb_buf, 0, *w.v_cache.vk_buffer(), std::uint32_t(pos0),
+                                  std::uint32_t(KV), std::uint32_t(T));
+                if (c.head_dim <= 128) {
+                    vk::op_attention(rt, qb, 0, *w.k_cache.vk_buffer(), *w.v_cache.vk_buffer(),
+                                     ab, 0, std::uint32_t(T), std::uint32_t(c.heads),
+                                     std::uint32_t(c.kv_heads), std::uint32_t(c.head_dim),
+                                     std::uint32_t(pos0), std::uint32_t(window));
+                } else {
+                    attention_host(dense_q_buf.as<float>(), w.k_cache.as<float>(),
+                                   w.v_cache.as<float>(), T, pos0, c.heads, c.kv_heads,
+                                   c.head_dim, dense_attn_out_buf.as<float>(), window);
+                }
+            }
+
+            // Muse attention gate: sigmoid(attn_gate @ norm) * attn_out
+            if (c.muse && w.attn_gate) {
+                vk_linear(w.attn_gate, Q, H, norm_buf, 0, T, dense_gate_buf, 0);
+                vk::op_sigmoid_mul(rt, gb, 0, ab, 0, std::uint32_t(T) * std::uint32_t(Q));
+            }
+
+            // attn_sub_norm (optional): RMSNorm of attn_out before output projection
+            const DeviceBuffer* attn_in_db = &dense_attn_out_buf;
+            if (w.attn_sub_norm) {
+                vk::op_rmsnorm(rt, ab, 0, *w.attn_sub_norm_dev.vk_buffer(), 0, nb, 0,
+                               std::uint32_t(T), std::uint32_t(Q), c.eps);
+                attn_in_db = &norm_buf; // reuse norm buffer (compact Q rows, as CPU path)
+            }
+
+            // Output projection
+            vk_linear(w.attn_output, H, Q, *attn_in_db, 0, T, proj_buf, 0);
+
+            // Residual add (Muse: post-attention RMSNorm of proj, then add)
+            if (c.muse && w.attn_post_norm) {
+                vk::op_rmsnorm(rt, pb, 0, *w.attn_post_norm_dev.vk_buffer(), 0, pb, 0,
+                               std::uint32_t(T), std::uint32_t(H), c.post_eps);
+            }
+            vk::op_add_inplace(rt, xb, 0, pb, 0, std::uint32_t(T) * std::uint32_t(H));
+
+            // FFN RMSNorm
+            vk::op_rmsnorm(rt, xb, 0, *w.ffn_norm_dev.vk_buffer(), 0, nb, 0,
+                           std::uint32_t(T), std::uint32_t(H), c.eps);
+
+            if (!c.moe) {
+                // Gate + Up projection, SiLU/ReLU² activation, down projection
+                vk_linear(w.ffn_gate, FF, H, norm_buf, 0, T, dense_gate_buf, 0);
+                vk_linear(w.ffn_up, FF, H, norm_buf, 0, T, dense_up_buf, 0);
+                vk::op_ffn_act(rt, gb, 0, ub, 0, fb, 0, std::uint32_t(T) * std::uint32_t(FF),
+                               c.bitnet);
+                const DeviceBuffer* down_in_db = &ffn_out_buf;
+                if (w.ffn_sub_norm) {
+                    // norm buffer may be too small for FF; use up buffer as scratch (as CPU path)
+                    vk::op_rmsnorm(rt, fb, 0, *w.ffn_sub_norm_dev.vk_buffer(), 0, ub, 0,
+                                   std::uint32_t(T), std::uint32_t(FF), c.eps);
+                    down_in_db = &dense_up_buf;
+                }
+                vk_linear(w.ffn_down, H, FF, *down_in_db, 0, T, proj_buf, 0);
+            } else {
+                // MoE FFN on the host over mapped buffers (routing + experts);
+                // identical math to the CPU backend. See dense_forward_chunk_cpu.
+                auto* norm = norm_buf.as<float>();
+                auto* proj = proj_buf.as<float>();
+                auto weight_ptr = [&](const GgufTensor* t) -> const std::uint8_t* {
+                    if (!t) return nullptr;
+                    return files.at(t->part, t->file_offset, t->nbytes);
+                };
+                auto weight_type = [&](const GgufTensor* t) -> std::uint32_t {
+                    return t ? gemm_type_id(t->type) : 0;
+                };
+                std::vector<float> route_logits(static_cast<std::size_t>(T) * E);
+                for (int t = 0; t < T; ++t) {
+                    vk_linear_host(w.ffn_gate_inp, E, H, norm + std::size_t(t) * H, 1,
+                                   route_logits.data() + std::size_t(t) * E);
+                }
+                std::vector<std::int32_t> route_ids(static_cast<std::size_t>(topk) * T);
+                std::vector<float> route_weights(static_cast<std::size_t>(topk) * T);
+                for (int t = 0; t < T; ++t) {
+                    const float* rl = route_logits.data() + std::size_t(t) * E;
+                    const int eff_topk = select_topk(topk, rl, E);
+                    float max_v = rl[0];
+                    for (int e = 1; e < E; ++e) if (rl[e] > max_v) max_v = rl[e];
+                    std::vector<float> probs(static_cast<std::size_t>(E));
+                    float sum = 0.0f;
+                    for (int e = 0; e < E; ++e) {
+                        probs[static_cast<std::size_t>(e)] = std::exp(rl[e] - max_v);
+                        sum += probs[static_cast<std::size_t>(e)];
+                    }
+                    const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+                    for (int e = 0; e < E; ++e) probs[static_cast<std::size_t>(e)] *= inv_sum;
+                    std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(E));
+                    for (int e = 0; e < E; ++e)
+                        scored[static_cast<std::size_t>(e)] = {probs[static_cast<std::size_t>(e)], e};
+                    std::partial_sort(scored.begin(), scored.begin() + eff_topk, scored.end(),
+                                      std::greater<std::pair<float, int>>());
+                    float sel_sum = 0.0f;
+                    for (int j = 0; j < eff_topk; ++j) sel_sum += scored[j].first;
+                    const float inv_sel = sel_sum > 0.0f ? 1.0f / sel_sum : 0.0f;
+                    for (int j = 0; j < eff_topk; ++j) {
+                        route_ids[static_cast<std::size_t>(j) * T + t] =
+                            static_cast<std::int32_t>(scored[j].second);
+                        route_weights[static_cast<std::size_t>(j) * T + t] =
+                            scored[j].first * inv_sel;
+                    }
+                    for (int j = eff_topk; j < topk; ++j) {
+                        route_ids[static_cast<std::size_t>(j) * T + t] = 0;
+                        route_weights[static_cast<std::size_t>(j) * T + t] = 0.0f;
+                    }
+                }
+                const auto* gu_ptr = weight_ptr(w.ffn_gate_exps);
+                const auto* up_ptr = weight_ptr(w.ffn_up_exps);
+                const auto* dn_ptr = weight_ptr(w.ffn_down_exps);
+                const auto gu_type = weight_type(w.ffn_gate_exps);
+                const auto up_type = weight_type(w.ffn_up_exps);
+                const auto dn_type = weight_type(w.ffn_down_exps);
+                const auto gu_info = artifact::gguf_type_info(gu_type);
+                const auto dn_info = artifact::gguf_type_info(dn_type);
+                const std::uint64_t gu_row = gu_info.block_elems > 0
+                    ? std::uint64_t(H / gu_info.block_elems) * gu_info.block_bytes
+                    : std::uint64_t(H) * (gu_type == 1 ? 2 : (gu_type == 30 ? 2 : 4));
+                const std::uint64_t up_row = gu_row; // same geometry
+                const std::uint64_t dn_row = dn_info.block_elems > 0
+                    ? std::uint64_t(FF / dn_info.block_elems) * dn_info.block_bytes
+                    : std::uint64_t(FF) * (dn_type == 1 ? 2 : (dn_type == 30 ? 2 : 4));
+                const std::uint64_t gu_stride = std::uint64_t(FF) * gu_row;
+                const std::uint64_t up_stride = std::uint64_t(FF) * up_row;
+                const std::uint64_t dn_stride = std::uint64_t(H) * dn_row;
+                std::vector<float> act(static_cast<std::size_t>(FF));
+                for (int t = 0; t < T; ++t) {
+                    float* dst = proj + std::size_t(t) * H;
+                    for (int h = 0; h < H; ++h) dst[h] = 0.0f;
+                    const float* xt = norm + std::size_t(t) * H;
+                    for (int j = 0; j < topk; ++j) {
+                        const int e = route_ids[static_cast<std::size_t>(j) * T + t];
+                        const float coeff = route_weights[static_cast<std::size_t>(j) * T + t];
+                        if (e < 0) continue;
+                        const std::uint8_t* gp = gu_ptr + std::uint64_t(e) * gu_stride;
+                        const std::uint8_t* up_e = up_ptr + std::uint64_t(e) * up_stride;
+                        const std::uint8_t* dp = dn_ptr + std::uint64_t(e) * dn_stride;
+                        for (int i = 0; i < FF; ++i) {
+                            float gv = 0.0f, uv = 0.0f;
+                            if (!ops::host::dot_stored_row(gu_type, gp + std::uint64_t(i) * gu_row,
+                                                           xt, H, gv)) {
+                                std::vector<float> wv(static_cast<std::size_t>(H));
+                                ops::host::dequant_row_host(gu_type,
+                                    gp + std::uint64_t(i) * gu_row, H, wv.data());
+                                for (int d = 0; d < H; ++d) gv += wv[d] * xt[d];
+                            }
+                            if (!ops::host::dot_stored_row(up_type, up_e + std::uint64_t(i) * up_row,
+                                                           xt, H, uv)) {
+                                std::vector<float> wv(static_cast<std::size_t>(H));
+                                ops::host::dequant_row_host(up_type,
+                                    up_e + std::uint64_t(i) * up_row, H, wv.data());
+                                for (int d = 0; d < H; ++d) uv += wv[d] * xt[d];
+                            }
+                            act[static_cast<std::size_t>(i)] =
+                                (gv / (1.0f + std::exp(-gv))) * uv;
+                        }
+                        for (int h = 0; h < H; ++h) {
+                            float y = 0.0f;
+                            if (!ops::host::dot_stored_row(dn_type, dp + std::uint64_t(h) * dn_row,
+                                                           act.data(), FF, y)) {
+                                std::vector<float> wv(static_cast<std::size_t>(FF));
+                                ops::host::dequant_row_host(dn_type,
+                                    dp + std::uint64_t(h) * dn_row, FF, wv.data());
+                                for (int d = 0; d < FF; ++d) y += wv[d] * act[d];
+                            }
+                            dst[h] += coeff * y;
+                        }
+                    }
+                }
+            }
+
+            // Residual add (FFN) (Muse: post-FFN RMSNorm of proj, then add)
+            if (c.muse && w.ffn_post_norm) {
+                vk::op_rmsnorm(rt, pb, 0, *w.ffn_post_norm_dev.vk_buffer(), 0, pb, 0,
+                               std::uint32_t(T), std::uint32_t(H), c.post_eps);
+            }
+            vk::op_add_inplace(rt, xb, 0, pb, 0, std::uint32_t(T) * std::uint32_t(H));
+        }
+    }
+
     void dense_forward_chunk(const std::vector<int>& ids, int pos0,
                              const int* token_dev_override = nullptr,
                              const int* pos_dev_override = nullptr) {
@@ -16839,6 +17282,46 @@ struct GenericRuntime::Impl {
         if (rows <= 0) return;
         const rocminfer::families::dense::DenseConfig& c = dense;
         auto* norm = norm_buf.as<float>();
+        if (vulkan_backend_enabled()) {
+            // Vulkan backend: GPU RMSNorm + GEMV (+ muse scale/softcap); host
+            // RMSNorm fallback when the hidden rows do not live in x_buf.
+            vk::Runtime& rt = vk::Runtime::init();
+            const float* xbase = x_buf.as<float>();
+            const float* xend = xbase + x_buf.bytes() / sizeof(float);
+            if (hidden_rows >= xbase && hidden_rows < xend && dense_output_norm_dev.vk_buffer() &&
+                norm_buf.vk_buffer() && logits_buf.vk_buffer()) {
+                vk::op_rmsnorm(rt, *x_buf.vk_buffer(), std::uint32_t(hidden_rows - xbase),
+                               *dense_output_norm_dev.vk_buffer(), 0, *norm_buf.vk_buffer(), 0,
+                               std::uint32_t(rows), std::uint32_t(c.hidden), c.eps);
+            } else {
+                std::vector<float> nwgt(static_cast<std::size_t>(c.hidden), 1.0f);
+                if (dense_output_norm) {
+                    const auto* nw = files.at(dense_output_norm->part,
+                                              dense_output_norm->file_offset,
+                                              dense_output_norm->nbytes);
+                    const std::uint32_t nwt = gemm_type_id(dense_output_norm->type);
+                    if (!ops::host::dequant_row_host(nwt, nw, c.hidden, nwgt.data()))
+                        throw std::runtime_error("Vulkan backend: output norm dequant failed");
+                }
+                for (int r = 0; r < rows; ++r) {
+                    const float* hr = hidden_rows + std::size_t(r) * c.hidden;
+                    float* nr = norm + std::size_t(r) * c.hidden;
+                    double ss = 0.0;
+                    for (int i = 0; i < c.hidden; ++i) ss += double(hr[i]) * double(hr[i]);
+                    const float rinv = 1.0f / std::sqrt(float(ss / c.hidden) + c.eps);
+                    for (int i = 0; i < c.hidden; ++i)
+                        nr[i] = hr[i] * rinv * nwgt[static_cast<std::size_t>(i)];
+                }
+            }
+            vk_linear(dense_output, c.vocab, c.hidden, norm_buf, 0, rows, logits_buf, 0);
+            if (c.muse && logits_buf.vk_buffer() &&
+                (c.logit_scale != 1.0f || c.logit_softcap > 0.0f)) {
+                vk::op_scale_softcap(rt, *logits_buf.vk_buffer(), 0,
+                                     std::uint32_t(rows) * std::uint32_t(c.vocab), c.logit_scale,
+                                     c.logit_softcap);
+            }
+            return;
+        }
         if (cpu_backend_enabled()) {
             // Host RMSNorm + linear projection + optional muse scaling.
             std::vector<float> nwgt(static_cast<std::size_t>(c.hidden), 1.0f);
@@ -17002,7 +17485,7 @@ struct GenericRuntime::Impl {
     // True when the token embedding can be gathered from a device-resident source,
     // which is what the device-chained decode requires.
     bool dense_chain_ready() {
-        if (cpu_backend_enabled()) return false; // device chain requires GPU
+        if (cpu_backend_enabled() || vulkan_backend_enabled()) return false; // device chain requires HIP GPU
         if (!cache || !dense_tok_embd) return false;
         if (cache->pinned_tensor_ptr(*dense_tok_embd) != nullptr) return true;
         return gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
@@ -17038,7 +17521,7 @@ struct GenericRuntime::Impl {
     // - No CPU backend
     // - ROCMININFER_RDNA2_GRAPH_CAPTURE=1 to opt in
     bool graph_decode_ready() const {
-        if (cpu_backend_enabled()) return false;
+        if (cpu_backend_enabled() || vulkan_backend_enabled()) return false;
         if (!decode_param_block_ready) return false;
         if (!decode_graph_captured) return false;
         return true;
@@ -27033,7 +27516,7 @@ struct GenericRuntime::Impl {
     void copy_logits_rows_to_host(float* dst, int count) {
         const std::size_t bytes = std::size_t(count) * 4;
         if (bytes > logits_pin.bytes()) logits_pin = PinnedBuffer::allocate(bytes, 0);
-        if (cpu_backend_enabled()) {
+        if (cpu_backend_enabled() || vulkan_backend_enabled()) {
             std::memcpy(dst, logits_buf.data(), bytes);
             return;
         }
@@ -27053,7 +27536,7 @@ struct GenericRuntime::Impl {
     void argmax_logits_rows_to_host(std::int32_t* dst, int rows, int valid) {
         if (rows <= 0) return;
         const int V = vocab_size();
-        if (cpu_backend_enabled()) {
+        if (cpu_backend_enabled() || vulkan_backend_enabled()) {
             const float* src = logits_buf.as<float>();
             for (int r = 0; r < rows; ++r) {
                 const float* row = src + std::size_t(r) * V;
@@ -28054,6 +28537,17 @@ struct GenericRuntime::Impl {
         least_stale_.advance_step();
         // ── WIRED: LosslessnessAudit ──────────────────────────────────────
         // Periodically flag that an audit should run (checked after logits).
+        // Vulkan backend: dispatch to the SPIR-V compute forward path.
+        if (vulkan_backend_enabled()) {
+            if (families::family_kind(arch) == families::FamilyKind::dense) {
+                dense_forward_chunk_vulkan(ids, pos0);
+                return;
+            }
+            throw std::runtime_error(
+                "Vulkan backend: architecture '" + arch + "' has no Vulkan forward path yet. "
+                "Only the dense family (llama, qwen2, bitnet, muse-glimmer) is supported. "
+                "Unset ROCMINFER_VULKAN_BACKEND to use the HIP path.");
+        }
         // CPU backend: dispatch to host-only forward paths.
         if (cpu_backend_enabled()) {
             if (families::family_kind(arch) == families::FamilyKind::dense) {
@@ -28373,12 +28867,12 @@ struct GenericRuntime::Impl {
             for (int l = 0; l < dense.layers; ++l) {
                 rocminfer::families::dense::DenseLayer& w = dense_layers[static_cast<std::size_t>(l)];
                 if (w.k_cache.data()) {
-                    if (cpu_backend_enabled()) std::memset(w.k_cache.data(), 0, w.k_cache.bytes());
+                    if (cpu_backend_enabled() || vulkan_backend_enabled()) std::memset(w.k_cache.data(), 0, w.k_cache.bytes());
                     else ROCMINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
                                                             stream.handle()));
                 }
                 if (w.v_cache.data()) {
-                    if (cpu_backend_enabled()) std::memset(w.v_cache.data(), 0, w.v_cache.bytes());
+                    if (cpu_backend_enabled() || vulkan_backend_enabled()) std::memset(w.v_cache.data(), 0, w.v_cache.bytes());
                     else ROCMINFER_HIP_CHECK(hipMemsetAsync(w.v_cache.data(), 0, w.v_cache.bytes(),
                                                             stream.handle()));
                 }

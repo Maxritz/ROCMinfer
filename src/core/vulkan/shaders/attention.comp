@@ -1,0 +1,95 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer QBuf { float qdata[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float kdata[]; };
+layout(std430, binding = 2) readonly buffer VBuf { float vdata[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { float odata[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+shared float sred[64];
+shared float sacc[128];
+
+// Causal GQA attention (decode + prefill, one token per workgroup row):
+// online softmax over the position range, F32 KV cache laid out
+// [pos][kv_heads][head_dim] (same as the CPU backend).
+//   p0.x = tokens, p0.y = heads, p0.z = kv_heads, p0.w = pos0,
+//   p1.x = head_dim (<= 128), p1.y = sliding window (0 = none),
+//   p1.z = kv cache row stride (kv_heads * head_dim),
+//   p2.x = 1/sqrt(head_dim) bits.
+// grid = (heads*tokens strided, 1, 1).
+void main() {
+    const uint heads = p0.y;
+    const uint kv_heads = p0.z;
+    const uint pos0 = p0.w;
+    const uint head_dim = p1.x;
+    const uint window = p1.y;
+    const uint kv_stride = p1.z;
+    const float inv_scale = uintBitsToFloat(p2.x);
+    const uint kv_group = heads / kv_heads;
+    const uint total = p0.x * heads;
+
+    for (uint idx = gl_WorkGroupID.x; idx < total; idx += gl_NumWorkGroups.x) {
+        const uint t = idx / heads;
+        const uint h = idx % heads;
+        const uint kv_h = h / kv_group;
+        const uint max_pos = pos0 + t;
+        const uint min_pos = (window > 0u && max_pos + 1u > window) ? (max_pos + 1u - window) : 0u;
+        const uint q_base = idx * head_dim;
+
+        float m_run = -1e30;
+        float s_run = 0.0;
+        for (uint d = gl_LocalInvocationID.x; d < head_dim; d += 64u) sacc[d] = 0.0;
+        barrier();
+
+        // Position tiles of 64: scores → online softmax → V accumulation.
+        for (uint tile = min_pos; tile <= max_pos; tile += 64u) {
+            const uint p = tile + gl_LocalInvocationID.x;
+            float score = -1e30;
+            if (p <= max_pos) {
+                const uint k_base = p * kv_stride + kv_h * head_dim;
+                float s = 0.0;
+                for (uint d = 0u; d < head_dim; ++d) s += qdata[q_base + d] * kdata[k_base + d];
+                score = s * inv_scale;
+            }
+            sred[gl_LocalInvocationID.x] = score;
+            barrier();
+            float m_tile = -1e30;
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (gl_LocalInvocationID.x < s)
+                    sred[gl_LocalInvocationID.x] = max(sred[gl_LocalInvocationID.x],
+                                                       sred[gl_LocalInvocationID.x + s]);
+                barrier();
+            }
+            m_tile = sred[0];
+            const float m_new = max(m_run, m_tile);
+            const float rescale = exp(m_run - m_new);
+            const float w = (p <= max_pos) ? exp(score - m_new) : 0.0;
+            barrier(); // all threads have read sred[0]; now reuse for the weights
+            sred[gl_LocalInvocationID.x] = w;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (gl_LocalInvocationID.x < s)
+                    sred[gl_LocalInvocationID.x] += sred[gl_LocalInvocationID.x + s];
+                barrier();
+            }
+            const float s_tile = sred[0];
+            for (uint d = gl_LocalInvocationID.x; d < head_dim; d += 64u) {
+                sacc[d] *= rescale;
+                if (p <= max_pos)
+                    sacc[d] += w * vdata[p * kv_stride + kv_h * head_dim + d];
+            }
+            s_run = s_run * rescale + s_tile;
+            m_run = m_new;
+            barrier();
+        }
+        const float inv_sum = s_run > 0.0 ? 1.0 / s_run : 0.0;
+        for (uint d = gl_LocalInvocationID.x; d < head_dim; d += 64u)
+            odata[q_base + d] = sacc[d] * inv_sum;
+        if (gl_NumWorkGroups.x > 1u) barrier();
+    }
+}

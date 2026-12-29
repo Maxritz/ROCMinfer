@@ -1,0 +1,47 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer QkBuf { float qk[]; };
+layout(std430, binding = 1) readonly buffer FreqBuf { float inv_freq[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+// RoPE, in place over [T][heads][head_dim], replicating the CPU backend:
+// half-split pairs (i, i + head_dim/2) or interleaved pairs (2i, 2i+1), only
+// the first rope_dim dimensions rotate.
+//   p0.x = tokens, p0.y = heads, p0.z = head_dim, p0.w = pos0,
+//   p1.x = rope_dim, p1.y = interleaved.
+void main() {
+    const uint heads = p0.y;
+    const uint head_dim = p0.z;
+    const uint pos0 = p0.w;
+    const uint rope_dim = p1.x;
+    const uint interleaved = p1.y;
+    const uint half_dim = rope_dim / 2u;
+    const uint per_tok = heads * half_dim;
+    const uint total = p0.x * per_tok;
+    for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += gl_NumWorkGroups.x) {
+        const uint t = idx / per_tok;
+        const uint rem = idx % per_tok;
+        const uint h = rem / half_dim;
+        const uint i = rem % half_dim;
+        const uint base = (t * heads + h) * head_dim;
+        const float angle = float(pos0 + t) * inv_freq[i];
+        const float ct = cos(angle);
+        const float st = sin(angle);
+        if (interleaved != 0u) {
+            const float q0 = qk[base + 2u * i];
+            const float q1 = qk[base + 2u * i + 1u];
+            qk[base + 2u * i] = q0 * ct - q1 * st;
+            qk[base + 2u * i + 1u] = q0 * st + q1 * ct;
+        } else {
+            const float q0 = qk[base + i];
+            const float q1 = qk[base + i + head_dim / 2u];
+            qk[base + i] = q0 * ct - q1 * st;
+            qk[base + i + head_dim / 2u] = q0 * st + q1 * ct;
+        }
+    }
+}

@@ -43,6 +43,9 @@ verified with identical greedy token IDs before merging.
   pinned buffer, overlapping H2D copies with compute.
 - **CPU fallback** — `ROCMINFER_CPU_BACKEND=1` runs the full engine on Zen3 AVX2
   with the same quant formats and dequant kernels. No GPU required.
+- **Vulkan backend** — `ROCMINFER_VULKAN_BACKEND=1` runs the dense family on any
+  Vulkan 1.1+ compute device with unified memory (Intel Arc iGPUs included) via
+  SPIR-V compute shaders; no Vulkan SDK needed at build time.
 - **Bit-exact greedy decode** — token IDs are deterministic for a given prompt +
   seed. Every optimization is verified against the unoptimized baseline before
   merge.
@@ -456,6 +459,26 @@ $env:ROCMINFER_CPU_BACKEND = "1"
 Runs the full engine on Zen3 AVX2 with the same quant formats. No GPU required.
 The CPU path uses `dot_stored_row` (AVX2 DP4A-equivalent) for Q8_0 matmul.
 
+#### Vulkan mode (Intel Arc iGPU & friends)
+
+```powershell
+$env:ROCMINFER_VULKAN_BACKEND = "1"
+.\build\rocminfer_run.exe 'model.gguf' 'prompt' --tokens 32
+```
+
+Runs the dense family (llama, qwen2, bitnet, muse-glimmer) on a Vulkan 1.1+
+compute device through SPIR-V kernels (dequant+GEMV for Q4_0/Q5_0/Q5_1/Q8_0,
+Q3_K/Q4_K/Q5_K/Q6_K, IQ4_NL, MXFP4, F16/BF16/F32; RMSNorm, RoPE, GQA attention
+with sliding window, FFN activations, logits). Requires a unified-memory
+device (a `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT` heap — Intel Arc iGPUs,
+APUs); on Windows that is Intel's bundled Vulkan driver, on Linux Mesa ANV.
+The loader is resolved dynamically (`vulkan-1.dll` / `libvulkan.so.1`), so no
+Vulkan SDK is needed to build. Everything is submitted synchronously per op
+in v1; MoE experts, unpinned tensors, and tensors over 128 MiB fall back to
+the host kernels over the mapped buffers. `ROCMINFER_VK_DEVICE=<n>` selects
+among usable devices (default: largest device-local heap). See
+`VULKAN_BACKEND.md`.
+
 ### Key environment variables
 
 The engine exposes **236 opt-in environment variables**. All default to off (0)
@@ -478,6 +501,8 @@ The engine exposes **236 opt-in environment variables**. All default to off (0)
 | `ROCMINFER_RDNA2_A8_DECODE` | Quant | Int8 decode GEMV |
 | `ROCMINFER_RDNA2_COPY_STREAM` | Transfer | Dedicated async copy stream |
 | `ROCMINFER_CPU_BACKEND` | Backend | CPU fallback (AVX2) |
+| `ROCMINFER_VULKAN_BACKEND` | Backend | Vulkan compute backend (dense family, UMA devices) |
+| `ROCMINFER_VK_DEVICE` | Backend | Index of the Vulkan device to use |
 
 **Diagnostic knobs:**
 
