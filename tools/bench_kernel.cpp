@@ -106,8 +106,8 @@ void fill_pattern(void* dev, std::size_t bytes, hipStream_t stream) {
 // Benchmarks for individual kernels
 // ============================================================
 
-BenchResult bench_matmul_q8_mmq(Device& device, Stream& stream, int T, int K, int N) {
-    // Q8_0 tiled GEMM: matmul_q8_0_i8_mmq_kernel
+BenchResult bench_matmul_q8(Device& device, Stream& stream, int T, int K, int N) {
+    // Q8_0 tiled GEMM: matmul_q8_0_i8 kernel
     // Weight: [N, K] Q8_0, Input: [T, K] int8+scale, Output: [T, N] f32
     const std::size_t weight_bytes = std::size_t(N) * (K / 32) * (32 + 2); // Q8_0: 32 bytes data + 2 byte scale per group
     const std::size_t input_bytes = std::size_t(T) * (K + K / 32 * 4);     // int8 + f32 scale
@@ -122,14 +122,14 @@ BenchResult bench_matmul_q8_mmq(Device& device, Stream& stream, int T, int K, in
 
     const int iters = 50, warmup = 5;
     auto fn = [&]() {
-        ops::ggml::matmul_q8_0_i8_mmq_f32(
+        ops::ggml::matmul_q8_0_i8_f32(
             w_dev.data(), N, K,
             xq_dev.as<std::int8_t>(), sx_dev.as<float>(),
             T, N, out_dev.as<float>(), stream.handle());
     };
     double ms = time_kernel_hip(fn, stream.handle(), warmup, iters);
     BenchResult r;
-    r.kernel = "matmul_q8_0_i8_mmq";
+    r.kernel = "matmul_q8_0_i8";
     r.shape = "T=" + std::to_string(T) + " K=" + std::to_string(K) + " N=" + std::to_string(N);
     r.iters = iters;
     r.median_ms = ms;
@@ -451,7 +451,7 @@ void print_usage() {
         "\n"
         "Kernels:\n"
         "  all              Run every benchmark\n"
-        "  matmul_q8_mmq    Q8_0 tiled GEMM (prefill kernel)\n"
+        "  matmul_q8          Q8_0 tiled GEMM (prefill kernel)\n"
         "  matmul_decode    Decode GEMV (T=1)\n"
         "  rmsnorm          RMSNorm\n"
         "  attention_gqa    GQA BF16 attention\n"
@@ -495,8 +495,8 @@ int main(int argc, char** argv) {
         // Standard shapes matching common model configurations.
         // Llama-3.2-1B: H=2048, heads=32, kv_heads=8, head_dim=64
         // Qwen3.5-9B: H=4096, heads=32, kv_heads=8, head_dim=128
-        run("matmul_q8_mmq", [&] { return bench_matmul_q8_mmq(device, stream, 512, 2048, 8192); });
-        run("matmul_q8_mmq", [&] { return bench_matmul_q8_mmq(device, stream, 1, 2048, 8192); });
+        run("matmul_q8", [&] { return bench_matmul_q8(device, stream, 512, 2048, 8192); });
+        run("matmul_q8", [&] { return bench_matmul_q8(device, stream, 1, 2048, 8192); });
         run("matmul_decode", [&] { return bench_matmul_decode(device, stream, 2048, 8192); });
         run("rmsnorm", [&] { return bench_rmsnorm(device, stream, 512, 2048); });
         run("rmsnorm", [&] { return bench_rmsnorm(device, stream, 1, 2048); });

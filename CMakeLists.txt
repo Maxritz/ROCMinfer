@@ -212,6 +212,21 @@ target_link_libraries(rocminfer_bench_kernel PRIVATE rocminfer_engine)
 target_include_directories(rocminfer_bench_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 rocminfer_stage_runtime(rocminfer_bench_kernel)
 
+# Performance chase harness: roofline model, parameter sweeps, A/B env-var
+# comparison, and kernel ranking by distance from the device's theoretical peak.
+# Used to systematically chase optimization headroom. Standalone — no model.
+add_executable(rocminfer_perf_chase tools/perf_chase.cpp)
+target_link_libraries(rocminfer_perf_chase PRIVATE rocminfer_engine)
+target_include_directories(rocminfer_perf_chase PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+rocminfer_stage_runtime(rocminfer_perf_chase)
+
+# End-to-end A/B comparison: runs the full engine with env=0 vs env=1 to
+# measure the real tok/s impact of runtime-level optimization knobs (attention
+# modes, KV strategies, MoE policies). Requires a model file.
+add_executable(rocminfer_perf_ab tools/perf_ab.cpp)
+target_link_libraries(rocminfer_perf_ab PRIVATE rocminfer_engine)
+rocminfer_stage_runtime(rocminfer_perf_ab)
+
 # OpenAI/Anthropic-compatible server over the engine.
 add_library(rocminfer_httplib INTERFACE)
 target_include_directories(rocminfer_httplib INTERFACE third_party/cpp-httplib)
