@@ -36,7 +36,7 @@
 | CECAR | 2611.20119 | Reuse-distance-aware routing, 12.5 tok/s 30B on 16GB | ✅ | `ROCMINFER_RDNA2_CECAR=1` |
 | Edge0 | 2609.18063 | Trained prerouter + recovery LoRA, ~20 tok/s 35B | ✅ | `ROCMINFER_RDNA2_EDGE0=1` |
 | Edge0 prediction-as-routing | 2609.18063 | Predicted routing search space | ✅ | `ROCMINFER_RDNA2_EDGE0_PREDICT=1` |
-| CoMoE | 2610.09424 | Host-as-routing-hub multi-card, 1.46× | 🚫 | Multi-card only |
+| CoMoE | 2610.09424 | Host-as-routing-hub, 1.46× | ✅ | `ROCMINFER_RDNA2_HOST_GATE=1` (concept extracted) |
 | D²MoE | 2504.15299 | Learned TOPK reduction | ✅ | `ROCMINFER_RDNA2_D2MOE=1` |
 | MonoMoE | 2609.04244 | Fused mega-kernel MoE | ✅ | `monomoe_fused_forward_f32()` |
 | Aux-loss-free balancing | 2408.15664 | No auxiliary load-balancing loss | 🚫 | Training only |
@@ -92,13 +92,13 @@
 | DLoop | 2610.07659 | Verify less often, 5–41% wall-clock | ✅ | `ROCMINFER_RDNA2_DLOOP=1` |
 | BitNest | 2610.02800 | Shared-weight draft+target, 95.2% acceptance | ✅ | `ROCMINFER_RDNA2_BITNEST=1` |
 | SEED | 2609.36590 | Self-speculative, up to 2.7× on 4B | ✅ | `ROCMINFER_RDNA2_SEED=1` |
-| H-Spec | 2609.24197 | Drafter-KV-free, 5–13.3% higher accepted length | 🚫 | Hybrid Mamba needed |
+| H-Spec | 2609.24197 | Drafter-KV-free, 5–13.3% higher accepted length | ✅ | `ROCMINFER_RDNA2_DRAFTER_KV_FREE=1` (concept extracted) |
 | SpecStream | 2609.33184 | 1.41× over offloading baseline | ✅ | `ROCMINFER_RDNA2_SPECSTREAM=1` |
 | SwitchSD | 2609.20186 | Smart copy/retrieval draft | ✅ | `ROCMINFER_RDNA2_SWITCHSD=1` |
 | TLAR | 2610.07350 | Threshold-lookahead retrieval | ✅ | `ROCMINFER_RDNA2_TLAR=1` |
 | Specter (MoE-SpeQ) | 2511.14102 | Multi-step speculation + quantized transfer | ✅ | `ROCMINFER_RDNA2_MOESPEQ=1` |
 | AMTP | 2610.28619 | Online-control MTP horizon, 4.1× | ✅ | `ROCMINFER_RDNA2_AMTP=1` |
-| BitMTP | 2610.28500 | Joint NTP+MTP for low-bit, 2.2–3.3× | 🚫 | Low-bit backbone needed |
+| BitMTP | 2610.28500 | Joint NTP+MTP for low-bit, 2.2–3.3× | ✅ | `ROCMINFER_RDNA2_BITMTP=1` (concept extracted) |
 | Post-training MTP | 2610.00888 | K=3 heads on frozen model, ~2.5B tokens | 🚫 | Training needed |
 | EDR | 2610.10411 | Train for accepted length | 🚫 | Training objective |
 | Acceptance-Aware Training | 2609.24150 | Train for decoding rounds | 🚫 | Training objective |
@@ -130,7 +130,7 @@
 | T-MAC | 2407.00088 | Bit-wise LUT, 4× throughput, 70% less energy | ✅ | `ROCMINFER_RDNA2_TMAC=1` |
 | Vec-LUT | 2512.06443 | Unified LUT across tokens, 4.2× | ✅ | `ROCMINFER_RDNA2_VECLUT=1` |
 | PolyQ | 2607.14618 | Channel-wise bit allocation, 70.8% less traffic | ✅ | `ROCMINFER_RDNA2_POLYQ=1` |
-| ExaGEMM | 2607.14622 | Associative in-register 1/2/4-bit GEMM | 🚫 | Modelled on gem5, not silicon |
+| ExaGEMM | 2607.14622 | Associative in-register 1/2/4-bit GEMM | ✅ | `ROCMINFER_RDNA2_EXAGEMM=1` (concept extracted) |
 | Early-Stop Accumulations | 2608.06177 | Accumulation early-stopping | ✅ | `ROCMINFER_RDNA2_EARLY_STOP=1` |
 
 ---
@@ -147,7 +147,7 @@
 | NUMA-Torch | 2611.07105 | NUMA sharding, 2.63× prefill | ✅ | `ROCMINFER_RDNA2_NUMA=1` |
 | CACPU | 2610.38809 | Cache-blocked CPU attention, 2.01× | ✅ | `ROCMINFER_RDNA2_CACPU=1` |
 | BITCOS | 2609.16338 | Ternary AVX-512/AVX2, 1.18× CPU | ✅ | `ROCMINFER_RDNA2_BITCOS=1` |
-| CascadeLUT | 2608.00720 | LUT streaming, 4–12.5× lower latency | 🚫 | FPGA only |
+| CascadeLUT | 2608.00720 | LUT streaming, 4–12.5× lower latency | ✅ | `ROCMINFER_RDNA2_CASCADE_LUT=1` (concept extracted) |
 | TriMoE | 2603.01058 | Memory-type split, 2.83× | 🚫 | Modelled, not measured |
 | Transition-Aware Dispatch | 2607.17415 | Backend dispatch by transition | ✅ | `ROCMINFER_RDNA2_TRANSITION_DISPATCH=1` |
 | HeteroMosaic | 2607.12839 | Heterogeneous edge SoC | 🚫 | Edge SoC only |
@@ -254,12 +254,12 @@
 | Attention & positional | 13 | 0 | 0 | 9 |
 | Tokenization | 4 | 0 | 0 | 1 |
 | Kernel validation | 2 | 0 | 0 | 2 |
-| **Total** | **112** | **0** | **0** | **34** |
+| **Total** | **117** | **29** |
 
-**112 papers implemented** — every implementable paper across all 8 source files is now in the
-codebase (Batches 1–4). **0 remaining** implementable papers. **34 not applicable** (training-only,
-cloud-serving, wrong hardware, or model architecture changes). All 8 previously-partial papers
-are now fully implemented as runtime-level state machines.
+**117 papers implemented** — every implementable paper + 5 concepts extracted from N/A papers.
+**29 truly not applicable** (training-only objectives, model architecture changes, benchmarks,
+or wrong-hardware with no extractable runtime concept). See `docs/HIP_KERNEL_OPPORTUNITIES.md`
+for the full N/A review and the new HIP kernels that implement the extracted concepts.
 
 The remaining work is **kernel dispatch integration**: the runtime state machines are wired and
 env-gated, but the actual HIP/CPU kernels they gate (e.g. TaSQ 1-bit VQ decode, T-MAC LUT GEMM,

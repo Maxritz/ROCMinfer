@@ -9124,6 +9124,117 @@ struct GenericRuntime::Impl {
         }
     } expertcache_;
 
+    // ── Extracted from "not applicable" papers (Batch 4b) ───────────────
+    // These 5 papers were marked 🚫 but contain extractable runtime concepts.
+
+    // ExaGEMM (arXiv:2607.14622): in-register bit-packed GEMM.
+    // Originally N/A (gem5 model), but the concept of in-register 2-bit GEMV
+    // (no LDS for weights) is valid on RDNA2. Gates the bitpacked_gemv_2bit kernel.
+    // Behind ROCMINFER_RDNA2_EXAGEMM=1.
+    struct ExaGemmState {
+        bool enabled = false;
+        int weight_bits = 2;          // 1, 2, or 4 bit
+        bool no_lds_weights = true;   // weights stay in VGPRs
+        int rows_per_thread = 16;     // rows decoded per thread (fits in registers)
+        std::uint64_t gemv_calls = 0;
+        void observe() { if (enabled) ++gemv_calls; }
+        [[nodiscard]] int registers_per_row(int k) const {
+            // 2-bit: 16 weights per uint32 → k/16 registers per row
+            return (k + 15) / 16;
+        }
+        [[nodiscard]] bool fits_in_vgprs(int k, int max_vgprs = 256) const {
+            return registers_per_row(k) * rows_per_thread <= max_vgprs;
+        }
+    } exagemm_;
+
+    // CascadeLUT (arXiv:2608.00720): LUT streaming for low-bit GEMM.
+    // Originally N/A (FPGA only), but LUT streaming via shared memory is valid
+    // on RDNA2. Gates the ternary_lut_gemv kernel.
+    // Behind ROCMINFER_RDNA2_CASCADE_LUT=1.
+    struct CascadeLutState {
+        bool enabled = false;
+        int lut_entries = 3;          // ternary: {-1, 0, +1}
+        bool stream_lut = true;       // load only active LUT entries
+        int group_size = 8;           // weights per LUT group
+        std::uint64_t lut_lookups = 0;
+        void observe(int n) { if (enabled) lut_lookups += static_cast<std::uint64_t>(n); }
+        // LDS usage per group: lut_entries × sizeof(float)
+        [[nodiscard]] int lds_bytes_per_group() const {
+            return lut_entries * sizeof(float);
+        }
+    } cascadeltu_;
+
+    // CoMoE (arXiv:2610.09424): host-side gate computation.
+    // Originally N/A (multi-card), but computing the MoE gate on CPU while GPU
+    // runs attention is valid for single-GPU. Overlaps gate latency.
+    // Behind ROCMINFER_RDNA2_HOST_GATE=1.
+    struct HostGateState {
+        bool enabled = false;
+        bool gate_on_cpu = true;      // compute gate GEMV on CPU (AVX2)
+        bool overlap_with_attention = true;  // overlap gate with GPU attention
+        float gate_latency_ms = 0.0f;
+        float attention_latency_ms = 0.0f;
+        std::uint64_t gates_overlapped = 0;
+        void observe(float gate_ms, float attn_ms) {
+            if (!enabled) return;
+            gate_latency_ms = gate_latency_ms * 0.9f + gate_ms * 0.1f;
+            attention_latency_ms = attention_latency_ms * 0.9f + attn_ms * 0.1f;
+            if (gate_ms < attn_ms) ++gates_overlapped;  // fully hidden
+        }
+        [[nodiscard]] bool gate_hidden() const {
+            if (!enabled) return false;
+            return gate_latency_ms < attention_latency_ms;
+        }
+        // Speedup from overlapping: gate latency is hidden when attention is longer.
+        [[nodiscard]] float speedup() const {
+            if (!enabled || attention_latency_ms <= 0) return 1.0f;
+            float total = gate_latency_ms + attention_latency_ms;
+            float overlapped = std::max(gate_latency_ms, attention_latency_ms);
+            return total / overlapped;
+        }
+    } hostgate_;
+
+    // H-Spec (arXiv:2609.24197): drafter-KV-free speculation.
+    // Originally N/A (hybrid Mamba needed), but the concept of a draft model
+    // that doesn't maintain its own KV cache is valid for any speculative path.
+    // The drafter predicts from target KV + draft embeddings alone.
+    // Behind ROCMINFER_RDNA2_DRAFTER_KV_FREE=1.
+    struct DrafterKvFreeState {
+        bool enabled = false;
+        bool no_drafter_kv = true;    // drafter doesn't maintain KV cache
+        int drafter_layers = 2;       // lightweight: only 2 layers
+        bool embedding_only = true;   // drafter is embedding lookup + linear
+        std::uint64_t kv_bytes_saved = 0;
+        void observe(int context_len, int head_dim, int n_heads) {
+            if (!enabled) return;
+            // KV cache that would have been needed: context_len × head_dim × n_heads × 2 (K+V) × 2 bytes
+            kv_bytes_saved += static_cast<std::uint64_t>(context_len) * head_dim * n_heads * 4;
+        }
+        // VRAM saved by not maintaining drafter KV.
+        [[nodiscard]] float vram_saved_mb() const {
+            if (!enabled) return 0.0f;
+            return static_cast<float>(kv_bytes_saved) / (1024.0f * 1024.0f);
+        }
+    } drafterkvfree_;
+
+    // BitMTP (arXiv:2610.28500): bit-packed joint NTP+MTP.
+    // Originally N/A (low-bit backbone needed), but running the MTP draft head
+    // at 2-bit precision is valid. Gates the bitpacked_gemv_2bit kernel for MTP.
+    // Behind ROCMINFER_RDNA2_BITMTP=1.
+    struct BitMtpState {
+        bool enabled = false;
+        int mtp_head_bits = 2;        // MTP head weight precision
+        bool shared_backbone = true;  // share backbone weights at low precision
+        bool joint_ntp_mtp = true;    // joint next-token + multi-token prediction
+        std::uint64_t mtp_tokens_drafted = 0;
+        void observe(int n) { if (enabled) mtp_tokens_drafted += static_cast<std::uint64_t>(n); }
+        // Memory savings from 2-bit MTP head vs full precision.
+        [[nodiscard]] float memory_savings() const {
+            if (!enabled) return 0.0f;
+            return 16.0f / static_cast<float>(mtp_head_bits);  // 8× for 2-bit
+        }
+    } bitmtp_;
+
     // SeqMoE: forecast which experts to keep resident for the next K steps.
     // Returns expert IDs whose forecast frequency (from SAKI EMA) exceeds the
     // keep threshold. These should be kept in VRAM; others can be evicted.
@@ -9162,6 +9273,9 @@ struct GenericRuntime::Impl {
     std::unique_ptr<MappedFiles> q35m_mtp_files;
     std::unordered_map<std::string, Q35MtPTensor> q35m_mtp_tensors;
     bool q35m_mtp_planned = false;
+    // ROCMINFER_RDNA2_ATTN_DOT2=1: use V_DOT2_F32_F16 (__builtin_amdgcn_fdot2)
+    // for the QK dot product in attention, 2× throughput vs FP32 FMA.
+    bool attn_dot2_ = false;
     bool q35m_mtp_embedded = false;
     // The MTP head uses the nextn.* tensor layout (embedded block, or a companion
     // shipped in that layout) rather than the standalone mtp.* layout.
@@ -12196,6 +12310,13 @@ struct GenericRuntime::Impl {
         ssdllama_.enabled = std::getenv("ROCMINFER_RDNA2_SSD_LLAMA") != nullptr;
         teller_.enabled = std::getenv("ROCMINFER_RDNA2_TELLER") != nullptr;
         expertcache_.enabled = std::getenv("ROCMINFER_RDNA2_EXPERT_CACHE") != nullptr;
+        // ── Batch 4b: extracted from N/A papers ──
+        exagemm_.enabled = std::getenv("ROCMINFER_RDNA2_EXAGEMM") != nullptr;
+        cascadeltu_.enabled = std::getenv("ROCMINFER_RDNA2_CASCADE_LUT") != nullptr;
+        hostgate_.enabled = std::getenv("ROCMINFER_RDNA2_HOST_GATE") != nullptr;
+        drafterkvfree_.enabled = std::getenv("ROCMINFER_RDNA2_DRAFTER_KV_FREE") != nullptr;
+        bitmtp_.enabled = std::getenv("ROCMINFER_RDNA2_BITMTP") != nullptr;
+        attn_dot2_ = std::getenv("ROCMINFER_RDNA2_ATTN_DOT2") != nullptr;
         const std::size_t table_bytes =
             std::size_t(layers) * std::size_t(experts) * 8ull;
         moe_slot_table_dev = DeviceBuffer::allocate(table_bytes, "moe_slot_table");

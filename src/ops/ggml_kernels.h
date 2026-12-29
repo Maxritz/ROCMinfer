@@ -552,6 +552,46 @@ bool grouped_moe_down_i8_x2_f32(
     const std::int32_t* sumq1, int max_count, float* out, int out_stride,
     hipStream_t stream);
 
+// ════════════════════════════════════════════════════════════════════════
+// HIP Kernel Opportunities — new specialized kernel variants.
+// See docs/HIP_KERNEL_OPPORTUNITIES.md for the full analysis.
+// Each kernel processes a specific data "chunk" type with a specialized
+// instruction path ("extension"), maximizing throughput via dispatch.
+// ════════════════════════════════════════════════════════════════════════
+
+// #1: BF16 dot2 attention — uses V_DOT2_F32_F16 (__builtin_amdgcn_fdot2)
+// for the QK dot product, 2× throughput vs FP32 FMA. P0 highest impact.
+// Behind ROCMINFER_RDNA2_ATTN_DOT2=1.
+template <int D>
+void launch_attention_gqa_bf16_dot2(const float* q, const std::uint16_t* k_cache,
+                                    const std::uint16_t* v_cache, int tokens, int pos0,
+                                    int max_context, int q_heads, int kv_heads, float* out,
+                                    float score_scale, int window, int cache_rows,
+                                    hipStream_t stream, bool non_causal = false);
+
+// #2: Bitpacked in-register 2-bit GEMV (ExaGEMM concept, arXiv:2607.14622).
+// Weights packed 16-per-uint32, decoded in VGPRs — no LDS for weights.
+// Enables FORGE/DropByDrop/BITCOS 2-bit weight formats at full speed.
+void launch_bitpacked_gemv_2bit(const std::uint32_t* w_packed, const float* scales,
+                                 const float* x, int rows, int k, int tokens,
+                                 float* out, hipStream_t stream);
+
+// #3: Ternary LUT GEMV (CascadeLUT + BITCOS concept).
+// Ternary {-1,0,+1} weights packed 4-per-byte, decoded via FMA.
+// Enables BITCOS ternary weights on GPU.
+void launch_ternary_lut_gemv(const std::uint8_t* w_packed, const float* x,
+                              int rows, int k, int tokens,
+                              float* out, hipStream_t stream);
+
+// #5: Async double-buffered attention (latency hiding for long context).
+// Double-buffers KV chunks in LDS: compute chunk N while loading chunk N+1.
+void launch_attention_gqa_async_doublebuf(const float* q, const std::uint16_t* k_cache,
+                                           const std::uint16_t* v_cache, int tokens, int pos0,
+                                           int max_context, int q_heads, int kv_heads,
+                                           float* out, float score_scale, int window,
+                                           int cache_rows, int chunk_size,
+                                           hipStream_t stream);
+
 } // namespace rocminfer::ops::ggml
 
 // Trellis-coded quantization kernels (Fermion / Neutrino-2 packed format).
