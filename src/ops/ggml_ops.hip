@@ -1,5 +1,6 @@
 // Generic GGUF/GGML block-format GPU ops on native wave32 RDNA2.
 #include "ops/ggml_kernels.h"
+#include "ops/gpu_vocab.h"
 #include "ops/ggml_quant.cuh"
 #include "kv/kivi_layout.cuh"
 #include "ops/device_math.cuh"
@@ -6089,7 +6090,11 @@ template <int D>
 __device__ __forceinline__ void prefill_load_bf16_vec(const std::uint16_t* __restrict__ ptr,
                                                       float* __restrict__ dst) {
     constexpr int kChunk = D / 32;
-    if constexpr (kChunk == 4) {
+    if constexpr (kChunk == 2) {
+        const std::uint32_t v = *reinterpret_cast<const std::uint32_t*>(ptr);
+        dst[0] = __uint_as_float(v << 16);
+        dst[1] = __uint_as_float(v & 0xFFFF0000u);
+    } else if constexpr (kChunk == 4) {
         const uint2 v = *reinterpret_cast<const uint2*>(ptr);
         dst[0] = __uint_as_float(v.x << 16);
         dst[1] = __uint_as_float(v.x & 0xFFFF0000u);
@@ -6195,13 +6200,19 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
         if (qv_ok[i]) {
             const float* qrow =
                 q + (std::uint64_t(t) * q_heads + qv_h[i]) * D + lane * kChunk;
+            if constexpr (kChunk == 2) {
+                const float2 v = *reinterpret_cast<const float2*>(qrow);
+                qreg[i][0] = v.x;
+                qreg[i][1] = v.y;
+            } else {
 #pragma unroll
-            for (int r4 = 0; r4 < kChunk; r4 += 4) {
-                const float4 v = *reinterpret_cast<const float4*>(qrow + r4);
-                qreg[i][r4 + 0] = v.x;
-                qreg[i][r4 + 1] = v.y;
-                qreg[i][r4 + 2] = v.z;
-                qreg[i][r4 + 3] = v.w;
+                for (int r4 = 0; r4 < kChunk; r4 += 4) {
+                    const float4 v = *reinterpret_cast<const float4*>(qrow + r4);
+                    qreg[i][r4 + 0] = v.x;
+                    qreg[i][r4 + 1] = v.y;
+                    qreg[i][r4 + 2] = v.z;
+                    qreg[i][r4 + 3] = v.w;
+                }
             }
         }
     }
@@ -6276,14 +6287,21 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
         if (!qv_ok[i]) continue;
         const float inv = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
         float* orow = out + (std::uint64_t(qv_t[i]) * q_heads + qv_h[i]) * D + lane * kChunk;
+        if constexpr (kChunk == 2) {
+            float2 v;
+            v.x = acc[i][0] * inv;
+            v.y = acc[i][1] * inv;
+            *reinterpret_cast<float2*>(orow) = v;
+        } else {
 #pragma unroll
-        for (int r4 = 0; r4 < kChunk; r4 += 4) {
-            float4 v;
-            v.x = acc[i][r4 + 0] * inv;
-            v.y = acc[i][r4 + 1] * inv;
-            v.z = acc[i][r4 + 2] * inv;
-            v.w = acc[i][r4 + 3] * inv;
-            *reinterpret_cast<float4*>(orow + r4) = v;
+            for (int r4 = 0; r4 < kChunk; r4 += 4) {
+                float4 v;
+                v.x = acc[i][r4 + 0] * inv;
+                v.y = acc[i][r4 + 1] * inv;
+                v.z = acc[i][r4 + 2] * inv;
+                v.w = acc[i][r4 + 3] * inv;
+                *reinterpret_cast<float4*>(orow + r4) = v;
+            }
         }
     }
 }
@@ -9055,6 +9073,58 @@ __launch_bounds__(256) __global__ void route_topk_kernel(const float* __restrict
         const float inv = 1.0f / selected_sum;
         float* w = out_weights + std::uint64_t(token) * top_k;
         for (int k = 0; k < top_k; ++k) w[k] *= inv;
+    }
+}
+
+// The distributed register router above is fast for one 32-lane expert group,
+// but its per-lane exclusion state is not reliable once a row spans multiple
+// groups on wave32.  Keep the correctness-critical multi-group route simple:
+// one lane scans the row, while the other lanes in the token warp stay idle.
+// Routing is O(tokens * experts * top_k) and is negligible beside expert GEMMs.
+__launch_bounds__(256) __global__ void route_topk_scalar_kernel(
+    const float* __restrict__ logits, int tokens, int n_experts, int top_k, bool normalize,
+    std::int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int token = int(blockIdx.x) * 8 + warp;
+    if (token >= tokens || lane != 0) return;
+
+    const float* row = logits + std::uint64_t(token) * n_experts;
+    float max_logit = -INFINITY;
+    for (int e = 0; e < n_experts; ++e) max_logit = fmaxf(max_logit, row[e]);
+    float sum = 0.0f;
+    for (int e = 0; e < n_experts; ++e) sum += expf(row[e] - max_logit);
+    const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+
+    std::uint32_t selected[16] = {};
+    float selected_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float best = -INFINITY;
+        int best_e = -1;
+        for (int e = 0; e < n_experts; ++e) {
+            const bool was_selected = (selected[e >> 5] >> (e & 31)) & 1u;
+            const float weight = expf(row[e] - max_logit) * inv_sum;
+            if (!was_selected && (weight > best || (weight == best && e < best_e))) {
+                best = weight;
+                best_e = e;
+            }
+        }
+        if (best_e < 0) {
+            out_ids[std::uint64_t(token) * top_k + k] = 0x7fffffff;
+            out_weights[std::uint64_t(token) * top_k + k] = 0.0f;
+            continue;
+        }
+        selected[best_e >> 5] |= 1u << (best_e & 31);
+        out_ids[std::uint64_t(token) * top_k + k] = best_e;
+        out_weights[std::uint64_t(token) * top_k + k] = best;
+        selected_sum += best;
+    }
+    if (normalize && selected_sum > 0.0f) {
+        const float inv_selected = 1.0f / selected_sum;
+        for (int k = 0; k < top_k; ++k)
+            out_weights[std::uint64_t(token) * top_k + k] *= inv_selected;
     }
 }
 
@@ -13378,6 +13448,147 @@ __launch_bounds__(256) __global__ void matmul_q8_0_i8_kernel(
     }
 }
 
+// Single-token/small-batch Q8_0 decode against int8-quantized activations using V_DOT4_I32_I8
+// directly on the stored Q8_0 bytes (the raw 34-byte block layout, no per-weight dequant to
+// float). One warp owns one output row (or SK warps split K for short row counts), matching
+// the occupancy geometry of the A16 matmul_decode_kernel while cutting per-weight ALU to two
+// sdot4 instructions per eight values. The per-block product dw * sx is applied once per
+// 8-value group, then the warp reduces the partial sums.
+template <int NT, int SK>
+__launch_bounds__(SK == 1 ? 256 : 128) __global__ void matmul_q8_0_i8_decode_kernel(
+    const std::uint8_t* __restrict__ w, int rows, int k, const std::int8_t* __restrict__ xq,
+    const float* __restrict__ sx, int tokens, int token0, int out_stride,
+    float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    __shared__ float s_part[SK > 1 ? SK : 1][NT];
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    int row = 0;
+    int split_id = 0;
+    if constexpr (SK == 1) {
+        row = int(blockIdx.x) * 8 + warp;
+    } else {
+        row = int(blockIdx.x);
+        split_id = warp;
+    }
+    const bool row_active = row < rows;
+    const int blocks = k >> 5;
+    const int ngroups = (blocks + 7) >> 3;
+    const int block_local = lane >> 2;
+    const int sub = lane & 3;
+    const std::uint8_t* wrow =
+        row_active ? w + std::uint64_t(row) * blocks * 34ull : nullptr;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    for (int g = split_id; g < ngroups; g += SK) {
+        const int b = g * 8 + block_local;
+        if (b >= blocks) continue;
+        std::uint32_t q0 = 0, q1 = 0;
+        float dw = 0.0f;
+        if (row_active) {
+            const std::uint8_t* blk = wrow + std::uint64_t(b) * 34ull;
+            dw = detail::half_at(blk);
+            const std::uint64_t qw = detail::load_bytes<std::uint64_t>(blk + 2 + sub * 8);
+            q0 = static_cast<std::uint32_t>(qw);
+            q1 = static_cast<std::uint32_t>(qw >> 32);
+        }
+        const int kpos = b * 32 + sub * 8;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int tok = token0 + t;
+            if (tok >= tokens) continue;
+            const auto* xp = reinterpret_cast<const std::uint8_t*>(xq) +
+                             std::uint64_t(tok) * k + kpos;
+            const std::uint64_t xw = detail::load_bytes<std::uint64_t>(xp);
+            const float xscale = sx[std::uint64_t(tok) * blocks + b];
+            int dp = i8_sdot4(q0, static_cast<std::uint32_t>(xw), 0);
+            dp = i8_sdot4(q1, static_cast<std::uint32_t>(xw >> 32), dp);
+            acc[t] = fmaf(dw * xscale, float(dp), acc[t]);
+        }
+    }
+    if constexpr (SK == 1) {
+        if (!row_active) return;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int tok = token0 + t;
+            if (tok >= tokens) continue;
+            const float sum = warp_sum_32(acc[t]);
+            if (lane == 0) out[std::uint64_t(tok) * out_stride + row] = sum;
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float sum = warp_sum_32(acc[t]);
+            if (lane == 0) s_part[warp][t] = sum;
+        }
+        __syncthreads();
+        if (warp == 0 && lane < NT) {
+            const int tok = token0 + lane;
+            if (tok < tokens && row_active) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int w = 0; w < SK; ++w) sum += s_part[w][lane];
+                out[std::uint64_t(tok) * out_stride + row] = sum;
+            }
+        }
+    }
+}
+
+template <int NT, int SK>
+void launch_q8_0_i8_decode_kernel(const std::uint8_t* w, int rows, int k,
+                                  const std::int8_t* xq, const float* sx, int tokens,
+                                  int token0, int out_stride, float* out, hipStream_t stream,
+                                  std::uint64_t wbytes, std::uint64_t xbytes,
+                                  std::uint64_t out_bytes) {
+    const unsigned grid = SK == 1 ? static_cast<unsigned>((rows + 7) / 8)
+                                  : static_cast<unsigned>(rows);
+    const unsigned block = SK == 1 ? 256u : 128u;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "matmul_q8_0_i8_decode_kernel", grid, 1, 1, block, 1, 1, 0, wbytes + xbytes, out_bytes);
+    matmul_q8_0_i8_decode_kernel<NT, SK><<<grid, block, 0, stream>>>(
+        w, rows, k, xq, sx, tokens, token0, out_stride, out, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+}
+
+void matmul_q8_0_i8_decode_f32(const void* w_dev, const std::int8_t* xq, const float* sx,
+                               int rows, int k, int tokens, int out_stride, float* out,
+                               hipStream_t stream) {
+    if (rows <= 0 || k <= 0 || tokens <= 0 || (k & 31) != 0) return;
+    const auto* w = static_cast<const std::uint8_t*>(w_dev);
+    const bool split = rows < 1024;
+    const std::uint64_t wbytes = std::uint64_t(rows) * std::uint64_t(k >> 5) * 34ull;
+    const std::uint64_t blocks = std::uint64_t(k >> 5);
+    int t0 = 0;
+    while (t0 < tokens) {
+        const int rem = tokens - t0;
+        const int nt = rem <= 1 ? 1 : rem <= 2 ? 2 : rem <= 4 ? 4 : 8;
+        const std::uint64_t xbytes =
+            std::uint64_t(nt) * (std::uint64_t(k) + blocks * 4ull);
+        const std::uint64_t out_bytes =
+            std::uint64_t(nt) * std::uint64_t(rows) * 4ull;
+        if (split) {
+            switch (nt) {
+            case 8: launch_q8_0_i8_decode_kernel<8, 4>(w, rows, k, xq, sx, tokens, t0, out_stride, out, stream, wbytes, xbytes, out_bytes); break;
+            case 4: launch_q8_0_i8_decode_kernel<4, 4>(w, rows, k, xq, sx, tokens, t0, out_stride, out, stream, wbytes, xbytes, out_bytes); break;
+            case 2: launch_q8_0_i8_decode_kernel<2, 4>(w, rows, k, xq, sx, tokens, t0, out_stride, out, stream, wbytes, xbytes, out_bytes); break;
+            default: launch_q8_0_i8_decode_kernel<1, 4>(w, rows, k, xq, sx, tokens, t0, out_stride, out, stream, wbytes, xbytes, out_bytes); break;
+            }
+        } else {
+            switch (nt) {
+            case 8: launch_q8_0_i8_decode_kernel<8, 1>(w, rows, k, xq, sx, tokens, t0, out_stride, out, stream, wbytes, xbytes, out_bytes); break;
+            case 4: launch_q8_0_i8_decode_kernel<4, 1>(w, rows, k, xq, sx, tokens, t0, out_stride, out, stream, wbytes, xbytes, out_bytes); break;
+            case 2: launch_q8_0_i8_decode_kernel<2, 1>(w, rows, k, xq, sx, tokens, t0, out_stride, out, stream, wbytes, xbytes, out_bytes); break;
+            default: launch_q8_0_i8_decode_kernel<1, 1>(w, rows, k, xq, sx, tokens, t0, out_stride, out, stream, wbytes, xbytes, out_bytes); break;
+            }
+        }
+        t0 += nt;
+    }
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
 // Fused T=1 Q8_0 A8 GEMV: quantize the activation vector once per workgroup into LDS using
 // the same per-32-block rounding as quantize_x_i8_f32, then reuse it across the four weight
 // rows each warp owns. Removes a separate quantize launch per linear for single-token decode.
@@ -13927,22 +14138,200 @@ __launch_bounds__(256) __global__ void matmul_q8_0_i8_prepacked_dense_kernel(
     }
 }
 
-void matmul_q8_0_i8_prepacked_dense_f32(const void* qs_dev, const void* d_dev, int rows, int k,
-                                        const std::int8_t* xq, const float* sx, int tokens,
-                                        int out_stride, float* out, hipStream_t stream) {
-    if (rows <= 0 || k <= 0 || tokens <= 0 || (k & 31) != 0) return;
-    const unsigned tx = static_cast<unsigned>((tokens + 3) / 4);
-    const unsigned ry = static_cast<unsigned>((rows + 31) / 32);
+// Block-per-lane variant of the prepacked Q8_0 dense prefill kernel. One lane owns one
+// complete 32-value Q8_0 block (32 contiguous qs bytes = two aligned uint4 loads) for each
+// row; the 8 sdot4 reduce the whole block to one int32 before the single per-block
+// (dw * sx) scale is applied. This cuts scale/conversion arithmetic by 4x versus the
+// 4-lane-per-block layout and makes the per-block d/sx scale loads warp-contiguous.
+template <int NT, int NROW>
+__launch_bounds__(256) __global__ void matmul_q8_0_i8_prepacked_v2_kernel(
+    const std::uint8_t* __restrict__ qs, const float* __restrict__ d,
+    int rows, int k, const std::int8_t* __restrict__ xq, const float* __restrict__ sx,
+    int tokens, int out_stride, float* __restrict__ out,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (int(blockIdx.y) * 8 + warp) * NROW;
+    const int token0 = int(blockIdx.x) * NT;
+    if (token0 >= tokens) return;
+    const int blocks = k >> 5;
+    const int qs_stride = blocks * 32 + 32;
+    const int d_stride = blocks + 1;
+    const std::uint8_t* wq[NROW];
+    const float* wd[NROW];
+    bool row_ok[NROW];
+#pragma unroll
+    for (int r = 0; r < NROW; ++r) {
+        row_ok[r] = row0 + r < rows;
+        const int rr = row_ok[r] ? row0 + r : (rows - 1);
+        wq[r] = qs + std::uint64_t(rr) * qs_stride;
+        wd[r] = d + std::uint64_t(rr) * d_stride;
+    }
+    const std::uint8_t* xt[NT];
+    const float* xst[NT];
+    bool tok_ok[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const int tok = token0 + t;
+        tok_ok[t] = tok < tokens;
+        xt[t] = tok_ok[t]
+                    ? (reinterpret_cast<const std::uint8_t*>(xq) + std::uint64_t(tok) * k)
+                    : nullptr;
+        xst[t] = tok_ok[t] ? (sx + std::uint64_t(tok) * blocks) : nullptr;
+    }
+    float acc[NROW][NT];
+#pragma unroll
+    for (int r = 0; r < NROW; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    for (int b0 = 0; b0 < blocks; b0 += 32) {
+        const int b = b0 + lane;
+        if (b >= blocks) continue;
+        uint4 wlo[NROW], whi[NROW];
+        float dw[NROW];
+#pragma unroll
+        for (int r = 0; r < NROW; ++r) {
+            const std::uint8_t* p = wq[r] + std::uint64_t(b) * 32ull;
+            wlo[r] = *reinterpret_cast<const uint4*>(p);
+            whi[r] = *reinterpret_cast<const uint4*>(p + 16);
+            dw[r] = wd[r][b];
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (!tok_ok[t]) continue;
+            const std::uint8_t* xp = xt[t] + std::uint64_t(b) * 32ull;
+            const uint4 xlo = *reinterpret_cast<const uint4*>(xp);
+            const uint4 xhi = *reinterpret_cast<const uint4*>(xp + 16);
+            const float xs = xst[t][b];
+#pragma unroll
+            for (int r = 0; r < NROW; ++r) {
+                if (!row_ok[r]) continue;
+                int dp = i8_sdot4(wlo[r].x, xlo.x, 0);
+                dp = i8_sdot4(wlo[r].y, xlo.y, dp);
+                dp = i8_sdot4(wlo[r].z, xlo.z, dp);
+                dp = i8_sdot4(wlo[r].w, xlo.w, dp);
+                dp = i8_sdot4(whi[r].x, xhi.x, dp);
+                dp = i8_sdot4(whi[r].y, xhi.y, dp);
+                dp = i8_sdot4(whi[r].z, xhi.z, dp);
+                dp = i8_sdot4(whi[r].w, xhi.w, dp);
+                acc[r][t] = fmaf(dw[r] * xs, float(dp), acc[r][t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < NROW; ++r) {
+        if (!row_ok[r]) continue;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (!tok_ok[t]) continue;
+            const float sum = warp_sum_32(acc[r][t]);
+            if (lane == 0)
+                out[std::uint64_t(token0 + t) * out_stride + row0 + r] = sum;
+        }
+    }
+}
+
+template <int NT, int NROW>
+void launch_q8_0_prepacked_v2(const void* qs_dev, const void* d_dev, int rows, int k,
+                              const std::int8_t* xq, const float* sx, int tokens,
+                              int out_stride, float* out, hipStream_t stream) {
+    const unsigned tx = static_cast<unsigned>((tokens + NT - 1) / NT);
+    const unsigned ry = static_cast<unsigned>((rows + 8 * NROW - 1) / (8 * NROW));
+    const std::uint64_t wbytes = std::uint64_t(rows) * std::uint64_t(k >> 5) * 34ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "matmul_q8_0_i8_prepacked_v2_kernel", tx, ry, 1, 256, 1, 1, 0,
+        wbytes * std::uint64_t(tx),
+        std::uint64_t(tokens) * std::uint64_t(rows) * 4ull);
+    matmul_q8_0_i8_prepacked_v2_kernel<NT, NROW><<<dim3(tx, ry, 1), 256, 0, stream>>>(
+        static_cast<const std::uint8_t*>(qs_dev), static_cast<const float*>(d_dev),
+        rows, k, xq, sx, tokens, out_stride, out, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+template <int NT, int NROW>
+void launch_q8_0_prepacked_dense(const void* qs_dev, const void* d_dev, int rows, int k,
+                                 const std::int8_t* xq, const float* sx, int tokens,
+                                 int out_stride, float* out, hipStream_t stream) {
+    const unsigned tx = static_cast<unsigned>((tokens + NT - 1) / NT);
+    const unsigned ry = static_cast<unsigned>((rows + 8 * NROW - 1) / (8 * NROW));
     const std::uint64_t wbytes = std::uint64_t(rows) * std::uint64_t(k >> 5) * 34ull;
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "matmul_q8_0_i8_prepacked_dense_kernel", tx, ry, 1, 256, 1, 1, 0,
         wbytes * std::uint64_t(tx),
         std::uint64_t(tokens) * std::uint64_t(rows) * 4ull);
-    matmul_q8_0_i8_prepacked_dense_kernel<4, 4><<<dim3(tx, ry, 1), 256, 0, stream>>>(
+    matmul_q8_0_i8_prepacked_dense_kernel<NT, NROW><<<dim3(tx, ry, 1), 256, 0, stream>>>(
         static_cast<const std::uint8_t*>(qs_dev), static_cast<const float*>(d_dev),
         rows, k, xq, sx, tokens, out_stride, out, ts.slot, ts.block_end);
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+void matmul_q8_0_i8_prepacked_dense_f32(const void* qs_dev, const void* d_dev, int rows, int k,
+                                        const std::int8_t* xq, const float* sx, int tokens,
+                                        int out_stride, float* out, hipStream_t stream) {
+    if (rows <= 0 || k <= 0 || tokens <= 0 || (k & 31) != 0) return;
+    const char* spec = std::getenv("ROCMINFER_RDNA2_Q8_PREPACK_SPEC");
+    if (spec != nullptr && std::strcmp(spec, "v2_4x4") == 0) {
+        launch_q8_0_prepacked_v2<4, 4>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                       out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_2x8") == 0) {
+        launch_q8_0_prepacked_v2<8, 2>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                       out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_4x8") == 0) {
+        launch_q8_0_prepacked_v2<8, 4>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                       out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_8x2") == 0) {
+        launch_q8_0_prepacked_v2<2, 8>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                       out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt16_r2") == 0) {
+        launch_q8_0_prepacked_v2<16, 2>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                        out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt16_r4") == 0) {
+        launch_q8_0_prepacked_v2<16, 4>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                        out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt8_r8") == 0) {
+        launch_q8_0_prepacked_v2<8, 8>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                       out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt4_r8") == 0) {
+        launch_q8_0_prepacked_v2<4, 8>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                       out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt12_r4") == 0) {
+        launch_q8_0_prepacked_v2<12, 4>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                        out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt6_r4") == 0) {
+        launch_q8_0_prepacked_v2<6, 4>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                       out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt24_r2") == 0) {
+        launch_q8_0_prepacked_v2<24, 2>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                        out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt32_r2") == 0) {
+        launch_q8_0_prepacked_v2<32, 2>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                        out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt16_r3") == 0) {
+        launch_q8_0_prepacked_v2<16, 3>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                        out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "v2_nt20_r2") == 0) {
+        launch_q8_0_prepacked_v2<20, 2>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                        out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "8x4") == 0) {
+        launch_q8_0_prepacked_dense<8, 4>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                          out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "8x2") == 0) {
+        launch_q8_0_prepacked_dense<8, 2>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                          out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "16x1") == 0) {
+        launch_q8_0_prepacked_dense<16, 1>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                           out, stream);
+    } else if (spec != nullptr && std::strcmp(spec, "16x2") == 0) {
+        launch_q8_0_prepacked_dense<16, 2>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                           out, stream);
+    } else {
+        launch_q8_0_prepacked_v2<8, 4>(qs_dev, d_dev, rows, k, xq, sx, tokens, out_stride,
+                                       out, stream);
+    }
 }
 
 void matmul_q8_0_i8_f32(const void* w_dev, int rows, int k, const std::int8_t* xq,
@@ -15883,14 +16272,94 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
     if (tile64_type && std::getenv("ROCMINFER_RDNA2_NO_TILE64") == nullptr) {
         auto launch64 = [&](auto type_tag) {
             constexpr std::uint32_t Type = decltype(type_tag)::value;
+            const unsigned gy = static_cast<unsigned>((rows + 63) / 64);
+            const std::uint64_t row_bytes = grouped_row_bytes<Type>(k);
+            auto launch64_tile = [&](int token_offset, int count, bool use128) {
+                const unsigned gx = static_cast<unsigned>(
+                    use128 ? (count + 127) / 128 : (count + 63) / 64);
+                const unsigned rgy = gy;
+                const std::uint64_t wbytes = std::uint64_t(rows) * row_bytes * gx;
+                const std::uint64_t out_bytes =
+                    std::uint64_t(count) * std::uint64_t(rows) * 4ull;
+                const unsigned threads = use128 ? 512u : 256u;
+                const std::int8_t* xqs = xq + std::uint64_t(token_offset) * k;
+                const float* sxs = sx + std::uint64_t(token_offset) * (k >> 5);
+                const std::int32_t* sumqs =
+                    sumq ? sumq + std::uint64_t(token_offset) * (k >> 5) : nullptr;
+                float* outs = out + std::uint64_t(token_offset) * out_stride;
+                auto ts = ::rocminfer::detail::trace_begin_kernel(
+                    "matmul_i8_tiled64_kernel", gx, rgy, 1, threads, 1, 1, 0, wbytes,
+                    out_bytes);
+                if (use128) {
+                    matmul_i8_tiled64_kernel<Type, 128><<<dim3(gx, rgy, 1), 512, 0, stream>>>(
+                        w, rows, k, xqs, sxs, sumqs, count, out_stride, outs, ts.slot,
+                        ts.block_end);
+                } else {
+                    matmul_i8_tiled64_kernel<Type, 64><<<dim3(gx, rgy, 1), 256, 0, stream>>>(
+                        w, rows, k, xqs, sxs, sumqs, count, out_stride, outs, ts.slot,
+                        ts.block_end);
+                }
+                ::rocminfer::detail::trace_end_kernel();
+                ROCMINFER_HIP_CHECK(hipGetLastError());
+            };
+            if constexpr (Type == 0xFFFFFFFFu) {
+                // Experimental mixed-tile path kept behind a never-true compile-time guard:
+                // measured slower than the uniform tiled64 launch on Llama Q8_0 prefill.
+                const int full = (tokens / 128) * 128;
+                if (full > 0) launch64_tile(0, full, true);
+                int rem = tokens - full;
+                int offset = full;
+                while (rem > 0) {
+                    if (rem <= 32) {
+                        const unsigned tgx = 1;
+                        const unsigned tgy = static_cast<unsigned>((rows + 31) / 32);
+                        const std::uint64_t wbytes =
+                            std::uint64_t(rows) * row_bytes * tgx;
+                        const std::uint64_t out_bytes =
+                            std::uint64_t(rem) * std::uint64_t(rows) * 4ull;
+                        const std::int8_t* xqs = xq + std::uint64_t(offset) * k;
+                        const float* sxs = sx + std::uint64_t(offset) * (k >> 5);
+                        const std::int32_t* sumqs =
+                            sumq ? sumq + std::uint64_t(offset) * (k >> 5) : nullptr;
+                        float* outs = out + std::uint64_t(offset) * out_stride;
+                        auto ts = ::rocminfer::detail::trace_begin_kernel(
+                            "matmul_i8_tiled32_kernel", tgx, tgy, 1, 256, 1, 1, 0, wbytes,
+                            out_bytes);
+                        matmul_i8_tiled32_kernel<kQ8_0><<<dim3(tgx, tgy, 1), 256, 0, stream>>>(
+                            w, rows, k, xqs, sxs, sumqs, rem, out_stride, outs, ts.slot,
+                            ts.block_end);
+                        ::rocminfer::detail::trace_end_kernel();
+                        ROCMINFER_HIP_CHECK(hipGetLastError());
+                        break;
+                    }
+                    if (rem <= 64) {
+                        launch64_tile(offset, rem, false);
+                        break;
+                    }
+                    if (rem <= 96) {
+                        launch64_tile(offset, 64, false);
+                        offset += 64;
+                        rem -= 64;
+                        continue;
+                    }
+                    launch64_tile(offset, rem, true);
+                    break;
+                }
+                return true;
+            }
             const int g64 = (tokens + 63) / 64;
             // Every type handled by matmul_i8_tiled64_kernel (Q4_K/Q5_K/Q6_K/Q8_0) supports
             // the 128-token template; use it whenever token groups pair up evenly.
-            const bool use128 = (g64 & 1) == 0;
+            // On gfx1031 the 64-token schedule wins for large Q8_0 batches: it doubles
+            // workgroup count and relieves the 128-token kernel's LDS residency limit.
+            // ROCMINFER_RDNA2_Q8_TILE64=0 keeps 128-token scheduling for A/B tests;
+            // =1 forces 64-token scheduling for every eligible Q8_0 batch.
+            const char* q8_tile64 = std::getenv("ROCMINFER_RDNA2_Q8_TILE64");
+            const bool use_q8_tile64 = Type == kQ8_0 &&
+                (q8_tile64 ? std::strcmp(q8_tile64, "1") == 0 : tokens >= 512);
+            const bool use128 = (g64 & 1) == 0 && !use_q8_tile64;
             const unsigned gx = static_cast<unsigned>(use128 ? g64 / 2 : g64);
-            const unsigned gy = static_cast<unsigned>((rows + 63) / 64);
-            const std::uint64_t wbytes =
-                std::uint64_t(rows) * grouped_row_bytes<Type>(k) * gx;
+            const std::uint64_t wbytes = std::uint64_t(rows) * row_bytes * gx;
             const std::uint64_t out_bytes =
                 std::uint64_t(tokens) * std::uint64_t(rows) * 4ull;
             const unsigned threads = use128 ? 512u : 256u;
@@ -16009,7 +16478,8 @@ void launch_matmul_dense_i8_one(const std::uint8_t* w, int rows, int k,
                                 const std::int8_t* xq0, const std::int8_t* xq1,
                                 const float* sx0, const float* sx1,
                                 const std::int32_t* sumq0, const std::int32_t* sumq1,
-                                int tokens, int out_stride, float* out, hipStream_t stream) {
+                                int tokens, int out_stride, float* out, hipStream_t stream,
+                                const char* kernel_name = "matmul_dense_i8_kernel") {
     const unsigned tx = static_cast<unsigned>((tokens + NT - 1) / NT);
     const unsigned ry = static_cast<unsigned>((rows + 8 * NROW - 1) / (8 * NROW));
     const std::uint64_t row_bytes =
@@ -16017,7 +16487,7 @@ void launch_matmul_dense_i8_one(const std::uint8_t* w, int rows, int k,
     const std::uint64_t wbytes = std::uint64_t(rows) * row_bytes * std::uint64_t(tx);
     const std::uint64_t out_bytes = std::uint64_t(tokens) * std::uint64_t(rows) * 4ull;
     auto ts = ::rocminfer::detail::trace_begin_kernel(
-        "matmul_dense_i8_kernel", tx, ry, 1, 256, 1, 1, 0, wbytes, out_bytes);
+        kernel_name, tx, ry, 1, 256, 1, 1, 0, wbytes, out_bytes);
     if (xq1) {
         matmul_dense_i8_kernel<Type, NT, NROW, true><<<dim3(tx, ry, 1), 256, 0, stream>>>(
             w, rows, k, xq0, xq1, sx0, sx1, sumq0, sumq1, tokens, out_stride, out, ts.slot,
@@ -16047,11 +16517,33 @@ bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
         }
     }
 
+    if (type == kQ8_0 && xq1 == nullptr && tokens <= 8) {
+        matmul_q8_0_i8_decode_f32(w_dev, xq0, sx0, rows, k, tokens, out_stride, out, stream);
+        return true;
+    }
     if (xq1 == nullptr &&
         matmul_i8_tiled_dense_f32(type, w_dev, rows, k, xq0, sx0, sumq0, tokens, out_stride,
                                   out, stream))
         return true;
     const auto* w = static_cast<const std::uint8_t*>(w_dev);
+    // Optional Q8 dense-prefill schedules. Keep the established NT4 path as the
+    // default; NT8/NT16 are explicit A/B choices with smaller row groups so their
+    // warp-per-row-group ownership and tail masking remain unchanged.
+    if (type == kQ8_0 && xq1 == nullptr && tokens > 8) {
+        const char* dense_nt = std::getenv("ROCMINFER_RDNA2_Q8_DENSE_NT");
+        if (dense_nt != nullptr && std::strcmp(dense_nt, "8") == 0) {
+            launch_matmul_dense_i8_one<kQ8_0, 8, 2>(
+                w, rows, k, xq0, nullptr, sx0, nullptr, sumq0, nullptr,
+                tokens, out_stride, out, stream, "matmul_dense_i8_nt8_kernel");
+            return true;
+        }
+        if (dense_nt != nullptr && std::strcmp(dense_nt, "16") == 0) {
+            launch_matmul_dense_i8_one<kQ8_0, 16, 1>(
+                w, rows, k, xq0, nullptr, sx0, nullptr, sumq0, nullptr,
+                tokens, out_stride, out, stream, "matmul_dense_i8_nt16_kernel");
+            return true;
+        }
+    }
     auto run = [&](auto type_tag) {
         constexpr std::uint32_t Type = decltype(type_tag)::value;
         if constexpr (IsBlock256<Type>::value) {
@@ -17451,7 +17943,8 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
             return;
         }
     }
-    if (tokens >= 8 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
+    if (tokens >= 8 &&
+        (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) &&
         kv_heads > 0 && q_heads % kv_heads == 0 &&
         std::getenv("ROCMINFER_RDNA2_NO_TILE_ATTN") == nullptr &&
         std::getenv("ROCMINFER_RDNA2_NO_FLASH_ATTN") == nullptr) {
@@ -17480,7 +17973,8 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
                 ::rocminfer::detail::trace_end_kernel();
                 ROCMINFER_HIP_CHECK(hipGetLastError());
             };
-            if (head_dim == 128) launch(std::integral_constant<int, 128>{});
+            if (head_dim == 64) launch(std::integral_constant<int, 64>{});
+            else if (head_dim == 128) launch(std::integral_constant<int, 128>{});
             else if (head_dim == 256) launch(std::integral_constant<int, 256>{});
             else launch(std::integral_constant<int, 512>{});
             return;
@@ -17528,19 +18022,19 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
     if (head_dim == 256) {
         attention_gqa_kernel_fixed<256><<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal);
+            score_scale, window, cache_rows, ts.slot, ts.block_end, pos_dev, non_causal);
     } else if (head_dim == 512) {
         attention_gqa_kernel_fixed<512><<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal);
+            score_scale, window, cache_rows, ts.slot, ts.block_end, pos_dev, non_causal);
     } else if (head_dim == 128) {
         attention_gqa_kernel_fixed<128><<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, out,
-            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal);
+            score_scale, window, cache_rows, ts.slot, ts.block_end, pos_dev, non_causal);
     } else {
         attention_gqa_kernel<<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, head_dim, out,
-            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal);
+            score_scale, window, cache_rows, ts.slot, ts.block_end, pos_dev, non_causal);
     }
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
@@ -19672,6 +20166,14 @@ void route_topk_f32(const float* logits, int tokens, int n_experts, int top_k, b
         "route_topk_kernel", blocks, 1, 1, 256, 1, 1, 0,
         std::uint64_t(tokens) * n_experts * 4ull,
         std::uint64_t(tokens) * top_k * 8ull);
+    if (std::getenv("ROCMINFER_RDNA2_SCALAR_ROUTE") != nullptr && n_experts > 32) {
+        route_topk_scalar_kernel<<<blocks, 256, 0, stream>>>(
+            logits, tokens, n_experts, top_k, normalize, out_ids, out_weights, ts.slot,
+            ts.block_end);
+        ::rocminfer::detail::trace_end_kernel();
+        ROCMINFER_HIP_CHECK(hipGetLastError());
+        return;
+    }
     const int local = (n_experts + 31) / 32;
     if (local <= 1) {
         route_topk_kernel<1><<<blocks, 256, 0, stream>>>(logits, tokens, n_experts, top_k,

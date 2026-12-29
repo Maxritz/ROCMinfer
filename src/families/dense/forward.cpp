@@ -189,7 +189,7 @@ void GenericRuntime::Impl::init_dense() {
         x_buf = DeviceBuffer::allocate(T * H * 4, "x_f32");
         norm_buf = DeviceBuffer::allocate(T * norm_w * 4, "norm_f32");
         proj_buf = DeviceBuffer::allocate(T * H * 4, "proj_f32");
-        ffn_out_buf = DeviceBuffer::allocate(T * H * 4, "ffn_out_f32");
+        ffn_out_buf = DeviceBuffer::allocate(T * norm_w * 4, "ffn_out_f32");
         logits_buf = DeviceBuffer::allocate(std::size_t(8) * std::size_t(c.vocab) * 4, "logits_f32");
         dense_q_buf = DeviceBuffer::allocate(T * Q * 4, "dense_q");
         dense_k_buf = DeviceBuffer::allocate(T * KV * 4, "dense_k");

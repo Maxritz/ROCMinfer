@@ -66,8 +66,22 @@ void GenericRuntime::Impl::init_inkling() {
         if (c.hidden != 2304 || c.q_heads != 24 || c.kv_heads != 8 || c.head_dim != 128 ||
             c.rel != 16 || c.rel_extent != 1024 || c.window != 1024 || c.block != 6 ||
             c.taps != 4 || c.gate_rank != 64 || c.experts != 128 || c.top_k != 8 ||
-            c.expert_ff != 1152 || c.vocab_padded != 201024 || c.vocab != 200058)
-            throw std::runtime_error("inkling2: unsupported geometry");
+            c.expert_ff != 1152) {
+            throw std::runtime_error(
+                "inkling2: unsupported geometry: hidden=" + std::to_string(c.hidden) +
+                " q_heads=" + std::to_string(c.q_heads) +
+                " kv_heads=" + std::to_string(c.kv_heads) +
+                " head_dim=" + std::to_string(c.head_dim) +
+                " rel=" + std::to_string(c.rel) +
+                " rel_extent=" + std::to_string(c.rel_extent) +
+                " window=" + std::to_string(c.window) +
+                " block=" + std::to_string(c.block) +
+                " taps=" + std::to_string(c.taps) +
+                " gate_rank=" + std::to_string(c.gate_rank) +
+                " experts=" + std::to_string(c.experts) +
+                " top_k=" + std::to_string(c.top_k) +
+                " expert_ff=" + std::to_string(c.expert_ff));
+        }
         c.top_k = moe_topk_override(c.top_k);
         const auto& pat = gguf.value(pre + "attention.sliding_window_pattern");
         if (pat.type != artifact::GgufValueType::Array || pat.bools.size() < c.layers)
@@ -77,16 +91,48 @@ void GenericRuntime::Impl::init_inkling() {
             c.sliding[static_cast<std::size_t>(l)] = pat.bools[static_cast<std::size_t>(l)] != 0;
 
         ink_tok_embd = &tensor("token_embd.weight");
-        ink_output = &tensor("output.weight");
+        ink_packed_output = gguf.has_tensor("nf_table") && gguf.has_tensor("output.nf_q4");
+        if (ink_packed_output) {
+            ink_nf_table = &tensor("nf_table");
+            ink_output = &tensor("output.nf_q4");
+            ink_output_nf_q3 = &tensor("output.nf_q3");
+            ink_output_nf_tail = &tensor("output.nf_tail");
+            ink_output_nf_tail_index = &tensor("output.nf_tail_index");
+            ink_output_nf_tail_scale = &tensor("output.nf_tail_scale");
+            ink_output_nf_tail_codebook = &tensor("output.nf_tail_codebook");
+            ink_output_nf_pos = &tensor("output.nf_pos");
+            ink_output_rest = &tensor("output.rest");
+            if (ink_nf_table->numel != 1347 || ink_output->dims.size() != 3 ||
+                ink_output_nf_q3->dims.size() != 3 ||
+                ink_output_nf_tail_index->numel != 2 ||
+                ink_output_nf_tail_scale->dims.size() != 1 ||
+                ink_output_nf_pos->numel != static_cast<std::uint64_t>(c.vocab_padded) ||
+                ink_output_rest->dims.size() != 2 ||
+                ink_output_rest->dims[0] != static_cast<std::uint64_t>(c.hidden) ||
+                ink_output_nf_tail_scale->numel + ink_output_rest->dims[1] +
+                        ink_output->dims[2] * 32 + ink_output_nf_q3->dims[2] * 32 !=
+                    static_cast<std::uint64_t>(c.vocab_padded))
+                throw std::runtime_error("inkling2: invalid native-bit output table geometry");
+        } else {
+            ink_output = &tensor("output.weight");
+        }
         ink_output_norm = &tensor("output_norm.weight");
         ink_tok_norm = &tensor("token_embd_norm.weight");
-        if (ink_tok_embd->dims.size() != 2 ||
-            ink_tok_embd->dims[0] != std::uint64_t(c.hidden)) {
-            throw std::runtime_error("inkling2: token_embd shape mismatch");
+        if (c.vocab <= 0 || c.vocab_padded < c.vocab ||
+            ink_tok_embd->dims.size() != 2 ||
+            ink_tok_embd->dims[0] != std::uint64_t(c.hidden) ||
+            ink_tok_embd->dims[1] != std::uint64_t(c.vocab_padded) ||
+            (!ink_packed_output &&
+             (ink_output->dims.size() != 2 ||
+              ink_output->dims[0] != std::uint64_t(c.hidden) ||
+              ink_output->dims[1] != std::uint64_t(c.vocab_padded)))) {
+            throw std::runtime_error("inkling2: token/output vocabulary shape mismatch");
         }
-        if (static_cast<int>(ink_tok_embd->dims[1]) != c.vocab_padded ||
-            static_cast<int>(ink_output->dims[1]) != c.vocab_padded)
-            throw std::runtime_error("inkling2: padded vocab mismatch");
+        if (ink_packed_output) {
+            const auto* sign = &tensor("output.nf_rot_sign");
+            const auto* rot_q = &tensor("output.nf_rot_q");
+            ink_nf_matrices.emplace(ink_output, InkNfMatrix{sign, rot_q, c.hidden, 4, 128});
+        }
         copy_tensor_f32_to_device(*ink_tok_norm, ink_tok_norm_dev);
         copy_tensor_f32_to_device(*ink_output_norm, ink_output_norm_dev);
         copy_tensor_f32_to_device(tensor("output_res_query.weight"), ink_output_res_dev);
@@ -117,18 +163,64 @@ void GenericRuntime::Impl::init_inkling() {
         const std::size_t KV = std::size_t(c.kv_heads) * c.head_dim;
         const int slide_ring = std::min(max_context, c.window + chunk_capacity);
 
+        if (ink_packed_output) {
+            const std::size_t nf_tokens = static_cast<std::size_t>(chunk_capacity);
+            ink_nf_y_2304 = DeviceBuffer::allocate(nf_tokens * (2304 / 128 + 2304 / 4) * 4,
+                                                   "ink_nf_y_2304");
+            ink_nf_y_3072 = DeviceBuffer::allocate(nf_tokens * (3072 / 128 + 3072 / 4) * 4,
+                                                   "ink_nf_y_3072");
+            constexpr std::size_t logit_tokens = 8;
+            ink_output_nf_q4_tmp = DeviceBuffer::allocate(
+                logit_tokens * ink_output->dims[2] * 32ull * 4ull, "ink_output_nf_q4");
+            ink_output_nf_q3_tmp = DeviceBuffer::allocate(
+                logit_tokens * ink_output_nf_q3->dims[2] * 32ull * 4ull, "ink_output_nf_q3");
+            ink_output_nf_tail_tmp = DeviceBuffer::allocate(
+                logit_tokens * ink_output_nf_tail_scale->numel * 4ull, "ink_output_nf_tail");
+            ink_output_rest_tmp = DeviceBuffer::allocate(
+                logit_tokens * ink_output_rest->dims[1] * 4ull, "ink_output_rest");
+            ink_output_tail_y = DeviceBuffer::allocate(logit_tokens * 580ull * 4ull,
+                                                       "ink_output_tail_y");
+            ink_output_tail_ids_dev = DeviceBuffer::allocate(logit_tokens * 4ull,
+                                                             "ink_output_tail_ids");
+            ROCMINFER_HIP_CHECK(hipMemset(ink_output_tail_ids_dev.data(), 0,
+                                          logit_tokens * 4ull));
+        }
+
         ink_layers.resize(static_cast<std::size_t>(c.layers));
         for (int l = 0; l < c.layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             rocminfer::families::inkling2::InklingLayer& w = ink_layers[static_cast<std::size_t>(l)];
             w.full = !c.sliding[static_cast<std::size_t>(l)];
             w.core = l >= c.loop_start && l < c.loop_end;
-            w.attn_q = &tensor(p + "attn_q.weight");
-            w.attn_k = &tensor(p + "attn_k.weight");
-            w.attn_v = &tensor(p + "attn_v.weight");
-            w.attn_output = &tensor(p + "attn_output.weight");
-            w.attn_rel = &tensor(p + "attn_rel.weight");
-            w.attn_gate = &tensor(p + "attn_gate.weight");
+            auto attention_matrix = [&](const std::string& name, int n_cols,
+                                       const std::string& rotation) -> const GgufTensor* {
+                if (!ink_packed_output || !gguf.has_tensor(name + ".nf_data"))
+                    return &tensor(name + ".weight");
+                const GgufTensor* data = &tensor(name + ".nf_data");
+                const GgufTensor* sign = &tensor(rotation + ".nf_rot_sign");
+                const GgufTensor* rot_q = &tensor(rotation + ".nf_rot_q");
+                if (data->dims.size() != 3 || data->dims[1] == 0 || data->dims[2] == 0 ||
+                    data->dims[0] < 16 || n_cols % static_cast<int>(data->dims[1]) != 0 ||
+                    sign->numel != static_cast<std::uint64_t>(n_cols) || rot_q->dims.size() != 2 ||
+                    rot_q->dims[0] != rot_q->dims[1])
+                    throw std::runtime_error("inkling2: invalid native-bit matrix " + name);
+                const int group = n_cols / static_cast<int>(data->dims[1]);
+                const int code_bits = static_cast<int>(data->dims[0]) - 16;
+                if (code_bits <= 0 || code_bits % group != 0 ||
+                    data->dims[0] != static_cast<std::uint64_t>(16 + group * (code_bits / group)) ||
+                    (code_bits / group < 3 || code_bits / group > 5) ||
+                    group != ((code_bits / group) == 5 ? 64 : 128))
+                    throw std::runtime_error("inkling2: unsupported native-bit code width " + name);
+                ink_nf_matrices.emplace(data, InkNfMatrix{sign, rot_q, n_cols,
+                                                          code_bits / group, group});
+                return data;
+            };
+            w.attn_q = attention_matrix(p + "attn_q", H, p + "attn_q");
+            w.attn_k = attention_matrix(p + "attn_k", H, p + "attn_q");
+            w.attn_v = attention_matrix(p + "attn_v", H, p + "attn_q");
+            w.attn_output = attention_matrix(p + "attn_output", Q, p + "attn_output");
+            w.attn_rel = attention_matrix(p + "attn_rel", H, p + "attn_q");
+            w.attn_gate = attention_matrix(p + "attn_gate", H, p + "attn_q");
             w.attn_sink_proj = &tensor(p + "attn_sink_proj.weight");
             w.ffn_gate_inp = &tensor(p + "ffn_gate_inp.weight");
             // Trellis-coded experts (Fermion/Neutrino-2 packed format): when the
@@ -387,19 +479,51 @@ void GenericRuntime::Impl::init_inkling() {
             ink_norm[0].bytes() * 3 + ink_mix_attn.bytes() + ink_mix_ffn.bytes() +
             ink_msg.bytes() + ink_ctrl_concat.bytes() + ink_ctrl_h.bytes() +
             ink_ctrl_gain.bytes() + ink_ctrl_forget.bytes() + ink_ctrl_out.bytes() +
-            x_buf.bytes() + logits_buf.bytes() + row_src.bytes();
+            x_buf.bytes() + logits_buf.bytes() + row_src.bytes() + ink_nf_y_2304.bytes() +
+            ink_nf_y_3072.bytes() + ink_output_nf_q4_tmp.bytes() +
+            ink_output_nf_q3_tmp.bytes() + ink_output_nf_tail_tmp.bytes() +
+            ink_output_rest_tmp.bytes() + ink_output_tail_y.bytes() +
+            ink_output_tail_ids_dev.bytes();
         if (ink_ds_planned) load_inkling_dspark();
 
         // Pin dense projections/norms/controllers; configure two-bank expert cache.
-        cache->pin_tensor(*ink_output);
+        // Native-bit tensors are not understood by the generic GEMM cache path,
+        // so a failed pin must stop startup before any kernel can dereference a
+        // missing device pointer. The packed weights remain quantized in VRAM.
+        auto pin_nf_required = [&](const GgufTensor& t) {
+            if (!cache->pin_tensor(t))
+                throw std::runtime_error("inkling2: VRAM pin budget cannot hold native-bit tensor '" +
+                                         t.name + "' (" + std::to_string(t.nbytes) + " bytes)");
+        };
+        if (ink_packed_output) {
+            pin_nf_required(*ink_output);
+            pin_nf_required(*ink_output_nf_q3);
+            pin_nf_required(*ink_output_nf_tail);
+            pin_nf_required(*ink_output_nf_tail_index);
+            pin_nf_required(*ink_output_nf_tail_scale);
+            pin_nf_required(*ink_output_nf_tail_codebook);
+            pin_nf_required(*ink_output_nf_pos);
+            pin_nf_required(*ink_output_rest);
+            pin_nf_required(*ink_nf_table);
+            const auto& out_rot = ink_nf_matrices.at(ink_output);
+            pin_nf_required(*out_rot.rot_sign);
+            pin_nf_required(*out_rot.rot_q);
+        } else {
+            cache->pin_tensor(*ink_output);
+        }
         for (int l = 0; l < c.layers; ++l) {
             const rocminfer::families::inkling2::InklingLayer& w = ink_layers[static_cast<std::size_t>(l)];
-            cache->pin_tensor(*w.attn_q);
-            cache->pin_tensor(*w.attn_k);
-            cache->pin_tensor(*w.attn_v);
-            cache->pin_tensor(*w.attn_output);
-            cache->pin_tensor(*w.attn_rel);
-            cache->pin_tensor(*w.attn_gate);
+            for (const GgufTensor* nf : {w.attn_q, w.attn_k, w.attn_v, w.attn_output,
+                                         w.attn_rel, w.attn_gate}) {
+                if (ink_nf_matrices.contains(nf)) {
+                    const auto& meta = ink_nf_matrices.at(nf);
+                    pin_nf_required(*nf);
+                    pin_nf_required(*meta.rot_sign);
+                    pin_nf_required(*meta.rot_q);
+                } else {
+                    cache->pin_tensor(*nf);
+                }
+            }
             cache->pin_tensor(*w.attn_sink_proj);
             cache->pin_tensor(*w.ffn_gate_inp);
             if (w.attn_k_conv_proj) cache->pin_tensor(*w.attn_k_conv_proj);
@@ -415,8 +539,14 @@ void GenericRuntime::Impl::init_inkling() {
         // Trellis-coded expert support (Fermion/Neutrino-2 packed format).
         // Pin the shared codebook + per-layer tile data/index/scale/rotation
         // into VRAM so the HIP trellis kernels can read them directly.
-        if (gguf.has_tensor("trellis_codebook.weight")) {
-            ink_trellis_codebook = &tensor("trellis_codebook.weight");
+        // Neutrino-2's packed GGUF names this tensor `trellis_codebook`
+        // (without the generic `.weight` suffix). Accept both spellings so
+        // older converted artifacts remain compatible.
+        const char* trellis_codebook_name = gguf.has_tensor("trellis_codebook")
+            ? "trellis_codebook"
+            : (gguf.has_tensor("trellis_codebook.weight") ? "trellis_codebook.weight" : nullptr);
+        if (trellis_codebook_name != nullptr) {
+            ink_trellis_codebook = &tensor(trellis_codebook_name);
             cache->pin_tensor(*ink_trellis_codebook);
             ink_has_trellis = true;
             for (int l = 0; l < c.layers; ++l) {
@@ -447,6 +577,11 @@ void GenericRuntime::Impl::init_inkling() {
                 w.tb_y_gu_dev = DeviceBuffer::allocate(gu_y_bytes, "ink_tb_y_gu");
                 w.tb_y_dn_dev = DeviceBuffer::allocate(dn_y_bytes, "ink_tb_y_dn");
             }
+        }
+        for (const auto& w : ink_layers) {
+            if (w.trellis_experts && !ink_has_trellis)
+                throw std::runtime_error(
+                    "inkling2: packed trellis experts require a trellis_codebook tensor");
         }
         std::vector<WeightCache::ExpertLayerSpec> specs(static_cast<std::size_t>(c.layers));
         for (int l = 0; l < c.layers; ++l) {

@@ -749,7 +749,7 @@ void AdaptiveEngine::configure_urim(std::uint64_t vram_total, std::uint64_t host
     b.host = host_total;
     b.nvme = nvme_total > 0 ? nvme_total : (256ull << 30);
     b.cpu_threads = cpu_threads;
-    urim_ = URIM(b);
+    urim_.configure(b);
 }
 
 double AdaptiveEngine::verify_output(int layer, const float* host, const float* dev,

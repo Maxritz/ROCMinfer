@@ -92,14 +92,7 @@ void GenericRuntime::Impl::init_deepseek2() {
             inv[static_cast<std::size_t>(p)] =
                 static_cast<float>(inv_base * (freq_scale * (1.0 - ramp) + ramp));
         }
-        inv_freq_dev = DeviceBuffer::allocate(static_cast<std::size_t>(half) * 4, "ds2_inv_freq");
-        {
-            PinnedBuffer pin = PinnedBuffer::allocate(inv.size() * 4, 0);
-            std::memcpy(pin.data(), inv.data(), inv.size() * 4);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(inv_freq_dev.data(), pin.data(), inv.size() * 4,
-                                            hipMemcpyHostToDevice, stream.handle()));
-            stream.synchronize();
-        }
+        upload_f32_device(inv_freq_dev, inv.data(), inv.size(), "ds2_inv_freq");
         const double mscale =
             1.0 + 0.1 * double(ds2.yarn_log_mul) * std::log(double(ds2.rope_factor));
         ds2.score_scale = static_cast<float>(mscale * mscale / std::sqrt(double(ds2.head_dim_k)));
@@ -197,10 +190,15 @@ void GenericRuntime::Impl::init_deepseek2() {
                 while (done < kv_b.nbytes) {
                     const std::uint64_t chunk = std::min<std::uint64_t>(pin.bytes(), kv_b.nbytes - done);
                     std::memcpy(pin.data(), files.at(kv_b.part, kv_b.file_offset + done, chunk), chunk);
-                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(
-                        static_cast<std::uint8_t*>(ds2_kv_b.data()) + w.kv_b_offset + done,
-                        pin.data(), chunk, hipMemcpyHostToDevice, stream.handle()));
-                    stream.synchronize();
+                    if (cpu_backend_enabled()) {
+                        std::memcpy(static_cast<std::uint8_t*>(ds2_kv_b.data()) + w.kv_b_offset + done,
+                                    pin.data(), chunk);
+                    } else {
+                        ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+                            static_cast<std::uint8_t*>(ds2_kv_b.data()) + w.kv_b_offset + done,
+                            pin.data(), chunk, hipMemcpyHostToDevice, stream.handle()));
+                        stream.synchronize();
+                    }
                     done += chunk;
                 }
             }
@@ -226,10 +224,15 @@ void GenericRuntime::Impl::init_deepseek2() {
                             std::min<std::uint64_t>(pin.bytes(), t.nbytes - done);
                         std::memcpy(pin.data(), files.at(t.part, t.file_offset + done, chunk),
                                     chunk);
-                        ROCMINFER_HIP_CHECK(hipMemcpyAsync(
-                            static_cast<std::uint8_t*>(dst.data()) + off + done, pin.data(),
-                            chunk, hipMemcpyHostToDevice, stream.handle()));
-                        stream.synchronize();
+                        if (cpu_backend_enabled()) {
+                            std::memcpy(static_cast<std::uint8_t*>(dst.data()) + off + done,
+                                        pin.data(), chunk);
+                        } else {
+                            ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+                                static_cast<std::uint8_t*>(dst.data()) + off + done, pin.data(),
+                                chunk, hipMemcpyHostToDevice, stream.handle()));
+                            stream.synchronize();
+                        }
                         done += chunk;
                     }
                 };

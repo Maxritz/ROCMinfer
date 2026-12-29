@@ -3,6 +3,9 @@
     traced((opname), "ggml", (tok), (nn), (kk), 0, 0, 0, 0.0, [&]() { call; })
 
 #include "runtime/gguf_runtime.h"
+#include "runtime/host_cache_budget.h"
+#include "runtime/cpu_pool.h"
+#include "runtime/sampler.h"
 #include "families/registry.h"
 #include "families/qwen35moe/config.h"
 #include "families/qwen35moe/layers.h"
@@ -40,6 +43,8 @@
 #include "core/hip_check.h"
 #include "core/decode_params.h"
 #include "ops/ggml_kernels.h"
+#include "ops/q8_kernels.h"
+#include "ops/trellis_reduce.h"
 #include "ops/ggml_host.h"
 #include "ops/ggml_requant.h"
 #include "ops/ds41_kernels.h"
@@ -290,90 +295,6 @@ inline TensorMeta meta_of(const GgufTensor& t) {
     m.rows = rows;
     return m;
 }
-
-// ---------------------------------------------------------------------------
-// Minimal persistent worker pool for the CPU expert share: the calling thread
-// participates, workers are statically partitioned per dispatch, and `worker` indexes
-// per-thread scratch so tasks never race on shared accumulators.
-// ---------------------------------------------------------------------------
-class CpuPool {
-public:
-    explicit CpuPool(int workers) {
-        workers_.reserve(static_cast<std::size_t>(std::max(0, workers)));
-        for (int i = 0; i < workers; ++i) workers_.emplace_back([this, i] { worker_loop(i + 1); });
-    }
-    CpuPool(const CpuPool&) = delete;
-    CpuPool& operator=(const CpuPool&) = delete;
-    ~CpuPool() {
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        for (auto& t : workers_) t.join();
-    }
-    [[nodiscard]] int threads() const { return static_cast<int>(workers_.size()) + 1; }
-
-    // Runs fn(task, worker) for every task in [0, n); blocks until all tasks finish.
-    template <typename Fn>
-    void run(int n, Fn&& fn) {
-        if (n <= 0) return;
-        const int use = std::min(threads(), n);
-        if (use <= 1) {
-            for (int i = 0; i < n; ++i) fn(i, 0);
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            job_ = [&fn](int i, int w) { fn(i, w); };
-            n_ = n;
-            use_ = use;
-            pending_ = use - 1;
-            ++gen_;
-        }
-        cv_.notify_all();
-        for (int i = 0; i < n; i += use) fn(i, 0);
-        std::unique_lock<std::mutex> lk(m_);
-        done_cv_.wait(lk, [this] { return pending_ == 0; });
-    }
-
-private:
-    void worker_loop(int index) {
-        std::uint64_t seen = 0;
-        for (;;) {
-            std::function<void(int, int)> job;
-            int n = 0, use = 0;
-            {
-                std::unique_lock<std::mutex> lk(m_);
-                cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-                if (stop_) return;
-                seen = gen_;
-                job = job_;
-                n = n_;
-                use = use_;
-            }
-            for (int i = index; i < n; i += use) job(i, index);
-            if (index < use) {
-                std::lock_guard<std::mutex> lk(m_);
-                if (--pending_ == 0) done_cv_.notify_all();
-            }
-        }
-    }
-
-    std::vector<std::thread> workers_;
-    std::mutex m_;
-    std::condition_variable cv_, done_cv_;
-    std::function<void(int, int)> job_;
-    // Veltra APEX_POOLPAD lesson: the job generation counter, pending count, and stop flag
-    // are written by different threads under the mutex. Padding them to separate cache lines
-    // prevents false sharing on the mutex-protected critical path. 64 B = one cache line on
-    // both x86 (Intel/AMD) and ARM.
-    alignas(64) std::uint64_t gen_ = 0;
-    alignas(64) int n_ = 0, use_ = 0;
-    alignas(64) int pending_ = 0;
-    alignas(64) bool stop_ = false;
-    char pad_tail_[56] = {};  // fill the last cache line
-};
 
 // One routed expert-route scheduled on the CPU by the expert share.
 struct CpuMoeRoute {
@@ -706,6 +627,10 @@ public:
     // evicting anything. Used to decide whether optional dense tensors can be pinned.
     [[nodiscard]] bool can_pin(std::uint64_t bytes) const {
         return pinned_cursor_ + align_up(bytes, 256) <= pinned_limit_;
+    }
+
+    void set_protected(int layer, int expert, bool flag) {
+        if (tiered_) tiered_->set_protected(layer, expert, flag);
     }
 
     void sync_tiered_protection() {
@@ -1276,7 +1201,7 @@ public:
         // warm-start seeds more hot experts into the host tier before the first token,
         // reducing cold-start disk reads. Veltra uses up to 2048 MiB for prompt cache;
         // 256 MiB is conservative, 512-1024 MiB is a good A/B range for chat workloads.
-        const std::uint64_t warm_budget = [] {
+        const std::uint64_t warm_budget = [this] {
             const char* env = std::getenv("ROCMINFER_RDNA2_WARM_START_MIB");
             const std::uint64_t cap =
                 env ? static_cast<std::uint64_t>(std::atoll(env)) << 20
@@ -4778,6 +4703,23 @@ struct GenericRuntime::Impl {
         if (da != "dflash")
             throw std::runtime_error("inkling2 DSpark: expected general.architecture=dflash, got '" +
                                      da + "'");
+        d.neutrino = mg.has_tensor("draft_embd.weight") || mg.has_tensor("d2t");
+        if (d.neutrino && (!mg.has_tensor("draft_embd.weight") || !mg.has_tensor("d2t")))
+            throw std::runtime_error(
+                "Neutrino draft: compact embedding and d2t token map must both be present");
+        const bool neutrino_dflash_validate =
+            d.neutrino && options.mtp_draft_tokens > 0 &&
+            std::getenv("ROCMINFER_RDNA2_NEUTRINO_DFLASH_VALIDATE") != nullptr;
+        if (d.neutrino && !neutrino_dflash_validate) {
+            // The experimental validation switch is opt-in and is never enabled by
+            // normal inference. Without it, refuse to pin or allocate this draft.
+            ink_ds_available = true;
+            ink_ds_active = false;
+            if (options.mtp_draft_tokens > 0)
+                std::fprintf(stderr,
+                    "Neutrino DFlash draft detected; speculative decoding is disabled until target parity passes.\n");
+            return;
+        }
         if (mg.has_tensor("dspark_fuse.weight"))
             throw std::runtime_error(
                 "inkling2 DSpark: the earlier drafter layout (dspark_fuse) is unsupported; use "
@@ -4803,6 +4745,10 @@ struct GenericRuntime::Impl {
         d.softcap = 30.0f;
         const int window_meta = static_cast<int>(MU("attention.sliding_window"));
         d.block = static_cast<int>(MU("block_size"));
+        // DFlash metadata reports the target's full attention window. Its rotating
+        // draft KV cache keeps one fewer historical row because the current proposal
+        // row is appended separately to attention. Compare declared windows, but
+        // retain the effective history length in d.window below.
         const int window = window_meta - 1;
         if (mg.contains("dflash.sample_from_anchor") &&
             mg.value("dflash.sample_from_anchor").require_bool("dflash.sample_from_anchor"))
@@ -4857,7 +4803,7 @@ struct GenericRuntime::Impl {
             d.q_heads != target_heads || d.kv_heads != target_kvh || d.head_dim != 128 ||
             value_dim != 128 || rope_dim != 128 || d.kv_heads <= 0 ||
             d.q_heads % d.kv_heads != 0 || d.q_heads / d.kv_heads > 4 ||
-            window != target_window || d.block < 2 || d.block > 8 || d.ff <= 0 ||
+            window_meta != target_window || d.block < 2 || d.block > 8 || d.ff <= 0 ||
             d.ff % 32 != 0 || d.theta <= 0.0)
             throw std::runtime_error("inkling2 DSpark: drafter geometry does not match the target");
         d.window = window;
@@ -4883,17 +4829,12 @@ struct GenericRuntime::Impl {
         d.taps = static_cast<int>(d.target_visits.size());
         if (d.taps < 2 || d.taps > 8 || d.target_visits.back() != visits)
             throw std::runtime_error("inkling2 DSpark: target_layers do not end at the final hidden");
-        auto visit_restarts = [&](int v) -> bool {
-            if (passes <= 1) return false;
-            const int C = loop_end - loop_start;
-            if (v < loop_start || v >= loop_start + passes * C) return false;
-            const int rel = v - loop_start;
-            return rel > 0 && (rel % C) == 0;
-        };
+        // Tap ids count completed target visits. A tap exactly at a loop-pass
+        // boundary is valid: it captures the completed pass before the next visit
+        // restarts at loop_start (Neutrino-2 uses 18, 30, and 42 for these taps).
         for (int j = 0; j + 1 < d.taps; ++j)
             if (d.target_visits[j] <= 0 || d.target_visits[j] >= visits ||
-                d.target_visits[j] >= d.target_visits[j + 1] ||
-                visit_restarts(d.target_visits[j]))
+                d.target_visits[j] >= d.target_visits[j + 1])
                 throw std::runtime_error("inkling2 DSpark: target tap outside the visits");
         d.tap_after.assign(static_cast<std::size_t>(visits), -1);
         for (int j = 0; j + 1 < d.taps; ++j)
@@ -4923,39 +4864,82 @@ struct GenericRuntime::Impl {
                 (void)gemm_type_id(t.type);
             }
         };
-        check_vec_len("markov_ctx_mix.weight", static_cast<std::uint64_t>(d.taps));
+        auto check_mix = [&](const std::string& name) {
+            const auto& t = need(name);
+            if (t.type != 0 || t.dims.size() != 2 ||
+                t.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
+                t.dims[1] != static_cast<std::uint64_t>(d.taps))
+                throw std::runtime_error("inkling2 DSpark: unexpected F32 context-mix matrix '" +
+                                         name + "'");
+        };
+        if (d.neutrino) {
+            const auto& emb = need("draft_embd.weight");
+            const auto& out = need("output.weight");
+            const auto& d2t = need("d2t");
+            d.draft_vocab = static_cast<int>(emb.dims.size() == 2 ? emb.dims[1] : 0);
+            if (d.layers != 3 || d.taps != 4 || d.draft_vocab <= 0 ||
+                emb.dims.size() != 2 || emb.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
+                out.dims.size() != 2 || out.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
+                out.dims[1] != static_cast<std::uint64_t>(d.draft_vocab) ||
+                std::strcmp(artifact::gguf_type_info(d2t.type).name, "I32") != 0 ||
+                d2t.numel != static_cast<std::uint64_t>(d.draft_vocab))
+                throw std::runtime_error("Neutrino draft: compact vocabulary geometry is invalid");
+            (void)gemm_type_id(emb.type);
+            (void)gemm_type_id(out.type);
+            check_vec_len("token_embd_norm.bias", static_cast<std::uint64_t>(d.hidden));
+            check_vec_len("rec_norm.weight", static_cast<std::uint64_t>(d.hidden));
+            d.target_to_draft.assign(static_cast<std::size_t>(d.vocab), -1);
+            d.draft_to_target.resize(static_cast<std::size_t>(d.draft_vocab));
+            const std::uint8_t* map_bytes = d.files->at(d2t.part, d2t.file_offset, d2t.nbytes);
+            for (int i = 0; i < d.draft_vocab; ++i) {
+                std::int32_t token = -1;
+                std::memcpy(&token, map_bytes + static_cast<std::size_t>(i) * sizeof(token),
+                            sizeof(token));
+                if (token < 0 || token >= d.vocab ||
+                    d.target_to_draft[static_cast<std::size_t>(token)] >= 0)
+                    throw std::runtime_error("Neutrino draft: d2t has invalid or duplicate token ids");
+                d.draft_to_target[static_cast<std::size_t>(i)] = token;
+                d.target_to_draft[static_cast<std::size_t>(token)] = i;
+            }
+            d.rank = 1; // keep the shared one-word state/prev workspace non-empty
+        }
+        check_mix("markov_ctx_mix.weight");
         check_vec_len("markov_ctx_norm.weight", static_cast<std::uint64_t>(d.hidden));
         check_vec_len("output_norm.weight", static_cast<std::uint64_t>(d.hidden));
         check_vec_len("token_embd_norm.weight", static_cast<std::uint64_t>(d.hidden));
-        check_vec_len("joint_proj.bias", static_cast<std::uint64_t>(3 * 256));
-        {
-            const auto& t = need("mask_embd.weight");
-            if ((t.type != 0 && t.type != 30) || t.dims.size() != 2 ||
-                t.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
-                t.dims[1] < static_cast<std::uint64_t>(d.block - 1))
-                throw std::runtime_error("inkling2 DSpark: unexpected mask_embd.weight");
+        if (d.neutrino) {
+            check_vec_len("rec_norm.weight", static_cast<std::uint64_t>(d.hidden));
+        } else {
+            check_vec_len("joint_proj.bias", static_cast<std::uint64_t>(3 * 256));
+            {
+                const auto& t = need("mask_embd.weight");
+                if ((t.type != 0 && t.type != 30) || t.dims.size() != 2 ||
+                    t.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
+                    t.dims[1] < static_cast<std::uint64_t>(d.block - 1))
+                    throw std::runtime_error("inkling2 DSpark: unexpected mask_embd.weight");
+            }
+            {
+                const auto& t = need("joint_proj.weight");
+                if (t.dims.size() != 2 ||
+                    t.dims[0] != static_cast<std::uint64_t>(2 * 256 + 2 * d.hidden) ||
+                    t.dims[1] != static_cast<std::uint64_t>(3 * 256) ||
+                    (t.type != 0 && t.type != 30))
+                    throw std::runtime_error("inkling2 DSpark: unexpected joint_proj.weight");
+            }
+            const auto& mw1 = need("markov_w1.weight");
+            const auto& mw2 = need("markov_w2.weight");
+            if (mw1.type != 30 || mw1.dims.size() != 2 || mw1.dims[0] != 256 ||
+                mw1.dims[1] != static_cast<std::uint64_t>(d.vocab) || mw2.type != 30 ||
+                mw2.dims != mw1.dims)
+                throw std::runtime_error("inkling2 DSpark: unexpected markov_w1/w2 tensors");
+            check_vec_len("markov_w2.bias", static_cast<std::uint64_t>(d.vocab));
+            if (d.vocab < 16384)
+                throw std::runtime_error("inkling2 DSpark: vocabulary smaller than candidate count");
+            d.rank = 256;
         }
-        {
-            const auto& t = need("joint_proj.weight");
-            if (t.dims.size() != 2 ||
-                t.dims[0] != static_cast<std::uint64_t>(2 * 256 + 2 * d.hidden) ||
-                t.dims[1] != static_cast<std::uint64_t>(3 * 256) ||
-                (t.type != 0 && t.type != 30))
-                throw std::runtime_error("inkling2 DSpark: unexpected joint_proj.weight");
-        }
-        const auto& mw1 = need("markov_w1.weight");
-        const auto& mw2 = need("markov_w2.weight");
-        if (mw1.type != 30 || mw1.dims.size() != 2 || mw1.dims[0] != 256 ||
-            mw1.dims[1] != static_cast<std::uint64_t>(d.vocab) || mw2.type != 30 ||
-            mw2.dims != mw1.dims)
-            throw std::runtime_error("inkling2 DSpark: unexpected markov_w1/w2 tensors");
-        check_vec_len("markov_w2.bias", static_cast<std::uint64_t>(d.vocab));
-        if (d.vocab < 16384)
-            throw std::runtime_error("inkling2 DSpark: vocabulary smaller than candidate count");
-        d.rank = 256;
         for (int l = 0; l < d.layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
-            check_vec_len(p + "ctx_mix.weight", static_cast<std::uint64_t>(d.taps));
+            check_mix(p + "ctx_mix.weight");
             check_vec_len(p + "ctx_norm.weight", static_cast<std::uint64_t>(d.hidden));
             check_vec_len(p + "attn_norm.weight", static_cast<std::uint64_t>(d.hidden));
             check_vec_len(p + "ffn_norm.weight", static_cast<std::uint64_t>(d.hidden));
@@ -5008,18 +4992,23 @@ struct GenericRuntime::Impl {
         const std::uint64_t rank = static_cast<std::uint64_t>(d.rank);
         bytes += 32ull * H * 4ull;                       // contexts ring
         bytes += (rank + 1ull + B) * 4ull;               // state, prev, drafts
-        bytes += static_cast<std::uint64_t>(d.layers + 1) * static_cast<std::uint64_t>(d.taps) *
-                 4ull;                                   // mix weights
+        bytes += static_cast<std::uint64_t>(d.layers + 1) * H *
+                 static_cast<std::uint64_t>(d.taps) * 4ull; // per-hidden mix weights
         bytes += static_cast<std::uint64_t>(d.layers + 1) * mc * H * 4ull; // mix_out
         bytes += mc * 2ull * KVD * 4ull;                 // inj_kv
         bytes += 4ull * B * H * 4ull;                    // h, xnorm, y, final_rows
-        bytes += H * 4ull;                                // mask row (F32)
+        if (d.neutrino) bytes += H * 4ull;                // recurrent residual (F32)
+        else bytes += H * 4ull;                           // mask row (F32)
         bytes += 2ull * B * QD * 4ull;                   // qv, attn_out
         bytes += B * 2ull * KVD * 4ull;                  // kv
         bytes += 3ull * B * FF * 4ull;                   // gate, up, mid
-        bytes += mk * static_cast<std::uint64_t>(d.vocab) * 4ull; // base_logits
-        bytes += 2ull * mk * 16384ull * 4ull;            // cand ids/values
-        bytes += (2ull * rank + 2ull * H) * 4ull + 3ull * rank * 4ull; // joint_in, joint
+        const std::uint64_t out_vocab = static_cast<std::uint64_t>(
+            d.neutrino ? d.draft_vocab : d.vocab);
+        bytes += mk * out_vocab * 4ull;                  // output logits
+        if (!d.neutrino) {
+            bytes += 2ull * mk * 16384ull * 4ull;       // candidate ids/values
+            bytes += (2ull * rank + 2ull * H) * 4ull + 3ull * rank * 4ull;
+        }
         bytes += B * static_cast<std::uint64_t>(d.q_heads) *
                  static_cast<std::uint64_t>(d.max_splits) *
                  (static_cast<std::uint64_t>(d.head_dim) + 2ull) * 4ull; // partial
@@ -5324,7 +5313,6 @@ struct GenericRuntime::Impl {
     DeviceBuffer row_src;
     PinnedBuffer row_pin;
     PinnedBuffer row_ids_pin;
-    std::unordered_map<const void*, DeviceBuffer> gpu_tensor_cache_;
     struct PrepackedQ8Entry {
         DeviceBuffer qs;
         DeviceBuffer d;
@@ -5350,6 +5338,10 @@ struct GenericRuntime::Impl {
     PinnedBuffer decode_token_host;
     DeviceBuffer decode_chain_ids_dev, decode_chain_pos_dev;  // device-side chain for sync-free greedy decode
     PinnedBuffer decode_chain_host;
+    hipGraph_t decode_chain_graph = nullptr;
+    hipGraphExec_t decode_chain_graph_exec = nullptr;
+    bool decode_chain_graph_captured = false;
+    int decode_chain_graph_steps = 0;
     hipGraph_t decode_graph = nullptr;
     hipGraphExec_t decode_graph_exec = nullptr;
     bool decode_graph_captured = false;
@@ -5867,8 +5859,33 @@ struct GenericRuntime::Impl {
     std::vector<rocminfer::families::inkling2::InklingVisit> ink_visits;
     const GgufTensor* ink_tok_embd = nullptr;
     const GgufTensor* ink_output = nullptr;
+    const GgufTensor* ink_output_nf_q3 = nullptr;
+    const GgufTensor* ink_output_nf_tail = nullptr;
+    const GgufTensor* ink_output_nf_tail_index = nullptr;
+    const GgufTensor* ink_output_nf_tail_scale = nullptr;
+    const GgufTensor* ink_output_nf_tail_codebook = nullptr;
+    const GgufTensor* ink_output_nf_pos = nullptr;
+    const GgufTensor* ink_output_rest = nullptr;
+    bool ink_packed_output = false;
     const GgufTensor* ink_output_norm = nullptr;
     const GgufTensor* ink_tok_norm = nullptr;
+    struct InkNfMatrix {
+        const GgufTensor* rot_sign = nullptr;
+        const GgufTensor* rot_q = nullptr;
+        int n_cols = 0;
+        int bits = 0;
+        int group = 0;
+    };
+    std::unordered_map<const GgufTensor*, InkNfMatrix> ink_nf_matrices;
+    const GgufTensor* ink_nf_table = nullptr;
+    const float* ink_nf_last_x = nullptr;
+    const GgufTensor* ink_nf_last_sign = nullptr;
+    int ink_nf_last_tokens = 0;
+    int ink_nf_last_cols = 0;
+    DeviceBuffer ink_nf_y_2304, ink_nf_y_3072;
+    DeviceBuffer ink_output_nf_q4_tmp, ink_output_nf_q3_tmp;
+    DeviceBuffer ink_output_nf_tail_tmp, ink_output_rest_tmp, ink_output_tail_y;
+    DeviceBuffer ink_output_tail_ids_dev;
     // Trellis codebook (shared across all trellis-coded expert layers).
     const GgufTensor* ink_trellis_codebook = nullptr;
     bool ink_has_trellis = false;
@@ -5888,27 +5905,31 @@ struct GenericRuntime::Impl {
     DeviceBuffer ink_tb_token_ids_dev;
     PinnedBuffer ink_route_ids_pin, ink_route_weights_pin, ink_pair_scale_pin;
 
-    // Inkling 2 DSpark companion drafter (opt-in, resident): three dense layers over target
-    // taps plus a recurrent Markov head. Planned before the WeightCache is sized, loaded after it.
+    // Inkling-family resident draft companions. DSpark uses a Markov selector; Neutrino-2 uses
+    // a compact-vocabulary autoregressive Eagle3 head. Both share target-tap/KV injection.
     struct InkDs {
         std::unique_ptr<GgufFile> gguf;
         std::unique_ptr<MappedFiles> files;
         std::unordered_map<std::string, Q35MtPTensor> tensors;
         int layers = 0, hidden = 0, ff = 0, q_heads = 0, kv_heads = 0, head_dim = 0;
         int block = 0, window = 0, rank = 0, ring = 0, full_slots = 0, vocab = 0;
+        int draft_vocab = 0;
         int taps = 0, max_chunk = 0, max_k = 0, max_splits = 0;
+        bool neutrino = false;
         float eps = 1e-6f, softcap = 30.0f;
         double theta = 1e6;
         std::vector<char> full;
         std::vector<int> target_visits;
         std::vector<int> tap_after;
+        std::vector<int> target_to_draft;
+        std::vector<int> draft_to_target;
         DeviceBuffer k_cache[8], v_cache[8];
         // Opt-in host-backed storage for full-context drafter layers (mapped pinned memory,
         // zero-copy device pointer): keeps the 1M-context F16 full-layer KV off the 12 GB card.
         PinnedBuffer host_k[8], host_v[8];
         bool host_full_kv = false;
         std::uint64_t host_kv_bytes = 0;
-        DeviceBuffer contexts, state, prev, drafts, mix_weights;
+        DeviceBuffer contexts, state, prev, drafts, recurrent, mix_weights;
         DeviceBuffer mix_out, inj_kv;
         DeviceBuffer h, xnorm, qv, kv, attn_out, y, gate, up, mid, final_rows;
         DeviceBuffer base_logits, cand_ids, cand_vals, joint_in, joint, partial, mask_row;
@@ -6148,9 +6169,26 @@ struct GenericRuntime::Impl {
     std::uint64_t kv_bytes_total = 0;
     std::uint64_t workspace_bytes_total = 0;
 
+    static text::GgufTokenizer create_tokenizer(const EngineOptions& opts,
+                                                const GgufFile& model_gguf) {
+        if (opts.tokenizer_model_path.empty()) return text::GgufTokenizer(model_gguf);
+        const GgufFile tokenizer_gguf =
+            artifact::parse_gguf_file(opts.tokenizer_model_path);
+        return text::GgufTokenizer(tokenizer_gguf);
+    }
+
     Impl(EngineOptions opts, const Device& dev, Stream& st, Trace& tr, const GgufFile& g)
         : options(std::move(opts)), device(dev), stream(st), trace(tr), gguf(g),
-          files(gguf.part_paths()), tokenizer(gguf) {
+          files(gguf.part_paths()), tokenizer(create_tokenizer(options, gguf)) {
+        if (!options.chat_template_path.empty()) {
+            std::ifstream input(options.chat_template_path, std::ios::binary);
+            if (!input)
+                throw std::runtime_error("cannot open chat template: " +
+                                         options.chat_template_path.string());
+            std::string source((std::istreambuf_iterator<char>(input)),
+                               std::istreambuf_iterator<char>());
+            tokenizer.set_chat_template(std::move(source));
+        }
         arch = gguf.value("general.architecture").require_string("general.architecture");
         // V3 §3: Detect trellis tile layout version from GGUF metadata.
         // Retiled models carry a "trellis.layout_version" key; original models don't.
@@ -7191,28 +7229,21 @@ struct GenericRuntime::Impl {
             budget = (budget - ds4_mtp_vram_estimate) & ~4095ull;
             cache_budget_mib = budget >> 20;
         }
-        std::uint64_t host_budget = 0;
-        if (options.host_expert_cache_mib > 0) {
-            host_budget = options.host_expert_cache_mib * (1ull << 20);
-        } else {
-            // Dynamic bounded pinned host expert cache (backing-store staging, not full bank):
-            // keep 2..16 GiB depending on available RAM. The full expert bank stays in GGUF mmap;
-            // this cache only avoids re-reading hot active slices. --host-mib overrides.
-            std::uint64_t avail = 0;
+        // The host tier is bounded pinned staging, not a full expert-bank copy. Both automatic
+        // sizing and explicit --host-mib obey the 8 GiB available-RAM reserve. Explicit values
+        // are additionally capped at 24 GiB; a failed Windows memory query falls back to 16 GiB.
+        std::uint64_t available_phys = 0;
+        bool memory_query_succeeded = false;
 #if defined(_WIN32)
-            MEMORYSTATUSEX ms{};
-            ms.dwLength = sizeof(ms);
-            if (GlobalMemoryStatusEx(&ms)) avail = ms.ullAvailPhys;
-#endif
-            if (avail == 0) avail = 16ull << 30;
-            const std::uint64_t reserve = 8ull << 30;
-            std::uint64_t dyn = avail > reserve ? (avail - reserve) / 4 : (2ull << 30);
-            const std::uint64_t lo = 2ull << 30;
-            const std::uint64_t hi = 16ull << 30;
-            if (dyn < lo) dyn = lo;
-            if (dyn > hi) dyn = hi;
-            host_budget = dyn;
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            available_phys = ms.ullAvailPhys;
+            memory_query_succeeded = true;
         }
+#endif
+        std::uint64_t host_budget = runtime::host_cache_budget_bytes(
+            options.host_expert_cache_mib, available_phys, memory_query_succeeded);
         if (ink_ds_host_kv_bytes > 0)
             host_budget = host_budget > ink_ds_host_kv_bytes ? host_budget - ink_ds_host_kv_bytes
                                                              : 0;
@@ -7338,9 +7369,13 @@ struct GenericRuntime::Impl {
             PinnedBuffer pin = PinnedBuffer::allocate(16 * 4, 0);
             float* p = static_cast<float*>(pin.data());
             for (int i = 0; i < 16; ++i) p[i] = 1.0f;
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(unit_weights_dev.data(), pin.data(), 16 * 4,
-                                            hipMemcpyHostToDevice, stream.handle()));
-            stream.synchronize();
+            if (cpu_backend_enabled()) {
+                std::memcpy(unit_weights_dev.data(), pin.data(), 16 * 4);
+            } else {
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(unit_weights_dev.data(), pin.data(), 16 * 4,
+                                                hipMemcpyHostToDevice, stream.handle()));
+                stream.synchronize();
+            }
         }
         pos_dev = DeviceBuffer::allocate(
             static_cast<std::size_t>(std::max(chunk_capacity, 8)) * 4, "positions");
@@ -7402,6 +7437,11 @@ struct GenericRuntime::Impl {
         const auto family = policy_in.family;
         a8_x2_enabled_ = kernel_policy_.a8_x2;
 
+        if (cpu_backend_enabled() && families::family_kind(arch) != families::FamilyKind::dense)
+            throw std::runtime_error(
+                "CPU backend: architecture '" + arch + "' has no CPU forward path yet. "
+                "Only the dense family (llama, qwen2, bitnet, muse-glimmer) is supported. "
+                "Set ROCMINFER_CPU_BACKEND=0 to use the GPU path.");
         switch (families::family_kind(arch)) {
         case families::FamilyKind::laguna:
             init_laguna();
@@ -7509,6 +7549,14 @@ struct GenericRuntime::Impl {
             route_log = nullptr;
         }
         try { stream.synchronize(); } catch (...) {}
+        if (decode_chain_graph_exec) {
+            (void)hipGraphExecDestroy(decode_chain_graph_exec);
+            decode_chain_graph_exec = nullptr;
+        }
+        if (decode_chain_graph) {
+            (void)hipGraphDestroy(decode_chain_graph);
+            decode_chain_graph = nullptr;
+        }
         // Tear down the HorizonKV double-buffered async-prefetch copy streams/events.
         k2_host_kv.release_kv_prefetch();
         q3_host_kv.release_kv_prefetch();
@@ -7548,7 +7596,7 @@ struct GenericRuntime::Impl {
             const char* hs = std::getenv("ROCMINFER_RDNA2_HOT_SET");
             hot_set_k_ = (hs && *hs) ? std::max(0, std::atoi(hs)) : 0;
         }
-        if (hot_set_k_ <= 0 || !adaptive_hot_set_hook || !tiered_) return;
+        if (hot_set_k_ <= 0 || !adaptive_hot_set_hook || !cache) return;
         // Throttle: refresh every 128 calls (~3 forward passes for a 40-layer
         // model). The hot set is stable over short horizons (reuse distance
         // p50 ≈ 2 tokens), so frequent refresh is unnecessary.
@@ -7565,13 +7613,13 @@ struct GenericRuntime::Impl {
             hot_set_prev_.resize(base + 512, 0);
         for (int e = 0; e < n_experts && e < 512; ++e) {
             if (hot_set_prev_[base + static_cast<std::size_t>(e)]) {
-                tiered_->set_protected(layer, e, false);
+                cache->set_protected(layer, e, false);
                 hot_set_prev_[base + static_cast<std::size_t>(e)] = 0;
             }
         }
         for (int e : hot) {
             if (e < 0 || e >= n_experts || e >= 512) continue;
-            tiered_->set_protected(layer, e, true);
+            cache->set_protected(layer, e, true);
             hot_set_prev_[base + static_cast<std::size_t>(e)] = 1;
         }
     }
@@ -7619,6 +7667,32 @@ struct GenericRuntime::Impl {
     }
     void prefetch_active_experts(int layer, const std::vector<int>& counts) {
         prefetch_active_experts(layer, counts.data(), static_cast<int>(counts.size()));
+    }
+
+    // Upload a small float vector into a device buffer. CPU backend: plain host copy.
+    void upload_f32_device(DeviceBuffer& dst, const float* src, std::size_t count,
+                           const char* name) {
+        const std::size_t bytes = count * sizeof(float);
+        dst = DeviceBuffer::allocate(bytes, name);
+        if (cpu_backend_enabled()) {
+            std::memcpy(dst.data(), src, bytes);
+            return;
+        }
+        PinnedBuffer pin = PinnedBuffer::allocate(bytes, 0);
+        std::memcpy(pin.data(), src, bytes);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), pin.data(), bytes,
+                                           hipMemcpyHostToDevice, stream.handle()));
+        stream.synchronize();
+    }
+
+    // Zero a device buffer. CPU backend: plain host memset.
+    void zero_device_bytes(void* ptr, std::size_t bytes) {
+        if (bytes == 0 || ptr == nullptr) return;
+        if (cpu_backend_enabled()) {
+            std::memset(ptr, 0, bytes);
+            return;
+        }
+        ROCMINFER_HIP_CHECK(hipMemsetAsync(ptr, 0, bytes, stream.handle()));
     }
 
     void copy_tensor_f32_to_device(const GgufTensor& t, DeviceBuffer& dst) {
@@ -7706,6 +7780,39 @@ struct GenericRuntime::Impl {
                 const float* x, int tokens, int out_stride, float* out, const int* x_row_ids,
                 bool want_pin, std::int32_t expert_key = -1,
                 bool activation_prequantized = false) {
+        const auto nf_it = ink_nf_matrices.find(&t_in);
+        if (nf_it != ink_nf_matrices.end()) {
+            const InkNfMatrix& nf = nf_it->second;
+            const bool ink_debug = std::getenv("ROCMINFER_RDNA2_INK_DEBUG") != nullptr;
+            if (ink_debug)
+                std::fprintf(stderr, "[ink-nf] begin name=%s tokens=%d rows=%d k=%d\n",
+                             t_in.name.c_str(), tokens, rows, k);
+            if (slice_byte_offset != 0 || rows <= 0 ||
+                rows > static_cast<int>(t_in.dims[2] * 32) || k != nf.n_cols ||
+                tokens <= 0 || tokens > chunk_capacity || out_stride < rows || x_row_ids != nullptr)
+                throw std::invalid_argument("linear '" + t_in.name + "': invalid native-bit call geometry");
+            const auto* w = static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(t_in));
+            const auto* table = static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*ink_nf_table));
+            const auto* sign = static_cast<const float*>(cache->pinned_tensor_ptr(*nf.rot_sign));
+            const auto* rot_q = static_cast<const float*>(cache->pinned_tensor_ptr(*nf.rot_q));
+            if (w == nullptr || table == nullptr || sign == nullptr || rot_q == nullptr)
+                throw std::runtime_error("inkling2: native-bit device tensor was not pinned: " + t_in.name);
+            DeviceBuffer& y = nf.n_cols == 2304 ? ink_nf_y_2304 : ink_nf_y_3072;
+            if (ink_nf_last_x != x || ink_nf_last_sign != nf.rot_sign ||
+                ink_nf_last_tokens != tokens || ink_nf_last_cols != nf.n_cols) {
+                ops::inkling2::nf_rotate_quant_f32(x, sign, rot_q, nf.n_cols,
+                    static_cast<int>(nf.rot_q->dims[0]), tokens, y.as<std::uint32_t>(), stream.handle());
+                if (ink_debug) std::fprintf(stderr, "[ink-nf] rotated name=%s\n", t_in.name.c_str());
+                ink_nf_last_x = x;
+                ink_nf_last_sign = nf.rot_sign;
+                ink_nf_last_tokens = tokens;
+                ink_nf_last_cols = nf.n_cols;
+            }
+            ops::inkling2::nf_matmul_f32(w, table, y.as<std::uint32_t>(), rows, nf.n_cols,
+                nf.bits, nf.group, tokens, out_stride, out, stream.handle());
+            if (ink_debug) std::fprintf(stderr, "[ink-nf] complete name=%s\n", t_in.name.c_str());
+            return;
+        }
         // Runtime requantization (`-RQ`): a pinned tensor may have been re-encoded into a
         // smaller target format at pin time; consume the virtual tensor in its place.
         const GgufTensor* virt = cache->requant_virtual_of(t_in);
@@ -7749,9 +7856,13 @@ struct GenericRuntime::Impl {
                    // this predicate: it is a workspace-capacity check. Doing so made the
                    // first-use A8 path unreachable for non-Q8 and unpinned projections;
                    // Q8 had a separate pinned-only allocation workaround.
+                    const bool q8_i8_decode =
+                        type == 8u && tokens > 0 && tokens <= 8 &&
+                        std::getenv("ROCMINFER_RDNA2_NO_Q8_I8_DECODE") == nullptr;
                     const bool dense_i8_candidate =
                         x_row_ids == nullptr &&
-                        (tokens > 8 || std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr) &&
+                        (tokens > 8 || q8_i8_decode ||
+                         std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr) &&
                         (k & 31) == 0 && kernel_policy_.dense_a8_dot4 &&
                        std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") == nullptr &&
                        ops::ggml::ggml_i8_dense_type_supported(type, tokens, k);
@@ -7778,22 +7889,43 @@ struct GenericRuntime::Impl {
                                i8_sx2_dev.as<float>(), tokens, out_stride, dst, stream.handle());
                            ok = true;
                        } else if (type == 8u) {
-                           const PrepackedQ8Entry* pe = (tokens > 8) ? ensure_prepacked_q8(t, w, tile_rows, k) : nullptr;
+                           const char* dense_nt =
+                               std::getenv("ROCMINFER_RDNA2_Q8_DENSE_NT");
+                           const bool force_dense_nt = dense_nt != nullptr &&
+                               (std::strcmp(dense_nt, "8") == 0 ||
+                                std::strcmp(dense_nt, "16") == 0);
+                           const PrepackedQ8Entry* pe =
+                                (tokens > 8 && tokens <= 32 &&
+                                !force_dense_nt &&
+                                std::getenv("ROCMINFER_RDNA2_NO_Q8_PREPACK") == nullptr)
+                                   ? ensure_prepacked_q8(t, w, tile_rows, k)
+                                   : nullptr;
                            if (pe != nullptr) {
-                               ops::ggml::matmul_q8_0_i8_prepacked_dense_f32(
+                               ok = ops::ggml::matmul_q8_hsaco_prepacked_dense_f32(
                                    pe->qs.data(), pe->d.data(), tile_rows, k,
                                    i8_xq_dev.as<std::int8_t>(), i8_sx_dev.as<float>(), tokens,
                                    out_stride, dst, stream.handle());
-                               ok = true;
+                               if (!ok) {
+                                   ops::ggml::matmul_q8_0_i8_prepacked_dense_f32(
+                                       pe->qs.data(), pe->d.data(), tile_rows, k,
+                                       i8_xq_dev.as<std::int8_t>(), i8_sx_dev.as<float>(), tokens,
+                                       out_stride, dst, stream.handle());
+                                   ok = true;
+                               }
                            } else {
-                               ok = ops::ggml::matmul_i8_dense_f32(
-                                   type, w, tile_rows, k, i8_xq_dev.as<std::int8_t>(),
-                                   a8_x2_enabled_ ? i8_xq2_dev.as<std::int8_t>() : nullptr,
-                                   i8_sx_dev.as<float>(),
-                                   a8_x2_enabled_ ? i8_sx2_dev.as<float>() : nullptr,
-                                   i8_sumq_dev.as<std::int32_t>(),
-                                   a8_x2_enabled_ ? i8_sumq2_dev.as<std::int32_t>() : nullptr, tokens,
-                                   out_stride, dst, stream.handle());
+                               if (tokens <= 8 && !a8_x2_enabled_)
+                                   ok = ops::ggml::matmul_q8_hsaco_decode_f32(
+                                       w, i8_xq_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
+                                       tile_rows, k, tokens, out_stride, dst, stream.handle());
+                               if (!ok)
+                                   ok = ops::ggml::matmul_i8_dense_f32(
+                                       type, w, tile_rows, k, i8_xq_dev.as<std::int8_t>(),
+                                       a8_x2_enabled_ ? i8_xq2_dev.as<std::int8_t>() : nullptr,
+                                       i8_sx_dev.as<float>(),
+                                       a8_x2_enabled_ ? i8_sx2_dev.as<float>() : nullptr,
+                                       i8_sumq_dev.as<std::int32_t>(),
+                                       a8_x2_enabled_ ? i8_sumq2_dev.as<std::int32_t>() : nullptr, tokens,
+                                       out_stride, dst, stream.handle());
                            }
                         }
                        else {
@@ -8165,43 +8297,49 @@ struct GenericRuntime::Impl {
         traced("gather.dequant_rows", type_name, count, row_elems, 0, 0, total_bytes,
                std::uint64_t(count) * row_elems * 4ull, 0.0, [&] {
                     wait_row_staging();
-                    const std::uint64_t tensor_bytes = rows_total * row_bytes;
-                    auto it = gpu_tensor_cache_.find(&t);
-                    if (it != gpu_tensor_cache_.end()) {
-                        const int* ids_ptr = copy_row_ids_to_device(
-                            row_ids.data(), count, stream.handle());
-                        ops::ggml::gather_dequant_rows_f32(
-                            type, it->second.data(), ids_ptr,
-                            static_cast<int>(rows_total), count, row_elems, out_dev,
-                            stream.handle());
-                        mark_row_staging(stream.handle());
-                        return;
-                    }
                     // Cold path: upload only requested rows (avoids full-table H2D for prefill/decode).
                     // Build compact contiguous row buffer in requested order, then gather with identity ids.
                     const std::uint64_t compact_bytes = std::uint64_t(count) * row_bytes;
                     if (compact_bytes > row_pin.bytes()) {
-                        // Fallback: keep previous full-table upload behavior for very large row batches.
-                        DeviceBuffer dev = DeviceBuffer::allocate(static_cast<std::size_t>(tensor_bytes), "emb_tensor");
-                        const std::size_t chunk = row_pin.bytes() > 0 ? row_pin.bytes() : (16u << 20);
-                        std::size_t off = 0;
-                        while (off < tensor_bytes) {
-                            const std::size_t n = std::min(chunk, static_cast<std::size_t>(tensor_bytes - off));
-                            files.read_at(t.part, t.file_offset + off, row_pin.data(), n);
-                            ROCMINFER_HIP_CHECK(hipMemcpyAsync(static_cast<std::uint8_t*>(dev.data()) + off,
-                                                            row_pin.data(), n, hipMemcpyHostToDevice, stream.handle()));
-                            ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream.handle()));
-                            off += n;
+                        const std::uint64_t rows_per_batch = row_bytes > 0
+                            ? static_cast<std::uint64_t>(row_pin.bytes()) / row_bytes : 0;
+                        if (rows_per_batch == 0)
+                            throw std::runtime_error(
+                                "lookup_rows: one quantized row exceeds bounded 16 MiB staging");
+                        const int batch_capacity = static_cast<int>(std::min<std::uint64_t>(
+                            rows_per_batch, static_cast<std::uint64_t>(count)));
+                        std::vector<int> identity(static_cast<std::size_t>(batch_capacity));
+                        std::vector<artifact::MultiReadRequest> requests(
+                            static_cast<std::size_t>(batch_capacity));
+                        for (int base = 0; base < count; base += batch_capacity) {
+                            // The staging buffers and row-id pin are reused. Drain the prior
+                            // gather before overwriting either host staging region.
+                            wait_row_staging();
+                            const int batch = std::min(batch_capacity, count - base);
+                            const std::uint64_t batch_bytes =
+                                std::uint64_t(batch) * row_bytes;
+                            for (int i = 0; i < batch; ++i) {
+                                identity[static_cast<std::size_t>(i)] = i;
+                                const std::uint64_t row = static_cast<std::uint64_t>(
+                                    row_ids[static_cast<std::size_t>(base + i)]);
+                                requests[static_cast<std::size_t>(i)] = artifact::MultiReadRequest{
+                                    t.part, t.file_offset + row * row_bytes,
+                                    static_cast<std::uint8_t*>(row_pin.data()) +
+                                        static_cast<std::size_t>(i) * static_cast<std::size_t>(row_bytes),
+                                    row_bytes};
+                            }
+                            files.read_batch(requests.data(), batch);
+                            ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+                                row_src.data(), row_pin.data(), static_cast<std::size_t>(batch_bytes),
+                                hipMemcpyHostToDevice, stream.handle()));
+                            const int* ids_ptr = copy_row_ids_to_device(
+                                identity.data(), batch, stream.handle());
+                            if (trace.enabled()) trace.note_transfer("H2D", batch_bytes);
+                            ops::ggml::gather_dequant_rows_f32(
+                                type, row_src.data(), ids_ptr, batch, batch, row_elems,
+                                out_dev + std::size_t(base) * row_elems, stream.handle());
+                            mark_row_staging(stream.handle());
                         }
-                        if (trace.enabled()) trace.note_transfer("H2D", tensor_bytes);
-                        it = gpu_tensor_cache_.emplace(&t, std::move(dev)).first;
-                        const int* ids_ptr = copy_row_ids_to_device(
-                            row_ids.data(), count, stream.handle());
-                        ops::ggml::gather_dequant_rows_f32(
-                            type, it->second.data(), ids_ptr,
-                            static_cast<int>(rows_total), count, row_elems, out_dev,
-                            stream.handle());
-                        mark_row_staging(stream.handle());
                         return;
                     }
                     std::vector<int> identity(static_cast<std::size_t>(count));
@@ -8335,20 +8473,24 @@ struct GenericRuntime::Impl {
     // This is deliberately independent of workspace allocation/capacity.
     bool dense_a8_candidate(const GgufTensor& tensor, int tokens, int k) const {
         const bool allow_decode = std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr;
-        const std::uint32_t type = gemm_type_id(tensor.type);
-        if ((tokens <= 8 && !allow_decode) || tokens <= 0 || k <= 0 || (k & 31) != 0 ||
-            !kernel_policy_.dense_a8_dot4 ||
-            std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") != nullptr)
-            return false;
         const GgufTensor* virt = cache->requant_virtual_of(tensor);
         const GgufTensor& effective = virt ? *virt : tensor;
-        return ops::ggml::ggml_i8_dense_type_supported(gemm_type_id(effective.type), tokens, k);
+        const std::uint32_t type = gemm_type_id(effective.type);
+        const bool q8_i8_decode =
+            type == 8u && tokens > 0 && tokens <= 8 &&
+            std::getenv("ROCMINFER_RDNA2_NO_Q8_I8_DECODE") == nullptr;
+        if ((tokens <= 8 && !allow_decode && !q8_i8_decode) || tokens <= 0 || k <= 0 ||
+            (k & 31) != 0 || !kernel_policy_.dense_a8_dot4 ||
+            std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") != nullptr)
+            return false;
+        return ops::ggml::ggml_i8_dense_type_supported(type, tokens, k);
     }
 
     // Lazily prepack a whole pinned Q8_0 tensor into padded qs rows + fp32 d rows
     // for the prepacked dense NT4 kernel (gfx1031 coalesced 64-bit weight loads).
     const PrepackedQ8Entry* ensure_prepacked_q8(const GgufTensor& t, const void* w,
                                                 int rows, int k) {
+        if (cpu_backend_enabled()) return nullptr;
         const void* base = cache->pinned_tensor_ptr(t);
         if (base == nullptr || w != base) return nullptr;
         if (rows <= 0 || k <= 0 || (k & 31) != 0) return nullptr;
@@ -8433,8 +8575,12 @@ struct GenericRuntime::Impl {
         moe_slot_table_dev = DeviceBuffer::allocate(table_bytes, "moe_slot_table");
         moe_slot_table_pin = PinnedBuffer::allocate(table_bytes, 0);
         std::memset(moe_slot_table_pin.data(), 0, table_bytes);
-        ROCMINFER_HIP_CHECK(hipMemcpyAsync(moe_slot_table_dev.data(), moe_slot_table_pin.data(),
-                                        table_bytes, hipMemcpyHostToDevice, stream.handle()));
+        if (cpu_backend_enabled()) {
+            std::memcpy(moe_slot_table_dev.data(), moe_slot_table_pin.data(), table_bytes);
+        } else {
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(moe_slot_table_dev.data(), moe_slot_table_pin.data(),
+                                            table_bytes, hipMemcpyHostToDevice, stream.handle()));
+        }
         const std::size_t n = static_cast<std::size_t>(moe_dev_max_routes);
         moe_job_wg_dev = DeviceBuffer::allocate(n * 8, "moe_job_wg");
         moe_job_wu_dev = DeviceBuffer::allocate(n * 8, "moe_job_wu");
@@ -11575,6 +11721,24 @@ struct GenericRuntime::Impl {
         const auto& c = dense;
         const int T = static_cast<int>(ids.size());
         if (T <= 0) return;
+        // CPU dense linear layers share the persistent worker pool used by CPU MoE.
+        // ROCMINFER_CPU_THREADS is the total thread count (including this caller), so
+        // setting it to 6 really means six threads rather than six workers plus caller.
+        if (!cpu_pool) {
+            const char* env = std::getenv("ROCMINFER_CPU_THREADS");
+            int total_threads = 0;
+            if (env && *env) {
+                char* end = nullptr;
+                const long parsed = std::strtol(env, &end, 10);
+                if (end != env && *end == '\0')
+                    total_threads = static_cast<int>(std::clamp(parsed, 1L, 64L));
+            }
+            if (total_threads <= 0) {
+                const int hc = int(std::thread::hardware_concurrency());
+                total_threads = std::max(1, std::min(16, hc > 2 ? hc / 2 : hc));
+            }
+            cpu_pool = std::make_unique<CpuPool>(total_threads - 1);
+        }
         if (pos0 < 0 || pos0 + T > max_context)
             throw std::runtime_error("dense_cpu: position exceeds max_context");
         const int H = c.hidden;
@@ -11662,6 +11826,93 @@ struct GenericRuntime::Impl {
                     }
                 }
                 output[static_cast<std::size_t>(r)] = val;
+            }
+        };
+        // Batched host linear: weight[rows][in_dim] x inputs[n_tok][in_dim].
+        // Weight-row outer loop keeps each quantized row hot in cache across all tokens,
+        // so prefill reads the model weights once per layer instead of once per token.
+        auto linear_host_batched = [&](const std::uint8_t* wgt, std::uint32_t wtype,
+                                       int rows, int in_dim, const float* inputs, int n_tok,
+                                       float* outputs, int out_stride) {
+            const auto info = artifact::gguf_type_info(wtype);
+            std::uint64_t row_bytes;
+            if (info.block_elems > 0)
+                row_bytes = std::uint64_t(in_dim / info.block_elems) * info.block_bytes;
+            else if (wtype == 1 || wtype == 30) row_bytes = std::uint64_t(in_dim) * 2;
+            else row_bytes = std::uint64_t(in_dim) * 4;
+            if (wtype == 8u && (in_dim & 31) == 0 && ops::host::host_has_avx2()) {
+                const int blocks = in_dim >> 5;
+                std::vector<std::int8_t> xq(static_cast<std::size_t>(n_tok) * in_dim);
+                std::vector<std::int8_t> xq2(static_cast<std::size_t>(n_tok) * in_dim);
+                std::vector<float> xs(static_cast<std::size_t>(n_tok) * blocks);
+                std::vector<float> xs2(static_cast<std::size_t>(n_tok) * blocks);
+                for (int t = 0; t < n_tok; ++t)
+                    ops::host::quantize_q8_0_row_x2(
+                        inputs + std::size_t(t) * in_dim, in_dim,
+                        xq.data() + std::size_t(t) * in_dim,
+                        xs.data() + std::size_t(t) * blocks,
+                        xq2.data() + std::size_t(t) * in_dim,
+                        xs2.data() + std::size_t(t) * blocks);
+                auto q8_row = [&](int r, int) {
+                    const std::uint8_t* wrow = wgt + std::uint64_t(r) * row_bytes;
+                    int t = 0;
+                    for (; t + 1 < n_tok; t += 2) {
+                        float out0 = 0.0f, out1 = 0.0f;
+                        ops::host::dot_q8_0_i8_row_x2_pair(
+                            wrow,
+                            xq.data() + std::size_t(t) * in_dim,
+                            xs.data() + std::size_t(t) * blocks,
+                            xq2.data() + std::size_t(t) * in_dim,
+                            xs2.data() + std::size_t(t) * blocks,
+                            xq.data() + std::size_t(t + 1) * in_dim,
+                            xs.data() + std::size_t(t + 1) * blocks,
+                            xq2.data() + std::size_t(t + 1) * in_dim,
+                            xs2.data() + std::size_t(t + 1) * blocks,
+                            in_dim, out0, out1);
+                        outputs[std::size_t(t) * out_stride + r] = out0;
+                        outputs[std::size_t(t + 1) * out_stride + r] = out1;
+                    }
+                    for (; t < n_tok; ++t) {
+                        outputs[std::size_t(t) * out_stride + r] =
+                            ops::host::dot_q8_0_i8_row_x2(
+                                wrow, xq.data() + std::size_t(t) * in_dim,
+                                xs.data() + std::size_t(t) * blocks,
+                                xq2.data() + std::size_t(t) * in_dim,
+                                xs2.data() + std::size_t(t) * blocks, in_dim);
+                    }
+                };
+                // Output rows are independent. Parallelize the optimized Q8 path, which
+                // is the common CPU inference case, while leaving uncommon fallback
+                // quantizers serial (their dequant scratch and error path are local).
+                if (rows >= 32 && cpu_pool->threads() > 1)
+                    cpu_pool->run(rows, q8_row);
+                else
+                    for (int r = 0; r < rows; ++r) q8_row(r, 0);
+                return;
+            }
+            std::vector<float> wvals;
+            for (int r = 0; r < rows; ++r) {
+                const std::uint8_t* wrow = wgt + std::uint64_t(r) * row_bytes;
+                bool dequantized = false;
+                for (int t = 0; t < n_tok; ++t) {
+                    const float* input = inputs + std::size_t(t) * in_dim;
+                    float val = 0.0f;
+                    if (ops::host::dot_stored_row(wtype, wrow, input, in_dim, val)) {
+                        outputs[std::size_t(t) * out_stride + r] = val;
+                        continue;
+                    }
+                    if (!dequantized) {
+                        wvals.resize(static_cast<std::size_t>(in_dim));
+                        if (!ops::host::dequant_row_host(wtype, wrow, in_dim, wvals.data()))
+                            throw std::runtime_error(
+                                "CPU backend: unsupported weight quant type " +
+                                std::to_string(wtype) + " in linear layer");
+                        dequantized = true;
+                    }
+                    for (int i = 0; i < in_dim; ++i)
+                        val += wvals[static_cast<std::size_t>(i)] * input[i];
+                    outputs[std::size_t(t) * out_stride + r] = val;
+                }
             }
         };
         // --- Helper: add bias to a row vector ---
@@ -11782,16 +12033,13 @@ struct GenericRuntime::Impl {
                              norm + std::size_t(t) * H);
             }
 
-            // Q/K/V projection
-            for (int t = 0; t < T; ++t) {
-                const float* nt = norm + std::size_t(t) * H;
-                linear_host_fn(weight_ptr(w.attn_q), weight_type(w.attn_q), Q, H, nt,
-                               q + std::size_t(t) * Q);
-                linear_host_fn(weight_ptr(w.attn_k), weight_type(w.attn_k), KV, H, nt,
-                               k + std::size_t(t) * KV);
-                linear_host_fn(weight_ptr(w.attn_v), weight_type(w.attn_v), KV, H, nt,
-                               v + std::size_t(t) * KV);
-            }
+            // Q/K/V projection (batched across tokens; weights read once)
+            linear_host_batched(weight_ptr(w.attn_q), weight_type(w.attn_q), Q, H, norm, T,
+                                q, Q);
+            linear_host_batched(weight_ptr(w.attn_k), weight_type(w.attn_k), KV, H, norm, T,
+                                k, KV);
+            linear_host_batched(weight_ptr(w.attn_v), weight_type(w.attn_v), KV, H, norm, T,
+                                v, KV);
             // Q/K biases (Qwen2)
             if (c.has_q_bias && w.attn_q_bias) {
                 auto qb = dequant_weight(w.attn_q_bias, Q);
@@ -11844,10 +12092,10 @@ struct GenericRuntime::Impl {
 
             // Muse attention gate: sigmoid(attn_gate @ norm) * attn_out
             if (c.muse && w.attn_gate) {
+                linear_host_batched(weight_ptr(w.attn_gate), weight_type(w.attn_gate), Q, H,
+                                    norm, T, gate, Q);
                 for (int t = 0; t < T; ++t) {
-                    const float* nt = norm + std::size_t(t) * H;
-                    float* gate_buf = gate + std::size_t(t) * Q; // reuse gate buf for attn_gate output
-                    linear_host_fn(weight_ptr(w.attn_gate), weight_type(w.attn_gate), Q, H, nt, gate_buf);
+                    const float* gate_buf = gate + std::size_t(t) * Q;
                     float* aot = attn_out + std::size_t(t) * Q;
                     for (int i = 0; i < Q; ++i)
                         aot[i] *= 1.0f / (1.0f + std::exp(-gate_buf[i]));
@@ -11864,12 +12112,9 @@ struct GenericRuntime::Impl {
                 attn_in = norm; // reuse norm buffer
             }
 
-            // Output projection
-            for (int t = 0; t < T; ++t) {
-                const float* aot = attn_in + std::size_t(t) * Q;
-                linear_host_fn(weight_ptr(w.attn_output), weight_type(w.attn_output), H, Q, aot,
-                               proj + std::size_t(t) * H);
-            }
+            // Output projection (batched across tokens)
+            linear_host_batched(weight_ptr(w.attn_output), weight_type(w.attn_output), H, Q,
+                                attn_in, T, proj, H);
 
             // Residual add
             if (c.muse && w.attn_post_norm) {
@@ -11897,14 +12142,11 @@ struct GenericRuntime::Impl {
             }
 
             if (!c.moe) {
-                // Gate + Up projection
-                for (int t = 0; t < T; ++t) {
-                    const float* nt = norm + std::size_t(t) * H;
-                    linear_host_fn(weight_ptr(w.ffn_gate), weight_type(w.ffn_gate), FF, H, nt,
-                                   gate + std::size_t(t) * FF);
-                    linear_host_fn(weight_ptr(w.ffn_up), weight_type(w.ffn_up), FF, H, nt,
-                                   up + std::size_t(t) * FF);
-                }
+                // Gate + Up projection (batched across tokens)
+                linear_host_batched(weight_ptr(w.ffn_gate), weight_type(w.ffn_gate), FF, H,
+                                    norm, T, gate, FF);
+                linear_host_batched(weight_ptr(w.ffn_up), weight_type(w.ffn_up), FF, H,
+                                    norm, T, up, FF);
                 // Activation: SiLU for standard, ReLU² for BitNet
                 for (int t = 0; t < T; ++t)
                     for (int i = 0; i < FF; ++i) {
@@ -11927,12 +12169,9 @@ struct GenericRuntime::Impl {
                                      up + std::size_t(t) * FF);
                     down_in = up;
                 }
-                // Down projection
-                for (int t = 0; t < T; ++t) {
-                    const float* ft = down_in + std::size_t(t) * FF;
-                    linear_host_fn(weight_ptr(w.ffn_down), weight_type(w.ffn_down), H, FF, ft,
-                                   proj + std::size_t(t) * H);
-                }
+                // Down projection (batched across tokens)
+                linear_host_batched(weight_ptr(w.ffn_down), weight_type(w.ffn_down), H, FF,
+                                    down_in, T, proj, H);
             } else {
                 // MoE FFN: route → topk → expert SwiGLU
                 // Route logits: E outputs per token
@@ -12097,8 +12336,7 @@ struct GenericRuntime::Impl {
             const int row_elems = static_cast<int>(dense_tok_embd->dims[0]);
             const std::uint32_t type = gemm_type_id(dense_tok_embd->type);
             const void* base = cache->pinned_tensor_ptr(*dense_tok_embd);
-            const bool cached = gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
-            if (base != nullptr || cached) {
+            if (base != nullptr) {
                 // Device-chained decode already has the token id on the device.
                 // Eager single-token prefill / score_tokens have only host ids, so
                 // upload the 4-byte id into the persistent row-id buffer instead
@@ -12108,16 +12346,9 @@ struct GenericRuntime::Impl {
                     wait_row_staging();
                     tok_src = copy_row_ids_to_device(ids.data(), 1, stream.handle());
                 }
-                if (base) {
-                    ops::ggml::gather_dequant_rows_f32(
-                        type, base, tok_src, static_cast<int>(m.rows), 1, row_elems,
-                        x, stream.handle());
-                } else {
-                    const auto it = gpu_tensor_cache_.find(dense_tok_embd);
-                    ops::ggml::gather_dequant_rows_f32(
-                        type, it->second.data(), tok_src,
-                        static_cast<int>(m.rows), 1, row_elems, x, stream.handle());
-                }
+                ops::ggml::gather_dequant_rows_f32(
+                    type, base, tok_src, static_cast<int>(m.rows), 1, row_elems,
+                    x, stream.handle());
                 if (token_dev_override == nullptr) mark_row_staging(stream.handle());
             } else {
                 lookup_rows_dequant(*dense_tok_embd, ids, x);
@@ -12286,14 +12517,63 @@ struct GenericRuntime::Impl {
                                          stream.handle()),
                                      "ggml.rmsnorm", T, H, H);
             if (!c.moe) {
-                linear(*w.ffn_gate, 0, FF, H, norm, T, FF, gate, nullptr, true,
-                       -1, ffn_pair_a8);
-                linear(*w.ffn_up, 0, FF, H, norm, T, FF, up, nullptr, true,
-                       -1, ffn_pair_a8);
+                bool fused_q8_gate_up = false;
+                const char* fused_env = std::getenv("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP");
+                const bool fused_q8_default_shape = H == 2048 && FF == 8192 && T >= 512;
+                const bool fused_q8_requested =
+                    fused_env != nullptr ? std::strcmp(fused_env, "1") == 0
+                                         : fused_q8_default_shape;
+                if (!c.bitnet && ffn_pair_a8 && T >= 64 && fused_q8_requested &&
+                    gemm_type_id(w.ffn_gate->type) == 8u &&
+                    gemm_type_id(w.ffn_up->type) == 8u &&
+                    cache->requant_virtual_of(*w.ffn_gate) == nullptr &&
+                    cache->requant_virtual_of(*w.ffn_up) == nullptr) {
+                    const void* gate_w = cache->pinned_tensor_ptr(*w.ffn_gate);
+                    const void* up_w = cache->pinned_tensor_ptr(*w.ffn_up);
+                    if (std::getenv("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_DEBUG") != nullptr &&
+                        l == 0)
+                        std::fprintf(stderr,
+                            "[q8-fused-ffn] layer=%d rows=%d k=%d tokens=%d gate=%p up=%p\n",
+                            l, FF, H, T, gate_w, up_w);
+                    if (gate_w != nullptr && up_w != nullptr) {
+                        auto launch_fused = [&]() {
+                            return ops::ggml::q8_hsaco_gate_up_silu_64x64_f32(
+                                gate_w, up_w, FF, H, i8_xq_dev.as<std::int8_t>(),
+                                i8_sx_dev.as<float>(), T, FF, gate, stream.handle());
+                        };
+                        if (trace.enabled()) {
+                            const std::uint64_t one_weight =
+                                std::uint64_t(FF) * std::uint64_t(H >> 5) * 34ull;
+                            const std::uint64_t x_bytes = std::uint64_t(T) * std::uint64_t(H) +
+                                std::uint64_t(T) * std::uint64_t(H >> 5) * sizeof(float);
+                            const std::uint64_t y_bytes =
+                                std::uint64_t(T) * std::uint64_t(FF) * sizeof(float);
+                            auto scope = trace.op(
+                                stream.handle(), "q8.fused_gate_up_silu", "HSACO-Q8", T,
+                                FF, H, 1, 2 * one_weight, 2 * one_weight + x_bytes,
+                                y_bytes, 4.0 * double(T) * double(FF) * double(H));
+                            fused_q8_gate_up = launch_fused();
+                        } else {
+                            fused_q8_gate_up = launch_fused();
+                        }
+                    }
+                } else if (std::getenv("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_DEBUG") != nullptr &&
+                           l == 0) {
+                    std::fprintf(stderr,
+                        "[q8-fused-ffn] declined bitnet=%d a8=%d tokens=%d enabled=%d gate_type=%u up_type=%u\n",
+                        int(c.bitnet), int(ffn_pair_a8), T, int(fused_env && std::strcmp(fused_env, "1") == 0),
+                        gemm_type_id(w.ffn_gate->type), gemm_type_id(w.ffn_up->type));
+                }
+                if (!fused_q8_gate_up) {
+                    linear(*w.ffn_gate, 0, FF, H, norm, T, FF, gate, nullptr, true,
+                           -1, ffn_pair_a8);
+                    linear(*w.ffn_up, 0, FF, H, norm, T, FF, up, nullptr, true,
+                           -1, ffn_pair_a8);
+                }
                 if (c.bitnet) {
                     ROCMINFER_TRACE_CALL(ops::ggml::relu2_mul_f32(gate, up, T * FF, gate, stream.handle()),
                                       "ggml.relu2_mul", T, FF, 0);
-                } else {
+                } else if (!fused_q8_gate_up) {
                     ROCMINFER_TRACE_CALL(ops::ggml::silu_mul_f32(gate, up, T * FF, gate, stream.handle()),
                                       "ggml.silu_mul", T, FF, 0);
                 }
@@ -12412,35 +12692,68 @@ struct GenericRuntime::Impl {
                 for (int i = 0; i < c.hidden; ++i)
                     nr[i] = hr[i] * rinv * (nwgt.empty() ? 1.0f : nwgt[static_cast<std::size_t>(i)]);
             }
-            // Linear projection: vocab × hidden
+            // Linear projection: vocab × hidden (vocab-row outer loop reuses each
+            // weight row across all output rows).
             const std::uint8_t* wp = files.at(dense_output->part, dense_output->file_offset,
                                               dense_output->nbytes);
             const std::uint32_t wpt = gemm_type_id(dense_output->type);
             float* logits = logits_buf.as<float>();
-            for (int r = 0; r < rows; ++r) {
-                const float* nr = norm + std::size_t(r) * c.hidden;
-                float* lr = logits + std::size_t(r) * c.vocab;
+            const auto winfo = artifact::gguf_type_info(wpt);
+            std::uint64_t vrow_bytes;
+            if (winfo.block_elems > 0)
+                vrow_bytes = std::uint64_t(c.hidden / winfo.block_elems) * winfo.block_bytes;
+            else
+                vrow_bytes = std::uint64_t(c.hidden) * (wpt == 1 ? 2 : (wpt == 30 ? 2 : 4));
+            if (wpt == 8u && (c.hidden & 31) == 0 && ops::host::host_has_avx2()) {
+                const int blocks = c.hidden >> 5;
+                std::vector<std::int8_t> xq(static_cast<std::size_t>(rows) * c.hidden);
+                std::vector<std::int8_t> xq2(static_cast<std::size_t>(rows) * c.hidden);
+                std::vector<float> xs(static_cast<std::size_t>(rows) * blocks);
+                std::vector<float> xs2(static_cast<std::size_t>(rows) * blocks);
+                for (int r = 0; r < rows; ++r)
+                    ops::host::quantize_q8_0_row_x2(
+                        norm + std::size_t(r) * c.hidden, c.hidden,
+                        xq.data() + std::size_t(r) * c.hidden,
+                        xs.data() + std::size_t(r) * blocks,
+                        xq2.data() + std::size_t(r) * c.hidden,
+                        xs2.data() + std::size_t(r) * blocks);
+                auto q8_vocab_row = [&](int v, int) {
+                    const std::uint8_t* wrow = wp + std::uint64_t(v) * vrow_bytes;
+                    for (int r = 0; r < rows; ++r)
+                        logits[std::size_t(r) * c.vocab + v] = ops::host::dot_q8_0_i8_row_x2(
+                            wrow, xq.data() + std::size_t(r) * c.hidden,
+                            xs.data() + std::size_t(r) * blocks,
+                            xq2.data() + std::size_t(r) * c.hidden,
+                            xs2.data() + std::size_t(r) * blocks, c.hidden);
+                };
+                // The vocabulary projection is repeated for every decode token and
+                // commonly dominates CPU decode. Each output row owns distinct logits.
+                if (cpu_pool && c.vocab >= 32 && cpu_pool->threads() > 1)
+                    cpu_pool->run(c.vocab, q8_vocab_row);
+                else
+                    for (int v = 0; v < c.vocab; ++v) q8_vocab_row(v, 0);
+            } else {
+                std::vector<float> wvals;
                 for (int v = 0; v < c.vocab; ++v) {
-                    const auto info = artifact::gguf_type_info(wpt);
-                    std::uint64_t row_bytes;
-                    if (info.block_elems > 0)
-                        row_bytes = std::uint64_t(c.hidden / info.block_elems) * info.block_bytes;
-                    else
-                        row_bytes = std::uint64_t(c.hidden) * (wpt == 1 ? 2 : (wpt == 30 ? 2 : 4));
-                    float val = 0.0f;
-                    if (!ops::host::dot_stored_row(wpt, wp + std::uint64_t(v) * row_bytes,
-                                                   nr, c.hidden, val)) {
-                        std::vector<float> wvals(static_cast<std::size_t>(c.hidden));
-                        if (ops::host::dequant_row_host(wpt,
-                                wp + std::uint64_t(v) * row_bytes, c.hidden, wvals.data())) {
+                    const std::uint8_t* wrow = wp + std::uint64_t(v) * vrow_bytes;
+                    bool dequantized = false;
+                    for (int r = 0; r < rows; ++r) {
+                        const float* nr = norm + std::size_t(r) * c.hidden;
+                        float val = 0.0f;
+                        if (!ops::host::dot_stored_row(wpt, wrow, nr, c.hidden, val)) {
+                            if (!dequantized) {
+                                wvals.resize(static_cast<std::size_t>(c.hidden));
+                                if (!ops::host::dequant_row_host(wpt, wrow, c.hidden, wvals.data()))
+                                    throw std::runtime_error(
+                                        "CPU backend: unsupported output quant " +
+                                        std::to_string(wpt));
+                                dequantized = true;
+                            }
                             for (int i = 0; i < c.hidden; ++i)
                                 val += wvals[static_cast<std::size_t>(i)] * nr[i];
-                        } else {
-                            throw std::runtime_error("CPU backend: unsupported output quant " +
-                                                     std::to_string(wpt));
                         }
+                        logits[std::size_t(r) * c.vocab + v] = val;
                     }
-                    lr[v] = val;
                 }
             }
             if (c.muse) {
@@ -12482,6 +12795,75 @@ struct GenericRuntime::Impl {
     }
     void dense_logits(const float* hidden_row) { dense_logits_rows(hidden_row, 1); }
 
+    // Capture a fixed-size dense device chain once. The graph nodes use the stable
+    // decode_chain_ids/position buffers; argmax on step i writes the token consumed by
+    // step i+1, so a graph replay can execute multiple dependent decode steps without
+    // returning to the host between kernel launches.
+    bool capture_dense_chain_graph(int steps, int pos0) {
+        if (steps < 8 || steps > 64 || (steps & 7) != 0 || dense.moe || dense.kv_heads <= 0 ||
+            dense.heads % dense.kv_heads != 0 ||
+            dense.heads / dense.kv_heads >= 8 || !dense_chain_ready())
+            return false;
+        const char* env = std::getenv("ROCMINFER_RDNA2_GRAPH_CAPTURE");
+        if (env == nullptr || env[0] == '0') return false;
+        if (decode_chain_graph_captured) return decode_chain_graph_steps == steps;
+
+        auto s = stream.handle();
+        const int valid = static_cast<int>(tokenizer.public_token_count());
+        auto* cdev = decode_chain_ids_dev.as<std::int32_t>();
+        auto* pdev = decode_chain_pos_dev.as<std::int32_t>();
+        static const std::vector<int> kEmptyIds;
+        hipError_t status = hipStreamBeginCapture(s, hipStreamCaptureModeGlobal);
+        if (status != hipSuccess) {
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr, "[graph] dense chain capture could not begin: %s\n",
+                             hipGetErrorString(status));
+            return false;
+        }
+        try {
+            for (int i = 0; i < steps; ++i) {
+                dense_forward_chunk(kEmptyIds, pos0 + i, cdev + i, pdev + i);
+                dense_logits_rows(x_buf.as<float>(), 1);
+                ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, dense.vocab, valid,
+                                           cdev + i + 1, s);
+            }
+        } catch (...) {
+            hipGraph_t abandoned = nullptr;
+            if (hipStreamEndCapture(s, &abandoned) == hipSuccess && abandoned)
+                (void)hipGraphDestroy(abandoned);
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr, "[graph] dense chain capture failed; using device chain\n");
+            return false;
+        }
+
+        hipGraph_t graph = nullptr;
+        status = hipStreamEndCapture(s, &graph);
+        if (status != hipSuccess || graph == nullptr) {
+            if (graph) (void)hipGraphDestroy(graph);
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr, "[graph] dense chain capture ended unsuccessfully: %s\n",
+                             hipGetErrorString(status));
+            return false;
+        }
+        hipGraphExec_t executable = nullptr;
+        status = hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0);
+        if (status != hipSuccess || executable == nullptr) {
+            (void)hipGraphDestroy(graph);
+            if (executable) (void)hipGraphExecDestroy(executable);
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr, "[graph] dense chain instantiate failed: %s\n",
+                             hipGetErrorString(status));
+            return false;
+        }
+        decode_chain_graph = graph;
+        decode_chain_graph_exec = executable;
+        decode_chain_graph_steps = steps;
+        decode_chain_graph_captured = true;
+        if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+            std::fprintf(stderr, "[graph] dense %d-step decode chain captured\n", steps);
+        return true;
+    }
+
     // Device-chained greedy decode: keeps the next token id and position on the
     // device between argmax and the next step's forward, so one host sync covers
     // up to `steps` decode steps. out_ids receives the next token after each step.
@@ -12509,13 +12891,17 @@ struct GenericRuntime::Impl {
         // Fence the chain inputs: after this the pinned staging memory may be reused and
         // every device kernel sees the uploaded token/position values.
         ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream.handle()));
-        const int valid = static_cast<int>(tokenizer.public_token_count());
-        static const std::vector<int> kEmptyIds;
-        for (int i = 0; i < steps; ++i) {
-            dense_forward_chunk(kEmptyIds, pos0 + i, cdev + i, pdev + i);
-            dense_logits_rows(x_buf.as<float>(), 1);
-            ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, dense.vocab, valid,
-                                       cdev + i + 1, stream.handle());
+        if ((steps & 7) == 0 && capture_dense_chain_graph(steps, pos0)) {
+            ROCMINFER_HIP_CHECK(hipGraphLaunch(decode_chain_graph_exec, stream.handle()));
+        } else {
+            const int valid = static_cast<int>(tokenizer.public_token_count());
+            static const std::vector<int> kEmptyIds;
+            for (int i = 0; i < steps; ++i) {
+                dense_forward_chunk(kEmptyIds, pos0 + i, cdev + i, pdev + i);
+                dense_logits_rows(x_buf.as<float>(), 1);
+                ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, dense.vocab, valid,
+                                           cdev + i + 1, stream.handle());
+            }
         }
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(pin + 128, cdev + 1, static_cast<std::size_t>(steps) * 4,
                                           hipMemcpyDeviceToHost, stream.handle()));
@@ -12543,7 +12929,7 @@ struct GenericRuntime::Impl {
         if (cpu_backend_enabled()) return false; // device chain requires GPU
         if (!cache || !dense_tok_embd) return false;
         if (cache->pinned_tensor_ptr(*dense_tok_embd) != nullptr) return true;
-        return gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
+        return false;
     }
 
     // V3 §1.1+§9: Update the consolidated device parameter block with a single H2D
@@ -12633,8 +13019,8 @@ struct GenericRuntime::Impl {
                 std::fprintf(stderr, "[graph] decode graph captured successfully\n");
         } else {
             // Capture failed — abort and clean up.
-            hipStreamStatus_t st;
-            hipStreamIsCapturing(s, &st);
+            hipStreamCaptureStatus st;
+            (void)hipStreamIsCapturing(s, &st);
             if (st == hipStreamCaptureStatusActive)
                 ROCMINFER_HIP_CHECK(hipStreamEndCapture(s, &decode_graph));
             decode_graph = nullptr;
@@ -17896,6 +18282,8 @@ struct GenericRuntime::Impl {
     void inkling_forward_chunk(const std::vector<int>& ids, int pos0) {
         const rocminfer::families::inkling2::InklingConfig& c = ink;
         const int T = static_cast<int>(ids.size());
+        const bool ink_debug = std::getenv("ROCMINFER_RDNA2_INK_DEBUG") != nullptr;
+        if (ink_debug) std::fprintf(stderr, "[ink-forward] begin T=%d pos=%d\n", T, pos0);
         if (T <= 0) return;
         if (T > chunk_capacity || pos0 < 0 || pos0 + T > max_context)
             throw std::runtime_error("inkling2: position exceeds max_context");
@@ -17948,6 +18336,7 @@ struct GenericRuntime::Impl {
         for (int vi = 0; vi < static_cast<int>(ink_visits.size()); ++vi) {
             const rocminfer::families::inkling2::InklingVisit& v = ink_visits[static_cast<std::size_t>(vi)];
             const rocminfer::families::inkling2::InklingLayer& w = ink_layers[static_cast<std::size_t>(v.layer)];
+            if (ink_debug) std::fprintf(stderr, "[ink-forward] visit=%d layer=%d pass=%d\n", vi, v.layer, v.pass);
             float* hist = visit_hist(vi);
             if (v.core && v.layer == c.loop_start) {
                 if (v.pass == 0) {
@@ -18028,12 +18417,17 @@ struct GenericRuntime::Impl {
                                                 c.eps, ink_norm[0].as<float>(), stream_h);
                 normed[0] = normed[1] = normed[2] = ink_norm[0].as<float>();
             }
+            // NF input rotations are shared by q/rel/gate and by equal input
+            // pointers within this visit only. Invalidate because scratch
+            // buffers are reused across layers and loop passes.
+            ink_nf_last_x = nullptr;
             linear(*w.attn_q, 0, Q, H, normed[0], T, Q, ink_q.as<float>(), nullptr, true);
             linear(*w.attn_rel, 0, QREL, H, normed[0], T, QREL, ink_r.as<float>(), nullptr,
                    true);
             linear(*w.attn_sink_proj, 0, c.q_heads, H, normed[0], T, c.q_heads,
                    ink_sinks.as<float>(), nullptr, true);
             linear(*w.attn_gate, 0, Q, H, normed[0], T, Q, ink_gate.as<float>(), nullptr, true);
+            if (ink_debug) std::fprintf(stderr, "[ink-forward] projections layer=%d\n", v.layer);
             ktap = nullptr;
             vtap = nullptr;
             if (!skip_kv) {
@@ -18116,13 +18510,16 @@ struct GenericRuntime::Impl {
             }
             linear(*w.attn_output, 0, H, Q, ink_attn_out.as<float>(), T, H,
                    ink_attn_proj.as<float>(), nullptr, true);
+            if (ink_debug) std::fprintf(stderr, "[ink-forward] attention layer=%d\n", v.layer);
             ops::inkling2::shortconv_f32(
                 ink_attn_proj.as<float>(), H, 0, w.attn_post_conv_dev.as<float>(), nullptr, 0,
                 hist, 32, static_cast<int>(hist_stride), 2 * KV, T, H, pos0,
                 0.4472135954999579f, ink_attn_conv.as<float>(), H, stream_h);
+            if (ink_debug) std::fprintf(stderr, "[ink-forward] postconv layer=%d\n", v.layer);
             ops::inkling2::history_commit_f32(
                 ink_attn_proj.as<float>(), H, 0, T, H, pos0, hist, 32,
                 static_cast<int>(hist_stride), 2 * KV, stream_h);
+            if (ink_debug) std::fprintf(stderr, "[ink-forward] history layer=%d\n", v.layer);
             const int new_slot = next_slot++;
             float* dst = state_ptr(new_slot);
             if (v.block_start) {
@@ -18135,6 +18532,7 @@ struct GenericRuntime::Impl {
                 ops::ggml::add_inplace_f32(dst, ink_attn_conv.as<float>(), T * H, stream_h);
             }
             cur_slot = new_slot;
+            if (ink_debug) std::fprintf(stderr, "[ink-forward] state layer=%d\n", v.layer);
             // FFN depth mix.
             {
                 ops::inkling2::MixPtrs mp{};
@@ -18157,8 +18555,10 @@ struct GenericRuntime::Impl {
                                                 ink_norm[0].as<float>(), stream_h);
             }
             ffn_normed = ink_norm[0].as<float>();
+            if (ink_debug) std::fprintf(stderr, "[ink-forward] ffnnorm layer=%d\n", v.layer);
             linear(*w.ffn_gate_inp, 0, E, H, ffn_normed, T, E, ink_router_logits.as<float>(),
                    nullptr, true);
+            if (ink_debug) std::fprintf(stderr, "[ink-forward] router layer=%d\n", v.layer);
             ops::inkling2::route_f32(
                 ink_router_logits.as<float>(),
                 w.ffn_bias_dev.data() ? w.ffn_bias_dev.as<float>() : nullptr,
@@ -18166,27 +18566,41 @@ struct GenericRuntime::Impl {
                 w.down_scale_dev.data() ? w.down_scale_dev.as<float>() : nullptr, T, E, TOPK,
                 c.route_scale, ink_route_ids_dev.as<std::int32_t>(),
                 ink_route_weights_dev.as<float>(), ink_pair_scale_dev.as<float>(), stream_h);
+            if (ink_debug) std::fprintf(stderr, "[ink-forward] route layer=%d\n", v.layer);
             const std::size_t routes = std::size_t(T) * TOPK;
             const std::size_t rbytes = routes * 4;
-            const std::uint32_t dev_gu_type =
-                gemm_type_id(cache->expert_type(v.layer, *w.ffn_gate_up));
-            const std::uint32_t dev_down_type =
-                gemm_type_id(cache->expert_type(v.layer, *w.ffn_down));
+            // Packed trellis tensors are I32 bitstreams, not GGML GEMM weights.
+            // Their dedicated branch below never consumes a GEMM type id.
+            const std::uint32_t dev_gu_type = w.trellis_experts
+                ? 0u : gemm_type_id(cache->expert_type(v.layer, *w.ffn_gate_up));
+            const std::uint32_t dev_down_type = w.trellis_experts
+                ? 0u : gemm_type_id(cache->expert_type(v.layer, *w.ffn_down));
             bool device_moe = false;
+            if (ink_debug)
+                std::fprintf(stderr,
+                    "[ink-forward] trellis dispatch layer=%d enabled=%d codebook=%d cpu=%d gate=%p down=%p\n",
+                    v.layer, int(w.trellis_experts), int(ink_has_trellis),
+                    int(cpu_backend_enabled()), (const void*)w.tb_data, (const void*)w.tb_data_dn);
             // Trellis-coded experts (Fermion/Neutrino-2 packed format): decode
             // tiles on GPU via trellis_rotate_quant_f32 + trellis_mul_mat_id_tb.
             // This replaces the normal expert matmul entirely for trellis layers.
             // Pipeline: rotate+quant input → trellis gate_up matmul → SiLU+mul
             // → rotate+quant activation → trellis down matmul → scatter_add.
             if (w.trellis_experts && ink_has_trellis && !cpu_backend_enabled()) {
+                if (ink_debug)
+                    std::fprintf(stderr, "[ink-forward] trellis pointers begin layer=%d\n", v.layer);
                 const auto* tb_data_ptr =
                     static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*w.tb_data));
+                if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis ptr gate data=%p\n", (const void*)tb_data_ptr);
                 const auto* tb_idx_ptr =
                     static_cast<const std::int32_t*>(cache->pinned_tensor_ptr(*w.tb_index));
+                if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis ptr gate index=%p\n", (const void*)tb_idx_ptr);
                 const auto* tb_data_dn_ptr =
                     static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*w.tb_data_dn));
+                if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis ptr down data=%p\n", (const void*)tb_data_dn_ptr);
                 const auto* tb_idx_dn_ptr =
                     static_cast<const std::int32_t*>(cache->pinned_tensor_ptr(*w.tb_index_dn));
+                if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis ptr down index=%p\n", (const void*)tb_idx_dn_ptr);
                 const auto* tb_sc_gu_ptr =
                     static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_scale_gu));
                 const auto* tb_sc_dn_ptr =
@@ -18201,6 +18615,12 @@ struct GenericRuntime::Impl {
                     ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_sign_dn)) : nullptr;
                 const auto* rot_q_dn = w.tb_rot_q_dn
                     ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_q_dn)) : nullptr;
+                if (ink_debug)
+                    std::fprintf(stderr,
+                        "[ink-forward] trellis ptr scales=%p/%p codebook=%p rotations=%p/%p/%p/%p\n",
+                        (const void*)tb_sc_gu_ptr, (const void*)tb_sc_dn_ptr, (const void*)cb_ptr,
+                        (const void*)rot_sign_gu, (const void*)rot_q_gu,
+                        (const void*)rot_sign_dn, (const void*)rot_q_dn);
                 if (tb_data_ptr && tb_idx_ptr && tb_data_dn_ptr && tb_idx_dn_ptr &&
                     tb_sc_gu_ptr && tb_sc_dn_ptr && cb_ptr &&
                     rot_sign_gu && rot_q_gu && rot_sign_dn && rot_q_dn) {
@@ -18215,6 +18635,7 @@ struct GenericRuntime::Impl {
                         ffn_normed, rot_sign_gu, rot_q_gu,
                         w.tb_y_gu_dev.as<std::uint32_t>(),
                         H, 9, 1, T, stream_h);
+                    if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis rotate gu enqueued layer=%d\n", v.layer);
                     // Step 2+3 (fused): trellis gate_up matmul + SiLU activation.
                     // The fused kernel computes both gate and up rows per workgroup,
                     // applies SiTU activation inline, and writes directly to
@@ -18228,28 +18649,30 @@ struct GenericRuntime::Impl {
                         ink_group_act.as<float>(),
                         EF, H / 576, TOPK, 1, T, E, false,
                         c.gate_cap, c.up_cap, stream_h);
+                    if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis fused gu enqueued layer=%d\n", v.layer);
                     // Step 4: rotate + quantize activation → tb_y_dn (per-route).
                     // n_b=TOPK so each (token, route) pair gets its own rotated vector.
                     ops::ggml::trellis_rotate_quant_f32(
                         ink_group_act.as<float>(), rot_sign_dn, rot_q_dn,
                         w.tb_y_dn_dev.as<std::uint32_t>(),
                         EF, 9, TOPK, T, stream_h);
-                    // Step 5+6 (fused): trellis down matmul + scatter_add.
-                    // The fused kernel accumulates route_w * sum * scale directly into
-                    // ink_moe_out via atomicAdd, eliminating the separate scatter_add
-                    // kernel launch and the intermediate ink_group_partial read.
-                    // dst is unused when scatter_dst is non-null.
-                    ROCMINFER_HIP_CHECK(hipMemsetAsync(ink_moe_out.data(), 0,
-                        std::size_t(T) * H * 4, stream_h));
+                    if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis rotate down enqueued layer=%d\n", v.layer);
+                    // Step 5: write one down-projection result per route, then reduce routes
+                    // in fixed route order. Floating atomicAdd made logits depend on GPU block
+                    // scheduling, which breaks target-vs-batched speculative verification.
                     ops::ggml::trellis_mul_mat_id_tb(
                         tb_data_dn_ptr, w.tb_y_dn_dev.as<std::uint32_t>(),
                         ink_route_ids_dev.as<std::int32_t>(), tb_idx_dn_ptr,
                         tb_sc_dn_ptr, cb_ptr, nullptr,
                         ink_group_partial.as<float>(),
-                        H, EF / 576, TOPK, TOPK, T, E, false, stream_h, false,
-                        ink_route_weights_dev.as<float>(),
-                        ink_moe_out.as<float>(), H);
+                        H, EF / 576, TOPK, TOPK, T, E, false, stream_h, false);
+                    ops::ggml::trellis_reduce_routes_f32(
+                        ink_group_partial.as<float>(), ink_route_weights_dev.as<float>(),
+                        T, TOPK, H, ink_moe_out.as<float>(), stream_h);
+                    if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis down+ordered reduce enqueued layer=%d\n", v.layer);
                     device_moe = true;
+                } else if (ink_debug) {
+                    std::fprintf(stderr, "[ink-forward] trellis pointer set incomplete layer=%d; falling back\n", v.layer);
                 }
             }
             const bool moe_debug = std::getenv("ROCMINFER_RDNA2_MOE_DEBUG") != nullptr;
@@ -18286,6 +18709,9 @@ struct GenericRuntime::Impl {
                              moe_dev_experts, E, int(routes), moe_dev_max_routes);
             }
             if (!device_moe) {
+            if (ink_debug)
+                std::fprintf(stderr, "[ink-forward] host MoE route copy begin layer=%d routes=%zu ids=%p pin=%p\n",
+                    v.layer, routes, ink_route_ids_dev.data(), ink_route_ids_pin.data());
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(ink_route_ids_pin.data(),
                                             ink_route_ids_dev.data(), rbytes,
                                             hipMemcpyDeviceToHost, stream_h));
@@ -18517,8 +18943,59 @@ struct GenericRuntime::Impl {
 
     void inkling_logits_rows(const float* hidden_rows, int rows) {
         if (rows <= 0) return;
-        linear(*ink_output, 0, ink.vocab, ink.hidden, hidden_rows, rows, ink.vocab,
-               logits_buf.as<float>(), nullptr, true);
+        if (ink_packed_output) {
+            if (rows > 8)
+                throw std::runtime_error("inkling2: packed output supports at most 8 logit rows per call");
+            const int q4_rows = static_cast<int>(ink_output->dims[2] * 32);
+            const int q3_rows = static_cast<int>(ink_output_nf_q3->dims[2] * 32);
+            const int tail_rows = static_cast<int>(ink_output_nf_tail_scale->numel);
+            const int rest_rows = static_cast<int>(ink_output_rest->dims[1]);
+            const auto& out_nf = ink_nf_matrices.at(ink_output);
+            const auto* q3 = static_cast<const std::uint32_t*>(
+                cache->pinned_tensor_ptr(*ink_output_nf_q3));
+            const auto* tail = static_cast<const std::uint32_t*>(
+                cache->pinned_tensor_ptr(*ink_output_nf_tail));
+            const auto* tail_index = static_cast<const std::int32_t*>(
+                cache->pinned_tensor_ptr(*ink_output_nf_tail_index));
+            const auto* tail_scale = static_cast<const float*>(
+                cache->pinned_tensor_ptr(*ink_output_nf_tail_scale));
+            const auto* tail_codebook = static_cast<const std::uint32_t*>(
+                cache->pinned_tensor_ptr(*ink_output_nf_tail_codebook));
+            const auto* positions = static_cast<const std::int32_t*>(
+                cache->pinned_tensor_ptr(*ink_output_nf_pos));
+            const auto* table = static_cast<const std::uint32_t*>(
+                cache->pinned_tensor_ptr(*ink_nf_table));
+            const auto* sign = static_cast<const float*>(cache->pinned_tensor_ptr(*out_nf.rot_sign));
+            const auto* rot_q = static_cast<const float*>(cache->pinned_tensor_ptr(*out_nf.rot_q));
+            if (!q3 || !tail || !tail_index || !tail_scale || !tail_codebook || !positions ||
+                !table || !sign || !rot_q)
+                throw std::runtime_error("inkling2: packed output metadata is not resident in VRAM");
+
+            ink_nf_last_x = nullptr;
+            linear(*ink_output, 0, q4_rows, ink.hidden, hidden_rows, rows, q4_rows,
+                   ink_output_nf_q4_tmp.as<float>(), nullptr, true);
+            const auto* y = ink_nf_y_2304.as<std::uint32_t>();
+            ops::inkling2::nf_matmul_f32(q3, table, y, q3_rows, ink.hidden, 3, 128,
+                rows, q3_rows, ink_output_nf_q3_tmp.as<float>(), stream.handle());
+
+            // The low-rate tail remains in its native trellis representation;
+            // rotate+quantize and fuse decoding with the dot product on device.
+            ops::ggml::trellis_rotate_quant_f32(hidden_rows, sign, rot_q,
+                ink_output_tail_y.as<std::uint32_t>(), ink.hidden, 9, 1, rows, stream.handle());
+            ops::ggml::trellis_mul_mat_id_tb(tail, ink_output_tail_y.as<std::uint32_t>(),
+                ink_output_tail_ids_dev.as<std::int32_t>(), tail_index, tail_scale,
+                tail_codebook, nullptr, ink_output_nf_tail_tmp.as<float>(), tail_rows,
+                ink.hidden / 576, 1, 1, rows, 1, false, stream.handle(), true);
+            linear(*ink_output_rest, 0, rest_rows, ink.hidden, hidden_rows, rows, rest_rows,
+                   ink_output_rest_tmp.as<float>(), nullptr, true);
+            ops::inkling2::nf_unsort_f32(positions, ink_output_nf_q4_tmp.as<float>(), q4_rows,
+                ink_output_nf_q3_tmp.as<float>(), q3_rows, ink_output_nf_tail_tmp.as<float>(),
+                tail_rows, ink_output_rest_tmp.as<float>(), rest_rows, rows,
+                logits_buf.as<float>(), stream.handle());
+        } else {
+            linear(*ink_output, 0, ink.vocab, ink.hidden, hidden_rows, rows, ink.vocab,
+                   logits_buf.as<float>(), nullptr, true);
+        }
         ops::inkling2::softcap_f32(logits_buf.as<float>(), rows * ink.vocab, ink.softcap,
                                    stream.handle());
     }
@@ -18545,6 +19022,21 @@ struct GenericRuntime::Impl {
         auto* up = q3_up_buf.as<float>();
         auto* down = q3_down_buf.as<float>();
         auto* router = ds2_router_buf.as<float>();
+        const bool ds2_debug = std::getenv("ROCMINFER_RDNA2_DS2_DEBUG") != nullptr;
+        auto ds2_check = [&](int layer, const char* stage, const float* ptr, std::size_t n) {
+            if (!ds2_debug) return;
+            std::vector<float> host(n);
+            ROCMINFER_HIP_CHECK(hipMemcpy(host.data(), ptr, n * sizeof(float),
+                                          hipMemcpyDeviceToHost));
+            std::size_t bad = 0;
+            float lo = INFINITY, hi = -INFINITY;
+            for (float v : host) {
+                if (!std::isfinite(v)) ++bad;
+                else { lo = std::min(lo, v); hi = std::max(hi, v); }
+            }
+            std::fprintf(stderr, "[deepseek2] layer=%d stage=%s bad=%zu/%zu range=[%.6g,%.6g]\n",
+                         layer, stage, bad, n, lo, hi);
+        };
         // Split-KV decode state is only used for small batches (tokens <= 8); the buffer is
         // sized for 8 tokens x ceil(heads/4) groups x 16 chunks x 4 heads.
         const int mla_decode_split = (T <= 8 && ds2_attn_split.data() != nullptr) ? 16 : 0;
@@ -18564,6 +19056,7 @@ struct GenericRuntime::Impl {
             ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(x, w.attn_norm_dev.as<float>(), ds2.eps, T, H,
                                                      norm, stream.handle()),
                               "ggml.rmsnorm", T, H, H);
+            ds2_check(l, "attn_norm", norm, std::size_t(T) * H);
             if (ds2.split_mla) {
                 auto* qa_raw = proj_buf.as<float>();
                 auto* qa_norm = ffn_out_buf.as<float>();
@@ -18607,6 +19100,7 @@ struct GenericRuntime::Impl {
                                                                mla_split_state,
                                                                mla_decode_split),
                                   "ggml.mla_attention", T, na * kvw, ds2.kv_rank);
+                ds2_check(l, "latent", latent, std::size_t(T) * na * ds2.kv_rank);
                 const void* vb_ptr = v_b_base + w.v_b_offset;
                 if (!v_b_base) throw std::runtime_error("deepseek2: attn_v_b is not resident");
                 const std::uint32_t vtype = gemm_type_id(w.attn_v_b->type);
@@ -18630,6 +19124,7 @@ struct GenericRuntime::Impl {
                     }
                 }
                 linear(*w.attn_output, 0, H, na * vdim, v_out, T, H, proj, nullptr, true);
+                ds2_check(l, "attn_proj", proj, std::size_t(T) * H);
             } else {
                 linear(*w.attn_q, 0, na * qdim, H, norm, T, na * qdim, q_proj, nullptr, true);
                 ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_f32(q_proj, pos0, T, na, qdim, ds2.nope_dim,
@@ -18658,6 +19153,7 @@ struct GenericRuntime::Impl {
                                                                stream.handle(), mla_split_state,
                                                                mla_decode_split),
                                   "ggml.mla_attention", T, na * kvw, ds2.kv_rank);
+                ds2_check(l, "latent", latent, std::size_t(T) * na * ds2.kv_rank);
                 if (T <= 8) {
                     ROCMINFER_TRACE_CALL(ops::ggml::mla_v_q4k_batched_f32(
                                           kv_b_base + w.kv_b_offset, na, vdim, ds2.kv_rank, T,
@@ -18676,13 +19172,16 @@ struct GenericRuntime::Impl {
                     }
                 }
                 linear(*w.attn_output, 0, H, na * vdim, v_out, T, H, proj, nullptr, true);
+                ds2_check(l, "attn_proj", proj, std::size_t(T) * H);
             }
             ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, proj, T * H, stream.handle()),
                               "ggml.add_inplace", T, H, 0);
+            ds2_check(l, "after_attn", x, std::size_t(T) * H);
 
             ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(x, w.ffn_norm_dev.as<float>(), ds2.eps, T, H,
                                                      norm, stream.handle()),
                               "ggml.rmsnorm", T, H, H);
+            ds2_check(l, "ffn_norm", norm, std::size_t(T) * H);
             if (l < ds2.dense_layers) {
                 linear(*w.ffn_gate, 0, ds2.dense_ff, H, norm, T, ds2.dense_ff, gate, nullptr, true);
                 linear(*w.ffn_up, 0, ds2.dense_ff, H, norm, T, ds2.dense_ff, up, nullptr, true);
@@ -18698,6 +19197,7 @@ struct GenericRuntime::Impl {
                 const int eF = ds2.expert_ff;
                 const int sF = ds2.shared_ff;
                 linear(*w.ffn_gate_inp, 0, E, H, norm, T, E, router, nullptr, true);
+                ds2_check(l, "router", router, std::size_t(T) * E);
                 if (ds2.gating_sigmoid) {
                     ROCMINFER_TRACE_CALL(ops::ggml::route_sigmoid_topk_f32(
                                           router, w.exp_bias_dev.as<float>(), T, E, topk,
@@ -18706,12 +19206,42 @@ struct GenericRuntime::Impl {
                                           ds2_route_weights_dev.as<float>(), stream.handle()),
                                       "ggml.route_sigmoid", T, E, 0);
                 } else {
-                    ROCMINFER_TRACE_CALL(ops::ggml::route_topk_f32(router, T, E, topk,
-                                                                ds2.expert_weight_norm,
-                                                                ds2_route_ids_dev.as<std::int32_t>(),
-                                                                ds2_route_weights_dev.as<float>(),
-                                                                stream.handle()),
-                                      "ggml.route_topk", T, E, 0);
+                    // DeepSeek2 has 64 experts on gfx1031. The current multi-group
+                    // wave32 selector can emit INT_MAX despite finite router logits.
+                    // Compute the small top-k on the host until its GPU oracle is fixed.
+                    const std::size_t logit_count = std::size_t(T) * E;
+                    std::vector<float> host_logits(logit_count);
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(host_logits.data(), router,
+                        logit_count * sizeof(float), hipMemcpyDeviceToHost, stream.handle()));
+                    stream.synchronize();
+                    std::vector<std::int32_t> host_ids(std::size_t(T) * topk);
+                    std::vector<float> host_weights(std::size_t(T) * topk);
+                    for (int t = 0; t < T; ++t) {
+                        const float* row = host_logits.data() + std::size_t(t) * E;
+                        float max_v = *std::max_element(row, row + E);
+                        std::vector<std::pair<float, int>> scores;
+                        scores.reserve(static_cast<std::size_t>(E));
+                        float denom = 0.0f;
+                        for (int e = 0; e < E; ++e) denom += std::exp(row[e] - max_v);
+                        for (int e = 0; e < E; ++e)
+                            scores.emplace_back(std::exp(row[e] - max_v) / denom, e);
+                        std::partial_sort(scores.begin(), scores.begin() + topk, scores.end(),
+                            [](const auto& a, const auto& b) {
+                                return a.first > b.first || (a.first == b.first && a.second < b.second);
+                            });
+                        float selected_sum = 0.0f;
+                        for (int j = 0; j < topk; ++j) selected_sum += scores[j].first;
+                        for (int j = 0; j < topk; ++j) {
+                            const std::size_t idx = std::size_t(t) * topk + j;
+                            host_ids[idx] = scores[j].second;
+                            host_weights[idx] = ds2.expert_weight_norm
+                                ? scores[j].first / selected_sum : scores[j].first;
+                        }
+                    }
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(ds2_route_ids_dev.data(), host_ids.data(),
+                        host_ids.size() * sizeof(std::int32_t), hipMemcpyHostToDevice, stream.handle()));
+                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(ds2_route_weights_dev.data(), host_weights.data(),
+                        host_weights.size() * sizeof(float), hipMemcpyHostToDevice, stream.handle()));
                 }
                 const std::uint32_t ds2_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
                 const std::uint32_t ds2_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
@@ -18756,8 +19286,25 @@ struct GenericRuntime::Impl {
                 std::vector<int> counts(static_cast<std::size_t>(E), 0);
                 for (std::size_t i = 0; i < routes; ++i) {
                     const int e = r_ids[i];
-                    if (e < 0 || e >= E)
-                        throw std::runtime_error("deepseek2 route id out of range");
+                    if (e < 0 || e >= E) {
+                        std::vector<float> dbg(std::size_t(T) * E);
+                        ROCMINFER_HIP_CHECK(hipMemcpy(dbg.data(), router, dbg.size() * sizeof(float),
+                                                     hipMemcpyDeviceToHost));
+                        std::size_t finite = 0;
+                        float lo = INFINITY, hi = -INFINITY;
+                        for (float v : dbg) if (std::isfinite(v)) {
+                            ++finite; lo = std::min(lo, v); hi = std::max(hi, v);
+                        }
+                        throw std::runtime_error("deepseek2 route id out of range: layer=" +
+                                                 std::to_string(l) + " route=" +
+                                                 std::to_string(i) + " value=" +
+                                                 std::to_string(e) + " experts=" +
+                                                 std::to_string(E) + " tokens=" +
+                                                 std::to_string(T) + " finite_logits=" +
+                                                 std::to_string(finite) + "/" +
+                                                 std::to_string(dbg.size()) + " range=[" +
+                                                 std::to_string(lo) + "," + std::to_string(hi) + "]");
+                    }
                     ++counts[static_cast<std::size_t>(e)];
                 }
                 std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
@@ -20255,7 +20802,7 @@ struct GenericRuntime::Impl {
                 static_cast<std::size_t>(l) < moe_last_active_.size()) {
                 for (int e : moe_last_active_[static_cast<std::size_t>(l)]) {
                     if (!cache->vram_has(l, e))
-                        (void)cache->prefetch_host(l, e);
+                        (void)cache->prefetch_host_expert(l, e);
                 }
             }
 
@@ -21624,23 +22171,28 @@ struct GenericRuntime::Impl {
         d.state = DeviceBuffer::allocate(static_cast<std::size_t>(d.rank) * 4u, "ink_ds_state");
         d.prev = DeviceBuffer::allocate(4, "ink_ds_prev");
         d.drafts = DeviceBuffer::allocate(static_cast<std::size_t>(block) * 4u, "ink_ds_drafts");
+        if (d.neutrino)
+            d.recurrent = DeviceBuffer::allocate(static_cast<std::size_t>(H) * 4u,
+                                                 "ink_neutrino_recurrent");
         d.mix_weights = DeviceBuffer::allocate(
-            static_cast<std::size_t>(d.layers + 1) * static_cast<std::size_t>(d.taps) * 4u,
+            static_cast<std::size_t>(d.layers + 1) * static_cast<std::size_t>(d.hidden) *
+                static_cast<std::size_t>(d.taps) * 4u,
             "ink_ds_mix_weights");
         {
             const int rows = d.layers + 1;
-            std::vector<float> hm(static_cast<std::size_t>(rows) * d.taps);
+            const std::size_t mix_elems = static_cast<std::size_t>(d.hidden) * d.taps;
+            std::vector<float> hm(static_cast<std::size_t>(rows) * mix_elems);
             for (int l = 0; l < d.layers; ++l) {
                 const auto& t = ds_t("blk." + std::to_string(l) + ".ctx_mix.weight");
                 const std::uint8_t* p = src.at(t.meta.part, t.meta.file_offset, t.meta.nbytes);
-                std::memcpy(hm.data() + static_cast<std::size_t>(l) * d.taps,
-                            p, static_cast<std::size_t>(d.taps) * 4u);
+                std::memcpy(hm.data() + static_cast<std::size_t>(l) * mix_elems, p,
+                            mix_elems * sizeof(float));
             }
             {
                 const auto& t = ds_t("markov_ctx_mix.weight");
                 const std::uint8_t* p = src.at(t.meta.part, t.meta.file_offset, t.meta.nbytes);
-                std::memcpy(hm.data() + static_cast<std::size_t>(d.layers) * d.taps,
-                            p, static_cast<std::size_t>(d.taps) * 4u);
+                std::memcpy(hm.data() + static_cast<std::size_t>(d.layers) * mix_elems, p,
+                            mix_elems * sizeof(float));
             }
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(d.mix_weights.data(), hm.data(),
                                             hm.size() * sizeof(float), hipMemcpyHostToDevice, sh));
@@ -21663,20 +22215,26 @@ struct GenericRuntime::Impl {
         d.mid = DeviceBuffer::allocate(B * ff * 4u, "ink_ds_mid");
         d.final_rows = DeviceBuffer::allocate(B * H * 4u, "ink_ds_final_rows");
         const std::size_t mk = static_cast<std::size_t>(d.max_k);
+        const std::size_t output_vocab = static_cast<std::size_t>(
+            d.neutrino ? d.draft_vocab : d.vocab);
         d.base_logits = DeviceBuffer::allocate(
-            mk * static_cast<std::size_t>(d.vocab) * 4u, "ink_ds_base_logits");
-        d.cand_ids = DeviceBuffer::allocate(mk * 16384u * 4u, "ink_ds_cand_ids");
-        d.cand_vals = DeviceBuffer::allocate(mk * 16384u * 4u, "ink_ds_cand_vals");
-        d.joint_in = DeviceBuffer::allocate(
-            static_cast<std::size_t>(2 * d.rank) * 4u + 2ull * H * 4u, "ink_ds_joint_in");
-        d.joint = DeviceBuffer::allocate(static_cast<std::size_t>(3 * d.rank) * 4u, "ink_ds_joint");
+            mk * output_vocab * 4u, "ink_ds_base_logits");
+        if (!d.neutrino) {
+            d.cand_ids = DeviceBuffer::allocate(mk * 16384u * 4u, "ink_ds_cand_ids");
+            d.cand_vals = DeviceBuffer::allocate(mk * 16384u * 4u, "ink_ds_cand_vals");
+            d.joint_in = DeviceBuffer::allocate(
+                static_cast<std::size_t>(2 * d.rank) * 4u + 2ull * H * 4u, "ink_ds_joint_in");
+            d.joint = DeviceBuffer::allocate(static_cast<std::size_t>(3 * d.rank) * 4u,
+                                             "ink_ds_joint");
+        }
         d.partial = DeviceBuffer::allocate(
             B * static_cast<std::size_t>(d.q_heads) *
                 static_cast<std::size_t>(d.max_splits) *
                 (static_cast<std::size_t>(d.head_dim) + 2u) * 4u,
             "ink_ds_partial");
-        d.mask_row = DeviceBuffer::allocate(static_cast<std::size_t>(d.hidden) * 4u, "ink_ds_mask_row");
-        {
+        if (!d.neutrino) {
+            d.mask_row = DeviceBuffer::allocate(static_cast<std::size_t>(d.hidden) * 4u,
+                                                "ink_ds_mask_row");
             const auto& t = ds_t("mask_embd.weight").meta;
             const std::uint8_t* p = src.at(t.part, t.file_offset, t.nbytes);
             std::vector<float> hm(static_cast<std::size_t>(d.hidden));
@@ -21699,7 +22257,17 @@ struct GenericRuntime::Impl {
         d.last_rows = 0;
         d.last_pos = 0;
         ink_ds_available = true;
-        ink_ds_active = options.mtp_draft_tokens > 0;
+        const bool neutrino_dflash_validate =
+            d.neutrino && options.mtp_draft_tokens > 0 &&
+            std::getenv("ROCMINFER_RDNA2_NEUTRINO_DFLASH_VALIDATE") != nullptr;
+        ink_ds_active = options.mtp_draft_tokens > 0 &&
+                        (!d.neutrino || neutrino_dflash_validate);
+        if (d.neutrino && options.mtp_draft_tokens > 0 && !neutrino_dflash_validate)
+            std::fprintf(stderr,
+                "Neutrino DFlash draft loaded; speculative decoding is disabled until target parity passes.\n");
+        else if (neutrino_dflash_validate)
+            std::fprintf(stderr,
+                "Neutrino DFlash validation mode enabled; experimental and not approved for normal inference.\n");
     }
 
     void ink_ds_inject(int rows, int pos0) {
@@ -21729,6 +22297,7 @@ struct GenericRuntime::Impl {
         ma.ring_slots = 32;
         ma.ring_begin = std::max(0, rows - 32);
         ma.eps = d.eps;
+        ma.normalize_taps = d.neutrino;
         ma.out = d.mix_out.as<float>();
         ma.ring = d.contexts.as<float>();
         ops::inkling2::ds_mix_f32(ma, sh);
@@ -21759,10 +22328,135 @@ struct GenericRuntime::Impl {
         }
     }
 
+    // Neutrino-2's compact Eagle3 head is autoregressive: each pass embeds the previous
+    // compact-vocabulary token, adds a normalized recurrent residual, runs the 3-layer
+    // transformer, then chooses one compact-vocabulary token for target verification.
+    std::vector<int> ink_neutrino_draft(int anchor, int pos, int want) {
+        InkDs& d = ink_ds;
+        if (!d.neutrino || !ink_ds_available || !ink_ds_active)
+            throw std::logic_error("Neutrino draft: head is not active");
+        const int k = std::max(0, std::min({want, d.block - 1, d.max_k}));
+        if (k <= 0 || pos <= 0 || anchor < 0 || anchor >= d.vocab) return {};
+        const int compact_anchor = d.target_to_draft[static_cast<std::size_t>(anchor)];
+        // The compact head cannot embed an out-of-domain target token. Skip speculation for
+        // this step; the ordinary target decode remains authoritative.
+        if (compact_anchor < 0) return {};
+
+        const int H = d.hidden, D = d.head_dim, QD = d.q_heads * D,
+                  KVD = d.kv_heads * D;
+        const auto sh = stream.handle();
+        std::memcpy(d.host.data(), &compact_anchor, sizeof(compact_anchor));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(d.prev.data(), d.host.data(), sizeof(compact_anchor),
+                                           hipMemcpyHostToDevice, sh));
+
+        const auto& emb = ds_t("draft_embd.weight");
+        const auto& emb_norm = ds_t("token_embd_norm.weight");
+        const auto& emb_bias = ds_t("token_embd_norm.bias");
+        const auto& output_norm = ds_t("output_norm.weight");
+        const auto& rec_norm = ds_t("rec_norm.weight");
+        const auto& output = ds_t("output.weight");
+        const std::uint32_t emb_type = gemm_type_id(emb.meta.type);
+        const float* context = d.contexts.as<float>() +
+                               static_cast<std::size_t>((pos - 1) % 32) * H;
+
+        for (int step = 0; step < k; ++step) {
+            ops::ggml::gather_dequant_rows_f32(emb_type, emb.dev.data(), d.prev.as<int>(),
+                                               d.draft_vocab, 1, H, d.h.as<float>(), sh);
+            ops::inkling2::rmsnorm_rows_f32(
+                d.h.as<float>(), emb_norm.dev.as<float>(), 1, H, d.eps, d.h.as<float>(), sh);
+            ops::ggml::add_bias_rows_f32(d.h.as<float>(), emb_bias.dev.as<float>(), 1, H, sh);
+            ops::ggml::add_inplace_f32(d.h.as<float>(),
+                                      step == 0 ? context : d.recurrent.as<float>(), H, sh);
+
+            const int token_pos = pos + step;
+            for (int l = 0; l < d.layers; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                const bool full = d.full[static_cast<std::size_t>(l)] != 0;
+                const int slots = full ? d.full_slots : d.ring;
+                const int ring = full ? 0 : d.ring;
+                const bool hosted = full && d.host_full_kv;
+                auto* kptr = hosted
+                                 ? static_cast<std::uint16_t*>(d.host_k[l].device_pointer())
+                                 : d.k_cache[l].as<std::uint16_t>();
+                auto* vptr = hosted
+                                 ? static_cast<std::uint16_t*>(d.host_v[l].device_pointer())
+                                 : d.v_cache[l].as<std::uint16_t>();
+
+                ops::inkling2::rmsnorm_rows_f32(
+                    d.h.as<float>(), ds_t(p + "attn_norm.weight").dev.as<float>(), 1, H,
+                    d.eps, d.xnorm.as<float>(), sh);
+                ds_linear(ds_t(p + "attn_q.weight"), 1, H, QD, d.xnorm.as<float>(), QD,
+                          d.qv.as<float>(), "ink.neutrino.q");
+                ds_linear(ds_t(p + "attn_k.weight"), 1, H, KVD, d.xnorm.as<float>(), 2 * KVD,
+                          d.kv.as<float>(), "ink.neutrino.k");
+                ds_linear(ds_t(p + "attn_v.weight"), 1, H, KVD, d.xnorm.as<float>(), 2 * KVD,
+                          d.kv.as<float>() + KVD, "ink.neutrino.v");
+                ops::inkling2::ds_rotate_q_f32(
+                    d.qv.as<float>(), ds_t(p + "attn_q_norm.weight").dev.as<float>(), 1,
+                    d.q_heads, D, token_pos, d.eps, static_cast<float>(d.theta), sh);
+                ops::inkling2::ds_store_kv_f32(
+                    d.kv.as<float>(), ds_t(p + "attn_k_norm.weight").dev.as<float>(), 1,
+                    d.kv_heads, D, 2 * KVD, token_pos, d.eps, d.theta, 0, 1, kptr, vptr,
+                    slots, ring, sh);
+                const int window = full ? 0 : d.window + 1;
+                ops::inkling2::ds_attention_f32(
+                    d.qv.as<float>(), kptr, vptr, d.attn_out.as<float>(), d.partial.as<float>(),
+                    d.max_splits, 1, d.q_heads, d.kv_heads, D, slots, ring, token_pos, window,
+                    1.0f / std::sqrt(static_cast<float>(D)), sh);
+                ds_linear(ds_t(p + "attn_output.weight"), 1, QD, H, d.attn_out.as<float>(), H,
+                          d.y.as<float>(), "ink.neutrino.o");
+                ops::ggml::add_inplace_f32(d.h.as<float>(), d.y.as<float>(), H, sh);
+
+                ops::inkling2::rmsnorm_rows_f32(
+                    d.h.as<float>(), ds_t(p + "ffn_norm.weight").dev.as<float>(), 1, H,
+                    d.eps, d.xnorm.as<float>(), sh);
+                ds_linear(ds_t(p + "ffn_gate.weight"), 1, H, d.ff, d.xnorm.as<float>(), d.ff,
+                          d.gate.as<float>(), "ink.neutrino.gate");
+                ds_linear(ds_t(p + "ffn_up.weight"), 1, H, d.ff, d.xnorm.as<float>(), d.ff,
+                          d.up.as<float>(), "ink.neutrino.up");
+                ops::ggml::silu_mul_f32(d.gate.as<float>(), d.up.as<float>(), d.ff,
+                                        d.mid.as<float>(), sh);
+                ds_linear(ds_t(p + "ffn_down.weight"), 1, d.ff, H, d.mid.as<float>(), H,
+                          d.y.as<float>(), "ink.neutrino.down");
+                ops::ggml::add_inplace_f32(d.h.as<float>(), d.y.as<float>(), H, sh);
+            }
+
+            ops::inkling2::rmsnorm_rows_f32(d.h.as<float>(), output_norm.dev.as<float>(), 1, H,
+                                            d.eps, d.final_rows.as<float>(), sh);
+            ds_linear(output, 1, H, d.draft_vocab, d.final_rows.as<float>(), d.draft_vocab,
+                      d.base_logits.as<float>(), "ink.neutrino.output");
+            if (d.softcap > 0.0f)
+                ops::ggml::softcap_f32(d.base_logits.as<float>(), d.draft_vocab, d.softcap, sh);
+            ops::ggml::argmax_rows_f32(d.base_logits.as<float>(), 1, d.draft_vocab,
+                                       d.draft_vocab, d.prev.as<std::int32_t>(), sh);
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+                d.drafts.as<std::int32_t>() + step, d.prev.data(), sizeof(std::int32_t),
+                hipMemcpyDeviceToDevice, sh));
+            ops::inkling2::rmsnorm_rows_f32(d.h.as<float>(), rec_norm.dev.as<float>(), 1, H,
+                                            d.eps, d.recurrent.as<float>(), sh);
+        }
+
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(d.host.data(), d.drafts.data(),
+                                           static_cast<std::size_t>(k) * sizeof(std::int32_t),
+                                           hipMemcpyDeviceToHost, sh));
+        stream.synchronize();
+        if (trace.enabled()) trace.note_sync();
+        const auto* compact = static_cast<const std::int32_t*>(d.host.data());
+        std::vector<int> drafts(static_cast<std::size_t>(k));
+        for (int i = 0; i < k; ++i) {
+            const int id = compact[i];
+            if (id < 0 || id >= d.draft_vocab)
+                throw std::runtime_error("Neutrino draft: compact argmax out of range");
+            drafts[static_cast<std::size_t>(i)] = d.draft_to_target[static_cast<std::size_t>(id)];
+        }
+        return drafts;
+    }
+
     std::vector<int> ink_ds_draft(int anchor, int pos, int want) {
         if (!ink_ds_available || !ink_ds_active)
             throw std::logic_error("inkling2 DSpark: drafter is not active");
         InkDs& d = ink_ds;
+        if (d.neutrino) return ink_neutrino_draft(anchor, pos, want);
         const int block = d.block;
         const int k = std::max(0, std::min({want, block - 1, d.max_k}));
         if (k <= 0) return {};
@@ -22366,72 +23060,6 @@ struct GenericRuntime::Impl {
     std::uint64_t sample_seed_ = 0;
     bool sample_rng_seeded_ = false;
 
-    int sample_token_host(const float* logits, int valid, float temperature,
-                          int top_k, float top_p) {
-        if (temperature <= 0.0f || valid <= 1)
-            return argmax_logits_host(logits, valid);
-        // Copy + temperature-scale + find max for numerical stability.
-        std::vector<float> probs(static_cast<std::size_t>(valid));
-        float mx = logits[0];
-        for (int i = 1; i < valid; ++i)
-            if (logits[i] > mx) mx = logits[i];
-        for (int i = 0; i < valid; ++i)
-            probs[static_cast<std::size_t>(i)] =
-                std::exp((logits[i] - mx) / temperature);
-        // Top-k filter: keep only the k highest, zero the rest.
-        if (top_k > 0 && top_k < valid) {
-            // Partial sort: find the top_k-th largest value.
-            std::vector<float> tmp = probs;
-            std::nth_element(tmp.begin(), tmp.begin() + (top_k - 1), tmp.end(),
-                             std::greater<float>());
-            const float cutoff = tmp[static_cast<std::size_t>(top_k - 1)];
-            for (int i = 0; i < valid; ++i)
-                if (probs[static_cast<std::size_t>(i)] < cutoff)
-                    probs[static_cast<std::size_t>(i)] = 0.0f;
-        }
-        // Normalize after top-k.
-        double sum = 0.0;
-        for (int i = 0; i < valid; ++i)
-            sum += probs[static_cast<std::size_t>(i)];
-        if (sum <= 0.0) return argmax_logits_host(logits, valid);
-        for (int i = 0; i < valid; ++i)
-            probs[static_cast<std::size_t>(i)] =
-                float(probs[static_cast<std::size_t>(i)] / sum);
-        // Top-p (nucleus) filter: sort descending, keep tokens until cumulative
-        // probability reaches top_p, zero the tail.
-        if (top_p < 1.0f) {
-            std::vector<int> idx(valid);
-            std::iota(idx.begin(), idx.end(), 0);
-            std::sort(idx.begin(), idx.end(),
-                      [&](int a, int b) { return probs[a] > probs[b]; });
-            double cum = 0.0;
-            for (int j = 0; j < valid; ++j) {
-                cum += probs[static_cast<std::size_t>(idx[j])];
-                if (cum >= top_p) {
-                    for (int k = j + 1; k < valid; ++k)
-                        probs[static_cast<std::size_t>(idx[k])] = 0.0f;
-                    break;
-                }
-            }
-        }
-        // Renormalize and draw.
-        sum = 0.0;
-        for (int i = 0; i < valid; ++i)
-            sum += probs[static_cast<std::size_t>(i)];
-        if (sum <= 0.0) return argmax_logits_host(logits, valid);
-        for (int i = 0; i < valid; ++i)
-            probs[static_cast<std::size_t>(i)] =
-                float(probs[static_cast<std::size_t>(i)] / sum);
-        std::uniform_real_distribution<double> dist(0.0, sum);
-        const double r = dist(sample_rng_);
-        double acc = 0.0;
-        for (int i = 0; i < valid; ++i) {
-            acc += probs[static_cast<std::size_t>(i)];
-            if (r <= acc) return i;
-        }
-        return valid - 1; // rounding fallback
-    }
-
     void copy_logits_rows_to_host(float* dst, int count) {
         const std::size_t bytes = std::size_t(count) * 4;
         if (bytes > logits_pin.bytes()) logits_pin = PinnedBuffer::allocate(bytes, 0);
@@ -22525,7 +23153,8 @@ struct GenericRuntime::Impl {
             st[static_cast<std::size_t>(s)].result.prefill_tokens =
                 static_cast<int>(prompts[static_cast<std::size_t>(s)].size());
             stop_lists[static_cast<std::size_t>(s)] = opts[static_cast<std::size_t>(s)].stop_token_ids;
-            if (stop_lists[static_cast<std::size_t>(s)].empty()) {
+            if (stop_lists[static_cast<std::size_t>(s)].empty() &&
+                !opts[static_cast<std::size_t>(s)].ignore_stop_tokens) {
                 stop_lists[static_cast<std::size_t>(s)].push_back(tok.eos_token_id());
                 stop_lists[static_cast<std::size_t>(s)].push_back(tok.pad_token_id());
                 if (tok.eot_token_id() >= 0)

@@ -41,12 +41,20 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-option(ROCMINFER_BUILD_TESTS "Build the test executables" ON)
+option(ROCMINFER_BUILD_TESTS "Build the test executables and benchmarks" OFF)
 option(ROCMINFER_WERROR "Treat warnings as errors" OFF)
 option(ROCMINFER_USE_ROCBLAS "Link rocBLAS for dense GEMM dispatch" OFF)
 option(ROCMINFER_USE_HIPBLASLT "Link hipBLASLt for dense GEMM dispatch" OFF)
 option(ROCMINFER_USE_HIPCUB "Use hipCUB for device reductions" OFF)
 option(ROCMINFER_USE_ROCRAND "Use rocRAND for sampling" OFF)
+# HIP device LTO is intentionally disabled for this ABI/module build. FORCE also
+# clears a stale ON value from build directories configured by earlier revisions.
+set(ROCMINFER_HIP_OFFLOAD_LTO OFF CACHE BOOL "HIP device LTO is disabled" FORCE)
+set(ROCMINFER_HIP_OPT_LEVEL "3" CACHE STRING "HIP optimization level (1, 2 or 3)")
+set_property(CACHE ROCMINFER_HIP_OPT_LEVEL PROPERTY STRINGS 1 2 3)
+if(NOT ROCMINFER_HIP_OPT_LEVEL MATCHES "^[123]$")
+  message(FATAL_ERROR "ROCMINFER_HIP_OPT_LEVEL must be 1, 2 or 3")
+endif()
 
 # llama-jinja: pure C++ Jinja engine used by the ported text frontend.
 add_library(rocminfer_jinja
@@ -91,7 +99,9 @@ endif()
 set(ROCMINFER_HIP_FLAGS
     "-x;hip;--offload-arch=${ROCMINFER_GPU_ARCHS}"
     "--rocm-path=${ROCM_PATH}"
-    "--rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode")
+    "--rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode"
+    "-O${ROCMINFER_HIP_OPT_LEVEL}"
+    "-fno-offload-lto")
 
 find_library(ROCMINFER_AMD_HIP64 amdhip64 HINTS "${ROCM_PATH}/lib" REQUIRED)
 
@@ -246,13 +256,13 @@ file(GLOB ROCMINFER_CLANG_RT "${ROCM_PATH}/lib/llvm/lib/clang/*/lib/windows/clan
 if(ROCMINFER_CLANG_RT)
   target_link_libraries(rocminfer_engine INTERFACE ${ROCMINFER_CLANG_RT})
 endif()
-
 if(ROCMINFER_BUILD_TESTS)
   enable_testing()
   add_executable(rocminfer_test_device tests/core/test_device.cpp)
   target_link_libraries(rocminfer_test_device PRIVATE rocminfer_core)
   rocminfer_stage_runtime(rocminfer_test_device)
   add_test(NAME core_device COMMAND rocminfer_test_device)
+  set_tests_properties(core_device PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 
   add_executable(rocminfer_test_trace tests/core/test_trace.cpp)
   target_link_libraries(rocminfer_test_trace PRIVATE rocminfer_core)
@@ -262,6 +272,10 @@ if(ROCMINFER_BUILD_TESTS)
   add_executable(rocminfer_test_gguf tests/artifact/test_gguf.cpp)
   target_link_libraries(rocminfer_test_gguf PRIVATE rocminfer_artifact)
   add_test(NAME artifact_gguf COMMAND rocminfer_test_gguf)
+
+  add_executable(rocminfer_test_mapped_file tests/artifact/test_mapped_file.cpp)
+  target_link_libraries(rocminfer_test_mapped_file PRIVATE rocminfer_artifact)
+  add_test(NAME artifact_mapped_file COMMAND rocminfer_test_mapped_file)
 
   add_executable(rocminfer_test_tokenizer tests/text/test_tokenizer.cpp)
   target_link_libraries(rocminfer_test_tokenizer PRIVATE rocminfer_text)
@@ -356,12 +370,20 @@ target_link_libraries(rocminfer_runtime PUBLIC rocminfer_core rocminfer_artifact
 file(GLOB ROCMINFER_OPS_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/*.hip")
+list(FILTER ROCMINFER_OPS_SOURCES EXCLUDE REGEX "/q8_hsaco\\.cpp$")
+list(FILTER ROCMINFER_OPS_SOURCES EXCLUDE REGEX "/q8_hsaco_kernels\\.hip$")
+add_library(rocminfer_q8_hsaco_runtime src/ops/q8_hsaco.cpp)
+target_include_directories(rocminfer_q8_hsaco_runtime PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  src
+)
+target_link_libraries(rocminfer_q8_hsaco_runtime PUBLIC rocminfer_core)
 add_library(rocminfer_ops ${ROCMINFER_OPS_SOURCES})
 target_include_directories(rocminfer_ops PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   src
 )
-target_link_libraries(rocminfer_ops PUBLIC rocminfer_core)
+target_link_libraries(rocminfer_ops PUBLIC rocminfer_core rocminfer_q8_hsaco_runtime)
 foreach(_ops_src IN LISTS ROCMINFER_OPS_SOURCES)
   if(_ops_src MATCHES "\\.hip$")
     set_source_files_properties(${_ops_src} PROPERTIES
@@ -369,6 +391,52 @@ foreach(_ops_src IN LISTS ROCMINFER_OPS_SOURCES)
       COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
   endif()
 endforeach()
+
+# Keep frequently tuned Q8 kernels in a standalone gfx1031 code object. They
+# are loaded through HIP's module API, isolating kernel edits from the large TU.
+if(ROCMINFER_GPU_ARCHS STREQUAL "gfx1031")
+  set(ROCMINFER_Q8_HSACO "${CMAKE_CURRENT_BINARY_DIR}/rocminfer_q8_gfx1031.hsaco")
+  set(ROCMINFER_Q8_OFFLOAD_BUNDLE "${CMAKE_CURRENT_BINARY_DIR}/rocminfer_q8_gfx1031.bundle")
+  add_custom_command(
+    OUTPUT "${ROCMINFER_Q8_HSACO}"
+    COMMAND "${CMAKE_CXX_COMPILER}"
+            -x hip --offload-device-only
+            "--offload-arch=${ROCMINFER_GPU_ARCHS}"
+            "--rocm-path=${ROCM_PATH}"
+            "--rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode"
+            "-O${ROCMINFER_HIP_OPT_LEVEL}" -std=c++20
+            "-I${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "-I${ROCM_PATH}/include"
+            -c "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/q8_hsaco_kernels.hip"
+            -o "${ROCMINFER_Q8_OFFLOAD_BUNDLE}"
+    COMMAND "${ROCM_PATH}/lib/llvm/bin/clang-offload-bundler.exe"
+            --unbundle --type=o
+            --targets=hipv4-amdgcn-amd-amdhsa--gfx1031
+            "--input=${ROCMINFER_Q8_OFFLOAD_BUNDLE}"
+            "--output=${ROCMINFER_Q8_HSACO}"
+    BYPRODUCTS "${ROCMINFER_Q8_OFFLOAD_BUNDLE}"
+    DEPENDS
+      src/ops/q8_hsaco_kernels.hip
+      src/ops/ggml_quant.cuh
+      src/ops/device_math.cuh
+      src/core/trace_device.cuh
+      src/core/trace_slot.h
+    COMMENT "Compiling standalone gfx1031 Q8 HSACO"
+    VERBATIM)
+  add_custom_target(rocminfer_q8_hsaco_artifact DEPENDS "${ROCMINFER_Q8_HSACO}")
+  function(rocminfer_stage_q8_hsaco target)
+    add_dependencies(${target} rocminfer_q8_hsaco_artifact)
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${ROCMINFER_Q8_HSACO}" "$<TARGET_FILE_DIR:${target}>/rocminfer_q8_gfx1031.hsaco")
+  endfunction()
+else()
+  function(rocminfer_stage_q8_hsaco target)
+  endfunction()
+endif()
+rocminfer_stage_q8_hsaco(rocminfer_run)
+rocminfer_stage_q8_hsaco(rocminfer_serve)
 
 if(ROCMINFER_BUILD_TESTS)
   add_executable(rocminfer_test_types tests/ops/test_types.cpp)
@@ -386,6 +454,7 @@ if(ROCMINFER_BUILD_TESTS)
     LANGUAGE CXX COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
   rocminfer_stage_runtime(rocminfer_test_rdna2_gemv_probe)
   add_test(NAME ops_rdna2_gemv_probe COMMAND rocminfer_test_rdna2_gemv_probe)
+  set_tests_properties(ops_rdna2_gemv_probe PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 
   add_executable(rocminfer_test_rdna2_wgp_local_scmu tests/ops/test_rdna2_wgp_local_scmu.hip)
   target_link_libraries(rocminfer_test_rdna2_wgp_local_scmu PRIVATE rocminfer_core)
@@ -393,32 +462,50 @@ if(ROCMINFER_BUILD_TESTS)
     LANGUAGE CXX COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
   rocminfer_stage_runtime(rocminfer_test_rdna2_wgp_local_scmu)
   add_test(NAME ops_rdna2_wgp_local_scmu COMMAND rocminfer_test_rdna2_wgp_local_scmu)
-  set_tests_properties(ops_rdna2_wgp_local_scmu PROPERTIES TIMEOUT 60)
+  set_tests_properties(ops_rdna2_wgp_local_scmu PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 
   add_executable(rocminfer_test_q8_tiled tests/ops/test_q8_tiled.cpp)
   target_link_libraries(rocminfer_test_q8_tiled PRIVATE rocminfer_ops)
   rocminfer_stage_runtime(rocminfer_test_q8_tiled)
   add_test(NAME ops_q8_tiled COMMAND rocminfer_test_q8_tiled)
+  set_tests_properties(ops_q8_tiled PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+
+  add_executable(rocminfer_test_q8_i8_matmul tests/ops/test_q8_i8_matmul.cpp)
+  target_link_libraries(rocminfer_test_q8_i8_matmul PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_q8_i8_matmul)
+  rocminfer_stage_q8_hsaco(rocminfer_test_q8_i8_matmul)
+  add_test(NAME ops_q8_i8_matmul COMMAND rocminfer_test_q8_i8_matmul)
+  set_tests_properties(ops_q8_i8_matmul PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+
+  add_executable(rocminfer_test_inkling_dspark_mix tests/ops/test_inkling_dspark_mix.cpp)
+  target_link_libraries(rocminfer_test_inkling_dspark_mix PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_inkling_dspark_mix)
+  add_test(NAME ops_inkling_dspark_mix COMMAND rocminfer_test_inkling_dspark_mix)
+  set_tests_properties(ops_inkling_dspark_mix PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 
   add_executable(rocminfer_test_attention_oracles tests/ops/test_attention_oracles.cpp)
   target_link_libraries(rocminfer_test_attention_oracles PRIVATE rocminfer_ops)
   rocminfer_stage_runtime(rocminfer_test_attention_oracles)
   add_test(NAME ops_attention_oracles COMMAND rocminfer_test_attention_oracles)
+  set_tests_properties(ops_attention_oracles PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 
   add_executable(rocminfer_test_grouped_moe_oracles tests/ops/test_grouped_moe_oracles.cpp)
   target_link_libraries(rocminfer_test_grouped_moe_oracles PRIVATE rocminfer_ops)
   rocminfer_stage_runtime(rocminfer_test_grouped_moe_oracles)
   add_test(NAME ops_grouped_moe_oracles COMMAND rocminfer_test_grouped_moe_oracles)
+  set_tests_properties(ops_grouped_moe_oracles PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 
   add_executable(rocminfer_test_matmul_oracles tests/ops/test_matmul_oracles.cpp)
   target_link_libraries(rocminfer_test_matmul_oracles PRIVATE rocminfer_ops)
   rocminfer_stage_runtime(rocminfer_test_matmul_oracles)
   add_test(NAME ops_matmul_oracles COMMAND rocminfer_test_matmul_oracles)
+  set_tests_properties(ops_matmul_oracles PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 
   add_executable(rocminfer_test_batch_invariance tests/ops/test_batch_invariance.cpp)
   target_link_libraries(rocminfer_test_batch_invariance PRIVATE rocminfer_ops)
   rocminfer_stage_runtime(rocminfer_test_batch_invariance)
   add_test(NAME ops_batch_invariance COMMAND rocminfer_test_batch_invariance)
+  set_tests_properties(ops_batch_invariance PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 
   add_executable(rocminfer_bench_matmul_dispatch tests/ops/bench_matmul_dispatch.cpp)
   target_link_libraries(rocminfer_bench_matmul_dispatch PRIVATE rocminfer_ops)
@@ -444,6 +531,29 @@ if(ROCMINFER_BUILD_TESTS)
   rocminfer_stage_runtime(rocminfer_test_tiered_cache)
   add_test(NAME moe_tiered_cache COMMAND rocminfer_test_tiered_cache)
 
+  add_executable(rocminfer_test_host_cache_budget tests/runtime/test_host_cache_budget.cpp)
+  target_include_directories(rocminfer_test_host_cache_budget PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  add_test(NAME runtime_host_cache_budget COMMAND rocminfer_test_host_cache_budget)
+
+  add_executable(rocminfer_test_cpu_pool tests/runtime/test_cpu_pool.cpp)
+  target_include_directories(rocminfer_test_cpu_pool PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  add_test(NAME runtime_cpu_pool COMMAND rocminfer_test_cpu_pool)
+
+  add_executable(rocminfer_test_sampler tests/runtime/test_sampler.cpp)
+  target_include_directories(rocminfer_test_sampler PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  add_test(NAME runtime_sampler COMMAND rocminfer_test_sampler)
+
+  add_executable(rocminfer_test_host_q8_pair tests/ops/test_host_q8_pair.cpp)
+  target_include_directories(rocminfer_test_host_q8_pair PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  if(ROCMINFER_CLANG_RT)
+    target_link_libraries(rocminfer_test_host_q8_pair PRIVATE ${ROCMINFER_CLANG_RT})
+  endif()
+  add_test(NAME ops_host_q8_pair COMMAND rocminfer_test_host_q8_pair)
+
   # Trellis decode correctness oracle (V3 §10 stop/go gate).
   # CPU-only: validates the Fermion/Neutrino-2 trellis code decoder against an
   # independent reference. No HIP dependency — includes ggml_host.h inline.
@@ -451,6 +561,12 @@ if(ROCMINFER_BUILD_TESTS)
   target_include_directories(rocminfer_test_trellis_decode PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
   add_test(NAME ops_trellis_decode COMMAND rocminfer_test_trellis_decode)
+
+  # GPU regression for the packed Neutrino trellis operators: the same rows must
+  # produce the same output whether evaluated alone or in a token/route batch.
+  add_executable(rocminfer_test_trellis_batch tests/ops/test_trellis_batch.cpp)
+  target_link_libraries(rocminfer_test_trellis_batch PRIVATE rocminfer_ops)
+  add_test(NAME ops_trellis_batch COMMAND rocminfer_test_trellis_batch)
 
   add_test(NAME pure_rocm COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_pure_rocm.cmake)
 endif()

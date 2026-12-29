@@ -1,9 +1,28 @@
 # Neutrino-2 Model Support
 
 Neutrino-2 (Fermion Research) is an Inkling-2-Mini variant: 24 layers, layers
-6–17 loop 3 times, 128 experts with 8 active, hybrid full+SWA attention. It is
-**natively supported** by RocmInfer's existing `inkling2_loop` family — no new
-architecture code needed.
+6–17 loop 3 times, 128 experts with 8 active, hybrid full+SWA attention. It uses
+the `inkling2_loop` graph family. The supplied packed GGUF loads and completes
+short GPU generation on the RX 6700 XT, including native-bit attention/output
+and trellis expert dispatch. The supplied DFlash draft GGUF was loaded and
+executed through a dedicated Neutrino Eagle3-v2 path during bring-up. However,
+target-only and target+draft output IDs diverged at the first speculative
+verification position, so the runtime now detects but does not allocate or
+activate this draft by default. These are runtime smoke tests, not a numerical
+oracle or performance result. SSD expert streaming, long-context behavior, and
+memory pressure still need separate validation.
+
+The packed target's separately supplied `E:\neutrino-2-chat_template.jinja` is
+now supported by `rocminfer_run --chat-template-file <path>`; the runner applies
+it automatically instead of relying only on GGUF-embedded template data. The
+file passed through the real runner with a 5-GiB-class VRAM budget and 4-GiB
+host-cache budget. For `Say only hello.`, the templated input reached the
+runtime as 39 tokens (the raw text is 4), confirming that the external template
+was applied. The four-token smoke output was IDs `220 220 220 220`; token 220's
+stored GPT-2 byte-alphabet spelling is `Ġ` (space). That short output therefore
+ended before any meaningful answer and does not establish Neutrino output
+correctness. Native-bit/trellis numerical validation remains open, and DFlash
+must stay disabled until parity and useful acceptance are demonstrated.
 
 ## Architecture match
 
@@ -15,7 +34,8 @@ architecture code needed.
 | Hybrid full + SWA attention | `full` / `sliding` per layer | ✅ |
 | Loop control gates | `ctrl_down/gain/forget[4]` | ✅ |
 | Relative position bias | `attn_rel`, `rel_clip` | ✅ |
-| Trellis-coded experts (1.34 bpw) | `trellis_decode_tile_host` / `trellis_mul_mat_id_tb` | ✅ Kernels implemented (integration pending) |
+| Trellis-coded experts (1.34 bpw) | `trellis_mul_mat_id_tb` | ⚠️ Runtime smoke-tested; numerical oracle pending |
+| Native-bit attention and output | `nf_data` / `output.nf_*` | ⚠️ Runtime smoke-tested; numerical oracle pending |
 
 ## Loading the model
 
@@ -38,44 +58,93 @@ ROCMINFER_RDNA2_MODEL=neutrino-2-dense.gguf
 No code changes required — the `inkling2_loop` architecture is auto-detected
 from the GGUF metadata.
 
-### Packed version (trellis code, 1.34 bpw — kernels implemented, integration pending)
+### Packed version (trellis experts + native-bit attention/head — incomplete)
 
 The packed format (5.2 GB) uses Fermion's trellis codebook compression:
 - Experts stored as 4–8 bit tiles decoded via a 65536×4 codebook
 - Rotation: W = stored × R^T where R = diag(s)(Q^T ⊗ H)
 - Custom `ggml_mul_mat_id_tb` operation in llama.cpp
 
-The trellis decode + matmul kernels are now implemented for both HIP and CPU
-(see §Trellis kernel design below). Integration into the inkling2_loop forward
-path is pending.
+The expert trellis path, native-bit attention, and split native-bit / trellis/F32
+vocabulary head are connected for the user-provided packed GGUF. A short GPU
+generation smoke test ran through these paths, but numerical parity against a
+trusted reference and broader prompt/shape coverage remain open.
 
-## Draft head (speculative decoding) — likely works, needs verification
+## Draft head (speculative decoding) — implemented, correctness blocked
 
-Neutrino-2's draft head is a 3-layer transformer that reads **4 states per
-token**: the output after each of the 3 loop passes + the final output. It
-predicts the next 3 tokens, which the target verifies in one batched forward.
+The supplied draft is a three-layer Eagle3-v2 NF4 draft head with DFlash GGUF
+metadata, its own compact token domain (`d2t`), `draft_embd.weight`,
+`output.weight`, and per-hidden context-mix matrices. It does not contain
+DSpark's `joint_proj.*`, `mask_embd.weight`, or `markov_w1/w2.*` tensors. The
+experimental runtime path detected this layout separately, validated its
+vocabulary mapping, normalized the four target taps, ran the compact-vocabulary
+head, and mapped draft tokens back to target IDs. Sampling requests fail closed
+to ordinary target decoding because exact stochastic verification has not been
+implemented. Since greedy target parity also failed, the current default detects
+the draft metadata and returns before pinning or allocating any draft weights or
+workspace. Target-only inference remains active and does not pay a draft memory
+or tap overhead.
 
-RocmInfer's DSpark infrastructure implements this exact tap mechanism:
-- `InkDs::target_visits` — which visits (loop passes) to tap
-- `InkDs::tap_after` — maps each visit to a tap slot
-- `InkDs::tap_ptrs[8]` — device pointers to the captured states
-- At line ~17482 of `gguf_runtime_impl.h`, the inkling2 forward path captures
-  each loop pass's output into `tap_ptrs[]` for the drafter to read
+An earlier target+draft GPU smoke test reached the speculative verifier and
+reported a token mismatch at position 3. Diagnostic tracing localized a
+difference to the packed trellis expert path, after identical first-visit
+attention and matching routes. A temporary experiment that forced one
+quantized row to agree at one position failed at the next position and was
+removed. The synthetic test below later identified order-dependent atomic
+accumulation in the trellis down projection, and the runtime now uses an
+ordered reduction. That original model-level mismatch was not reproduced in
+the short follow-up below, but it is not enough to establish full-model parity.
 
-**However**, RocmInfer's DSpark loader (`prepare_inkling_dspark()`) has specific
-requirements that the converted draft head GGUF must meet:
-- `general.architecture` must be `dflash`
-- No `dspark_fuse.weight` tensor (old layout)
-- No `sample_from_anchor`, no confidence heads
-- `markov_rank` must be 256
-- Drafter geometry must match the target's visits
+Therefore Neutrino Eagle3 draft loading/execution is implemented, but
+speculative decoding is not correct, its acceptance is not a performance claim,
+and it must not be used to mask target-only baseline performance. The isolated
+trellis kernels now have a batch oracle, and the runtime no longer uses an
+unordered atomic route reduction. Remaining work is a real-model, per-visit
+target-vs-batched forward oracle, then exact generated-ID parity across multiple
+prompts/contexts and high measured acceptance before enabling DFlash as a
+usable speedup.
 
-The neutrino2-vulkan converter (`convert-draft`) produces a llama.cpp-compatible
-GGUF. If it sets `general.architecture=dflash` and the required metadata, it loads
-directly. **This needs verification** — test by loading the converted draft GGUF
-and checking for the DSpark validation errors above.
+### Follow-up DFlash validation (2026-12-29)
 
-To load (if compatible):
+After rebuilding the runtime, a short same-prompt comparison was repeated with
+the target and draft on E:, the GGUF chat template, context 256, chunk 64,
+`--spec 3`, a 6-GiB VRAM budget, and an 8-GiB host budget. In a four-token
+single-run comparison, target-only and validation-mode DFlash both emitted
+`220 220 17 220`. The old mismatch was therefore not reproduced in this
+bounded run; this is not multi-prompt or long-generation parity evidence.
+
+The diagnostic compared host and GPU argmax for each target row; all IDs
+matched. Three speculative batches accepted zero draft tokens (0/3, 0/2, and
+0/1 proposals at the reported positions). The non-debug single-run decode
+rates were 1.56 tok/s target-only and 0.72 tok/s with DFlash. These are tiny,
+noisy samples, not a benchmark, but show no benefit here. The default remains
+fail-closed; DFlash is not approved for normal inference. Diagnostic controls
+are `ROCMINFER_RDNA2_LOGIT_LOG`, `ROCMINFER_RDNA2_ARGMAX_COMPARE`,
+`ROCMINFER_RDNA2_SPEC_LOG`, and the explicit
+`ROCMINFER_RDNA2_NEUTRINO_DFLASH_VALIDATE` opt-in.
+
+### GPU operator batch-invariance check (2026-12-29)
+
+Added `ops_trellis_batch`, a GPU regression that evaluates identical packed
+trellis rows alone and in a multi-token batch. It covers shared-input gate/up
+(2304 columns) and per-route down (1152 columns, eight routes). Direct route
+outputs matched exactly. The old fused `atomicAdd` scatter differed by
+`0.015625` and `0.00390625` absolute in those synthetic cases, depending on
+batch size. The runtime now writes per-route outputs and uses a small HIP
+reduction that sums routes in fixed order; its results match the CPU ordered
+reference exactly. This removes an observed source of batch-scheduling
+dependence, but does **not** establish full-model batch-invariance: routing,
+real quantized weights, recurrent history, attention state, and loop visits
+remain outside the synthetic test. The saved full-model mismatch remains open,
+so Neutrino DFlash remains disabled by default. A
+post-patch target-only `Hello.` run with context 256, chunk 64, 6-GiB VRAM and
+8-GiB host-cache budgets completed twice with identical generated IDs
+(`220 1377` repeated four times; 1.2 prefill / 1.56 decode tok/s in each short
+run). This is repeatability evidence only; the IDs differ from an older saved
+probe whose exact seed/command is not recorded, so it is not accepted as
+before/after parity.
+
+Current status:
 
 ```cpp
 EngineOptions opts;
@@ -92,9 +161,11 @@ ROCMINFER_RDNA2_MTP_FILE=neutrino-2-draft.gguf
 ROCMINFER_RDNA2_MTP_TOKENS=3
 ```
 
-The drafter takes ~1.1 GB VRAM and makes prompt processing ~5% slower, but
-boosts decode throughput significantly (74→95 tok/s chat, 51→90 tok/s after
-33k-token prompt on Strix Halo per neutrino2-vulkan benchmarks).
+These settings detect the draft metadata but leave speculative decoding disabled
+and do not reserve draft VRAM until the target-only parity requirement above is
+met. The reference project reports performance on its own supported setup;
+those figures are not RocmInfer results and are not used as acceptance or speed
+claims here.
 
 ## Sampling for Neutrino
 
@@ -109,6 +180,22 @@ go.top_k = 0;            // 0 = no top-k limit
 go.max_new_tokens = 512;
 auto result = engine.generate_text("Hello!", go);
 ```
+
+The runner exposes the same sampling controls for reproducible GPU checks:
+
+```powershell
+rocminfer_run.exe E:\neutrino-2-packed.gguf "Say only hello." `
+  --chat-template-file E:\neutrino-2-chat_template.jinja `
+  --temperature 0.6 --top-p 0.9 --rng-seed 1 --tokens 32
+```
+
+The runner CLI was built with these flags. A sampling-mode Neutrino run remains
+pending because the preflight currently sees low but persistent GPU activity
+from the ChatGPT app and Desktop Window Manager; those processes were left
+untouched. The stochastic sampler was extracted into a GPU-independent helper;
+its CPU regression covers greedy fallback, top-k/top-p filtering, and seeded
+repeatability (`runtime_sampler` passed). This validates sampler mechanics but
+not model quality or GPU-side logits.
 
 ## Trellis kernel design
 
@@ -136,14 +223,15 @@ neutrino2-vulkan Vulkan shaders and llama.cpp CPU reference.
   with pre-rotated int8 inputs. One workgroup per (row, expert-group).
   Uses manual DP4A (4×int8 dot product).
 
-### Integration (implemented)
+### Expert-path integration (present; full-model validation pending)
 
 The trellis kernels are wired into the inkling2_loop MoE expert forward path:
 
 1. **GGUF loader** (`src/families/inkling2/forward.cpp`): detects trellis-coded
    expert tensors during layer init (`ffn_gate_up_exps.tb_data`,
    `ffn_gate_up_exps.tb_index`, `ffn_gate_up_exps.tb_scale`,
-   `ffn_down_exps.tb_scale`, `trellis_codebook.weight`, rotation params).
+   `ffn_down_exps.tb_scale`, `trellis_codebook` (or legacy
+   `trellis_codebook.weight`), rotation params).
    Trellis metadata is pinned to VRAM via `cache->pin_tensor()` at init.
    Trellis layers are excluded from the WeightCache expert management (their
    tile data is always resident).
@@ -168,7 +256,9 @@ The trellis kernels are wired into the inkling2_loop MoE expert forward path:
    rotated input per token), down uses `y_stride_used=y_per_token` (per-route
    activation). Output is always `[T, TOPK, n_rows]`.
 
-This cuts VRAM from 18.6 GB → 5.2 GB, making Neutrino-2 fit in 12 GB.
+The packed file is about 5.2 GB on disk and avoids expanding the expert bank in
+system RAM. Actual peak VRAM, streaming behavior, generation correctness, and
+fit on a 12 GB card must still be measured on the complete packed path.
 
 ## References
 

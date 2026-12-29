@@ -14,6 +14,12 @@ namespace rocminfer {
 
 struct EngineOptions {
     std::filesystem::path model_path; // direct GGUF path (no .ninfer conversion prerequisite)
+    // Optional external Jinja chat template. When set, overrides tokenizer.chat_template
+    // from the GGUF; useful for model releases that publish the template separately.
+    std::filesystem::path chat_template_path;
+    // Optional GGUF supplying tokenizer metadata (tokens/merges/special IDs) when
+    // a weight-only GGUF omits tokenizer.ggml.tokens. No model weights are loaded from it.
+    std::filesystem::path tokenizer_model_path;
     LinearPolicy linear_policy = LinearPolicy::A16Only;
     int max_context = 4096;
     // Prefill chunk. 0 selects the per-family auto default (see default_prefill_chunk():
@@ -106,6 +112,9 @@ struct GenerationOptions {
     std::string system_prompt;
     // Empty uses the tokenizer's release EOS (<|im_end|>) plus <|endoftext|>.
     std::vector<int> stop_token_ids;
+    // Benchmark-only control to run the requested fixed token count even when the
+    // model emits EOS. Ordinary inference should keep this false.
+    bool ignore_stop_tokens = false;
     // Ids-only callers (benchmarks, token-level tools) can skip the UTF-8 text
     // reconstruction of GenerationResult::text, which throws when arbitrary token
     // sequences do not form valid UTF-8.

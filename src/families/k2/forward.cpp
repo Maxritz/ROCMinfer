@@ -77,12 +77,7 @@ void GenericRuntime::Impl::init_k2() {
                 inv[static_cast<std::size_t>(p)] = static_cast<float>(
                     1.0 / std::pow(double(c.rope_theta),
                                    2.0 * double(p) / double(c.rope_dim)));
-            inv_freq_dev = DeviceBuffer::allocate(inv.size() * 4, "inv_freq");
-            PinnedBuffer pin = PinnedBuffer::allocate(inv.size() * 4, 0);
-            std::memcpy(pin.data(), inv.data(), inv.size() * 4);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(inv_freq_dev.data(), pin.data(), inv.size() * 4,
-                                            hipMemcpyHostToDevice, stream.handle()));
-            stream.synchronize();
+            upload_f32_device(inv_freq_dev, inv.data(), inv.size(), "inv_freq");
         }
 
         chunk_capacity = std::max(1, std::min(chunk_capacity, 1024));
@@ -116,13 +111,7 @@ void GenericRuntime::Impl::init_k2() {
                     copy_tensor_f32_to_device(tensor(p + "attn_v_gate.bias"), w.v_gate_bias_dev);
                 } else {
                     std::vector<float> z(static_cast<std::size_t>(c.val_experts), 0.0f);
-                    w.v_gate_bias_dev = DeviceBuffer::allocate(z.size() * 4, "k2_v_gate_bias");
-                    PinnedBuffer pin = PinnedBuffer::allocate(z.size() * 4, 0);
-                    std::memcpy(pin.data(), z.data(), z.size() * 4);
-                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(w.v_gate_bias_dev.data(), pin.data(),
-                                                    z.size() * 4, hipMemcpyHostToDevice,
-                                                    stream.handle()));
-                    stream.synchronize();
+                    upload_f32_device(w.v_gate_bias_dev, z.data(), z.size(), "k2_v_gate_bias");
                 }
                 if (w.attn_v_exps->nbytes % std::uint64_t(c.val_experts) != 0)
                     throw std::runtime_error("k2-horizon: value expert bytes mismatch");
@@ -144,13 +133,7 @@ void GenericRuntime::Impl::init_k2() {
                     copy_tensor_f32_to_device(tensor(p + "exp_probs_b.bias"), w.router_bias_dev);
                 } else {
                     std::vector<float> z(static_cast<std::size_t>(c.experts), 0.0f);
-                    w.router_bias_dev = DeviceBuffer::allocate(z.size() * 4, "k2_router_bias");
-                    PinnedBuffer pin = PinnedBuffer::allocate(z.size() * 4, 0);
-                    std::memcpy(pin.data(), z.data(), z.size() * 4);
-                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(w.router_bias_dev.data(), pin.data(),
-                                                    z.size() * 4, hipMemcpyHostToDevice,
-                                                    stream.handle()));
-                    stream.synchronize();
+                    upload_f32_device(w.router_bias_dev, z.data(), z.size(), "k2_router_bias");
                 }
                 w.gate_exp_row_bytes = meta_of(*w.ffn_gate_exps).row_bytes;
                 w.up_exp_row_bytes = meta_of(*w.ffn_up_exps).row_bytes;

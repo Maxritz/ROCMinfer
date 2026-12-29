@@ -28,14 +28,27 @@ Requires [ROCm](https://rocm.docs.amd.com/) (default `C:/Rocm10`), CMake >= 3.24
 and Ninja, all on Windows.
 
 ```powershell
-cmake -S . -B build -G Ninja -DROCM_PATH=C:/Rocm10 -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j 8
+cmake -S . -B build -G Ninja -DROCM_PATH=C:/Rocm10 `
+  -DCMAKE_BUILD_TYPE=Release -DROCMINFER_GPU_ARCHS=gfx1031 `
+  -DROCMINFER_BUILD_TESTS=OFF
+cmake --build build --parallel 6
 ```
+
+Device offload LTO is deliberately **hard-disabled**. It has caused the large
+`ggml_ops.hip` translation unit to invoke a roughly 1.7 GB `ld.lld` optimization
+step on gfx1031. CMake now forces it off even when an existing build directory
+contains a stale `ROCMINFER_HIP_OFFLOAD_LTO=ON` cache entry. The standalone Q8 HSACO
+is compiled directly for `gfx1031` and loaded through the installed HIP module
+ABI; it does not require rebuilding ROCm DLLs or enabling LTO. Tests and
+benchmarks are excluded from the normal build so they do not trigger dozens of
+extra executables and links.
 
 If ROCm is installed elsewhere, point to it:
 
 ```powershell
-cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm `
+  -DCMAKE_BUILD_TYPE=Release -DROCMINFER_GPU_ARCHS=gfx1031 `
+  -DROCMINFER_BUILD_TESTS=OFF
 ```
 
 The build produces four executables in `build\`:
@@ -49,8 +62,14 @@ The build produces four executables in `build\`:
 
 ## Test
 
+Tests are opt-in. Configure them explicitly, then build the one needed target
+instead of rebuilding every test and benchmark executable:
+
 ```powershell
-ctest --test-dir build --output-on-failure
+cmake -S . -B build -G Ninja -DROCMINFER_BUILD_TESTS=ON `
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target rocminfer_test_q8_i8_matmul --parallel 6
+ctest --test-dir build -R '^ops_q8_i8_matmul$' --output-on-failure
 ```
 
 The suite (25 CTest targets) includes quant dispatch coverage, matmul and
@@ -116,7 +135,7 @@ fast-path exactness, and the pure-ROCm source check.
 | `--context M` | 4096 | Maximum context window |
 | `--chunk C` | auto | Prefill chunk size (0 = per-family auto) |
 | `--vram-mib N` | auto | VRAM weight cache budget in MiB |
-| `--host-mib N` | auto | Host RAM expert cache budget in MiB |
+| `--host-mib N` | auto | Requested host expert-cache budget in MiB; capped at 24 GiB and available RAM minus an 8 GiB reserve |
 | `--warmup N` | 0 | Number of warmup runs (not measured) |
 | `--bench-runs N` | 1 | Number of measured benchmark runs |
 | `--requests N` | 1 | Number of sequential requests |
@@ -232,6 +251,7 @@ Key variables:
 |---|---|---|
 | `ROCMINFER_RDNA2_KV_HOST` | 0 | Offload KV cache to host RAM (bounded GPU staging) |
 | `ROCMINFER_RDNA2_GRAPH_CAPTURE` | 0 | HIP graph capture for single-token decode |
+| `ROCMINFER_RDNA2_GRAPH_CAPTURE_STEPS` | 8 | Dense device-chain graph group size (opt-in values: 16, 32, 64) |
 | `ROCMINFER_RDNA2_FREE_TOKEN` | 0 | Bandwidth-adaptive CPU/GPU MoE split + async overlap |
 | `ROCMINFER_RDNA2_MOE_PREFETCH` | 0 | N-gram expert prefetch into host tier |
 | `ROCMINFER_RDNA2_INNER_LOOP` | 0 | Training-free inner loop (R re-applications) |
@@ -258,7 +278,11 @@ Key variables:
 - **VRAM envelope.** `--vram-mib` is the process's whole VRAM budget (weights +
   KV + scratch). For 12 GB cards, `--vram-mib 8000` is a safe default leaving
   room for the OS/desktop. `--host-mib` controls how much host RAM is used for
-  the expert cache tier.
+  the expert cache tier. It is a ceiling request, not an unconditional pinning
+  amount: the runtime clamps it to 24 GiB and to currently available physical
+  RAM minus an 8 GiB reserve (or 16 GiB if the Windows memory query fails).
+  Host expert slabs remain lazy, so the configured ceiling is not allocated up
+  front.
 - **GDS is disabled on WDDM.** GPU Dispatch System (device-side global
   synchronization) is not available on Windows. The SCMU diagnostic is
   workgroup-local only. A future Linux/KFD backend would enable GDS.
@@ -319,7 +343,8 @@ docs           architecture, design notes, research analysis
 | `ROCMINFER_USE_HIPBLASLT` | OFF | link hipBLASLt for dense GEMM |
 | `ROCMINFER_USE_HIPCUB` | OFF | hipCUB device reductions |
 | `ROCMINFER_USE_ROCRAND` | OFF | rocRAND sampling |
-| `ROCMINFER_BUILD_TESTS` | ON | build test executables |
+| `ROCMINFER_BUILD_TESTS` | OFF | opt in to test/benchmark executables |
+| `ROCMINFER_HIP_OPT_LEVEL` | 3 | HIP optimization level (1, 2, or 3) |
 
 ---
 
@@ -400,8 +425,10 @@ default behavior unchanged.
 - **Fused scatter**: `atomicAdd` in down matmul kernel, pipeline 6→5.
 - **Offline retiling** (`tools/retile.cpp`): lossless word→lane-major transpose.
 - **Device param block** (`src/core/decode_params.h`): 32-byte consolidated.
-- **HIP graph capture** (`ROCMINFER_RDNA2_GRAPH_CAPTURE=1`): single-token decode
-  kernel sequence captured into a HIP graph.
+- **HIP graph capture** (`ROCMINFER_RDNA2_GRAPH_CAPTURE=1`): captures decode kernel
+  sequences into HIP graphs. The dense device-chain group defaults to 8 steps;
+  `ROCMINFER_RDNA2_GRAPH_CAPTURE_STEPS=16`, `32`, or `64` opts into larger groups.
+  Unsupported geometries or graph-capture failures retain the device-chain fallback.
 - **Trace instrumentation**: `trace_begin_kernel`/`trace_end_kernel` on trellis.
 - **Correctness test**: `tests/ops/test_trellis_decode.cpp`.
 - P1 fixes: separate `tb_data_dn`/`tb_index_dn`, int8 scaling `sc→sc/127`.

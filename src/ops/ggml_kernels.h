@@ -482,15 +482,11 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
 void matmul_q8_0_i8_f32(const void* w_dev, int rows, int k, const std::int8_t* xq,
                         const float* sx, int tokens, int out_stride, float* out,
                         hipStream_t stream);
-int q8_0_prepack_qs_stride(int k);
-int q8_0_prepack_d_stride(int k);
-void prepack_q8_0_cpu(const void* src, int rows, int k,
-                      std::uint8_t* dst_qs, float* dst_d);
-void prepack_q8_0_gpu(const void* src_dev, int rows, int k, void* dst_qs_dev,
-                      void* dst_d_dev, hipStream_t stream);
-void matmul_q8_0_i8_prepacked_dense_f32(const void* qs_dev, const void* d_dev, int rows, int k,
-                                        const std::int8_t* xq, const float* sx, int tokens,
-                                        int out_stride, float* out, hipStream_t stream);
+// Q8_0 decode (tokens 1..8) against int8-quantized activations: V_DOT4_I32_I8 directly on
+// the stored Q8_0 bytes, one warp per output row, split-K for short row counts.
+void matmul_q8_0_i8_decode_f32(const void* w_dev, const std::int8_t* xq, const float* sx,
+                               int rows, int k, int tokens, int out_stride, float* out,
+                               hipStream_t stream);
 // Single-token variant that quantizes x into LDS inside the workgroup (one launch instead of
 // a separate quantize kernel plus matmul).
 void matmul_q8_0_i8_fused_t1_f32(const void* w_dev, int rows, int k, const float* x,

@@ -85,10 +85,24 @@ void situ_mul_f32(const float* gu, int pairs, int width, float pair_scale, float
 // x = cap * tanh(x / cap), in place.
 void softcap_f32(float* x, int n, float cap, hipStream_t stream);
 
+// Neutrino-2 native-bit attention/output matrices. `nf_data` has interleaved
+// 32-row groups, 3/4/5-bit pair codes and one FP16 scale per row/group. The
+// activation is rotated and int8-quantized with one FP32 scale per 128 values;
+// weights stay packed in VRAM and are decoded only while accumulating.
+void nf_rotate_quant_f32(const float* x, const float* sign, const float* q, int n_cols,
+                         int n_q, int tokens, std::uint32_t* out, hipStream_t stream);
+void nf_matmul_f32(const std::uint32_t* data, const std::uint32_t* table,
+                   const std::uint32_t* rotated, int rows, int n_cols, int bits,
+                   int group, int tokens, int out_stride, float* out, hipStream_t stream);
+void nf_unsort_f32(const std::int32_t* positions, const float* q4, int q4_rows,
+                   const float* q3, int q3_rows, const float* tail, int tail_rows,
+                   const float* rest, int rest_rows, int tokens, float* out,
+                   hipStream_t stream);
+
 // ---- DSpark drafter (Inkling 2 companion, verified by the target) ----
 struct DSparkMixArgs {
     const float* taps[8];   // [tap_count][tokens][hidden] (last tap: final normed hidden)
-    const float* mix;       // [context_count + 1][tap_count] F32 device
+    const float* mix;       // [context_count + 1][hidden][tap_count] F32 device
     const float* norm[8];   // [context_count + 1] each [hidden] F32 device
     int tap_count = 0;
     int context_count = 0;  // mixes 0..context_count-1 per layer; mix context_count -> ring
@@ -98,6 +112,7 @@ struct DSparkMixArgs {
     int ring_slots = 32;
     int ring_begin = 0;
     float eps = 1e-6f;
+    bool normalize_taps = false; // Neutrino draft: RMS-normalize each target tap before mixing.
     float* out = nullptr;   // [context_count + 1][tokens][hidden] F32
     float* ring = nullptr;  // [ring_slots][hidden] F32
 };

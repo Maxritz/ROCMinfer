@@ -560,6 +560,143 @@ __launch_bounds__(256) __global__ void softcap_kernel(float* __restrict__ x, std
         x[i] = cap * tanhf(x[i] / cap);
 }
 
+template <int N_COLS, int N_Q>
+__launch_bounds__(256) __global__ void nf_rotate_quant_kernel(
+    const float* __restrict__ x, const float* __restrict__ sign,
+    const float* __restrict__ q, std::uint32_t* __restrict__ out, int tokens,
+    int y_stride, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int NH = N_COLS / N_Q;
+    constexpr int NS = N_COLS / 128;
+    constexpr int WG = 256;
+    __shared__ float sx[N_COLS];
+    __shared__ int peak_bits[NS];
+    const int lane = int(threadIdx.x);
+    const int token = int(blockIdx.x);
+    if (token >= tokens) return;
+    for (int i = lane; i < N_COLS; i += WG) sx[i] = x[token * N_COLS + i] * sign[i];
+    if (lane < NS) peak_bits[lane] = 0;
+    __syncthreads();
+
+    int len = 1;
+    if ((31 - __clz(NH)) & 1) {
+        for (int i = lane; i < N_COLS / 2; i += WG) {
+            const float a = sx[2 * i], b = sx[2 * i + 1];
+            sx[2 * i] = a + b; sx[2 * i + 1] = a - b;
+        }
+        __syncthreads();
+        len = 2;
+    }
+    for (; len < NH; len *= 4) {
+        for (int i = lane; i < N_COLS / 4; i += WG) {
+            const int j = ((i & ~(len - 1)) << 2) | (i & (len - 1));
+            const float a = sx[j], b = sx[j + len], c = sx[j + 2 * len], d = sx[j + 3 * len];
+            const float s0 = a + b, d0 = a - b, s1 = c + d, d1 = c - d;
+            sx[j] = s0 + s1; sx[j + len] = d0 + d1;
+            sx[j + 2 * len] = s0 - s1; sx[j + 3 * len] = d0 - d1;
+        }
+        __syncthreads();
+    }
+    const float norm = rsqrtf(float(NH));
+    for (int j = lane; j < NH; j += WG) {
+        float col[N_Q];
+#pragma unroll
+        for (int k = 0; k < N_Q; ++k) col[k] = norm * sx[k * NH + j];
+#pragma unroll
+        for (int i = 0; i < N_Q; ++i) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < N_Q; ++k) sum += q[i * N_Q + k] * col[k];
+            sx[i * NH + j] = sum;
+        }
+    }
+    __syncthreads();
+    for (int i = lane; i < N_COLS; i += WG)
+        atomicMax(&peak_bits[i / 128], __float_as_int(fabsf(sx[i])));
+    __syncthreads();
+    std::uint32_t* dst = out + std::int64_t(token) * y_stride;
+    auto* qbytes = reinterpret_cast<std::int8_t*>(dst + NS);
+    for (int g = lane; g < NS; g += WG) {
+        float peak = __int_as_float(peak_bits[g]);
+        if (!(peak > 0.0f)) peak = 1.0f;
+        dst[g] = __float_as_uint(peak / 127.0f);
+        const float inv = 127.0f / peak;
+        for (int i = g * 128; i < (g + 1) * 128; ++i) {
+            int v = static_cast<int>(nearbyintf(sx[i] * inv));
+            qbytes[i] = static_cast<std::int8_t>(max(-128, min(127, v)));
+        }
+    }
+}
+
+template <int Bits, int Group>
+__launch_bounds__(64) __global__ void nf_matmul_kernel(
+    const std::uint32_t* __restrict__ data, const std::uint32_t* __restrict__ table,
+    const std::uint32_t* __restrict__ rotated, int rows, int n_groups, int tokens,
+    int y_stride, int out_stride, float* __restrict__ out,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    constexpr int N_WORDS = 16 + Group * Bits;
+    constexpr int TABLE_BASE = Bits == 3 ? 0 : (Bits == 4 ? 64 : 320);
+    const int row = int(blockIdx.x) * 64 + int(threadIdx.x);
+    const int token = int(blockIdx.y);
+    if (row >= rows || token >= tokens) return;
+    const int lane = row & 31;
+    const std::uint32_t* y = rotated + std::int64_t(token) * y_stride;
+    const float* ysc = reinterpret_cast<const float*>(y);
+    const auto* yq = reinterpret_cast<const std::int8_t*>(y + n_groups * Group / 128);
+    const std::uint32_t* table_words = table;
+    float accum = 0.0f;
+    for (int g = 0; g < n_groups; ++g) {
+        const std::uint32_t* words = data +
+            (std::int64_t(row / 32) * n_groups + g) * N_WORDS;
+        const std::uint16_t hbits = reinterpret_cast<const std::uint16_t*>(words)[lane];
+        const float wscale = __half2float(__ushort_as_half(hbits));
+        int isum = 0;
+        for (int p = 0; p < Group / 2; ++p) {
+            const int bit = p * 2 * Bits;
+            const int wi = bit >> 5;
+            const int sh = bit & 31;
+            std::uint64_t packed = words[16 + wi * 32 + lane];
+            if (sh + 2 * Bits > 32)
+                packed |= std::uint64_t(words[16 + (wi + 1) * 32 + lane]) << 32;
+            const std::uint32_t code = std::uint32_t((packed >> sh) & ((1u << (2 * Bits)) - 1u));
+            const std::uint32_t pair = table_words[TABLE_BASE + code];
+            const int a = int(std::int8_t(pair & 0xffu));
+            const int b = int(std::int8_t((pair >> 8) & 0xffu));
+            const int col = g * Group + 2 * p;
+            isum += a * int(yq[col]) + b * int(yq[col + 1]);
+        }
+        accum += float(isum) * wscale * ysc[(g * Group) / 128];
+    }
+    const float norm = reinterpret_cast<const float*>(table)[1344 + Bits - 3];
+    out[std::int64_t(token) * out_stride + row] = accum * norm;
+}
+
+__launch_bounds__(256) __global__ void nf_unsort_kernel(
+    const std::int32_t* __restrict__ positions, const float* __restrict__ q4, int q4_rows,
+    const float* __restrict__ q3, int q3_rows, const float* __restrict__ tail, int tail_rows,
+    const float* __restrict__ rest, int rest_rows, int tokens, int total_rows,
+    float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t n = std::int64_t(total_rows) * tokens;
+    for (std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x; i < n;
+         i += std::int64_t(gridDim.x) * 256) {
+        const int row = int(i % total_rows);
+        const int token = int(i / total_rows);
+        int p = positions[row];
+        if (p < q4_rows) out[i] = q4[std::int64_t(token) * q4_rows + p];
+        else if ((p -= q4_rows) < q3_rows) out[i] = q3[std::int64_t(token) * q3_rows + p];
+        else if ((p -= q3_rows) < tail_rows) out[i] = tail[std::int64_t(token) * tail_rows + p];
+        else {
+            p -= tail_rows;
+            if (p < rest_rows) out[i] = rest[std::int64_t(token) * rest_rows + p];
+            else out[i] = 0.0f;
+        }
+    }
+}
+
 // ---- Quantized ROT KV for Inkling2 visits (head_dim == 128, R=4, 4/8-bit) ----
 template <int R>
 __device__ __forceinline__ void ink_rot_fwht(float (&v)[R], int lane) {
@@ -1129,18 +1266,33 @@ __launch_bounds__(256) __global__ void ds_mix_kernel(
     unsigned int* __restrict__ trace_block_end) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     __shared__ float red[8];
+    __shared__ float tap_inv[8];
     const int t = int(blockIdx.x);
     if (t >= a.tokens) return;
     const int H = a.hidden;
     const int tid = int(threadIdx.x);
+    if (a.normalize_taps) {
+        for (int j = 0; j < a.tap_count; ++j) {
+            float ss = 0.0f;
+            for (int d = tid; d < H; d += 256) {
+                const float x = a.taps[j][std::int64_t(t) * H + d];
+                ss += x * x;
+            }
+            const float total = block_sum(ss, red, 8);
+            if (tid == 0) tap_inv[j] = rsqrtf(total / float(H) + a.eps);
+            __syncthreads();
+        }
+    }
     for (int m = 0; m <= a.context_count; ++m) {
-        const float* w = a.mix + std::int64_t(m) * a.tap_count;
+        const float* wm = a.mix + std::int64_t(m) * H * a.tap_count;
         float* line = a.out + (std::int64_t(m) * a.tokens + t) * H;
         float ss = 0.0f;
         for (int d = tid; d < H; d += 256) {
+            const float* w = wm + std::int64_t(d) * a.tap_count;
             float x = 0.0f;
             for (int j = 0; j < a.tap_count; ++j)
-                x += w[j] * a.taps[j][std::int64_t(t) * H + d];
+                x += w[j] * a.taps[j][std::int64_t(t) * H + d] *
+                     (a.normalize_taps ? tap_inv[j] : 1.0f);
             line[d] = x;
             ss += x * x;
         }
@@ -1745,6 +1897,83 @@ void softcap_f32(float* x, int n, float cap, hipStream_t stream) {
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 
+void nf_rotate_quant_f32(const float* x, const float* sign, const float* q, int n_cols,
+                         int n_q, int tokens, std::uint32_t* out, hipStream_t stream) {
+    if (tokens <= 0) return;
+    if (x == nullptr || sign == nullptr || q == nullptr || out == nullptr ||
+        (n_cols != 2304 && n_cols != 3072) || n_q != (n_cols == 2304 ? 9 : 3))
+        throw std::invalid_argument("inkling2::nf_rotate_quant_f32: unsupported geometry");
+    const int y_stride = n_cols / 128 + n_cols / 4;
+    const std::uint64_t in_bytes = std::uint64_t(tokens) * n_cols * 4ull +
+                                   std::uint64_t(n_cols) * 4ull + std::uint64_t(n_q * n_q) * 4ull;
+    const std::uint64_t out_bytes = std::uint64_t(tokens) * y_stride * 4ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "ink.nf_rotate_quant", static_cast<unsigned>(tokens), 1, 1, 256, 1, 1, 0,
+        in_bytes, out_bytes);
+    if (n_cols == 2304)
+        nf_rotate_quant_kernel<2304, 9><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            x, sign, q, out, tokens, y_stride, ts.slot, ts.block_end);
+    else
+        nf_rotate_quant_kernel<3072, 3><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            x, sign, q, out, tokens, y_stride, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+void nf_matmul_f32(const std::uint32_t* data, const std::uint32_t* table,
+                   const std::uint32_t* rotated, int rows, int n_cols, int bits,
+                   int group, int tokens, int out_stride, float* out, hipStream_t stream) {
+    if (rows <= 0 || tokens <= 0) return;
+    if (data == nullptr || table == nullptr || rotated == nullptr || out == nullptr ||
+        (bits != 3 && bits != 4 && bits != 5) || group != (bits == 5 ? 64 : 128) ||
+        n_cols <= 0 || n_cols % group != 0 || out_stride < rows)
+        throw std::invalid_argument("inkling2::nf_matmul_f32: unsupported geometry");
+    const int n_groups = n_cols / group;
+    const int y_stride = n_cols / 128 + n_cols / 4;
+    const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        bits == 3 ? "ink.nf_matmul3" : bits == 4 ? "ink.nf_matmul4" : "ink.nf_matmul5",
+        gx, static_cast<unsigned>(tokens), 1, 64, 1, 1, 0,
+        std::uint64_t(rows) * n_cols / 8ull + std::uint64_t(tokens) * y_stride * 4ull,
+        std::uint64_t(tokens) * rows * 4ull);
+    const dim3 grid(gx, static_cast<unsigned>(tokens), 1);
+    if (bits == 3)
+        nf_matmul_kernel<3, 128><<<grid, 64, 0, stream>>>(
+            data, table, rotated, rows, n_groups, tokens, y_stride, out_stride, out,
+            ts.slot, ts.block_end);
+    else if (bits == 4)
+        nf_matmul_kernel<4, 128><<<grid, 64, 0, stream>>>(
+            data, table, rotated, rows, n_groups, tokens, y_stride, out_stride, out,
+            ts.slot, ts.block_end);
+    else
+        nf_matmul_kernel<5, 64><<<grid, 64, 0, stream>>>(
+            data, table, rotated, rows, n_groups, tokens, y_stride, out_stride, out,
+            ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+void nf_unsort_f32(const std::int32_t* positions, const float* q4, int q4_rows,
+                   const float* q3, int q3_rows, const float* tail, int tail_rows,
+                   const float* rest, int rest_rows, int tokens, float* out,
+                   hipStream_t stream) {
+    const int total_rows = q4_rows + q3_rows + tail_rows + rest_rows;
+    if (total_rows <= 0 || tokens <= 0) return;
+    if (positions == nullptr || q4 == nullptr || q3 == nullptr || tail == nullptr ||
+        rest == nullptr || out == nullptr)
+        throw std::invalid_argument("inkling2::nf_unsort_f32: null buffer");
+    const std::int64_t total = std::int64_t(total_rows) * tokens;
+    const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "ink.nf_unsort", blocks, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(total_rows) * (4ull + std::uint64_t(tokens) * 4ull),
+        std::uint64_t(total) * 4ull);
+    nf_unsort_kernel<<<blocks, 256, 0, stream>>>(positions, q4, q4_rows, q3, q3_rows,
+        tail, tail_rows, rest, rest_rows, tokens, total_rows, out, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
 namespace {
 
 template <int KBits, int VBits>
@@ -1933,7 +2162,8 @@ void ds_mix_f32(const DSparkMixArgs& a, hipStream_t stream) {
     const unsigned grid = static_cast<unsigned>(a.tokens);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "ink.ds_mix", grid, 1, 1, 256, 1, 1, 0,
-        std::uint64_t(a.tokens) * a.tap_count * a.hidden * 4ull,
+        std::uint64_t(a.context_count + 1) * a.tap_count * a.hidden * 4ull +
+            std::uint64_t(a.tokens) * a.tap_count * a.hidden * 4ull,
         std::uint64_t(a.tokens) * (a.context_count + 1) * a.hidden * 4ull);
     ds_mix_kernel<<<grid, 256, 0, stream>>>(a, ts.slot, ts.block_end);
     ::rocminfer::detail::trace_end_kernel();

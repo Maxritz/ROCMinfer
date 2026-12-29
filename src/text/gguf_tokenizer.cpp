@@ -740,7 +740,8 @@ void GgufTokenizer::decode_single(int id, bool skip_special, std::string& out) c
     // BPE / HuggingFace tokenizer path: delegate to the underlying tokenizer.
     rocminfer::text::DecodeOptions opt;
     opt.skip_special_tokens = skip_special;
-    out += tokenizer_->decode({id}, opt);
+    const int single_id[1] = {id};
+    out += tokenizer_->decode(single_id, opt);
 }
 
 std::string GgufTokenizer::render_chat(std::string_view user_text, std::string_view system_text,
@@ -749,6 +750,14 @@ std::string GgufTokenizer::render_chat(std::string_view user_text, std::string_v
     if (!system_text.empty()) turns.push_back({"system", std::string(system_text)});
     turns.push_back({"user", std::string(user_text)});
     return render_chat_turns(turns, enable_thinking);
+}
+
+void GgufTokenizer::set_chat_template(std::string source) {
+    if (source.empty()) throw std::invalid_argument("chat template file is empty");
+    auto compiled = std::make_unique<rocminfer::text::EngineJinjaTemplate>(
+        source, "external chat_template");
+    chat_template_ = std::move(source);
+    jinja_ = std::move(compiled);
 }
 
 std::string GgufTokenizer::render_chat_turns(const std::vector<ChatTurn>& turns,

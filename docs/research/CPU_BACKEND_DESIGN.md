@@ -44,6 +44,14 @@ AMD Zen 3 (Family 19h) using the Software Optimization Guide.
   (SiLU or ReLU² for BitNet, with sub_norm) or MoE FFN (softmax routing,
   top-k, renormalize, per-expert SwiGLU) → Muse post-FFN norm / residual.
 - Handles both prefill (T>1) and decode (T=1).
+- The Q8_0 batched linear path parallelizes independent output rows through a
+  persistent worker pool. `ROCMINFER_CPU_THREADS` sets the total number of
+  participating threads (including the calling thread), clamped to 1..64;
+  unset defaults to at most 16 and approximately the physical-core count.
+  Smaller workloads and uncommon quantization fallbacks remain serial.
+- The Q8_0 output-vocabulary projection uses the same pool across independent
+  vocabulary rows, including the per-token decode projection. The Q8 path has
+  no shared dequant scratch; non-Q8 fallback remains serial.
 - MoE routing matches GPU `route_topk_kernel` (softmax over all experts,
   top-k selection, renormalize selected).
 
@@ -174,6 +182,13 @@ From the AMD Software Optimization Guide for Family 19h:
   done in parallel, attention scores per head are independent).
 - Prefill (T>1): parallelize across tokens.
 - Use `std::thread` with a fixed thread pool (avoid per-call thread creation).
+
+The dense Q8_0 batched projection and Q8_0 output-vocabulary projection now use
+the existing persistent pool across independent rows. These changes are
+source/build and worker-pool regression-test validated, but a CPU model benchmark and multi-thread
+numerical comparison have not yet been run; no speedup is claimed. The remaining
+Q/K/V and FFN quantization fallback paths and host attention are still largely
+serial. CPU decode performance therefore remains an open item.
 
 ## Model family coverage
 

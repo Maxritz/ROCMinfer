@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "core/trace.h"
 #include "ops/ggml_kernels.h"
+#include "ops/q8_kernels.h"
 #include "ops/types.h"
 
 #include <algorithm>
@@ -167,6 +168,17 @@ bool padding_is_intact(const std::vector<float>& values, const Shape& shape,
     return true;
 }
 
+bool outputs_written(const std::vector<float>& values, const Shape& shape,
+                     int out_stride, float sentinel) {
+    for (int token = 0; token < shape.tokens; ++token) {
+        for (int row = 0; row < shape.rows; ++row) {
+            if (values[static_cast<std::size_t>(token) * out_stride + row] == sentinel)
+                return false;
+        }
+    }
+    return true;
+}
+
 void launch_q8_dense(const Shape& shape, const DeviceBuffer& weights_dev,
                      const DeviceBuffer& xq_dev, const DeviceBuffer& sx_dev,
                      const DeviceBuffer& sumq_dev, const DeviceBuffer& out_dev,
@@ -188,6 +200,99 @@ void run_and_copy(const Shape& shape, const char* nt, const std::vector<float>& 
     copy_h2d(stream, out_dev.data(), initial.data(), initial.size() * sizeof(float));
     launch_q8_dense(shape, weights_dev, xq_dev, sx_dev, sumq_dev, out_dev, out_stride, stream);
     copy_d2h(stream, host_out.data(), out_dev.data(), host_out.size() * sizeof(float));
+}
+
+bool test_fused_gate_up(const Device& device, const Stream& stream, std::mt19937& rng) {
+    constexpr int rows = 128, k = 256, tokens = 128, stride = 131;
+    constexpr float sentinel = -987654.0f;
+    const int blocks = k / 32;
+    const std::size_t weight_bytes = std::size_t(rows) * blocks * 34;
+    const std::size_t xq_bytes = std::size_t(tokens) * k;
+    const std::size_t scale_count = std::size_t(tokens) * blocks;
+    const std::size_t out_count = std::size_t(tokens) * stride;
+    std::vector<std::uint8_t> wg(weight_bytes), wu(weight_bytes);
+    std::vector<std::int8_t> xq(xq_bytes);
+    std::vector<float> sx(scale_count), gate(out_count, sentinel), up(out_count, sentinel),
+        expected(out_count, sentinel), actual(out_count, sentinel);
+    std::uniform_int_distribution<int> qdist(-16, 16);
+    auto fill_weights = [&](std::vector<std::uint8_t>& w) {
+        for (int r = 0; r < rows; ++r) for (int b = 0; b < blocks; ++b) {
+            const std::size_t off = (std::size_t(r) * blocks + b) * 34;
+            const std::uint16_t half = (b & 1) ? 0x3800u : 0x3400u;
+            w[off] = std::uint8_t(half); w[off + 1] = std::uint8_t(half >> 8);
+            for (int i = 0; i < 32; ++i) w[off + 2 + i] = std::uint8_t(std::int8_t(qdist(rng)));
+        }
+    };
+    fill_weights(wg); fill_weights(wu);
+    for (auto& v : xq) v = std::int8_t(qdist(rng));
+    for (int t = 0; t < tokens; ++t) for (int b = 0; b < blocks; ++b)
+        sx[std::size_t(t) * blocks + b] = 0.004f + 0.0002f * float((t + b) % 7);
+
+    DeviceBuffer wgd = DeviceBuffer::allocate(weight_bytes, "fused_gate_w");
+    DeviceBuffer wud = DeviceBuffer::allocate(weight_bytes, "fused_up_w");
+    DeviceBuffer xqd = DeviceBuffer::allocate(xq_bytes, "fused_xq");
+    DeviceBuffer sxd = DeviceBuffer::allocate(scale_count * sizeof(float), "fused_sx");
+    DeviceBuffer gd = DeviceBuffer::allocate(out_count * sizeof(float), "fused_gate");
+    DeviceBuffer ud = DeviceBuffer::allocate(out_count * sizeof(float), "fused_up");
+    DeviceBuffer od = DeviceBuffer::allocate(out_count * sizeof(float), "fused_out");
+    copy_h2d(stream, wgd.data(), wg.data(), weight_bytes);
+    copy_h2d(stream, wud.data(), wu.data(), weight_bytes);
+    copy_h2d(stream, xqd.data(), xq.data(), xq_bytes);
+    copy_h2d(stream, sxd.data(), sx.data(), scale_count * sizeof(float));
+    copy_h2d(stream, gd.data(), gate.data(), out_count * sizeof(float));
+    copy_h2d(stream, ud.data(), up.data(), out_count * sizeof(float));
+    copy_h2d(stream, od.data(), actual.data(), out_count * sizeof(float));
+    const bool g_ok = rocminfer::ops::ggml::matmul_i8_dense_f32(
+        std::uint32_t(rocminfer::ops::GgmlType::Q8_0), wgd.data(), rows, k,
+        xqd.as<std::int8_t>(), nullptr, sxd.as<float>(), nullptr, nullptr, nullptr,
+        tokens, stride, gd.as<float>(), stream.handle());
+    const bool u_ok = rocminfer::ops::ggml::matmul_i8_dense_f32(
+        std::uint32_t(rocminfer::ops::GgmlType::Q8_0), wud.data(), rows, k,
+        xqd.as<std::int8_t>(), nullptr, sxd.as<float>(), nullptr, nullptr, nullptr,
+        tokens, stride, ud.as<float>(), stream.handle());
+    if (!g_ok || !u_ok) throw std::runtime_error("reference gate/up Q8 dispatch declined");
+    copy_d2h(stream, gate.data(), gd.data(), out_count * sizeof(float));
+    copy_d2h(stream, up.data(), ud.data(), out_count * sizeof(float));
+    for (int t = 0; t < tokens; ++t) for (int r = 0; r < rows; ++r) {
+        const std::size_t i = std::size_t(t) * stride + r;
+        expected[i] = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
+    }
+    std::vector<std::uint8_t> valid(out_count, 0);
+    for (int t = 0; t < tokens; ++t) for (int r = 0; r < rows; ++r)
+        valid[std::size_t(t) * stride + r] = 1;
+    for (const char* row_mode : {"64", "128", "64x128"}) {
+        if (std::strcmp(row_mode, "128") == 0)
+            set_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_ROWS", "128");
+        else
+            clear_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_ROWS");
+        if (std::strcmp(row_mode, "64x128") == 0)
+            set_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_TOKENS", "128");
+        else
+            clear_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_TOKENS");
+        copy_h2d(stream, od.data(), actual.data(), out_count * sizeof(float));
+        set_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP", "1");
+        const bool launched = rocminfer::ops::ggml::q8_hsaco_gate_up_silu_64x64_f32(
+            wgd.data(), wud.data(), rows, k, xqd.as<std::int8_t>(), sxd.as<float>(),
+            tokens, stride, od.as<float>(), stream.handle());
+        clear_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP");
+        if (!launched) throw std::runtime_error("fused gate/up HSACO did not launch");
+        copy_d2h(stream, actual.data(), od.data(), out_count * sizeof(float));
+        const Metrics m = compare(expected, actual, valid);
+        if (!padding_is_intact(actual, Shape{rows, k, tokens, false}, stride, sentinel) ||
+            !m.finite || m.max_abs > 2.0e-5 || m.cosine < 0.9999999) {
+            std::fprintf(stderr,
+                         "FAIL fused gate/up %s parity max_abs=%.8g cosine=%.10f\n",
+                         row_mode, m.max_abs, m.cosine);
+            clear_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_ROWS");
+            clear_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_TOKENS");
+            return false;
+        }
+        std::printf("PASS fused gate/up %s HSACO parity max_abs=%.8g cosine=%.10f on %s\n",
+                    row_mode, m.max_abs, m.cosine, device.facts().gfx.c_str());
+    }
+    clear_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_ROWS");
+    clear_env("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_TOKENS");
+    return true;
 }
 
 void benchmark_schedules(const Shape& shape, const char* const schedules[3],
@@ -385,6 +490,10 @@ bool run_case(const Shape& shape, const Device& device, const Stream& stream, st
 
     run_and_copy(shape, nullptr, initial, reference, weights_dev, xq_dev, sx_dev,
                  sumq_dev, out_dev, out_stride, stream);
+    if (!outputs_written(reference, shape, out_stride, kSentinel)) {
+        std::fprintf(stderr, "FAIL: NT4 left valid output elements unwritten\n");
+        return false;
+    }
     if (!padding_is_intact(reference, shape, out_stride, kSentinel)) {
         std::fprintf(stderr, "FAIL: NT4 modified output padding\n");
         return false;
@@ -413,6 +522,54 @@ bool run_case(const Shape& shape, const Device& device, const Stream& stream, st
         }
     }
 
+    // Exercise the standalone decode code object directly and confirm Sherlock's
+    // kernel trace records the actual HSACO route, shape, and byte accounting.
+    if (shape.rows >= 1024 && shape.tokens <= 8) {
+        std::fill(candidate.begin(), candidate.end(), kSentinel);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(out_dev.data(), candidate.data(),
+            candidate.size() * sizeof(float), hipMemcpyHostToDevice, stream.handle()));
+        stream.synchronize();
+        const char* trace_path = "rocminfer_q8_hsaco_decode_trace.jsonl";
+        std::remove(trace_path);
+        rocminfer::TraceOptions trace_options;
+        trace_options.enabled = true;
+        trace_options.path = trace_path;
+        rocminfer::Trace hsaco_trace(trace_options, device, stream.handle());
+        bool launched = false;
+        {
+            auto scope = hsaco_trace.op(stream.handle(), "test.q8_hsaco_decode", "HSACO",
+                shape.tokens, shape.rows, shape.k, 1, weight_bytes,
+                xq_bytes + scale_count * sizeof(float), output_count * sizeof(float), 0.0);
+            launched = rocminfer::ops::ggml::matmul_q8_hsaco_decode_f32(
+                weights_dev.data(), static_cast<const std::int8_t*>(xq_dev.data()),
+                static_cast<const float*>(sx_dev.data()), shape.rows, shape.k, shape.tokens,
+                out_stride, static_cast<float*>(out_dev.data()), stream.handle());
+        }
+        hsaco_trace.finish();
+        if (!launched) {
+            std::fprintf(stderr, "FAIL: standalone Q8 decode HSACO did not load/launch\n");
+            return false;
+        }
+        copy_d2h(stream, candidate.data(), out_dev.data(), candidate.size() * sizeof(float));
+        const Metrics hm = compare(reference, candidate, valid);
+        if (!padding_is_intact(candidate, shape, out_stride, kSentinel) || !hm.finite ||
+            hm.max_abs > 1.0e-5 + 1.0e-6 * reference_peak || hm.cosine < 0.99999999) {
+            std::fprintf(stderr, "FAIL: standalone Q8 decode HSACO parity\n");
+            return false;
+        }
+        std::ifstream trace_file(trace_path, std::ios::binary);
+        const std::string trace_text((std::istreambuf_iterator<char>(trace_file)),
+                                     std::istreambuf_iterator<char>());
+        if (trace_text.find("matmul_q8_hsaco_decode_kernel") == std::string::npos ||
+            trace_text.find("\"kind\":\"kernel\"") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: Sherlock trace omitted the HSACO decode kernel\n");
+            return false;
+        }
+        std::printf("  HSACO decode parity max_abs=%.7g max_rel=%.7g cosine=%.10f; Sherlock trace PASS\n",
+                    hm.max_abs, hm.max_rel, hm.cosine);
+        std::remove(trace_path);
+    }
+
     double timings[3]{};
     double p95[3]{};
     const char* schedules[] = {nullptr, "8", "16"};
@@ -420,6 +577,11 @@ bool run_case(const Shape& shape, const Device& device, const Stream& stream, st
     for (int schedule = 1; schedule < 3; ++schedule) {
         run_and_copy(shape, schedules[schedule], initial, candidate, weights_dev,
                      xq_dev, sx_dev, sumq_dev, out_dev, out_stride, stream);
+        if (!outputs_written(candidate, shape, out_stride, kSentinel)) {
+            std::fprintf(stderr, "FAIL: NT%s left valid output elements unwritten\n",
+                         schedules[schedule]);
+            return false;
+        }
         if (!padding_is_intact(candidate, shape, out_stride, kSentinel)) {
             std::fprintf(stderr, "FAIL: NT%s modified output padding\n", schedules[schedule]);
             return false;
@@ -446,69 +608,129 @@ bool run_case(const Shape& shape, const Device& device, const Stream& stream, st
         rocminfer::DeviceBuffer d_dev = rocminfer::DeviceBuffer::allocate(d_packed.size() * sizeof(float), "test_q8_d_pack");
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(qs_dev.data(), qs_packed.data(), qs_packed.size(), hipMemcpyHostToDevice, stream.handle()));
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(d_dev.data(), d_packed.data(), d_packed.size() * sizeof(float), hipMemcpyHostToDevice, stream.handle()));
-        const auto check_pack = [&](const char* label, int mode) {
+        const auto check_pack = [&]() {
             std::fill(candidate.begin(), candidate.end(), kSentinel);
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(out_dev.data(), candidate.data(), candidate.size() * sizeof(float), hipMemcpyHostToDevice, stream.handle()));
             stream.synchronize();
-            if (mode == 1)
-                rocminfer::ops::ggml::matmul_q8_0_i8_prepacked_dense_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                    static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
-                    shape.tokens, out_stride, static_cast<float*>(out_dev.data()), stream.handle());
-            else if (mode == 0)
-                rocminfer::ops::ggml::matmul_q8_0_i8_prepacked_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                    static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
-                    shape.tokens, out_stride, static_cast<float*>(out_dev.data()), stream.handle());
-            else
-                rocminfer::ops::ggml::matmul_q8_0_i8_mmq_tile_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                    static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
-                    shape.tokens, out_stride, static_cast<float*>(out_dev.data()), mode, stream.handle());
+            rocminfer::ops::ggml::matmul_q8_0_i8_prepacked_dense_f32(
+                qs_dev.data(), d_dev.data(), shape.rows, shape.k,
+                static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
+                shape.tokens, out_stride, static_cast<float*>(out_dev.data()), stream.handle());
             stream.synchronize();
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(candidate.data(), out_dev.data(), candidate.size() * sizeof(float), hipMemcpyDeviceToHost, stream.handle()));
             stream.synchronize();
+            if (!outputs_written(candidate, shape, out_stride, kSentinel)) {
+                std::fprintf(stderr, "FAIL: PREPACK_DENSE left valid output elements unwritten\n");
+                return false;
+            }
             if (!padding_is_intact(candidate, shape, out_stride, kSentinel)) {
-                std::fprintf(stderr, "FAIL: %s modified output padding\n", label);
+                std::fprintf(stderr, "FAIL: PREPACK_DENSE modified output padding\n");
                 return false;
             }
             const Metrics m = compare(reference, candidate, valid);
             const double tolerance = 1.0e-5 + 1.0e-6 * reference_peak;
-            std::printf("  %s max_abs=%.7g max_rel=%.7g RMSE=%.7g cosine=%.10f\n",
-                        label, m.max_abs, m.max_rel, m.rmse, m.cosine);
+            std::printf("  PREPACK_DENSE max_abs=%.7g max_rel=%.7g RMSE=%.7g cosine=%.10f\n",
+                        m.max_abs, m.max_rel, m.rmse, m.cosine);
             if (!m.finite || m.max_abs > tolerance || m.cosine < 0.99999999) {
-                std::fprintf(stderr, "FAIL: %s parity\n", label);
+                std::fprintf(stderr, "FAIL: PREPACK_DENSE parity\n");
                 return false;
             }
             return true;
         };
-        if (!check_pack("PREPACK", 0)) return false;
-        if (!check_pack("PREPACK_DENSE", 1)) return false;
-        if ((shape.k & 255) == 0) {
-            if (!check_pack("MMQ_TILE32", 32)) return false;
-            if (!check_pack("MMQ_TILE64", 64)) return false;
-            if (!check_pack("MMQ_TILE128", 128)) return false;
+        if (!check_pack()) return false;
+        if (shape.rows == 2048 && shape.k == 2048 && shape.tokens == 1) {
+            // Decode-shaped A/B: keep the exact same Q8 weights and activation while
+            // comparing the current raw-weight HSACO, native HIP fallback, and the
+            // already-supported prepacked HIP kernel. This is diagnostic timing only;
+            // runtime dispatch is not changed by the test.
+            constexpr int kWarmup = 3;
+            constexpr int kSamples = 21;
+            constexpr int kRepeats = 5;
+            hipEvent_t start = nullptr;
+            hipEvent_t stop = nullptr;
+            ROCMINFER_HIP_CHECK(hipEventCreate(&start));
+            try {
+                ROCMINFER_HIP_CHECK(hipEventCreate(&stop));
+                const auto measure = [&](auto&& launch) {
+                    for (int i = 0; i < kWarmup; ++i) launch();
+                    stream.synchronize();
+                    std::vector<double> samples;
+                    samples.reserve(kSamples);
+                    for (int sample = 0; sample < kSamples; ++sample) {
+                        ROCMINFER_HIP_CHECK(hipEventRecord(start, stream.handle()));
+                        for (int repeat = 0; repeat < kRepeats; ++repeat) launch();
+                        ROCMINFER_HIP_CHECK(hipEventRecord(stop, stream.handle()));
+                        ROCMINFER_HIP_CHECK(hipEventSynchronize(stop));
+                        float elapsed_ms = 0.0f;
+                        ROCMINFER_HIP_CHECK(hipEventElapsedTime(&elapsed_ms, start, stop));
+                        samples.push_back(static_cast<double>(elapsed_ms) / kRepeats);
+                    }
+                    std::sort(samples.begin(), samples.end());
+                    return samples[samples.size() / 2];
+                };
+                const double hsaco_ms = measure([&] {
+                    const bool launched = rocminfer::ops::ggml::matmul_q8_hsaco_decode_f32(
+                        weights_dev.data(), xq_dev.as<std::int8_t>(), sx_dev.as<float>(),
+                        shape.rows, shape.k, shape.tokens, out_stride,
+                        out_dev.as<float>(), stream.handle());
+                    if (!launched) throw std::runtime_error("Q8 decode HSACO unavailable");
+                });
+                const double native_ms = measure([&] {
+                    rocminfer::ops::ggml::matmul_q8_0_i8_decode_f32(
+                        weights_dev.data(), xq_dev.as<std::int8_t>(), sx_dev.as<float>(),
+                        shape.rows, shape.k, shape.tokens, out_stride,
+                        out_dev.as<float>(), stream.handle());
+                });
+                const double prepacked_ms = measure([&] {
+                    rocminfer::ops::ggml::matmul_q8_0_i8_prepacked_dense_f32(
+                        qs_dev.data(), d_dev.data(), shape.rows, shape.k,
+                        xq_dev.as<std::int8_t>(), sx_dev.as<float>(), shape.tokens,
+                        out_stride, out_dev.as<float>(), stream.handle());
+                });
+                std::printf("  DECODE MATRIX median ms: HSACO %.4f | native HIP %.4f | "
+                            "prepacked HIP %.4f\n",
+                            hsaco_ms, native_ms, prepacked_ms);
+                ROCMINFER_HIP_CHECK(hipEventDestroy(stop));
+                ROCMINFER_HIP_CHECK(hipEventDestroy(start));
+            } catch (...) {
+                if (stop) (void)hipEventDestroy(stop);
+                if (start) (void)hipEventDestroy(start);
+                throw;
+            }
         }
-        // GEMV parity (single-token prepacked path).
-        if (shape.tokens == 1) {
+        if (shape.rows >= 512 && shape.tokens > 8) {
+            set_env("ROCMINFER_RDNA2_Q8_PREPACK_SPEC", "8x4");
             std::fill(candidate.begin(), candidate.end(), kSentinel);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(out_dev.data(), candidate.data(), candidate.size() * sizeof(float), hipMemcpyHostToDevice, stream.handle()));
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(out_dev.data(), candidate.data(),
+                candidate.size() * sizeof(float), hipMemcpyHostToDevice, stream.handle()));
             stream.synchronize();
-            rocminfer::ops::ggml::matmul_q8_0_i8_prepacked_gemv_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
+            const bool launched = rocminfer::ops::ggml::matmul_q8_hsaco_prepacked_dense_f32(
+                qs_dev.data(), d_dev.data(), shape.rows, shape.k,
+                static_cast<const std::int8_t*>(xq_dev.data()),
+                static_cast<const float*>(sx_dev.data()), shape.tokens, out_stride,
                 static_cast<float*>(out_dev.data()), stream.handle());
-            stream.synchronize();
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(candidate.data(), out_dev.data(), candidate.size() * sizeof(float), hipMemcpyDeviceToHost, stream.handle()));
-            stream.synchronize();
-            const Metrics m = compare(reference, candidate, valid);
-            const double tolerance = 1.0e-5 + 1.0e-6 * reference_peak;
-            std::printf("  GEMV max_abs=%.7g max_rel=%.7g RMSE=%.7g cosine=%.10f\n",
-                        m.max_abs, m.max_rel, m.rmse, m.cosine);
-            if (!m.finite || m.max_abs > tolerance || m.cosine < 0.99999999) {
-                std::fprintf(stderr, "FAIL: prepacked GEMV parity\n");
+            clear_env("ROCMINFER_RDNA2_Q8_PREPACK_SPEC");
+            if (!launched) {
+                std::fprintf(stderr, "FAIL: standalone Q8 prefill HSACO did not load/launch\n");
                 return false;
             }
+            copy_d2h(stream, candidate.data(), out_dev.data(), candidate.size() * sizeof(float));
+            if (!outputs_written(candidate, shape, out_stride, kSentinel)) {
+                std::fprintf(stderr, "FAIL: HSACO prefill left valid output elements unwritten\n");
+                return false;
+            }
+            const Metrics hm = compare(reference, candidate, valid);
+            if (!padding_is_intact(candidate, shape, out_stride, kSentinel) || !hm.finite ||
+                hm.max_abs > 1.0e-5 + 1.0e-6 * reference_peak || hm.cosine < 0.99999999) {
+                std::fprintf(stderr, "FAIL: standalone Q8 prefill HSACO parity\n");
+                return false;
+            }
+            std::printf("  HSACO prefill 8x4 parity max_abs=%.7g max_rel=%.7g cosine=%.10f\n",
+                        hm.max_abs, hm.max_rel, hm.cosine);
         }
     }
 
-    if (shape.rows >= 512 && shape.tokens > 8) {
+    if (shape.rows >= 512 && shape.tokens > 8 && shape.tokens <= 32) {
         benchmark_schedules(shape, schedules, weights_dev, xq_dev, sx_dev, sumq_dev,
                              out_dev, out_stride, stream, timings, p95);
         // Quick interleaved timing: NT4 vs prepacked kernel.
@@ -527,62 +749,41 @@ bool run_case(const Shape& shape, const Device& device, const Stream& stream, st
             constexpr int kWarm = 3, kSamples = 15, kRep = 5;
             for (int i = 0; i < kWarm; ++i) {
                 launch_q8_dense(shape, weights_dev, xq_dev, sx_dev, sumq_dev, out_dev, out_stride, stream);
-                rocminfer::ops::ggml::matmul_q8_0_i8_prepacked_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                    static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
-                    shape.tokens, out_stride, static_cast<float*>(out_dev.data()), stream.handle());
                 rocminfer::ops::ggml::matmul_q8_0_i8_prepacked_dense_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
                     static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
                     shape.tokens, out_stride, static_cast<float*>(out_dev.data()), stream.handle());
-                rocminfer::ops::ggml::matmul_q8_0_i8_mmq_tile_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                    static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
-                    shape.tokens, out_stride, static_cast<float*>(out_dev.data()), 32, stream.handle());
-                rocminfer::ops::ggml::matmul_q8_0_i8_mmq_tile_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                    static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
-                    shape.tokens, out_stride, static_cast<float*>(out_dev.data()), 64, stream.handle());
             }
             stream.synchronize();
             hipEvent_t st = nullptr, sp = nullptr;
             ROCMINFER_HIP_CHECK(hipEventCreate(&st));
             ROCMINFER_HIP_CHECK(hipEventCreate(&sp));
-            std::vector<double> nt4_t, pre_t, pred_t, t32_t, t64_t;
+            std::vector<double> nt4_t, prepacked_t;
             for (int sample = 0; sample < kSamples; ++sample) {
-                for (int which = 0; which < 5; ++which) {
-                    const int w = (sample + which) % 5;
+                for (int which = 0; which < 2; ++which) {
+                    const int w = (sample + which) % 2;
                     ROCMINFER_HIP_CHECK(hipEventRecord(st, stream.handle()));
                     for (int r = 0; r < kRep; ++r) {
                         if (w == 0)
                             launch_q8_dense(shape, weights_dev, xq_dev, sx_dev, sumq_dev, out_dev, out_stride, stream);
-                        else if (w == 1)
-                            rocminfer::ops::ggml::matmul_q8_0_i8_prepacked_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                                static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
-                                shape.tokens, out_stride, static_cast<float*>(out_dev.data()), stream.handle());
-                        else if (w == 2)
+                        else
                             rocminfer::ops::ggml::matmul_q8_0_i8_prepacked_dense_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
                                 static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
                                 shape.tokens, out_stride, static_cast<float*>(out_dev.data()), stream.handle());
-                        else if (w == 3)
-                            rocminfer::ops::ggml::matmul_q8_0_i8_mmq_tile_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                                static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
-                                shape.tokens, out_stride, static_cast<float*>(out_dev.data()), 32, stream.handle());
-                        else
-                            rocminfer::ops::ggml::matmul_q8_0_i8_mmq_tile_f32(qs_dev.data(), d_dev.data(), shape.rows, shape.k,
-                                static_cast<const std::int8_t*>(xq_dev.data()), static_cast<const float*>(sx_dev.data()),
-                                shape.tokens, out_stride, static_cast<float*>(out_dev.data()), 64, stream.handle());
                     }
                     ROCMINFER_HIP_CHECK(hipEventRecord(sp, stream.handle()));
                     ROCMINFER_HIP_CHECK(hipEventSynchronize(sp));
                     float ms = 0.0f;
                     ROCMINFER_HIP_CHECK(hipEventElapsedTime(&ms, st, sp));
-                    std::vector<double>& dst = (w == 0 ? nt4_t : (w == 1 ? pre_t : (w == 2 ? pred_t : (w == 3 ? t32_t : t64_t))));
+                    std::vector<double>& dst = (w == 0 ? nt4_t : prepacked_t);
                     dst.push_back(ms / kRep);
                 }
             }
             ROCMINFER_HIP_CHECK(hipEventDestroy(st));
             ROCMINFER_HIP_CHECK(hipEventDestroy(sp));
             auto med = [](std::vector<double>& v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
-            const double m_nt4 = med(nt4_t), m_pre = med(pre_t), m_pred = med(pred_t), m_t32 = med(t32_t), m_t64 = med(t64_t);
-            std::printf("  PREPACK TIME vs NT4: NT4 %.4f ms | prepacked %.4f (%.3fx) | prepacked_dense %.4f (%.3fx) | tile32 %.4f (%.3fx) | tile64 %.4f (%.3fx)\n",
-                        m_nt4, m_pre, m_nt4 / m_pre, m_pred, m_nt4 / m_pred, m_t32, m_nt4 / m_t32, m_t64, m_nt4 / m_t64);
+            const double m_nt4 = med(nt4_t), m_prepacked = med(prepacked_t);
+            std::printf("  PREPACK TIME vs NT4: NT4 %.4f ms | prepacked_dense %.4f (%.3fx)\n",
+                        m_nt4, m_prepacked, m_nt4 / m_prepacked);
         }
         const double gain8 = timings[0] / timings[1];
         const double gain16 = timings[0] / timings[2];
@@ -598,12 +799,14 @@ bool run_case(const Shape& shape, const Device& device, const Stream& stream, st
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         Device device;
         auto stream = device.create_stream();
         std::printf("GPU=%s gfx=%s\n", device.facts().name.c_str(), device.facts().gfx.c_str());
         std::mt19937 rng(0x51A7E);
+        if (!test_fused_gate_up(device, *stream, rng)) return 1;
+        if (argc > 1 && std::strcmp(argv[1], "--fused-parity-only") == 0) return 0;
 
         // Odd row/token tails expose bounds errors; the 512x2048 case also
         // compares the GPU path with an independent CPU Q8_0 implementation.
@@ -612,6 +815,8 @@ int main() {
             {512, 2048, 28, true},
             {2048, 2048, 28, false},
             {8192, 2048, 28, false},
+            // Exercise a full pp512 token batch against the independent CPU oracle.
+            {512, 2048, 512, true},
             {2048, 8192, 28, false},
             {2048, 2048, 1, true},
         };
@@ -700,6 +905,8 @@ int main() {
             std::printf("COLD 8192x2048 x%d: NT4 %.4f ms | prepacked_dense %.4f ms (%.3fx)\n",
                         nm, nt_ms, pp_ms, nt_ms / pp_ms);
         }
+        if (!run_case(Shape{128256, 2048, 1, false}, device, *stream, rng))
+            throw std::runtime_error("large-vocabulary Q8 decode oracle failed");
         std::puts("Q8_0 dense default-NT4/NT8/NT16 parity PASS");
         return 0;
     } catch (const std::exception& e) {

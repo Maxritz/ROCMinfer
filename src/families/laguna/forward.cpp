@@ -169,12 +169,7 @@ void GenericRuntime::Impl::init_laguna() {
         make_freq(c.rope_dim, c.rope_base, true, inv_full);
         make_freq(c.rope_dim_swa, c.rope_base_swa, false, inv_swa);
         auto upload_freq = [&](const std::vector<float>& v, DeviceBuffer& dst, const char* name) {
-            dst = DeviceBuffer::allocate(v.size() * 4, name);
-            PinnedBuffer pin = PinnedBuffer::allocate(v.size() * 4, 0);
-            std::memcpy(pin.data(), v.data(), v.size() * 4);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), pin.data(), v.size() * 4,
-                                            hipMemcpyHostToDevice, stream.handle()));
-            stream.synchronize();
+            upload_f32_device(dst, v.data(), v.size(), name);
         };
         upload_freq(inv_full, lag_freq_full_dev, "laguna_freq_full");
         upload_freq(inv_swa, lag_freq_swa_dev, "laguna_freq_swa");
@@ -412,11 +407,9 @@ void GenericRuntime::Impl::init_laguna() {
         for (int l = 0; l < c.layers; ++l) {
             rocminfer::families::laguna::LagunaLayer& w = lag_layers[static_cast<std::size_t>(l)];
             if (w.k_cache.data())
-                ROCMINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
-                                                stream.handle()));
+                zero_device_bytes(w.k_cache.data(), w.k_cache.bytes());
             if (w.v_cache.data())
-                ROCMINFER_HIP_CHECK(hipMemsetAsync(w.v_cache.data(), 0, w.v_cache.bytes(),
-                                                stream.handle()));
+                zero_device_bytes(w.v_cache.data(), w.v_cache.bytes());
         }
         stream.synchronize();
 

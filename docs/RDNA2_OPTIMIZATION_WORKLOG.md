@@ -2514,3 +2514,50 @@ src/ops/ggml_ops.hip (fused SiLU kernel + wrapper),
 src/ops/ggml_kernels.h (declaration), src/runtime/gguf_runtime_impl.h
 (param block + graph capture + layout version), src/runtime/engine.cpp
 (graph_capture label), CMakeLists.txt (retile tool registration).
+
+### 44.27 Repeatable Q8 benchmark runner and 512-token prefill profile (2026-12-28)
+
+`tools/run.cpp` parsed `--bench-runs` but measured only once. The option now runs
+the requested number of measured generations after warmup, aggregates prefill and
+decode token/time totals, and reports the measured-run count. Verified on the
+1B Q8 artifact with the runtime's tokenizer producing exactly 512 prompt IDs,
+one warmup, five measured runs, and 128 generated tokens:
+
+| Route | Prefill tok/s | Decode tok/s |
+|---|---:|---:|
+| ROCMinfer 128-token tile (pre-change default) | 4618.9 | 163.27 |
+| ROCMinfer 64-token tile (five-run candidate) | 5760.2 | 163.38 |
+| ROCMinfer final automatic 64-token tile at T≥512 | 5754.9 | 163.46 |
+| ROCMinfer with `ROCMINFER_RDNA2_Q8_TILED=0` | 2946.3 | 163.33 |
+| User-provided llama.cpp reference | 6369 | 108.75 |
+| Requested threshold (+20% / +50%) | 7642.8 | 163.125 |
+
+The final route raises prefill 24.6% over the 128-token tile and 95.3% over the
+non-tiled fallback. It is 9.6% below the supplied llama.cpp prefill reference,
+so it still misses the requested +20% prefill threshold by 24.7%. Decode is
+50.3% over the supplied reference and clears the requested threshold. The
+reference numbers are user-supplied, not rerun with a llama.cpp executable.
+One-token-context `tg128` measured separately at 221.51 tok/s (five measured
+runs); it does not meet the user's historical 225+ figure. A subsequent decode
+trace was skipped because the GPU-idle check saw active ChatGPT/DWM/Skydive GPU
+engines; no active inference process was found and nothing was stopped.
+
+A single traced 512-token prefill attributed 94.22 ms device time to 112
+`linear.ggml` Q8_0 operations using `matmul_i8_tiled64_kernel`; attention was
+9.65 ms, and normalization/activation/transfer work was much smaller. Small
+chunk A/B runs measured 128: 4414 tok/s, 256: 4752 tok/s, 512: 4628 tok/s
+(three measured runs, one output token). This is a modest, potentially noisy
+advantage for 256, not enough evidence to change the default. Kernel-level
+workgroup/occupancy tuning remains the prefill priority.
+
+The 64-token workgroup schedule matched the 128-token schedule's generated IDs
+for the same 512-token seed and 128-token generation. The GPU Q8 oracle now also
+covers `rows=128, K=2048, tokens=512` against the dense-i8 reference (cosine
+1.000000000; max absolute error 7.32e-4), and passes.
+
+Packed Neutrino smoke generation now completes with the actual GGUF spelling
+`trellis_codebook`. That run reported 5104 MiB in the VRAM weight cache and zero
+host expert-cache slots: it demonstrates packed GPU execution without full
+expert dequantization, but not demand-driven SSD expert streaming. Streaming,
+full numerical comparison against an independent oracle, draft acceptance, and
+the large-context memory envelope remain open validation items.

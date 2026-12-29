@@ -37,7 +37,10 @@ int main(int argc, char** argv) {
                      "usage: rocminfer_run <model.gguf> <prompt> [--tokens N] [--context M] "
                      "[--chunk C] [--a8] [--vram-mib N] [--host-mib N] [--requests N] "
                      "[--spec N] [--mtp FILE] [--dflash FILE] [--dflash-tokens N] [--lookup N] "
-                     "[--trace FILE] [--seed IDS] [--requant N] [--prompt-file FILE]\n");
+                     "[--trace FILE] [--seed IDS] [--requant N] [--prompt-file FILE] "
+                     "[--chat-template] [--chat-template-file FILE] [--tokenizer-model FILE] "
+                     "[--temperature T] [--top-p P] [--top-k K] [--rng-seed N] "
+                     "[--ignore-stop-tokens]\n");
         return 2;
     }
     EngineOptions opt;
@@ -49,7 +52,13 @@ int main(int argc, char** argv) {
     int requests = 1;
     int spec = 0;
     int lookup = 0;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    int top_k = 0;
+    std::uint64_t rng_seed = 0;
     bool print_ids = false;
+    bool chat_template = false;
+    bool ignore_stop_tokens = false;
     bool ppl_mode = false;
     bool ppl_bos = false;
     int ppl_bos_id = -1;
@@ -93,6 +102,19 @@ int main(int argc, char** argv) {
         } else if (a == "--lookup" && i + 1 < argc) {
             lookup = std::atoi(next());
             opt.lookup_draft_tokens = lookup;
+        } else if (a == "--temperature" && i + 1 < argc) {
+            temperature = std::strtof(next(), nullptr);
+        } else if (a == "--top-p" && i + 1 < argc) {
+            top_p = std::strtof(next(), nullptr);
+        } else if (a == "--top-k" && i + 1 < argc) {
+            top_k = std::atoi(next());
+        } else if (a == "--rng-seed" && i + 1 < argc) {
+            rng_seed = static_cast<std::uint64_t>(std::strtoull(next(), nullptr, 10));
+        } else if (a == "--ignore-stop-tokens") {
+            // For fixed-length performance runs only; this intentionally permits
+            // output past EOS so all models perform the same decode work.
+            // Applied to GenerationOptions below.
+            ignore_stop_tokens = true;
         } else if (a == "--seed" && i + 1 < argc) {
             seed_ids = parse_ids(next());
         } else if (a == "--requant" && i + 1 < argc) {
@@ -120,12 +142,24 @@ int main(int argc, char** argv) {
             gen_bos_id = std::atoi(next());
         } else if (a == "--ids") {
             print_ids = true;
+        } else if (a == "--chat-template") {
+            chat_template = true;
+        } else if (a == "--chat-template-file" && i + 1 < argc) {
+            opt.chat_template_path = next();
+            chat_template = true;
+        } else if (a == "--tokenizer-model" && i + 1 < argc) {
+            opt.tokenizer_model_path = next();
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
             return 2;
         }
     }
     try {
+        if (!std::isfinite(temperature) || temperature < 0.0f ||
+            !std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f || top_k < 0) {
+            throw std::invalid_argument(
+                "sampling requires finite temperature >= 0, top-p in (0, 1], and top-k >= 0");
+        }
         std::string prompt_text;
         if (!prompt_file.empty()) {
             std::ifstream f(prompt_file, std::ios::binary);
@@ -136,6 +170,12 @@ int main(int argc, char** argv) {
             prompt_text.assign((std::istreambuf_iterator<char>(f)),
                                std::istreambuf_iterator<char>());
             prompt = prompt_text;
+        }
+        if (chat_template && (!seed_ids.empty() || requests != 1 || gen_bos_id >= 0)) {
+            std::fprintf(stderr,
+                         "--chat-template requires one text prompt; do not combine with --seed, "
+                         "--requests, or --bos\n");
+            return 2;
         }
         Rdna2Engine engine(opt);        std::printf("%s", engine.startup_report().c_str());
         if (ppl_mode) {
@@ -182,9 +222,18 @@ int main(int argc, char** argv) {
         }
         GenerationOptions go;
         go.max_new_tokens = tokens;
+        go.temperature = temperature;
+        go.top_p = top_p;
+        go.top_k = top_k;
+        go.seed = rng_seed;
+        go.ignore_stop_tokens = ignore_stop_tokens;
         for (int w = 0; w < warmup; ++w) {
             GenerationOptions warm = go;
-            (void)engine.generate_tokens(seed_ids.empty() ? engine.tokenize(prompt) : seed_ids, warm);
+            if (chat_template)
+                (void)engine.generate_text(prompt, warm);
+            else
+                (void)engine.generate_tokens(seed_ids.empty() ? engine.tokenize(prompt) : seed_ids,
+                                             warm);
         }
         const std::vector<int> prompt_ids =
             seed_ids.empty() ? engine.tokenize(prompt) : seed_ids;
@@ -194,41 +243,55 @@ int main(int argc, char** argv) {
         }
         int total_prefill = 0, total_decode = 0, total_decode_generated = 0;
         double prefill_s = 0.0, decode_s = 0.0, prepare_s = 0.0;
+        const int measured_runs = std::max(1, bench_runs);
+        std::vector<std::vector<int>> last_outputs;
+        for (int run = 0; run < measured_runs; ++run) {
+            last_outputs.clear();
+            if (requests > 1) {
+                std::vector<std::vector<int>> prompts(
+                    static_cast<std::size_t>(requests), prompt_ids);
+                std::vector<GenerationOptions> opts(static_cast<std::size_t>(requests), go);
+                const auto results = engine.generate_multi_tokens(prompts, opts);
+                for (const auto& result : results) {
+                    last_outputs.push_back(result.output_token_ids);
+                    total_prefill += result.prefill_tokens;
+                    total_decode += result.decode_tokens;
+                    total_decode_generated += result.decode_generated_tokens;
+                    prefill_s += result.prefill_seconds;
+                    decode_s += result.decode_seconds;
+                    prepare_s += result.prepare_seconds;
+                }
+            } else {
+                const GenerationResult result = chat_template
+                    ? engine.generate_text(prompt, go)
+                    : engine.generate_tokens(gen_ids, go);
+                last_outputs.push_back(result.output_token_ids);
+                total_prefill += result.prefill_tokens;
+                total_decode += result.decode_tokens;
+                total_decode_generated += result.decode_generated_tokens;
+                prefill_s += result.prefill_seconds;
+                decode_s += result.decode_seconds;
+                prepare_s += result.prepare_seconds;
+            }
+        }
         if (requests > 1) {
-            std::vector<std::vector<int>> prompts(
-                static_cast<std::size_t>(requests), prompt_ids);
-            std::vector<GenerationOptions> opts(static_cast<std::size_t>(requests), go);
-            const auto results = engine.generate_multi_tokens(prompts, opts);
-            for (std::size_t r = 0; r < results.size(); ++r) {
+            for (std::size_t r = 0; r < last_outputs.size(); ++r) {
                 std::printf("--- request %zu ---\n%s\n", r,
-                            engine.decode(results[r].output_token_ids, false).c_str());
+                            engine.decode(last_outputs[r], false).c_str());
                 if (print_ids) {
                     std::printf("ids:");
-                    for (int id : results[r].output_token_ids) std::printf(" %d", id);
+                    for (int id : last_outputs[r]) std::printf(" %d", id);
                     std::printf("\n");
                 }
-                total_prefill += results[r].prefill_tokens;
-                total_decode += results[r].decode_tokens;
-                total_decode_generated += results[r].decode_generated_tokens;
-                prefill_s += results[r].prefill_seconds;
-                decode_s += results[r].decode_seconds;
-                prepare_s += results[r].prepare_seconds;
             }
-        } else {
-            const GenerationResult result = engine.generate_tokens(gen_ids, go);
+        } else if (!last_outputs.empty()) {
             std::printf("--- prompt ---\n%s\n--- output ---\n%s\n", prompt.c_str(),
-                        engine.decode(result.output_token_ids, false).c_str());
+                        engine.decode(last_outputs.front(), false).c_str());
             if (print_ids) {
                 std::printf("ids:");
-                for (int id : result.output_token_ids) std::printf(" %d", id);
+                for (int id : last_outputs.front()) std::printf(" %d", id);
                 std::printf("\n");
             }
-            total_prefill = result.prefill_tokens;
-            total_decode = result.decode_tokens;
-            total_decode_generated = result.decode_generated_tokens;
-            prefill_s = result.prefill_seconds;
-            decode_s = result.decode_seconds;
-            prepare_s = result.prepare_seconds;
         }
         char decode_report[64];
         if (total_decode_generated > 0 && decode_s > 0.0)
@@ -236,9 +299,9 @@ int main(int argc, char** argv) {
                           total_decode_generated / decode_s);
         else
             std::snprintf(decode_report, sizeof(decode_report), "n/a");
-        std::printf("prefill %.1f tok/s  decode %s  (%d + %d tokens)\n",
+        std::printf("prefill %.1f tok/s  decode %s  (%d + %d tokens, %d measured run%s)\n",
                     prefill_s > 0 ? total_prefill / prefill_s : 0.0, decode_report,
-                    total_prefill, total_decode);
+                    total_prefill, total_decode, measured_runs, measured_runs == 1 ? "" : "s");
         // Report tokenization time so users can see it's not the bottleneck
         // (decode is memory-bound on weight streaming, not tokenization-bound).
         if (prepare_s > 0.0)

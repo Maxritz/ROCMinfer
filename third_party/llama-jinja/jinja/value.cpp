@@ -434,9 +434,18 @@ const func_builtins& global_builtins() {
          }},
         {"test_is_sameas",
          [](const func_args& args) -> value {
-             // Check if an object points to the same memory address as another object
-             (void)args;
-             throw not_implemented_exception("sameas test not implemented");
+             args.ensure_count(2);
+             const value lhs = args.get_pos(0);
+             const value rhs = args.get_pos(1);
+             // Python/Jinja's None and booleans are singletons. The renderer
+             // creates separate C++ wrappers for a context boolean and the
+             // `true`/`false` literal, so compare those singleton values
+             // semantically; all other objects retain identity semantics.
+             const bool same_singleton =
+                 (is_val<value_bool>(lhs) && is_val<value_bool>(rhs) &&
+                  lhs->as_bool() == rhs->as_bool()) ||
+                 (lhs->is_none() && rhs->is_none());
+             return mk_val<value_bool>(lhs.get() == rhs.get() || same_singleton);
          }},
         {"test_is_escaped",
          [](const func_args& args) -> value {
