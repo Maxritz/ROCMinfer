@@ -520,6 +520,10 @@ and highlight that Qwen, DeepSeek, Neutrino, and large streamed MoE paths still
 need per-family diagnosis. Historical high-throughput scores remain in the
 dated worklog/validation report with their original test conditions.
 
+Qwen MoE needs a dedicated expert-placement and cache sweep rather than one
+global “best” setting; see the externally sourced caveats and ROCmInfer test
+plan in [`docs/research/QWEN_8GB_PLACEMENT_NOTES.md`](docs/research/QWEN_8GB_PLACEMENT_NOTES.md).
+
 The standalone gfx1031 HSACO covers the Q8 kernel family only; it does not
 package every project kernel. Other HIP kernels remain in the runtime DLL. For
 the latest documentation work, 12 CPU-safe CTests passed; GPU-dependent tests
@@ -555,6 +559,7 @@ work-distribution experiment with an explicit fallback.
 | [`docs/CPU_ONLY_AGENT_PACKET.md`](docs/CPU_ONLY_AGENT_PACKET.md) | CPU test guidance, current doc map, Arena.ai review prompt |
 | [`docs/research/GFX1031_VALIDATION_STATUS.md`](docs/research/GFX1031_VALIDATION_STATUS.md) | Current evidence and GPU validation boundaries |
 | [`docs/research/REMAINING_IMPLEMENTATIONS.md`](docs/research/REMAINING_IMPLEMENTATIONS.md) | Research backlog; verify every item against source |
+| [`docs/research/QWEN_8GB_PLACEMENT_NOTES.md`](docs/research/QWEN_8GB_PLACEMENT_NOTES.md) | External Qwen MoE placement context and ROCmInfer test plan |
 | [`artifacts/benchmarks/RESULTS_2026-12-29.md`](artifacts/benchmarks/RESULTS_2026-12-29.md) | Readable 45-model screen, conditions, and caveats |
 | [`docs/research/IMPLEMENTATION_INDEX.md`](docs/research/IMPLEMENTATION_INDEX.md) | Full paper/project index — what was taken from each |
 | [`docs/RDNA2_OPTIMIZATION_WORKLOG.md`](docs/RDNA2_OPTIMIZATION_WORKLOG.md) | §43–44: per-kernel trace tables and measurements |
