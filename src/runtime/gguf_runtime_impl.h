@@ -14008,6 +14008,17 @@ struct GenericRuntime::Impl {
                            std::uint32_t down_type, const std::vector<CpuMoeRoute>& routes,
                            const float* norm_host, float* out_host) {
         if (routes.empty()) return;
+        // moe_swiglu_host_expert cannot report failure from pool workers; validate the
+        // host-decodable format/geometry here so an unsupported expert type throws
+        // instead of silently contributing zero.
+        {
+            const int gbe = ops::host::stored_block_elems(gate_type);
+            const int dbe = ops::host::stored_block_elems(down_type);
+            if (gbe == 0 || dbe == 0 || (H % gbe) != 0 || (EF % gbe) != 0 || (EF % dbe) != 0)
+                throw std::runtime_error(
+                    "run_cpu_moe_share: unsupported expert quant type/geometry (gate=" +
+                    std::to_string(gate_type) + " down=" + std::to_string(down_type) + ")");
+        }
         if (!cpu_pool)
             // Veltra lesson (CPU_TUNING.md): for memory-bound MoE, fewer threads can beat
             // all-cores because more threads compete for memory bandwidth. Their Ryzen 9 3900
@@ -16415,11 +16426,14 @@ struct GenericRuntime::Impl {
                                                    stream_h);
                 }
             }
-            // K2-Horizon uses llama.cpp's consecutive-pair (interleaved) RoPE layout.
+            // K2-Horizon uses NEOX (split-half) RoPE: llama.cpp assigns
+            // LLAMA_ROPE_TYPE_NEOX to K2_HORIZON and its converter does not permute
+            // q/k rows, so consecutive-pair (interleaved) rotation would scramble
+            // every attention score.
             ops::ggml::rope_pos_f32(q, pos0, T, c.heads, c.head_dim, 0, c.rope_dim,
-                                    inv_freq_dev.as<float>(), true, stream_h);
+                                    inv_freq_dev.as<float>(), false, stream_h);
             ops::ggml::rope_pos_f32(k, pos0, T, c.kv_heads, c.head_dim, 0, c.rope_dim,
-                                    inv_freq_dev.as<float>(), true, stream_h);
+                                    inv_freq_dev.as<float>(), false, stream_h);
             if (kv_host_env) {
                 k2_host_kv.store_layer(l, k, v, T, pos0, c.heads, q, stream, &trace);
                 k2_host_kv.attention_layer(l, q, T, pos0, c.heads, attn_out, stream, &trace);
@@ -17083,15 +17097,21 @@ struct GenericRuntime::Impl {
                             if (!ops::host::dot_stored_row(gu_type, gp + std::uint64_t(i) * gu_row,
                                                            xt, H, gv)) {
                                 std::vector<float> wv(static_cast<std::size_t>(H));
-                                ops::host::dequant_row_host(gu_type,
-                                    gp + std::uint64_t(i) * gu_row, H, wv.data());
+                                if (!ops::host::dequant_row_host(gu_type,
+                                        gp + std::uint64_t(i) * gu_row, H, wv.data()))
+                                    throw std::runtime_error(
+                                        "dense FFN: unsupported gate quant type " +
+                                        std::to_string(gu_type));
                                 for (int d = 0; d < H; ++d) gv += wv[d] * xt[d];
                             }
                             if (!ops::host::dot_stored_row(up_type, up_e + std::uint64_t(i) * up_row,
                                                            xt, H, uv)) {
                                 std::vector<float> wv(static_cast<std::size_t>(H));
-                                ops::host::dequant_row_host(up_type,
-                                    up_e + std::uint64_t(i) * up_row, H, wv.data());
+                                if (!ops::host::dequant_row_host(up_type,
+                                        up_e + std::uint64_t(i) * up_row, H, wv.data()))
+                                    throw std::runtime_error(
+                                        "dense FFN: unsupported up quant type " +
+                                        std::to_string(up_type));
                                 for (int d = 0; d < H; ++d) uv += wv[d] * xt[d];
                             }
                             act[static_cast<std::size_t>(i)] =
@@ -17103,8 +17123,11 @@ struct GenericRuntime::Impl {
                             if (!ops::host::dot_stored_row(dn_type, dp + std::uint64_t(h) * dn_row,
                                                            act.data(), FF, y)) {
                                 std::vector<float> wv(static_cast<std::size_t>(FF));
-                                ops::host::dequant_row_host(dn_type,
-                                    dp + std::uint64_t(h) * dn_row, FF, wv.data());
+                                if (!ops::host::dequant_row_host(dn_type,
+                                        dp + std::uint64_t(h) * dn_row, FF, wv.data()))
+                                    throw std::runtime_error(
+                                        "dense FFN: unsupported down quant type " +
+                                        std::to_string(dn_type));
                                 for (int d = 0; d < FF; ++d) y += wv[d] * act[d];
                             }
                             dst[h] += coeff * y;
@@ -17567,15 +17590,21 @@ struct GenericRuntime::Impl {
                             if (!ops::host::dot_stored_row(gu_type, gp + std::uint64_t(i) * gu_row,
                                                            xt, H, gv)) {
                                 std::vector<float> wv(static_cast<std::size_t>(H));
-                                ops::host::dequant_row_host(gu_type,
-                                    gp + std::uint64_t(i) * gu_row, H, wv.data());
+                                if (!ops::host::dequant_row_host(gu_type,
+                                        gp + std::uint64_t(i) * gu_row, H, wv.data()))
+                                    throw std::runtime_error(
+                                        "dense FFN: unsupported gate quant type " +
+                                        std::to_string(gu_type));
                                 for (int d = 0; d < H; ++d) gv += wv[d] * xt[d];
                             }
                             if (!ops::host::dot_stored_row(up_type, up_e + std::uint64_t(i) * up_row,
                                                            xt, H, uv)) {
                                 std::vector<float> wv(static_cast<std::size_t>(H));
-                                ops::host::dequant_row_host(up_type,
-                                    up_e + std::uint64_t(i) * up_row, H, wv.data());
+                                if (!ops::host::dequant_row_host(up_type,
+                                        up_e + std::uint64_t(i) * up_row, H, wv.data()))
+                                    throw std::runtime_error(
+                                        "dense FFN: unsupported up quant type " +
+                                        std::to_string(up_type));
                                 for (int d = 0; d < H; ++d) uv += wv[d] * xt[d];
                             }
                             act[static_cast<std::size_t>(i)] =
@@ -17586,8 +17615,11 @@ struct GenericRuntime::Impl {
                             if (!ops::host::dot_stored_row(dn_type, dp + std::uint64_t(h) * dn_row,
                                                            act.data(), FF, y)) {
                                 std::vector<float> wv(static_cast<std::size_t>(FF));
-                                ops::host::dequant_row_host(dn_type,
-                                    dp + std::uint64_t(h) * dn_row, FF, wv.data());
+                                if (!ops::host::dequant_row_host(dn_type,
+                                        dp + std::uint64_t(h) * dn_row, FF, wv.data()))
+                                    throw std::runtime_error(
+                                        "dense FFN: unsupported down quant type " +
+                                        std::to_string(dn_type));
                                 for (int d = 0; d < FF; ++d) y += wv[d] * act[d];
                             }
                             dst[h] += coeff * y;

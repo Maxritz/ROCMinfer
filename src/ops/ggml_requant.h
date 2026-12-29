@@ -26,12 +26,32 @@ inline std::uint16_t f32_to_f16(float f) {
     std::uint32_t bits;
     std::memcpy(&bits, &f, 4);
     const std::uint32_t sign = (bits >> 16) & 0x8000u;
-    int exp = int((bits >> 23) & 0xffu) - 127 + 15;
+    const std::uint32_t exp32 = (bits >> 23) & 0xffu;
     std::uint32_t man = bits & 0x7fffffu;
-    if (((bits >> 23) & 0xffu) == 0) return static_cast<std::uint16_t>(sign);
-    if (exp <= 0) return static_cast<std::uint16_t>(sign); // flush subnormals
+    if (exp32 == 0xffu)
+        return static_cast<std::uint16_t>(sign | (man ? 0x7e00u : 0x7c00u)); // NaN / Inf
+    if (exp32 == 0) return static_cast<std::uint16_t>(sign); // zero (f32 subnormals flush)
+    int exp = int(exp32) - 127 + 15; // fp16 biased exponent
     if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7c00u);
-    man += 0x1000u + ((man >> 13) & 1u); // round to nearest even
+    if (exp <= 0) {
+        // fp16 subnormal: value = mant10 * 2^-24; significand (with implicit
+        // leading 1) shifts right by 14-exp bits, round-to-nearest-even. A
+        // carry out of the 10-bit field lands exactly on the min normal
+        // encoding (0x0400), so no special case is needed. Shifts >= 25
+        // cannot reach half of the smallest subnormal and flush to zero.
+        const int shift = 14 - exp;
+        if (shift > 24) return static_cast<std::uint16_t>(sign);
+        const std::uint32_t m = man | 0x800000u;
+        const std::uint32_t half = 1u << (shift - 1);
+        const std::uint32_t v = (m >> shift) + ((m & ((half << 1) - 1u)) >
+                                                half ||
+                                            ((m & ((half << 1) - 1u)) == half &&
+                                             ((m >> shift) & 1u))
+                                                ? 1u
+                                                : 0u);
+        return static_cast<std::uint16_t>(sign | v);
+    }
+    man += 0xfffu + ((man >> 13) & 1u); // round to nearest even on the retained bits
     if (man & 0x800000u) {
         man = 0;
         ++exp;
@@ -232,6 +252,15 @@ inline void requant_decode(std::uint32_t type, const std::uint8_t* src, float* o
     }
     default:
         break;
+    }
+}
+
+// True when requant_encode has a case for `type` (Q4_K notably has none: it is
+// decodable but RQ4 targets Q4_0; encoding to it would silently write nothing).
+inline bool requant_encodable(std::uint32_t type) {
+    switch (type) {
+    case 1: case 8: case 2: case 10: case 11: case 13: case 14: return true;
+    default: return false;
     }
 }
 
@@ -473,6 +502,8 @@ inline bool requant_blocks(std::uint32_t src_type, std::uint32_t dst_type,
     const int sbe = requant_block_elems(src_type);
     const int dbe = requant_block_elems(dst_type);
     if (sbe == 0 || dbe == 0) return false;
+    if (!requant_encodable(dst_type)) return false;
+    if (elems % std::uint64_t(sbe) != 0 || elems % std::uint64_t(dbe) != 0) return false;
     const std::uint64_t chunk = 8192; // multiple of 256
     std::vector<float> tmp(static_cast<std::size_t>(chunk));
     std::uint64_t done = 0;
