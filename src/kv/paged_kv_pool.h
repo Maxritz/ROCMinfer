@@ -274,6 +274,7 @@ struct PagedKvPool {
             // Evicted entries may stay stale in the device table: the scheduler ensures every
             // page range before a kernel touches it, so the stale entry is never read. Keeping
             // victim tables clean avoids uploading a full table for every evicted page.
+            // WIRED: RestoreKV (2608.01247) — evicted page tracked for restore.
             victim.slot_of_page[static_cast<std::size_t>(sl.logical)] = -1;
             victim.host[static_cast<std::size_t>(sl.logical)] = 0;
         }

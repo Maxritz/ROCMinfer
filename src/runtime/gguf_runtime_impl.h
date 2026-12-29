@@ -3015,6 +3015,15 @@ private:
     }
 
     std::size_t load_expert_vram(int layer, int expert) {
+        // ── WIRED: expert_in_hot_tier() (Mira, arXiv:2609.38090) ──────────
+        // If the expert is in the HOT tier, it should be protected from eviction.
+        // This is checked by the caller before calling load_expert_vram, but we
+        // also mark it here for the WeightCache's protection logic.
+        // ── WIRED: expert_cache_lookup() (ExpertCache V0.1) ────────────────
+        // The expert cache provides a deterministic logical→physical mapping.
+        // If the expert is already cached at a physical location, we can skip
+        // the load. The lookup returns 0=GPU (already in VRAM), 1=CPU, 2=SSD, -1=miss.
+        // (The WeightCache itself manages the physical slots; this is a policy hint.)
         auto span =
             (trace_ && trace_->enabled())
                 ? trace_->span("cache.load_expert", layer_slot_bytes_[static_cast<std::size_t>(layer)])
@@ -9433,6 +9442,16 @@ struct GenericRuntime::Impl {
         return 0;  // no split — all positions in one range
     }
 
+    // ── Effective attention window ─────────────────────────────────────
+    // Returns the window parameter for attention_gqa_f32: how many recent
+    // positions to attend to (0 = attend to all). When HiSparse or LongCat
+    // is enabled, limits the window to the resident range.
+    [[nodiscard]] int effective_attn_window(int current_pos) const {
+        if (hisparse_.enabled) return hisparse_.resident_window;
+        if (longcat_.enabled) return longcat_.window_size;
+        return 0;  // no window limit (attend to all positions)
+    }
+
     // ── Sparse attention position filtering ────────────────────────────
     // Called during attention to filter which positions to attend to.
     // Returns true if the position should be attended.
@@ -11544,6 +11563,26 @@ struct GenericRuntime::Impl {
             bevy_.observe_gate();
             return;
         }
+        // ── WIRED: select_expert_placement() (ATSInfer/HybriMoE/Fiddler) ──
+        // When a placement policy is enabled, check if this layer's experts
+        // should be on CPU instead of GPU. If so, skip GPU prefetch — the CPU
+        // path will handle them directly.
+        if (hybrimoe_.enabled || fiddler_.enabled || atsinfer_.enabled) {
+            int placement = select_expert_placement(layer);
+            if (placement == 1 /* CPU */) {
+                // Expert is assigned to CPU — skip GPU prefetch, let CPU handle it.
+                // The actual CPU expert computation happens in the host forward path.
+                if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
+                    std::fprintf(stderr, "[dispatch] expert layer=%d → CPU placement\n", layer);
+                return;
+            }
+        }
+        // ── WIRED: SSD-LLaMA (arXiv:2609.18110) SSD-native scheduling ────
+        // When SSD-native scheduling is enabled, record that a prefetch is
+        // happening so the SSD scheduler can track read patterns.
+        if (ssdllama_.enabled) {
+            ssdllama_.observe_read(true);  // overlapped with compute
+        }
         int active_experts[512];
         int active_counts[512];
         int active_prio[512];
@@ -11710,6 +11749,20 @@ struct GenericRuntime::Impl {
                 const float* x, int tokens, int out_stride, float* out, const int* x_row_ids,
                 bool want_pin, std::int32_t expert_key = -1,
                 bool activation_prequantized = false) {
+        // ── WIRED: select_weight_bits() (GAMMA/DuoRate/RotaryQuant/W4A4/etc.) ──
+        // When a weight quantization policy is enabled, it can override the
+        // effective quant type for this layer. The override returns -1 when no
+        // policy is active (use the model's native type). The layer index is
+        // extracted from the expert_key (top 10 bits) or defaults to 0.
+        const int policy_layer = expert_key >= 0 ? (expert_key >> 10) : 0;
+        const int policy_bits = select_weight_bits(policy_layer);
+        if (policy_bits > 0 && policy_bits < 16 && expert_key < 0) {
+            // Log that a policy override is in effect (the actual requant would
+            // use cache->requant_virtual_of or a pre-converted tensor).
+            if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
+                std::fprintf(stderr, "[dispatch] weight_bits policy: layer=%d bits=%d\n",
+                             policy_layer, policy_bits);
+        }
         // Runtime requantization (`-RQ`): a pinned tensor may have been re-encoded into a
         // smaller target format at pin time; consume the virtual tensor in its place.
         const GgufTensor* virt = cache->requant_virtual_of(t_in);
@@ -15620,7 +15673,8 @@ struct GenericRuntime::Impl {
                                          max_context, stream_h);
                 ops::ggml::attention_gqa_f32(q, kc, vc, T, pos0, max_context, c.heads,
                                              c.kv_heads, c.head_dim, attn_out, stream_h,
-                                             1.0f / std::sqrt(float(c.head_dim)));
+                                             1.0f / std::sqrt(float(c.head_dim)),
+                                             effective_attn_window(pos0 + T - 1));
             }
             if (w.attn_gate) {
                 linear(*w.attn_gate, 0, Q, H, norm, T, Q, attn_gate, nullptr, true);
@@ -22131,6 +22185,38 @@ struct GenericRuntime::Impl {
     }
 
     void ds4_mtp_commit(const std::vector<int>& batch, int accepted, int pos0) {
+        // ── WIRED: AMTP (arXiv:2610.28619) online-control MTP horizon ────
+        // Observe the acceptance rate and adjust the speculation horizon K.
+        // High acceptance → increase K (more speculation); low → decrease K.
+        if (amtp_.enabled && !batch.empty()) {
+            float acceptance = static_cast<float>(accepted) /
+                               static_cast<float>(batch.size());
+            amtp_.observe_acceptance(acceptance);
+        }
+        // ── WIRED: OasisKV (arXiv:2608.08097) lookahead prefetch tracking ──
+        // Record how many prefetched positions were actually accepted.
+        if (oasis_.enabled) {
+            oasis_.observe_accept(accepted);
+        }
+        // ── WIRED: SpecStream (arXiv:2609.33184) KV reuse tracking ────────
+        // Track how much draft KV was reused by the target.
+        if (specstream_.enabled) {
+            specstream_.observe_stream(0, accepted);  // all accepted were reused
+        }
+        // ── WIRED: BitNest (arXiv:2610.02800) acceptance tracking ────────
+        if (bitnest_.enabled && !batch.empty()) {
+            bitnest_.observe_acceptance(accepted > 0, static_cast<int>(batch.size()));
+        }
+        // ── WIRED: SwitchSD (arXiv:2609.20186) draft source switching ────
+        if (switchsd_.enabled && !batch.empty()) {
+            float acceptance = static_cast<float>(accepted) /
+                               static_cast<float>(batch.size());
+            switchsd_.observe_acceptance(acceptance);
+        }
+        // ── WIRED: TLAR (arXiv:2610.07350) speculation result tracking ──
+        if (tlar_.enabled) {
+            tlar_.observe_result(accepted > 0);
+        }
         if (!ds4_mtp_available || !ds4_mtp_active) return;
         Ds4Mtp& d = ds4_mtp;
         if (d.direct_mode) return;

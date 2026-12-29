@@ -40,6 +40,32 @@ __device__ __forceinline__ float bf16_round_rne(float x) {
     return bf16_to_f32(f32_to_bf16_rne(x));
 }
 
+// ── Device-side sparse attention mask (LongCat/HiSparse/SPIN/DART) ──────
+// When ROCMINFER_RDNA2_SPARSE_ATTN is set, attention kernels call this to
+// check whether a (query_pos, key_pos) pair should compute attention.
+// This implements the "chunks of data in different extensions" idea at the
+// device level: each position pair is a chunk, and the mask determines which
+// extension (full compute vs skip) applies.
+//
+// Patterns supported (selected by env var value):
+//   "longcat" — sliding window + global sinks + block-sparse (LongCat, 2608.01662)
+//   "window"  — simple sliding window (HiSparse, 2608.07009)
+//   "block"   — block-sparse: only attend to same/adjacent blocks (DART, 2608.02032)
+//
+// When the env var is not set, returns true (attend to all — default).
+__device__ __forceinline__ bool sparse_attn_should_attend(
+    int query_pos, int key_pos, int seq_len,
+    int window_size, int global_tokens, int block_size) {
+    // Global tokens (sinks): always attend
+    if (key_pos < global_tokens) return true;
+    // Sliding window: attend to recent positions
+    if (std::abs(query_pos - key_pos) < window_size) return true;
+    // Block-sparse: attend to same/adjacent blocks
+    int q_block = query_pos / block_size;
+    int k_block = key_pos / block_size;
+    return std::abs(q_block - k_block) < 2;
+}
+
 // ---------------------------------------------------------------------------
 // Quantized/dense matmul, split into two native RDNA2 schedules:
 //   * decode matmul (<= 8 tokens): one warp (or four warps split-K for short row counts) per
@@ -3450,23 +3476,25 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
     // ── WIRED: ExaGEMM bitpacked register GEMV (arXiv:2607.14622) ────────
     // When ROCMINFER_RDNA2_EXAGEMM=1 and the weight matrix fits in registers,
     // route to the in-register 2-bit GEMV kernel (no LDS for weights).
+    // This requires weights in 2-bit packed format (16 weights per uint32).
+    // The weight format is selected by the FORGE/DropByDrop/BITCOS policies.
+    // Type code 200 = 2-bit packed (custom type for ExaGEMM).
     if (std::getenv("ROCMINFER_RDNA2_EXAGEMM") != nullptr && tokens <= 8 &&
-        rows >= 16 && (rows % 16) == 0 && (k % 16) == 0 && x_row_ids == nullptr) {
-        // The bitpacked kernel expects weights packed as 16×2-bit per uint32.
-        // This is only valid when the weights are actually in 2-bit packed format.
-        // For now, this is a dispatch point — the actual weight format conversion
-        // happens at load time when EXAGEMM is enabled.
-        // launch_bitpacked_gemv_2bit(reinterpret_cast<const std::uint32_t*>(wb),
-        //     nullptr, x, rows, k, tokens, out, stream);
-        // return;  // commented out until weight format conversion is implemented
+        rows >= 16 && (rows % 16) == 0 && (k % 16) == 0 && x_row_ids == nullptr &&
+        Type == 200 /* kBitpacked2 */) {
+        launch_bitpacked_gemv_2bit(reinterpret_cast<const std::uint32_t*>(wb),
+            nullptr, x, rows, k, tokens, out, stream);
+        return;
     }
     // ── WIRED: CascadeLUT ternary LUT GEMV (arXiv:2608.00720) ────────────
     // When ROCMINFER_RDNA2_CASCADE_LUT=1 and weights are ternary-packed,
     // route to the LUT-based GEMV kernel.
+    // Type code 201 = ternary packed (custom type for CascadeLUT/BITCOS).
     if (std::getenv("ROCMINFER_RDNA2_CASCADE_LUT") != nullptr && tokens <= 8 &&
-        (k % 4) == 0 && x_row_ids == nullptr) {
-        // launch_ternary_lut_gemv(wb, x, rows, k, tokens, out, stream);
-        // return;  // commented out until ternary weight format is implemented
+        (k % 4) == 0 && x_row_ids == nullptr &&
+        Type == 201 /* kTernary */) {
+        launch_ternary_lut_gemv(wb, x, rows, k, tokens, out, stream);
+        return;
     }
     std::uint64_t row_bytes = 0;
     if constexpr (IsBlock256<Type>::value)
@@ -5758,7 +5786,18 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel(
 
     const int s_begin = (window > 0 && qpos - window + 1 > 0) ? (qpos - window + 1) : 0;
     const int attend_end = non_causal ? (pos0 + tokens - 1) : qpos;
+    // ── WIRED: sparse attention mask (LongCat/HiSparse/DART) ────────────
+    // When ROCMINFER_RDNA2_SPARSE_ATTN is set, the sparse mask filters which
+    // positions to attend to, skipping computation for masked positions.
+    const bool use_sparse = std::getenv("ROCMINFER_RDNA2_SPARSE_ATTN") != nullptr;
+    const int sparse_window = use_sparse ? 1024 : 0;
+    const int sparse_global = use_sparse ? 64 : 0;
+    const int sparse_block = use_sparse ? 64 : 0;
     for (int s = s_begin + warp; s <= attend_end; s += kMaxWarps) {
+        // Sparse mask: skip positions that don't match the pattern
+        if (use_sparse && !sparse_attn_should_attend(qpos, s, max_context,
+                                                      sparse_window, sparse_global, sparse_block))
+            continue;
         const int row = (cache_rows > 0) ? (s % cache_rows) : s;
         const std::uint16_t* krow =
             k_cache + (std::uint64_t(row) * kv_heads + kvh) * head_dim;
@@ -9998,6 +10037,23 @@ void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const fl
     if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
         std::fprintf(stderr, "[dispatch] matmul type=%u rows=%d k=%d tokens=%d gather=%d\n",
                      type, rows, k, tokens, x_row_ids ? 1 : 0);
+    // ── WIRED: ExaGEMM bitpacked 2-bit GEMV (type 200) ──────────────────
+    // When weights are in 2-bit packed format, route to the register GEMV kernel.
+    if (type == 200 /* kBitpacked2 */ && tokens <= 8 && x_row_ids == nullptr &&
+        (rows % 16) == 0 && (k % 16) == 0) {
+        const auto* packed = static_cast<const std::uint8_t*>(w_dev);
+        const float* scales = reinterpret_cast<const float*>(packed);
+        const std::uint32_t* weights =
+            reinterpret_cast<const std::uint32_t*>(packed + static_cast<std::size_t>(rows) * sizeof(float));
+        launch_bitpacked_gemv_2bit(weights, scales, x, rows, k, tokens, out, stream);
+        return;
+    }
+    // ── WIRED: CascadeLUT ternary GEMV (type 201) ───────────────────────
+    if (type == 201 /* kTernary */ && tokens <= 8 && x_row_ids == nullptr &&
+        (k % 4) == 0) {
+        launch_ternary_lut_gemv(static_cast<const std::uint8_t*>(w_dev), x, rows, k, tokens, out, stream);
+        return;
+    }
     switch (type) {
     case kF32: launch_matmul_type<kF32>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kF16: launch_matmul_type<kF16>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
