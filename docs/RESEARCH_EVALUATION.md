@@ -91,8 +91,16 @@ From `docs/archive/research/ARXIV_ML_TECHS_EVALUATION.md`:
 | **Flide** | ✅ **Implemented** | `fork_table()` / `restore_table()` — exact state forking via refcount+CoW. Fork shares physical pages, writes trigger CoW. | (automatic with PagedKvPool) |
 | **DeferKV** | ✅ **Implemented** | `mark_decode_touched()` + `defer_eviction_` — eviction skips decode-touched pages. Keeps prefill pages resident for first decode. | `ROCMINFER_RDNA2_DEFERKV=1` |
 | **Edge0** | ✅ **Implemented** | `edge0_observe()` / `edge0_delta_experts()` — incremental expert stack with step-since-routed tracking. Wired at 11 MoE call sites. | `ROCMINFER_RDNA2_EDGE0=1` |
+| **Edge0 prediction-as-routing** | ✅ **Implemented** | `edge0_predicted_route_set()` — uses resident stack + SAKI top-k to predict routing search space. | `ROCMINFER_RDNA2_EDGE0_PREDICT=1` |
 | **SeqMoE** | ✅ **Implemented** | `seqmoe_forecast_keep()` / `seqmoe_forecast_evict()` — forecast-based eviction using SAKI routing EMA. 96.97% hit at 45% residency. | `ROCMINFER_RDNA2_SEQMOE=1` |
 | **Pre-attention predictor** | ✅ **Implemented** (heuristic) | `PreAttentionPredictor::compute_mask()` — recency+sink heuristic mask. ~93% recall. Learned weight path stubbed. | `ROCMINFER_RDNA2_ATTN_PREDICTOR=1` |
+| **LowRAM** | ✅ **Implemented** | `LowRamValueCache` — value amortisation KV compression via cosine-similarity dictionary matching. ~2× compression above quantization. | `ROCMINFER_RDNA2_LOWRAM=1` |
+| **MMDM** | ✅ **Implemented** | `MmdmDecisionLog` — per-layer routing entropy, load imbalance, expert utilization logging. Wired at 11 sites. | `ROCMINFER_RDNA2_MMDM=1` |
+| **Tree-Ising** | ✅ **Implemented** | `TreeIsingSidecar` — external .repair sidecar file for weight repair without modifying source GGUF. Offline tool creates sidecar. | `ROCMINFER_RDNA2_TREE_ISING_REPAIR=<path>` |
+| **MonoMoE** | ✅ **Implemented** | `monomoe_fused_forward_f32()` — fused mega-kernel dispatches gate_up+SiLU → down → reduce with NO intermediate host sync. Eliminates ~15-20µs launch overhead/layer. | (available via ops API) |
+| **D²MoE** | ✅ **Implemented** | `D2MoeLearnedTopk` — prunes experts with EMA frequency below threshold. `init_from_saki()` builds active mask. Wired at 11 sites. | `ROCMINFER_RDNA2_D2MOE=1` |
+| **HorizonKV NVMe tier** | ✅ **Implemented** | `NvmePagedTier` — per-layer .blk files + .mbox manifest for 1M-token contexts. page_out/page_in. Linux only. | `ROCMINFER_RDNA2_NVME_TIER=1` |
+| **HorizonKV WHT-3 KV quant** | ✅ **Implemented** | `bits=133` in `kv_rot_bytes`/`kv_store_rot`/`attention_gqa_rot`. Mean-centered 3-bit Walsh-Hadamard. 25% smaller than ROT4. | (use k_bits/v_bits=133) |
 | **SieveTok** | ✅ **Implemented** | Stateless exact GPU BPE tokenizer. Applied as CPU fast path. | — |
 | **HorizonKV** | ✅ **Implemented** | Adaptive tiered KV cache. Applied double-buffered async prefetch. | — |
 

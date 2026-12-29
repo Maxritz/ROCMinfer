@@ -78,6 +78,14 @@ decode wall time), not kernel speed.
 | **Edge0** | ✅ Implemented | commit `951cbe1` | `ROCMINFER_RDNA2_EDGE0=1` |
 | **Pre-attention predictor** | ✅ Implemented (heuristic) | commit `951cbe1` | `ROCMINFER_RDNA2_ATTN_PREDICTOR=1` |
 | **SeqMoE** | ✅ Implemented | commit `951cbe1` | `ROCMINFER_RDNA2_SEQMOE=1` |
+| **LowRAM** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_LOWRAM=1` |
+| **MMDM** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_MMDM=1` |
+| **Tree-Ising** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_TREE_ISING_REPAIR=<path>` |
+| **Edge0 prediction-as-routing** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_EDGE0_PREDICT=1` |
+| **MonoMoE** | ✅ Implemented | commit `05ce2c6` | (ops API) |
+| **D²MoE** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_D2MOE=1` |
+| **HorizonKV NVMe tier** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_NVME_TIER=1` |
+| **HorizonKV WHT-3 KV quant** | ✅ Implemented | commit `05ce2c6` | (k_bits/v_bits=133) |
 | **Continuous batching** | ⏳ Not started | — | Multi-slot serving |
 | **Fused mega-kernel MoE** | ⏳ Not started | — | MonoMoE-style |
 
@@ -146,6 +154,7 @@ Key milestones from `docs/archive/RDNA2_OPTIMIZATION_WORKLOG.md` (2516 lines):
 | #7 | `d5ed6f8` | FATE + SAKI + KVFetch + expanded bench harness | 🔄 Open |
 | #7 | `5fa1bc8` | Consolidate 33+ MD files into 5 clean docs | 🔄 Open |
 | #7 | `951cbe1` | PagedAttention CoW + Flide + DeferKV + Edge0 + SeqMoE + pre-attention predictor | 🔄 Open |
+| #7 | `05ce2c6` | All 8 remaining papers: LowRAM, MMDM, Tree-Ising, Edge0-predict, MonoMoE, D²MoE, NVMe tier, WHT-3 | 🔄 Open |
 
 ---
 
