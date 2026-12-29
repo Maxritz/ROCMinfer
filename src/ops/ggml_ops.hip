@@ -5986,20 +5986,19 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
 
     // Final merge across warps (warp 0)
     if (warp == 0) {
+        // Global max first, then rescale BOTH each warp's denominator share and
+        // its numerator accumulator by exp(part_m[w] - mm): part_out accumulators
+        // are expressed relative to their own warp max, so summing them raw
+        // (denominator rescaled only) corrupts the output whenever warp maxima
+        // differ.
         float mm = -INFINITY;
+        for (int w = 0; w < kMaxWarps; ++w)
+            if (part_l[w] > 0.0f) mm = fmaxf(mm, part_m[w]);
         float ll = 0.0f;
+        float wscale[kMaxWarps];
         for (int w = 0; w < kMaxWarps; ++w) {
-            if (part_l[w] > 0.0f) {
-                float w_scaled = part_m[w];
-                if (w_scaled > mm) {
-                    float alpha = expf(mm - w_scaled);
-                    ll = ll * alpha + part_l[w];
-                    mm = w_scaled;
-                } else {
-                    float ww = expf(w_scaled - mm);
-                    ll += part_l[w] * ww;
-                }
-            }
+            wscale[w] = (part_l[w] > 0.0f) ? expf(part_m[w] - mm) : 0.0f;
+            ll += part_l[w] * wscale[w];
         }
         float inv_l = (ll > 0.0f) ? (1.0f / ll) : 0.0f;
         const int d = lane;
@@ -6008,7 +6007,7 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
             if (dd < head_dim) {
                 float val = 0.0f;
                 for (int w = 0; w < kMaxWarps; ++w)
-                    val += part_out[w * kMaxD + dd];
+                    val += wscale[w] * part_out[w * kMaxD + dd];
                 out[(std::uint64_t(t) * q_heads + qh) * head_dim + dd] = val * inv_l;
             }
         }
@@ -21476,20 +21475,19 @@ __launch_bounds__(128) __global__ void attention_gqa_async_doublebuf_kernel(
     __syncthreads();
 
     if (warp == 0) {
+        // Global max first, then rescale BOTH each warp's denominator share and
+        // its numerator accumulator by exp(part_m[w] - mm): part_out accumulators
+        // are expressed relative to their own warp max, so summing them raw
+        // (denominator rescaled only) corrupts the output whenever warp maxima
+        // differ.
         float mm = -INFINITY;
+        for (int w = 0; w < kMaxWarps; ++w)
+            if (part_l[w] > 0.0f) mm = fmaxf(mm, part_m[w]);
         float ll = 0.0f;
+        float wscale[kMaxWarps];
         for (int w = 0; w < kMaxWarps; ++w) {
-            if (part_l[w] > 0.0f) {
-                float w_scaled = part_m[w];
-                if (w_scaled > mm) {
-                    float alpha = expf(mm - w_scaled);
-                    ll = ll * alpha + part_l[w];
-                    mm = w_scaled;
-                } else {
-                    float ww = expf(w_scaled - mm);
-                    ll += part_l[w] * ww;
-                }
-            }
+            wscale[w] = (part_l[w] > 0.0f) ? expf(part_m[w] - mm) : 0.0f;
+            ll += part_l[w] * wscale[w];
         }
         float inv_l = (ll > 0.0f) ? (1.0f / ll) : 0.0f;
         const int d = lane;
@@ -21498,7 +21496,7 @@ __launch_bounds__(128) __global__ void attention_gqa_async_doublebuf_kernel(
             if (dd < head_dim) {
                 float val = 0.0f;
                 for (int w = 0; w < kMaxWarps; ++w)
-                    val += part_out[w * kMaxD + dd];
+                    val += wscale[w] * part_out[w * kMaxD + dd];
                 out[(std::uint64_t(t) * q_heads + qh) * head_dim + dd] = val * inv_l;
             }
         }

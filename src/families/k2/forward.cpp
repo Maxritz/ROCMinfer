@@ -68,8 +68,8 @@ void GenericRuntime::Impl::init_k2() {
         c.vocab = static_cast<int>(k2_tok_embd->dims[1]);
         copy_tensor_f32_to_device(*k2_output_norm, k2_output_norm_dev);
 
-        // Full-dimension NEOX RoPE frequencies (llama uses interleaved consecutive pairs for
-        // llama-style models; see k2_forward_chunk).
+        // Full-dimension NEOX RoPE frequencies (split-half pairing, matching
+        // llama.cpp's LLAMA_ROPE_TYPE_NEOX for K2_HORIZON; see k2_forward_chunk).
         {
             const int half = c.rope_dim / 2;
             std::vector<float> inv(static_cast<std::size_t>(half));

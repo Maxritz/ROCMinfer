@@ -57,8 +57,6 @@ __device__ __forceinline__ float softplus_f32(float x) {
 
 // 5-trit PTQ1_0 digit t (0..4) of stored byte q.
 __device__ __forceinline__ int ptq_digit(std::uint32_t q, int t) {
-    static constexpr std::uint32_t kPow3[5] = {1u, 53u, 1u, 1u, 1u};
-    (void)kPow3;
     std::uint32_t mult = 1u;
     for (int i = 0; i < t; ++i) mult *= 3u;
     const std::uint32_t rem = (q * mult) & 0xffu;
