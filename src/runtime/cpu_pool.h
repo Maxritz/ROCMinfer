@@ -80,7 +80,10 @@ private:
     std::mutex m_;
     std::condition_variable cv_, done_cv_;
     std::function<void(int, int)> job_;
-    // Keep dispatch coordination fields on separate cache lines.
+    // Veltra APEX_POOLPAD lesson: the job generation counter, pending count, and stop flag
+    // are written by different threads under the mutex. Padding them to separate cache lines
+    // prevents false sharing on the mutex-protected critical path. 64 B = one cache line on
+    // both x86 (Intel/AMD) and ARM.
     alignas(64) std::uint64_t gen_ = 0;
     alignas(64) int n_ = 0, use_ = 0;
     alignas(64) int pending_ = 0;

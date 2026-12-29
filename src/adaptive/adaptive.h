@@ -151,6 +151,14 @@ public:
     Budget budget() const { return budget_; }
     Usage used() const { return used_; }
     double vram_pressure() const;
+    // Reconfigure the budget with measured device facts. URIM is not movable
+    // (it holds a mutex), so reset in place under the lock.
+    void reconfigure(Budget b) {
+        std::lock_guard<std::mutex> lk(mu_);
+        budget_ = b;
+        used_ = Usage{};
+        backpressure_ = false;
+    }
     void set_backpressure(bool on) { backpressure_ = on; }
     bool backpressure() const { return backpressure_; }
 private:

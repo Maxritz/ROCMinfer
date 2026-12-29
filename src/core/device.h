@@ -63,7 +63,6 @@ public:
 
     [[nodiscard]] int id() const noexcept { return id_; }
     [[nodiscard]] const DeviceFacts& facts() const noexcept { return facts_; }
-    [[nodiscard]] hipStream_t raw_stream() const ;
 
     // Allocates a non-blocking stream owned by the caller through Stream.
     [[nodiscard]] std::unique_ptr<Stream> create_stream() const;

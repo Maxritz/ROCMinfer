@@ -106,11 +106,13 @@ verified with identical greedy token IDs before merging.
 - **Runtime requantization** (`--requant N`) — convert dense weights to a
   smaller format at load time (4→Q4_0, 8→Q8_0, 16→F16).
 - **2-bit packed GEMV** (type 200) — bitpacked weight format with a dedicated
-  `bitpacked_gemv_2bit_kernel` for ternary/2-bit model decode.
+  `bitpacked_gemv_2bit_kernel` for ternary/2-bit model decode, dispatched in
+  `ggml_ops.hip` when weights already carry the packed type-200 layout.
 - **Ternary LUT GEMV** (type 201) — lookup-table-based decode for ternary
   (-1/0/+1) weight models (BitNet 1.58b, Ternary Bonsai).
-- **Weight format conversion** (`src/ops/weight_format_convert.h`) — converts
-  float weights to 2-bit packed or ternary at load time.
+  Types 200/201 are consumed by the dispatch path only; the runtime does not
+  convert GGUF tensors into them at load time (use `--requant` for Q-family
+  targets, or produce packed weights offline).
 
 ### Adaptive engine
 
@@ -751,7 +753,6 @@ third_party    cpp-httplib, libmdbx, llama-jinja, nlohmann/json, utf8proc, xgram
 | `src/runtime/gguf_runtime_impl.h` | ~24,000 | Runtime: dispatch hub, 117+ papers, cache, batching, drafting |
 | `src/ops/ggml_kernels.h` | ~680 | Kernel launch declarations |
 | `src/kv/paged_kv_pool.h` | ~884 | Paged KV: LRU, dirty tracking, CoW, fork/restore |
-| `src/ops/weight_format_convert.h` | ~184 | Float → 2-bit/ternary weight conversion |
 | `src/core/device.h` | ~173 | Device/Stream/Event/DeviceBuffer/PinnedBuffer/DeviceArena |
 
 ### HIP kernels
