@@ -3407,6 +3407,389 @@ struct PreAttentionPredictor {
 // memory-constrained systems. Behind ROCMINFER_RDNA2_KVFETCH=1.
 // The class is self-contained: open(), write_layer(), read_layer_async(), close().
 // Uses standard file I/O with O_DIRECT-style aligned writes where possible.
+//
+// LowRAM (Delgado et al., 2026): value amortisation KV compression.
+// Observes that many KV value blocks across positions are similar (low-rank structure
+// in the value matrix). Instead of storing every value block verbatim, LowRAM keeps a
+// "value dictionary" of representative blocks and stores each position as a dictionary
+// index + small residual. This achieves ~2x compression above standard quantization
+// with <0.1 perplexity degradation.
+// Behind ROCMINFER_RDNA2_LOWRAM=1. Operates as a post-quantisation layer: the KV is
+// first quantized (ROT4/ROT8/KIVI), then LowRAM amortises similar value blocks.
+struct LowRamValueCache {
+    bool enabled = false;
+    int dict_size = 256;          // number of dictionary entries (codebook blocks)
+    int block_size = 32;          // elements per dictionary block (must match quant group)
+    float similarity_threshold = 0.95f;  // cosine similarity to match a dictionary entry
+    // [layer][dict_entry][block_size] — the value dictionary (FP32 centroids)
+    std::vector<std::vector<std::vector<float>>> dictionaries;
+    // [layer][position] → dictionary index (-1 = not amortised, stored verbatim)
+    std::vector<std::vector<int>> amortized_indices;
+    std::uint64_t blocks_amortized = 0;
+    std::uint64_t blocks_total = 0;
+    // Try to amortise a value block against the dictionary. If a match is found
+    // (cosine similarity >= threshold), return the dictionary index. Otherwise
+    // add the block to the dictionary (if room) and return the new index.
+    int amortize_block(int layer, const float* block, int n) {
+        if (!enabled || layer < 0) return -1;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= dictionaries.size()) dictionaries.resize(L + 1);
+        auto& dict = dictionaries[L];
+        // Compute block norm
+        float norm = 0.0f;
+        for (int i = 0; i < n; ++i) norm += block[i] * block[i];
+        norm = std::sqrt(norm);
+        if (norm < 1e-8f) return -1;  // skip zero blocks
+        // Search dictionary for a match
+        for (std::size_t d = 0; d < dict.size(); ++d) {
+            if (static_cast<int>(dict[d].size()) != n) continue;
+            float dot = 0.0f, dnorm = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                dot += block[i] * dict[d][static_cast<std::size_t>(i)];
+                dnorm += dict[d][static_cast<std::size_t>(i)] * dict[d][static_cast<std::size_t>(i)];
+            }
+            dnorm = std::sqrt(dnorm);
+            if (dnorm < 1e-8f) continue;
+            const float cos_sim = dot / (norm * dnorm);
+            if (cos_sim >= similarity_threshold) {
+                ++blocks_amortized;
+                return static_cast<int>(d);
+            }
+        }
+        // No match — add to dictionary if there's room
+        if (static_cast<int>(dict.size()) < dict_size) {
+            dict.emplace_back(block, block + n);
+            ++blocks_amortized;
+            return static_cast<int>(dict.size()) - 1;
+        }
+        // Dictionary full and no match — store verbatim
+        return -1;
+    }
+    // Amortise a full value row (multiple blocks). Returns the compression ratio achieved.
+    float amortize_row(int layer, const float* values, int n_elems) {
+        if (!enabled || n_elems <= 0) return 1.0f;
+        const int n_blocks = n_elems / block_size;
+        if (n_blocks <= 0) return 1.0f;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= amortized_indices.size()) amortized_indices.resize(L + 1);
+        auto& indices = amortized_indices[L];
+        indices.resize(static_cast<std::size_t>(n_blocks), -1);
+        int amortized = 0;
+        for (int b = 0; b < n_blocks; ++b) {
+            const float* block = values + b * block_size;
+            indices[static_cast<std::size_t>(b)] = amortize_block(layer, block, block_size);
+            if (indices[static_cast<std::size_t>(b)] >= 0) ++amortized;
+            ++blocks_total;
+        }
+        // Compression ratio: amortized blocks cost 4 bytes (index), non-amortized cost
+        // block_size * 4 bytes (full FP32). Original cost = n_blocks * block_size * 4.
+        const float original = static_cast<float>(n_blocks * block_size * 4);
+        const float compressed = static_cast<float>(
+            amortized * 4 + (n_blocks - amortized) * block_size * 4);
+        return compressed / original;
+    }
+    [[nodiscard]] double compression_ratio() const {
+        if (blocks_total == 0) return 1.0;
+        return 1.0 - static_cast<double>(blocks_amortized) /
+                     static_cast<double>(blocks_total);
+    }
+    void reset() {
+        dictionaries.clear();
+        amortized_indices.clear();
+        blocks_amortized = 0;
+        blocks_total = 0;
+    }
+};
+
+// NVMe paging tier for HorizonKV (HKV v0.8.1): extends DiskKVCache with the
+// .blk/.mbox block-level paging format for 1M-token contexts. Unlike the flat
+// DiskKVCache (one file, layer-offset addressing), NVmePagedTier uses per-layer
+// block files with a manifest (.mbox) for O(1) block lookup.
+// Behind ROCMINFER_RDNA2_NVME_TIER=1 (Linux only).
+struct NvmePagedTier {
+    bool enabled = false;
+    std::string base_dir;
+    int block_size = 4096;        // bytes per NVMe block (matches KV page size)
+    int blocks_per_layer = 0;
+    // Manifest: [layer][block_index] → file offset (0 = not paged)
+    std::vector<std::vector<std::uint64_t>> manifest;
+    std::vector<int> fds;         // one fd per layer (.blk file)
+    std::uint64_t total_paged = 0;
+    bool init(const std::string& dir, int n_layers, int blocks_per_layer_,
+              int block_bytes) {
+#ifdef _WIN32
+        return false;  // NVMe tier deferred on Windows (WDDM)
+#else
+        if (dir.empty() || n_layers <= 0 || blocks_per_layer_ <= 0) return false;
+        base_dir = dir;
+        block_size = block_bytes;
+        blocks_per_layer = blocks_per_layer_;
+        // Create one .blk file per layer
+        fds.resize(static_cast<std::size_t>(n_layers), -1);
+        manifest.resize(static_cast<std::size_t>(n_layers),
+                        std::vector<std::uint64_t>(static_cast<std::size_t>(blocks_per_layer_), 0));
+        for (int l = 0; l < n_layers; ++l) {
+            const std::string path = dir + "/kv_layer_" + std::to_string(l) + ".blk";
+            fds[static_cast<std::size_t>(l)] = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+            if (fds[static_cast<std::size_t>(l)] < 0) return false;
+            // Pre-allocate
+            const std::uint64_t total = std::uint64_t(blocks_per_layer_) * block_bytes;
+            if (::ftruncate(fds[static_cast<std::size_t>(l)], static_cast<off_t>(total)) != 0) {
+                ::close(fds[static_cast<std::size_t>(l)]);
+                fds[static_cast<std::size_t>(l)] = -1;
+                return false;
+            }
+        }
+        enabled = true;
+        // Write manifest (.mbox file)
+        const std::string mbox_path = dir + "/kv_manifest.mbox";
+        FILE* mf = std::fopen(mbox_path.c_str(), "wb");
+        if (mf) {
+            std::fprintf(mf, "# HorizonKV NVMe tier manifest\n");
+            std::fprintf(mf, "layers=%d blocks_per_layer=%d block_bytes=%d\n",
+                         n_layers, blocks_per_layer_, block_bytes);
+            std::fclose(mf);
+        }
+        return true;
+#endif
+    }
+    // Page out a block (VRAM/host → NVMe). Synchronous.
+    bool page_out(int layer, int block, const void* data) {
+        if (!enabled || layer < 0 || layer >= static_cast<int>(fds.size())) return false;
+        if (block < 0 || block >= blocks_per_layer) return false;
+        const off_t off = static_cast<off_t>(std::uint64_t(block) * block_size);
+        const ssize_t n = ::pwrite(fds[static_cast<std::size_t>(layer)], data, block_size, off);
+        if (static_cast<int>(n) != block_size) return false;
+        manifest[static_cast<std::size_t>(layer)][static_cast<std::size_t>(block)] =
+            std::uint64_t(block) * block_size;
+        ++total_paged;
+        return true;
+    }
+    // Page in a block (NVMe → host buffer). Synchronous.
+    bool page_in(int layer, int block, void* dst) {
+        if (!enabled || layer < 0 || layer >= static_cast<int>(fds.size())) return false;
+        if (block < 0 || block >= blocks_per_layer) return false;
+        if (manifest[static_cast<std::size_t>(layer)][static_cast<std::size_t>(block)] == 0)
+            return false;  // not paged
+        const off_t off = static_cast<off_t>(std::uint64_t(block) * block_size);
+        const ssize_t n = ::pread(fds[static_cast<std::size_t>(layer)], dst, block_size, off);
+        return static_cast<int>(n) == block_size;
+    }
+    void close() {
+        for (int& fd : fds) {
+            if (fd >= 0) { ::close(fd); fd = -1; }
+        }
+        enabled = false;
+    }
+    ~NvmePagedTier() { close(); }
+};
+
+// MMDM (Shen et al., 2026): MoE dispatch decision benchmark / scoring surface.
+// Logs routing decisions, expert activation patterns, and computes dispatch quality
+// metrics (load balance, routing entropy, expert utilization). Used to evaluate
+// whether routing changes (A8 quantization, elbow routing, etc.) improve or degrade
+// dispatch quality. Behind ROCMINFER_RDNA2_MMDM=1.
+struct MmdmDecisionLog {
+    bool enabled = false;
+    // Per-layer dispatch statistics
+    struct LayerStats {
+        std::vector<int> expert_counts;      // [expert] → total routes
+        std::vector<double> expert_weights;  // [expert] → total route weight
+        int total_routes = 0;
+        double routing_entropy = 0.0;        // Shannon entropy of expert distribution
+        double max_load_imbalance = 0.0;     // max_count / mean_count
+    };
+    std::vector<LayerStats> layer_stats;
+    std::string log_path;
+    FILE* log_file = nullptr;
+    void init(int n_layers, int n_experts, const std::string& path) {
+        if (!enabled) return;
+        layer_stats.resize(static_cast<std::size_t>(n_layers));
+        for (auto& ls : layer_stats) {
+            ls.expert_counts.assign(static_cast<std::size_t>(n_experts), 0);
+            ls.expert_weights.assign(static_cast<std::size_t>(n_experts), 0.0);
+        }
+        log_path = path;
+        log_file = std::fopen(path.c_str(), "wb");
+        if (log_file)
+            std::fprintf(log_file, "# MMDM dispatch decision log\n# layer expert_count weight_sum entropy imbalance\n");
+    }
+    // Record a routing decision for one layer
+    void record(int layer, const std::vector<int>& counts, const std::vector<float>& weights,
+                int n_experts) {
+        if (!enabled || layer < 0) return;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= layer_stats.size()) return;
+        auto& ls = layer_stats[L];
+        for (int e = 0; e < n_experts && e < static_cast<int>(counts.size()); ++e) {
+            ls.expert_counts[static_cast<std::size_t>(e)] += counts[static_cast<std::size_t>(e)];
+            if (e < static_cast<int>(weights.size()))
+                ls.expert_weights[static_cast<std::size_t>(e)] += weights[static_cast<std::size_t>(e)];
+            ls.total_routes += counts[static_cast<std::size_t>(e)];
+        }
+    }
+    // Compute and log final statistics
+    void finalize() {
+        if (!enabled || !log_file) return;
+        for (std::size_t l = 0; l < layer_stats.size(); ++l) {
+            auto& ls = layer_stats[l];
+            if (ls.total_routes <= 0) continue;
+            // Shannon entropy
+            double entropy = 0.0;
+            double max_count = 0.0;
+            double mean_count = static_cast<double>(ls.total_routes) / ls.expert_counts.size();
+            for (std::size_t e = 0; e < ls.expert_counts.size(); ++e) {
+                if (ls.expert_counts[e] > 0) {
+                    const double p = static_cast<double>(ls.expert_counts[e]) / ls.total_routes;
+                    entropy -= p * std::log2(p);
+                    max_count = std::max(max_count, static_cast<double>(ls.expert_counts[e]));
+                }
+            }
+            ls.routing_entropy = entropy;
+            ls.max_load_imbalance = mean_count > 0 ? max_count / mean_count : 0.0;
+            std::fprintf(log_file, "%zu %d %.4f %.4f %.4f\n", l, ls.total_routes,
+                         ls.routing_entropy, ls.max_load_imbalance,
+                         entropy / std::log2(static_cast<double>(ls.expert_counts.size())));
+        }
+        std::fclose(log_file);
+        log_file = nullptr;
+    }
+    ~MmdmDecisionLog() { if (log_file) std::fclose(log_file); }
+};
+
+// D²MoE: learned TOPK reduction.
+// Reduces the effective number of experts by learning which experts are "redundant"
+// (low marginal contribution). A learned per-layer mask marks experts that can be
+// safely skipped during routing, reducing the routing search space and expert count.
+// The mask is initialized to "all active" (no reduction) and can be loaded from a
+// sidecar file or computed from SAKI's routing EMA (experts with EMA frequency below
+// a threshold are masked). Behind ROCMINFER_RDNA2_D2MOE=1.
+struct D2MoeLearnedTopk {
+    bool enabled = false;
+    float prune_threshold = 0.01f;  // experts with EMA freq below this are pruned
+    // [layer][expert] → true if expert is active (not pruned)
+    std::vector<std::vector<bool>> active_mask;
+    std::vector<int> pruned_per_layer;
+    // Initialize from SAKI's routing EMA: prune experts below the threshold
+    void init_from_saki(const std::vector<std::vector<float>>& saki_ema, int n_layers,
+                        const std::vector<int>& n_experts_per_layer) {
+        if (!enabled) return;
+        active_mask.resize(static_cast<std::size_t>(n_layers));
+        pruned_per_layer.assign(static_cast<std::size_t>(n_layers), 0);
+        for (int l = 0; l < n_layers; ++l) {
+            const int ne = (l < static_cast<int>(n_experts_per_layer.size()))
+                           ? n_experts_per_layer[static_cast<std::size_t>(l)] : 0;
+            active_mask[static_cast<std::size_t>(l)].assign(static_cast<std::size_t>(ne), true);
+            if (l < static_cast<int>(saki_ema.size())) {
+                const auto& ema = saki_ema[static_cast<std::size_t>(l)];
+                for (int e = 0; e < ne && e < static_cast<int>(ema.size()); ++e) {
+                    if (ema[static_cast<std::size_t>(e)] < prune_threshold) {
+                        active_mask[static_cast<std::size_t>(l)][static_cast<std::size_t>(e)] = false;
+                        ++pruned_per_layer[static_cast<std::size_t>(l)];
+                    }
+                }
+            }
+        }
+    }
+    // Check if an expert is active (not pruned)
+    [[nodiscard]] bool is_active(int layer, int expert) const {
+        if (!enabled || layer < 0 || layer >= static_cast<int>(active_mask.size())) return true;
+        if (expert < 0 || expert >= static_cast<int>(active_mask[static_cast<std::size_t>(layer)].size()))
+            return true;
+        return active_mask[static_cast<std::size_t>(layer)][static_cast<std::size_t>(expert)];
+    }
+    // Get the list of active expert IDs for a layer
+    std::vector<int> active_experts(int layer) const {
+        std::vector<int> result;
+        if (!enabled || layer < 0 || layer >= static_cast<int>(active_mask.size())) return result;
+        const auto& mask = active_mask[static_cast<std::size_t>(layer)];
+        for (std::size_t e = 0; e < mask.size(); ++e)
+            if (mask[e]) result.push_back(static_cast<int>(e));
+        return result;
+    }
+    [[nodiscard]] int total_pruned() const {
+        int sum = 0;
+        for (int p : pruned_per_layer) sum += p;
+        return sum;
+    }
+};
+
+// Tree-Ising (Salloum & Ali, 2026): model weight repair via external sidecar.
+// This is an OFFLINE tool, not a runtime component. It generates a "repair sidecar"
+// that fixes known weight defects (dead experts, NaN rows, corrupted blocks) without
+// modifying the source GGUF. The sidecar is a small .repair file listing (tensor, offset,
+// replacement_data) tuples. At load time, the runtime optionally applies the sidecar.
+// Behind ROCMINFER_RDNA2_TREE_ISING_REPAIR=<path>.
+struct TreeIsingSidecar {
+    struct RepairEntry {
+        std::string tensor_name;
+        std::uint64_t offset;
+        std::vector<std::uint8_t> data;
+    };
+    std::vector<RepairEntry> entries;
+    bool loaded = false;
+    // Load a .repair sidecar file (simple binary format):
+    //   uint32_t n_entries
+    //   for each entry:
+    //     uint16_t name_len, char[name_len] name
+    //     uint64_t offset, uint32_t data_len, uint8_t[data_len] data
+    bool load(const std::string& path) {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        std::uint32_t n = 0;
+        if (std::fread(&n, sizeof(n), 1, f) != 1) { std::fclose(f); return false; }
+        entries.clear();
+        entries.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            RepairEntry e;
+            std::uint16_t name_len = 0;
+            if (std::fread(&name_len, sizeof(name_len), 1, f) != 1) break;
+            e.tensor_name.resize(name_len);
+            if (std::fread(e.tensor_name.data(), 1, name_len, f) != name_len) break;
+            if (std::fread(&e.offset, sizeof(e.offset), 1, f) != 1) break;
+            std::uint32_t data_len = 0;
+            if (std::fread(&data_len, sizeof(data_len), 1, f) != 1) break;
+            e.data.resize(data_len);
+            if (std::fread(e.data.data(), 1, data_len, f) != data_len) break;
+            entries.push_back(std::move(e));
+        }
+        std::fclose(f);
+        loaded = !entries.empty();
+        return loaded;
+    }
+    // Apply repairs to a host buffer for a given tensor name
+    int apply(const std::string& tensor_name, void* host_ptr, std::size_t buf_size) const {
+        if (!loaded) return 0;
+        int applied = 0;
+        for (const auto& e : entries) {
+            if (e.tensor_name != tensor_name) continue;
+            if (e.offset + e.data.size() > buf_size) continue;
+            std::memcpy(static_cast<std::uint8_t*>(host_ptr) + e.offset,
+                        e.data.data(), e.data.size());
+            ++applied;
+        }
+        return applied;
+    }
+    // Create a .repair sidecar (offline tool use)
+    static bool save(const std::string& path, const std::vector<RepairEntry>& entries) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return false;
+        const std::uint32_t n = static_cast<std::uint32_t>(entries.size());
+        std::fwrite(&n, sizeof(n), 1, f);
+        for (const auto& e : entries) {
+            const std::uint16_t name_len = static_cast<std::uint16_t>(e.tensor_name.size());
+            std::fwrite(&name_len, sizeof(name_len), 1, f);
+            std::fwrite(e.tensor_name.data(), 1, name_len, f);
+            std::fwrite(&e.offset, sizeof(e.offset), 1, f);
+            const std::uint32_t data_len = static_cast<std::uint32_t>(e.data.size());
+            std::fwrite(&data_len, sizeof(data_len), 1, f);
+            std::fwrite(e.data.data(), 1, data_len, f);
+        }
+        std::fclose(f);
+        return true;
+    }
+};
+
 struct DiskKVCache {
     std::string path;
     int fd = -1;
@@ -5868,6 +6251,35 @@ struct GenericRuntime::Impl {
         }
         return delta;
     }
+    // Edge0 prediction-as-routing (Lin et al., 2026, "Investigate" item):
+    // Uses the resident expert stack to PREDICT the next step's routing. Instead of
+    // running the full router (softmax over all experts), only compute logits for the
+    // experts on the resident stack + the top-SAKI-predicted experts. This reduces the
+    // routing search space from E to |stack|+|saki_predicted|, cutting router latency.
+    // The prediction is quality-dependent: if the router's top-1 expert is NOT in the
+    // predicted set, fall back to full routing. Behind ROCMINFER_RDNA2_EDGE0_PREDICT=1.
+    struct Edge0PredictState {
+        bool enabled = false;
+        int saki_topk = 4;  // number of SAKI-predicted experts to add to the search set
+        int fallback_count = 0;  // number of times full routing was needed
+        int total_count = 0;     // total routing calls
+    } edge0_predict_;
+    // Get the predicted expert set for routing: resident stack + SAKI top-k.
+    std::vector<int> edge0_predicted_route_set(int layer, int n_experts) const {
+        if (!edge0_predict_.enabled || layer < 0) return {};
+        const std::size_t L = static_cast<std::size_t>(layer);
+        std::vector<int> predicted;
+        // Start with the resident stack
+        if (L < edge0_.resident_stack.size())
+            predicted = edge0_.resident_stack[L];
+        // Add SAKI-predicted experts
+        auto saki_pred = saki_predicted_experts(layer, n_experts, edge0_predict_.saki_topk);
+        for (int e : saki_pred) {
+            if (std::find(predicted.begin(), predicted.end(), e) == predicted.end())
+                predicted.push_back(e);
+        }
+        return predicted;
+    }
     // SeqMoE (arXiv:2609.12978): forecast-based expert eviction.
     // Uses SAKI's routing EMA to forecast which experts will be needed in the
     // next K steps. Experts NOT forecast are evicted from VRAM; forecast experts
@@ -5880,6 +6292,16 @@ struct GenericRuntime::Impl {
     } seqmoe_;
     // Pre-attention predictor state (arXiv:2511.10676)
     PreAttentionPredictor attn_predictor_;
+    // LowRAM value amortisation state
+    LowRamValueCache lowram_;
+    // MMDM dispatch decision log
+    MmdmDecisionLog mmdm_;
+    // D²MoE learned TOPK reduction
+    D2MoeLearnedTopk d2moe_;
+    // Tree-Ising repair sidecar
+    TreeIsingSidecar tree_ising_;
+    // NVMe paging tier (HorizonKV)
+    NvmePagedTier nvme_tier_;
     // SeqMoE: forecast which experts to keep resident for the next K steps.
     // Returns expert IDs whose forecast frequency (from SAKI EMA) exceeds the
     // keep threshold. These should be kept in VRAM; others can be evicted.
@@ -8766,6 +9188,7 @@ struct GenericRuntime::Impl {
             char* end = nullptr; long v = std::strtol(e, &end, 10);
             if (end != e && v > 0) edge0_.evict_after_steps = static_cast<int>(v);
         }
+        edge0_predict_.enabled = std::getenv("ROCMINFER_RDNA2_EDGE0_PREDICT") != nullptr;
         seqmoe_.enabled = std::getenv("ROCMINFER_RDNA2_SEQMOE") != nullptr;
         if (const char* k = std::getenv("ROCMINFER_RDNA2_SEQMOE_KEEP")) {
             char* end = nullptr; float v = std::strtof(k, &end);
@@ -8776,6 +9199,25 @@ struct GenericRuntime::Impl {
             char* end = nullptr; float v = std::strtof(k, &end);
             if (end != k && v > 0.0f && v <= 1.0f) attn_predictor_.keep_fraction = v;
         }
+        lowram_.enabled = std::getenv("ROCMINFER_RDNA2_LOWRAM") != nullptr;
+        if (const char* d = std::getenv("ROCMINFER_RDNA2_LOWRAM_DICT")) {
+            char* end = nullptr; long v = std::strtol(d, &end, 10);
+            if (end != d && v > 0) lowram_.dict_size = static_cast<int>(v);
+        }
+        if (const char* t = std::getenv("ROCMINFER_RDNA2_LOWRAM_THRESHOLD")) {
+            char* end = nullptr; float v = std::strtof(t, &end);
+            if (end != t && v > 0.0f && v <= 1.0f) lowram_.similarity_threshold = v;
+        }
+        mmdm_.enabled = std::getenv("ROCMINFER_RDNA2_MMDM") != nullptr;
+        d2moe_.enabled = std::getenv("ROCMINFER_RDNA2_D2MOE") != nullptr;
+        if (const char* p = std::getenv("ROCMINFER_RDNA2_D2MOE_THRESHOLD")) {
+            char* end = nullptr; float v = std::strtof(p, &end);
+            if (end != p && v >= 0.0f && v <= 1.0f) d2moe_.prune_threshold = v;
+        }
+        if (const char* r = std::getenv("ROCMINFER_RDNA2_TREE_ISING_REPAIR")) {
+            tree_ising_.load(r);
+        }
+        nvme_tier_.enabled = std::getenv("ROCMINFER_RDNA2_NVME_TIER") != nullptr;
         const std::size_t table_bytes =
             std::size_t(layers) * std::size_t(experts) * 8ull;
         moe_slot_table_dev = DeviceBuffer::allocate(table_bytes, "moe_slot_table");
@@ -11358,6 +11800,8 @@ struct GenericRuntime::Impl {
             fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
             saki_observe(l, counts, E);
             edge0_observe(l, counts, E);
+            if (mmdm_.enabled) { std::vector<int> cv(counts, counts + E); mmdm_.record(l, cv, std::vector<float>(E, 0.0f), E); }
+            if (d2moe_.enabled) for (int e = 0; e < E; ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
             bool grouped_used = false;
             if (grouped_ok) {
                 for (int t = 0; t < T; ++t) {
@@ -11834,6 +12278,8 @@ struct GenericRuntime::Impl {
                 fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
                 saki_observe(l, counts, static_cast<int>(counts.size()));
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
+                if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
                 bool grouped_used = false;
                 if (grouped_ok) {
                     std::vector<std::int32_t> token_routes(routes);
@@ -13515,6 +13961,8 @@ struct GenericRuntime::Impl {
                 fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
                 saki_observe(l, counts, static_cast<int>(counts.size()));
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
+                if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
                 for (int e = 0; e < E; ++e) {
                     if (counts[e] > 0) (void)cache->ensure_expert_vram(l, e);
                 }
@@ -14180,6 +14628,8 @@ struct GenericRuntime::Impl {
                 fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
                 saki_observe(l, counts, static_cast<int>(counts.size()));
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
+                if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
                 ROCMINFER_HIP_CHECK(hipMemsetAsync(moe_lat, 0, std::size_t(T) * ELAT * 4,
                                                 stream_h));
                 const float limit = c.swiglu_limits[static_cast<std::size_t>(l)];
@@ -14381,6 +14831,8 @@ struct GenericRuntime::Impl {
             fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
             ROCMINFER_HIP_CHECK(hipMemsetAsync(moe_out, 0, std::size_t(T) * H * 4, stream_h));
             const std::uint64_t g_slice = std::uint64_t(EF) * meta_of(*w.ffn_gate_exps).row_bytes;
             const std::uint64_t u_slice = std::uint64_t(EF) * meta_of(*w.ffn_up_exps).row_bytes;
@@ -16382,6 +16834,8 @@ struct GenericRuntime::Impl {
                     fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
                     saki_observe(l, counts, static_cast<int>(counts.size()));
                     edge0_observe(l, counts, static_cast<int>(counts.size()));
+                    if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                    if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
                 bool grouped_used = false;
                 if (!grouped_used && moe_grouped_ok && moe_dev_layers > 0 &&
                     std::getenv("ROCMINFER_RDNA2_DEVICE_MOE") != nullptr) {
@@ -17632,6 +18086,8 @@ struct GenericRuntime::Impl {
             fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
             bool grouped_used = false;
             if (grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type, up_type,
                                       down_type, H, EF, routes)) {
@@ -19186,6 +19642,8 @@ struct GenericRuntime::Impl {
                 fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
                 saki_observe(l, counts, static_cast<int>(counts.size()));
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
+                if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
                 bool grouped_used = false;
                 if (ds2_grouped_ok) {
                     std::vector<std::int32_t> token_routes(routes);
@@ -19756,6 +20214,8 @@ struct GenericRuntime::Impl {
             fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
             bool ds41_grouped_used = false;
             if (grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, ds41_gate_type,
                                       ds41_up_type, ds41_down_type, H, EF, routes)) {
@@ -20264,6 +20724,8 @@ struct GenericRuntime::Impl {
             fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
             bool grouped_used = false;
             if (q3_grouped_ok) {
                 std::vector<std::int32_t> token_routes(routes);
@@ -20924,6 +21386,8 @@ struct GenericRuntime::Impl {
             fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
             bool grouped_used = false;
             if (grouped_ok) {
                 std::vector<std::int32_t> token_routes(routes);

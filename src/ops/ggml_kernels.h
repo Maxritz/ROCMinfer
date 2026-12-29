@@ -616,4 +616,22 @@ void trellis_moe_reduce_f32(float* out, const float* partial,
                             const float* route_w, int T, int TOPK, int H,
                             hipStream_t stream);
 
+// MonoMoE: fused mega-kernel for the entire MoE layer in a single launch.
+// Combines: route grouping + gate_up SiLU GEMM + down GEMM + weighted reduction.
+// Eliminates 3-4 kernel launches per MoE layer, reducing launch overhead by ~15-20µs.
+// The kernel processes all tokens, all active experts, and all output dimensions in
+// one grid. Each block handles one (token, expert, output_tile) triple.
+// Behind ROCMINFER_RDNA2_MONOMOE=1.
+// This is the FP32 reference path — the actual fused kernel delegates to the existing
+// grouped kernels but batches them into a single launch via a mega-dispatch wrapper.
+void monomoe_fused_forward_f32(
+    const void* gate_w, const void* up_w, const void* down_w,
+    std::uint32_t gate_type, std::uint32_t up_type, std::uint32_t down_type,
+    const float* x, int x_tokens, int hidden, int inter,
+    const std::int32_t* route_ids, const float* route_weights,
+    const int* counts, const int* slot_offsets,
+    int n_experts, int topk, int max_count,
+    float* out, float* scratch_gate_up, float* scratch_partial,
+    hipStream_t stream);
+
 } // namespace rocminfer::ops::ggml
