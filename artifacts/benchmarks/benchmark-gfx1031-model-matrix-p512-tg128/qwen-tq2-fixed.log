@@ -1,0 +1,4 @@
+MODEL=D:\qwen-tq2-fixed.gguf BYTES=1377554400 START=2026-12-29T08:03:03.4817238+05:30
+--- STDOUT ---
+--- STDERR ---
+ERROR: missing GGUF metadata key 'tokenizer.ggml.tokens'

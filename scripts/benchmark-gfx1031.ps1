@@ -3,7 +3,7 @@ param(
     [string] $Model,
 
     [string] $Runner = (Join-Path $PSScriptRoot '..\build-clean-ninja\rocminfer_run.exe'),
-    [string] $OutputDirectory = (Join-Path $PSScriptRoot '..\benchmark-gfx1031'),
+    [string] $OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\benchmarks\benchmark-gfx1031'),
     [int[]] $PromptLengths = @(32, 128, 512, 1024, 2048, 4096),
     [int[]] $DecodeLengths = @(128, 256, 512),
     [int] $PrefillContext = 8192,

@@ -1,0 +1,3 @@
+"model","size_bytes","status","exit_code","seconds","log"
+"D:\ThinkingCap-Qwen3.6-27B-Q4_K_M.gguf","16810713056","ok","0","286.67","C:\Users\rr\Desktop\ROCMinfer\benchmark-gfx1031-model-matrix-qwen36-chat-decode\ThinkingCap-Qwen3.6-27B-Q4_K_M.log"
+"E:\Qwen_Qwen3.6-35B-A3B-Q4_K_L.gguf","22662526592","ok","0","17.23","C:\Users\rr\Desktop\ROCMinfer\benchmark-gfx1031-model-matrix-qwen36-chat-decode\Qwen_Qwen3.6-35B-A3B-Q4_K_L.log"

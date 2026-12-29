@@ -8,6 +8,10 @@ source of truth; the engine does not require CUDA, dequantized weight sidecars,
 or lossy routing changes. Every optimization is measured before/after on the
 same workload and verified with identical greedy IDs before merging.
 
+For a consolidated review map, CPU-only test guidance, and the ready-to-paste
+Arena.ai audit prompt, see [`docs/CPU_ONLY_AGENT_PACKET.md`](docs/CPU_ONLY_AGENT_PACKET.md).
+Benchmark logs and JSONL traces are organized under [`artifacts/`](artifacts/README.md).
+
 ---
 
 ## Platform

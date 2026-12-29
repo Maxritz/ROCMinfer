@@ -1,0 +1,1 @@
+gc_alloc_ex:33649 try growth datafile to 384 pages (+128), pending-txnid 28, gc-reclaiming detent 27 (syncpoint steady.27, oldest-reader cached 27 rescan 27 +0)

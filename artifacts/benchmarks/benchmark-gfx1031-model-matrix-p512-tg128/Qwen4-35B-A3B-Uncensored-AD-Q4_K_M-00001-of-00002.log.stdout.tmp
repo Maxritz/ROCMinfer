@@ -1,0 +1,15 @@
+module=rdna2_generic architecture=qwen4exp path=E:\Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf shards=2 tensors=912 max_context=2048 prefill_chunk=512 effective_chunk=512 vram_weight_cache_mib=3503 host_expert_cache_mib=8192 query_plan_seconds=0 layers=40 mtp=1 df2=0 df2_active=0 df2_taps=0 df2_block=0 df2_vram_mib=0 hidden=2048 hc_streams=4 hc_rank=256 heads=16 kv_heads=2 gdn_layers=30 qsa_layers=10 experts=256 top_k=8 expert_ff=512 vocab=248320 ple_layer=1 ple_table_rows=160003584 kv_int8=0 kv_rot=0 kv_rot_mode=off kv_rot4=0 kv_rot8=0 kv_nvfp4=0 kv_flagrot=0 kv_flagrot_qw=0 kv_saw_int4=0 kv_qjl=0 kv_kvlinc=0 kv_kvlinc_qjl=0 kv_rot_kbits=0 kv_rot_vbits=0 kv_paged=0 kv_paged_rot=0 kv_tpp=2 kv_segments_used=0 kv_pool_bytes=0 kernel_policy=a16-fp32 moe_route=fp32 a8_x2=0 q8_tiled=1 cache_slots=542 pinned_slots=2470 cache_budget_mib=3503 host_cache_slots=4293 host_cache_budget_mib=8191 host_cache_budget_cfg_mib=8192 kv_host=0 kv_bytes=112066560 workspace_bytes=392179712 weight_uploads=0 weight_hits=0 weight_upload_bytes=0 host_cache_misses=0 host_cache_hits=0 host_cache_read_bytes=0 host_cache_filled_slots=0 warm_start_host_experts=0 warm_start_host_bytes=0 host_slab_bytes=0 host_slab_allocs=0 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0 vram_prefetch_count=0 vram_prefetch_bytes=0 route_syncs=0 route_sync_ms=0 route_dispatch_ms=0 spec_batches=0 spec_verified=0 spec_accepted=0 route_coverage=0/0 route_coverage_dec=0/0 prefix_blocks=0 prefix_block_bytes=0 bpw_experts=5.17175 bpw_other=8.87151 bpw_embd=5.65472 bpw_total=5.47257 params_b=56.3767 experts_gb=21.3448 other_gb=1.95736 embd_gb=15.2635--- prompt ---
+benchmark
+--- output ---
+= 100;
+    var b = 50;
+    var c = a + b;
+    console.log(c); // 150
+}
+
+main();
+```
+
+### 3.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+ids: 28 220 16 15 15 26 198 262 737 292 283 220 20 15 26 198 262 737 272 283 264 478 292 26 198 262 2263 1607 1290 1174 434 220 16 20 15 198 92 271 3689 2061 198 71093 271 13962 220 18 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17 13 17
+prefill 39.8 tok/s  decode 15.50 tok/s  (512 + 128 tokens, 1 measured run)

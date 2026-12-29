@@ -1,0 +1,28 @@
+module=rdna2_generic architecture=llama path=D:\Llama-3.2-1B-Instruct-Q8_0.gguf shards=1 tensors=147 max_context=512 prefill_chunk=512 effective_chunk=512 vram_weight_cache_mib=1380 host_expert_cache_mib=0 query_plan_seconds=0 layers=16 hidden=2048 inter=8192 heads=32 kv_heads=8 head_dim=64 rope_dim=64 vocab=128256 kernel_policy=a8-dot4-q8-family moe_route=i8-dot4 a8_x2=0 q8_tiled=1 cache_slots=0 pinned_slots=1252 cache_budget_mib=1380 host_cache_slots=0 host_cache_budget_mib=0 host_cache_budget_cfg_mib=7749 kv_rot=0 kv_rot_mode=off kv_rot4=0 kv_rot8=0 kv_nvfp4=0 kv_flagrot=0 kv_flagrot_qw=0 kv_saw_int4=0 kv_qjl=0 kv_kvlinc=0 kv_kvlinc_qjl=0 kv_rot_kbits=0 kv_rot_vbits=0 kv_host=0 kv_bytes=16777216 workspace_bytes=111058944 weight_uploads=0 weight_hits=0 weight_upload_bytes=0 host_cache_misses=0 host_cache_hits=0 host_cache_read_bytes=0 host_cache_filled_slots=0 warm_start_host_experts=0 warm_start_host_bytes=0 host_slab_bytes=0 host_slab_allocs=0 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0 vram_prefetch_count=0 vram_prefetch_bytes=0 route_syncs=0 route_sync_ms=0 route_dispatch_ms=0 spec_batches=0 spec_verified=0 spec_accepted=0 route_coverage=0/0 route_coverage_dec=0/0 prefix_blocks=0 prefix_block_bytes=0 bpw_experts=0 bpw_other=8.5017 bpw_embd=8.50015 bpw_total=8.50129 params_b=1.23581 experts_gb=0 other_gb=0.962855 embd_gb=0.350396--- prompt ---
+benchmark
+--- output ---
+Tags, and Subtags. The following is a simple example of how to use the `get_tags` method to get the tags of a given object:
+
+```python
+class Tag:
+    def __init__(self, name):
+        self.name = name
+
+    def get_tags(self):
+        return [self.name]
+
+# Create a Tag object
+tag = Tag("tag1")
+
+# Get the tags of the tag object
+tags = tag.get_tags()
+
+# Print the tags
+print(tags)  # Output: ['tag1']
+```
+
+### Using the `__dict__` attribute
+
+The `__dict__` attribute is
+ids: 16309 11 323 3804 14412 13 578 2768 374 264 4382 3187 315 1268 311 1005 279 1595 456 16735 63 1749 311 636 279 9681 315 264 2728 1665 1473 74694 12958 198 1058 12633 512 262 711 1328 2381 3889 726 11 836 997 286 659 2710 284 836 271 262 711 636 16735 1214 997 286 471 510 726 2710 2595 2 4324 264 12633 1665 198 4681 284 12633 446 4681 16 5240 2 2175 279 9681 315 279 4877 1665 198 14412 284 4877 673 16735 2892 2 8377 279 9681 198 1374 58313 8 220 674 9442 25 2570 4681 16 4532 14196 19884 14711 12362 279 1595 565 8644 565 63 7180 271 791 1595 565 8644 565 63 7180 374
+prefill 170.8 tok/s  decode 221.03 tok/s  (5 + 640 tokens, 5 measured runs)

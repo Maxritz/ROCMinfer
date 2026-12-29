@@ -1,0 +1,4 @@
+MODEL=E:\Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf BYTES=1257892896 START=2026-12-29T08:02:55.0956071+05:30
+--- STDOUT ---
+--- STDERR ---
+ERROR: GenericRuntime: architecture 'dflash' is not supported by this runtime

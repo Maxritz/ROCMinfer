@@ -1,0 +1,20 @@
+MODEL=E:\Flint-v1.1-abliterated-Mix-22G-loom.gguf BYTES=22303945920 START=2026-12-29T08:29:52.1674636+05:30
+--- STDOUT ---
+module=rdna2_generic architecture=flint path=E:\Flint-v1.1-abliterated-Mix-22G-loom.gguf shards=1 tensors=779 max_context=2048 prefill_chunk=512 effective_chunk=512 vram_weight_cache_mib=5286 host_expert_cache_mib=8192 query_plan_seconds=0 layers=49 hidden=2048 inter=6144 heads=32 kv_heads=4 head_dim=128 dense_blocks=2 full_layers=14 rope_layers=35 sliding_window=513 vocab=150144 experts=256 top_k=6 expert_ff=512 shared_ff=1024 kv_bytes=150470656 workspace_bytes=108138496 kernel_policy=a16-fp32 moe_route=fp32 a8_x2=0 q8_tiled=1 cache_slots=2254 pinned_slots=1630 cache_budget_mib=5286 host_cache_slots=5021 host_cache_budget_mib=8190 host_cache_budget_cfg_mib=8192 kv_rot=0 kv_rot_mode=off kv_rot4=0 kv_rot8=0 kv_nvfp4=0 kv_flagrot=0 kv_flagrot_qw=0 kv_saw_int4=0 kv_qjl=0 kv_kvlinc=0 kv_kvlinc_qjl=0 kv_rot_kbits=0 kv_rot_vbits=0 kv_host=0 kv_bytes=150470656 workspace_bytes=108138496 weight_uploads=0 weight_hits=0 weight_upload_bytes=0 host_cache_misses=0 host_cache_hits=0 host_cache_read_bytes=216719360 host_cache_filled_slots=128 warm_start_host_experts=128 warm_start_host_bytes=216719360 host_slab_bytes=1286733824 host_slab_allocs=47 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0 vram_prefetch_count=0 vram_prefetch_bytes=0 route_syncs=0 route_sync_ms=0 route_dispatch_ms=0 spec_batches=0 spec_verified=0 spec_accepted=0 route_coverage=0/0 route_coverage_dec=0/0 prefix_blocks=0 prefix_block_bytes=0 bpw_experts=4.35151 bpw_other=6.80825 bpw_embd=7.30128 bpw_total=4.48376 params_b=39.7853 experts_gb=20.5877 other_gb=0.774315 embd_gb=0.936419--- prompt ---
+benchmark
+--- output ---
+ t
+
+
+
+</arg_value><think>We need answer user. Need parse prompt? It seems user provided a long string of characters maybe encoded? Need infer task? The prompt is weird: " #$%&( )*... " etc. Maybe it's a puzzle? Need understand. The user message contains a bunch of symbols and text? It might be a "copilot" style? Need respond? Need identify request? Maybe they want decode? Let's inspect.
+
+The user message starts with " #$%&( )*..."? Actually entire message is a block of characters, maybe from some encoding? Need parse.
+
+Let's copy user content:
+
+```
+ #$%
+ids: 257 201 2182 150015 150006 1978 877 3087 1464 13 12917 6803 7783 30 799 4224 1464 3532 260 1223 1298 297 4883 6392 20280 30 12917 14867 4284 30 450 7783 332 15854 25 368 726 3 4 80801 129175 1410 368 3795 13 10962 1700 260 18814 30 12917 1936 13 450 1464 2737 4630 260 15067 297 12841 299 1688 30 799 1931 356 260 368 32942 23922 1 3048 30 12917 8455 30 12917 5762 2462 30 10962 676 1189 23737 30 13594 19590 346 630 1464 2737 7654 386 368 726 3 4 80801 129175 14427 30 29178 3672 2737 332 260 2672 297 4883 11 6392 497 840 12012 30 12917 6803 346 17606 3867 1464 2135 947 5872 726 3 4
+prefill 33.1 tok/s  decode 8.82 tok/s  (512 + 128 tokens, 1 measured run)
+--- STDERR ---

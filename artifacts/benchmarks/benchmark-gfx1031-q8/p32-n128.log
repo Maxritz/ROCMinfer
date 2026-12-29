@@ -1,0 +1,13 @@
+CASE=p32-n128 MODEL=D:\Llama-3.2-1B-Instruct-Q8_0.gguf RUNS=5 WARMUP=1 CONTEXT=2048 CHUNK=512 SEED_IDS=1..32
+module=rdna2_generic architecture=llama path=D:\Llama-3.2-1B-Instruct-Q8_0.gguf shards=1 tensors=147 max_context=2048 prefill_chunk=512 effective_chunk=512 vram_weight_cache_mib=1380 host_expert_cache_mib=0 query_plan_seconds=0 layers=16 hidden=2048 inter=8192 heads=32 kv_heads=8 head_dim=64 rope_dim=64 vocab=128256 kernel_policy=a8-dot4-q8-family moe_route=i8-dot4 a8_x2=0 q8_tiled=1 cache_slots=0 pinned_slots=1252 cache_budget_mib=1380 host_cache_slots=0 host_cache_budget_mib=0 host_cache_budget_cfg_mib=7727 kv_rot=0 kv_rot_mode=off kv_rot4=0 kv_rot8=0 kv_nvfp4=0 kv_flagrot=0 kv_flagrot_qw=0 kv_saw_int4=0 kv_qjl=0 kv_kvlinc=0 kv_kvlinc_qjl=0 kv_rot_kbits=0 kv_rot_vbits=0 kv_host=0 kv_bytes=67108864 workspace_bytes=111058944 weight_uploads=0 weight_hits=0 weight_upload_bytes=0 host_cache_misses=0 host_cache_hits=0 host_cache_read_bytes=0 host_cache_filled_slots=0 warm_start_host_experts=0 warm_start_host_bytes=0 host_slab_bytes=0 host_slab_allocs=0 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0 vram_prefetch_count=0 vram_prefetch_bytes=0 route_syncs=0 route_sync_ms=0 route_dispatch_ms=0 spec_batches=0 spec_verified=0 spec_accepted=0 route_coverage=0/0 route_coverage_dec=0/0 prefix_blocks=0 prefix_block_bytes=0 bpw_experts=0 bpw_other=8.5017 bpw_embd=8.50015 bpw_total=8.50129 params_b=1.23581 experts_gb=0 other_gb=0.962855 embd_gb=0.350396--- prompt ---
+benchmark
+--- output ---
+$B%$C$D%$E%F%G%H%I%J%K%L%M%N%O%P%Q%R%S%T%U%V%W%X%Y%Z
+
+## Step 1: Understand the problem
+The problem is asking us to identify the most common words in a given text. We are given a text and asked to find the top 10 most common words in the text.
+
+## Step 2: Choose a method
+To solve this problem, we can use a simple method called "word frequency analysis". This involves counting the
+ids: 3 33 4 3 34 3 35 4 3 36 4 37 4 38 4 39 4 40 4 41 4 42 4 43 4 44 4 45 4 46 4 47 4 48 4 49 4 50 4 51 4 52 4 53 4 54 4 55 4 56 4 57 271 567 15166 220 16 25 71994 279 3575 198 791 3575 374 10371 603 311 10765 279 1455 4279 4339 304 264 2728 1495 13 1226 527 2728 264 1495 323 4691 311 1505 279 1948 220 605 1455 4279 4339 304 279 1495 382 567 15166 220 17 25 22991 264 1749 198 1271 11886 420 3575 11 584 649 1005 264 4382 1749 2663 330 1178 11900 6492 3343 1115 18065 26060 279
+prefill 3274.6 tok/s  decode 217.18 tok/s  (160 + 640 tokens, 5 measured runs)

@@ -1,0 +1,19 @@
+module=rdna2_generic architecture=deepseek2 path=E:\DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf shards=1 tensors=377 max_context=2048 prefill_chunk=512 effective_chunk=512 vram_weight_cache_mib=5368 host_expert_cache_mib=8192 query_plan_seconds=0 layers=27 hidden=2048 heads=16 kv_rank=512 experts=64 top_k=6 expert_ff=1408 shared_ff=2816 vocab=102400 kernel_policy=a8-dot4-ds2-family moe_route=fp32 a8_x2=0 q8_tiled=1 cache_slots=863 pinned_slots=651 cache_budget_mib=5368 host_cache_slots=1499 host_cache_budget_mib=8187 host_cache_budget_cfg_mib=8192 kv_rot=0 kv_rot_mode=off kv_rot4=0 kv_rot8=0 kv_nvfp4=0 kv_flagrot=0 kv_flagrot_qw=0 kv_saw_int4=0 kv_qjl=0 kv_kvlinc=0 kv_kvlinc_qjl=0 kv_rot_kbits=0 kv_rot_vbits=0 kv_host=0 kv_bytes=63700992 workspace_bytes=227053568 weight_uploads=0 weight_hits=0 weight_upload_bytes=0 host_cache_misses=0 host_cache_hits=0 host_cache_read_bytes=148865024 host_cache_filled_slots=26 warm_start_host_experts=26 warm_start_host_bytes=148865024 host_slab_bytes=2381840384 host_slab_allocs=26 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0 vram_prefetch_count=0 vram_prefetch_bytes=0 route_syncs=0 route_sync_ms=0 route_dispatch_ms=0 spec_batches=0 spec_verified=0 spec_accepted=0 route_coverage=0/0 route_coverage_dec=0/0 prefix_blocks=0 prefix_block_bytes=0 bpw_experts=5.29487 bpw_other=4.92304 bpw_embd=5.31211 bpw_total=5.27702 params_b=15.7065 experts_gb=9.52736 other_gb=0.479353 embd_gb=0.353706--- prompt ---
+benchmark
+--- output ---
+¦e} 
+
+# This is a comment in Python
+# You can use comments to explain your code
+
+# Define a function
+def main():
+    # Print a message to the console
+    print("Hello, World!")
+
+# Call the function to execute the code
+if __name__ == "__main__":
+    main()
+
+ids: 99 68 92 207 185 185 2 1002 317 245 5283 279 12974 185 2 1257 481 938 6792 276 6716 520 2985 185 185 2 30482 245 1157 185 1558 1969 10935 185 300 1501 14931 245 3965 276 254 8470 185 300 3640 1198 17464 11 5427 87474 185 185 2 8906 254 1157 276 11654 254 2985 185 351 5589 1531 1442 2318 54581 5622 1442 2850 185 300 1969 826 185
+prefill 66.3 tok/s  decode 20.03 tok/s  (512 + 75 tokens, 1 measured run)

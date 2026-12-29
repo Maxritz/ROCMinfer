@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -40,7 +41,7 @@ int main(int argc, char** argv) {
                      "[--trace FILE] [--seed IDS] [--requant N] [--prompt-file FILE] "
                      "[--chat-template] [--chat-template-file FILE] [--tokenizer-model FILE] "
                      "[--temperature T] [--top-p P] [--top-k K] [--rng-seed N] "
-                     "[--ignore-stop-tokens]\n");
+                     "[--seed-repeat IDS COUNT] [--ignore-stop-tokens]\n");
         return 2;
     }
     EngineOptions opt;
@@ -117,6 +118,20 @@ int main(int argc, char** argv) {
             ignore_stop_tokens = true;
         } else if (a == "--seed" && i + 1 < argc) {
             seed_ids = parse_ids(next());
+        } else if (a == "--seed-repeat" && i + 2 < argc) {
+            const std::vector<int> pattern = parse_ids(next());
+            const int repeats = std::atoi(next());
+            if (pattern.empty() || repeats <= 0 ||
+                static_cast<std::size_t>(repeats) >
+                    std::numeric_limits<std::size_t>::max() / pattern.size()) {
+                std::fprintf(stderr,
+                             "--seed-repeat requires a non-empty IDS pattern and positive COUNT\n");
+                return 2;
+            }
+            seed_ids.clear();
+            seed_ids.reserve(pattern.size() * static_cast<std::size_t>(repeats));
+            for (int r = 0; r < repeats; ++r)
+                seed_ids.insert(seed_ids.end(), pattern.begin(), pattern.end());
         } else if (a == "--requant" && i + 1 < argc) {
             opt.requant_bits = std::atoi(next());
         } else if (a == "--trace" && i + 1 < argc) {

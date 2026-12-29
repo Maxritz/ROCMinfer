@@ -1,0 +1,49 @@
+[cache] vram_shared=0 slots=2671 pinned_bytes=1341317120 budget=6051573760 host_slots=4873 host_capacity=8589164544
+[cache] layer=0 slot_bytes=1671168 quota=127 pin=89 dyn=38 host_quota=182 hosts=256
+[cache] layer=1 slot_bytes=1974272 quota=91 pin=64 dyn=27 host_quota=146 hosts=256
+[cache] layer=2 slot_bytes=1974272 quota=82 pin=56 dyn=26 host_quota=137 hosts=256
+[cache] layer=3 slot_bytes=1671168 quota=75 pin=49 dyn=26 host_quota=130 hosts=256
+[cache] layer=4 slot_bytes=1671168 quota=70 pin=43 dyn=27 host_quota=125 hosts=256
+[cache] layer=5 slot_bytes=1671168 quota=60 pin=39 dyn=21 host_quota=115 hosts=256
+[cache] layer=6 slot_bytes=1974272 quota=58 pin=37 dyn=21 host_quota=114 hosts=256
+[cache] layer=7 slot_bytes=1671168 quota=59 pin=39 dyn=20 host_quota=115 hosts=256
+[cache] layer=8 slot_bytes=1671168 quota=54 pin=32 dyn=22 host_quota=109 hosts=256
+[cache] layer=9 slot_bytes=1671168 quota=63 pin=41 dyn=22 host_quota=118 hosts=256
+[cache] layer=10 slot_bytes=1974272 quota=62 pin=39 dyn=23 host_quota=117 hosts=256
+[cache] layer=11 slot_bytes=1671168 quota=69 pin=48 dyn=21 host_quota=124 hosts=256
+[cache] layer=12 slot_bytes=1671168 quota=57 pin=37 dyn=20 host_quota=112 hosts=256
+[cache] layer=13 slot_bytes=1671168 quota=51 pin=33 dyn=18 host_quota=106 hosts=256
+[cache] layer=14 slot_bytes=1974272 quota=55 pin=34 dyn=21 host_quota=110 hosts=256
+[cache] layer=15 slot_bytes=1671168 quota=58 pin=33 dyn=25 host_quota=113 hosts=256
+[cache] layer=16 slot_bytes=1671168 quota=57 pin=38 dyn=19 host_quota=112 hosts=256
+[cache] layer=17 slot_bytes=1671168 quota=61 pin=41 dyn=20 host_quota=116 hosts=256
+[cache] layer=18 slot_bytes=1974272 quota=58 pin=39 dyn=19 host_quota=113 hosts=256
+[cache] layer=19 slot_bytes=1671168 quota=59 pin=41 dyn=18 host_quota=114 hosts=256
+[cache] layer=20 slot_bytes=1671168 quota=56 pin=34 dyn=22 host_quota=111 hosts=256
+[cache] layer=21 slot_bytes=1671168 quota=57 pin=47 dyn=10 host_quota=112 hosts=256
+[cache] layer=22 slot_bytes=1671168 quota=77 pin=54 dyn=23 host_quota=132 hosts=256
+[cache] layer=23 slot_bytes=1671168 quota=85 pin=55 dyn=30 host_quota=140 hosts=256
+[cache] layer=24 slot_bytes=1671168 quota=67 pin=49 dyn=18 host_quota=122 hosts=256
+[cache] layer=25 slot_bytes=1671168 quota=76 pin=54 dyn=22 host_quota=131 hosts=256
+[cache] layer=26 slot_bytes=1974272 quota=63 pin=43 dyn=20 host_quota=118 hosts=256
+[cache] layer=27 slot_bytes=1671168 quota=66 pin=46 dyn=20 host_quota=121 hosts=256
+[cache] layer=28 slot_bytes=1671168 quota=67 pin=46 dyn=21 host_quota=122 hosts=256
+[cache] layer=29 slot_bytes=1671168 quota=63 pin=49 dyn=14 host_quota=118 hosts=256
+[cache] layer=30 slot_bytes=1974272 quota=53 pin=39 dyn=14 host_quota=108 hosts=256
+[cache] layer=31 slot_bytes=1974272 quota=54 pin=40 dyn=14 host_quota=109 hosts=256
+[cache] layer=32 slot_bytes=1671168 quota=64 pin=53 dyn=11 host_quota=119 hosts=256
+[cache] layer=33 slot_bytes=1671168 quota=63 pin=47 dyn=16 host_quota=118 hosts=256
+[cache] layer=34 slot_bytes=1974272 quota=56 pin=42 dyn=14 host_quota=111 hosts=256
+[cache] layer=35 slot_bytes=1671168 quota=62 pin=47 dyn=15 host_quota=117 hosts=256
+[cache] layer=36 slot_bytes=1671168 quota=67 pin=49 dyn=18 host_quota=122 hosts=256
+[cache] layer=37 slot_bytes=1671168 quota=72 pin=49 dyn=23 host_quota=127 hosts=256
+[cache] layer=38 slot_bytes=1974272 quota=85 pin=57 dyn=28 host_quota=140 hosts=256
+[cache] layer=39 slot_bytes=1974272 quota=92 pin=65 dyn=27 host_quota=147 hosts=256
+[cache] tiered=1 vram=4710256640 host=8589164544 layers=40
+[cache-final] uploads=732 hits=1190 misses=732 host_hits=602 host_misses=130 host_filled=803/4873 host_read_bytes=1411661824 host_slab_bytes=2223898624 host_slabs=79 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0
+module=rdna2_generic architecture=qwen35moe path=E:\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf shards=1 tensors=733 max_context=256 prefill_chunk=128 effective_chunk=128 vram_weight_cache_mib=5771 host_expert_cache_mib=8192 query_plan_seconds=0 layers=40 hidden=2048 heads=16 kv_heads=2 head_dim=256 rope_dim=64 gdn_layers=30 attn_layers=10 gdn_k_heads=16 gdn_v_heads=32 experts=256 top_k=8 expert_ff=512 shared_ff=512 nextn=0 vocab=248320 kernel_policy=a16-fp32 moe_route=fp32 a8_x2=0 q8_tiled=1 cache_slots=2671 pinned_slots=1279 cache_budget_mib=5771 host_cache_slots=4873 host_cache_budget_mib=8191 host_cache_budget_cfg_mib=8192 kv_rot=0 kv_rot_mode=off kv_rot4=0 kv_rot8=0 kv_nvfp4=0 kv_flagrot=0 kv_flagrot_qw=0 kv_saw_int4=0 kv_qjl=0 kv_kvlinc=0 kv_kvlinc_qjl=0 kv_rot_kbits=0 kv_rot_vbits=0 kv_host=0 kv_bytes=71106560 workspace_bytes=98316800 weight_uploads=0 weight_hits=0 weight_upload_bytes=0 host_cache_misses=0 host_cache_hits=0 host_cache_read_bytes=258244608 host_cache_filled_slots=148 warm_start_host_experts=148 warm_start_host_bytes=258244608 host_slab_bytes=1127743488 host_slab_allocs=40 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0 vram_prefetch_count=0 vram_prefetch_bytes=0 route_syncs=0 route_sync_ms=0 route_dispatch_ms=0 spec_batches=0 spec_verified=0 spec_accepted=0 route_coverage=0/0 route_coverage_dec=0/0 prefix_blocks=0 prefix_block_bytes=0 bpw_experts=4.48125 bpw_other=5.22203 bpw_embd=5.47035 bpw_total=4.54147 params_b=34.6606 experts_gb=18.0439 other_gb=0.879487 embd_gb=0.752861--- prompt ---
+Hello.
+--- output ---
+ I am
+ids: 353 1044
+prefill 2.8 tok/s  decode 7.15 tok/s  (4 + 4 tokens, 2 measured runs)

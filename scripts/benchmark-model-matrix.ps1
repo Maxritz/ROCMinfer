@@ -6,7 +6,7 @@ param(
     [switch] $ChatTemplate,
     [switch] $Trace,
     [string] $Runner = (Join-Path $PSScriptRoot '..\build-clean-ninja\rocminfer_run.exe'),
-    [string] $OutputDirectory = (Join-Path $PSScriptRoot ('..\benchmark-gfx1031-model-matrix-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))),
+    [string] $OutputDirectory = (Join-Path $PSScriptRoot ('..\artifacts\benchmarks\benchmark-gfx1031-model-matrix-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))),
     [int] $PromptLength = 512,
     [int] $DecodeLength = 128,
     [int] $Context = 2048,

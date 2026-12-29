@@ -1,0 +1,4 @@
+MODEL=E:\dspark-Inkling-2-Mini-Q8_0.gguf BYTES=503889952 START=2026-12-29T08:02:07.3782094+05:30
+--- STDOUT ---
+--- STDERR ---
+ERROR: GenericRuntime: architecture 'dflash' is not supported by this runtime

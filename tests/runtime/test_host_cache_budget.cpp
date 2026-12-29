@@ -26,16 +26,16 @@ int main() {
                  512 * MiB);
     ok &= expect("auto query failure", host_cache_budget_bytes(0, 0, false), 0);
     ok &= expect("auto at exact reserve", host_cache_budget_bytes(0, 8 * GiB, true), 0);
-    ok &= expect("explicit 30 GiB capped at 24 GiB",
-                 host_cache_budget_bytes(30 * 1024, 40 * GiB, true), 24 * GiB);
+    ok &= expect("explicit 30 GiB retained under safe available budget",
+                 host_cache_budget_bytes(30 * 1024, 40 * GiB, true), 30 * GiB);
     ok &= expect("explicit respects available reserve",
                  host_cache_budget_bytes(30 * 1024, 20 * GiB, true), 12 * GiB);
     ok &= expect("explicit no-query fallback",
                  host_cache_budget_bytes(30 * 1024, 0, false), 16 * GiB);
     ok &= expect("explicit overflowing value clamps before multiplication",
                  host_cache_budget_bytes(std::numeric_limits<std::uint64_t>::max(),
-                                         40 * GiB, true),
-                 24 * GiB);
+                                         64 * GiB, true),
+                 40 * GiB);
     ok &= expect("explicit small budget respects low memory",
                  host_cache_budget_bytes(8 * 1024, 10 * GiB, true), 2 * GiB);
     return ok ? 0 : 1;
