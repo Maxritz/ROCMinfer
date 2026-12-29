@@ -204,7 +204,12 @@ struct Rdna2Engine::Impl {
 
         const std::string arch =
             gguf.value("general.architecture").require_string("general.architecture");
+        // The registered Bonsai-2B engine is HIP-only; under the Vulkan
+        // backend the same file runs through the generic qwen35 path
+        // (qwen35d_forward_chunk_vulkan accepts the block-512 two-table
+        // Prism rotation form).
         const bool qwen35_registered_2b =
+            !vulkan_backend_enabled() &&
             families::family_kind(arch) == families::FamilyKind::qwen35 && gguf.contains("qwen35.block_count") &&
             gguf.value("qwen35.block_count").require_u64("qwen35.block_count") == 24 &&
             gguf.contains("qwen35.embedding_length") &&

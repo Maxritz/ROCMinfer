@@ -25,8 +25,20 @@ struct RuntimeFacts {
     std::uint32_t driver_version = 0;
     std::uint32_t subgroup_size = 0;
     bool unified_memory = false;
+    bool discrete = false; // VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
     std::uint64_t local_heap_bytes = 0;
     std::string allocator_mode;
+    std::uint32_t api_requested = 0;
+    std::uint32_t max_storage_buffer_range = 0;
+    std::uint64_t max_memory_allocation_size = 0;
+    std::uint32_t max_workgroup_invocations = 0;
+    std::uint32_t max_compute_shared = 0;
+    bool feat_shader_float16 = false;
+    bool feat_shader_int8 = false;
+    bool feat_integer_dot_product = false;
+    bool ext_cooperative_matrix = false;
+    bool coop_matrix_usable_shape = false;
+    int coop_matrix_policy = 0; // 0=auto, 1=off, 2=on (vk_device.h CoopMatrixPolicy)
 };
 
 // A reference-counted tensor allocation. Cheap to copy; released when the

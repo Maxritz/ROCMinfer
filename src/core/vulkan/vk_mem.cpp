@@ -120,6 +120,16 @@ MemView Allocator::allocate(VkDeviceSize bytes, bool prefer_local, const char* l
         return v;
     }
 
+    // One allocation cannot exceed the driver's single-allocation cap
+    // (probed maxMemoryAllocationSize; the weight pool on a discrete GPU
+    // is the usual victim). Fail with the numbers, not a bare VkResult.
+    const VkDeviceSize max_alloc = dev_.info().max_memory_allocation_size;
+    if (max_alloc != 0 && aligned > max_alloc)
+        die(std::string("single allocation of ") + std::to_string(aligned) +
+            " B exceeds device maxMemoryAllocationSize " + std::to_string(max_alloc) +
+            " B (label '" + (label ? label : "") +
+            "'); lower the VRAM/weight budget or pick another device");
+
     // No fit: allocate a new block of the primary type sized max(kBlockBytes, aligned).
     Block& b = new_block(std::max(kBlockBytes, aligned), primary_type, want_local, label);
     live_bytes_ += aligned;

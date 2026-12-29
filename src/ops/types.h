@@ -34,6 +34,7 @@ enum class GgmlType : std::uint32_t {
     TQ2_0 = 35,
     MXFP4 = 39,
     NVFP4 = 40,
+    Q1_0 = 41,
     Q2_0 = 42,
     // ROCm-internal packed layouts produced by this engine.
     Q4_0_ROCMFP4 = 100,
@@ -47,6 +48,8 @@ enum class GgmlType : std::uint32_t {
     IQ2_XS_128 = 117,
     PQ2_0 = 142,
     PTQ1_0 = 143,
+    PQ1_0 = 144,
+    PQ2_0M = 145,
     Q4_K_NATIVE = 150,
 };
 

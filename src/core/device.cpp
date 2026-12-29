@@ -69,14 +69,12 @@ Device::Device(int device_id) : id_(device_id) {
         // iGPUs): DeviceBuffer::data() must be host-addressable.
         vk::Runtime& rt = vk::Runtime::init();
         const vk::RuntimeFacts& vf = rt.facts();
-        if (!vf.unified_memory)
-            throw std::runtime_error(
-                "Vulkan backend (v1) requires unified memory (a "
-                "DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT heap, e.g. Intel Arc "
-                "iGPU) but '" +
-                vf.device_name +
-                "' has none. Unset ROCMINFER_VULKAN_BACKEND to use the HIP "
-                "path, or set ROCMINFER_VK_DEVICE to a unified-memory device.");
+        // Discrete GPUs (RX 9070 XT) are first-class: activations live in a
+        // host-visible coherent type (BAR/ReBAR on discrete AMD), the weight
+        // pool in device-local VRAM (DeviceBuffer::allocate_local). A device
+        // with no host-visible coherent type at all cannot back the
+        // host-addressable activation buffers this engine expects.
+        (void)rt;
         facts_.device = 0;
         facts_.name = vf.device_name;
         facts_.gfx = "vulkan";
@@ -89,8 +87,8 @@ Device::Device(int device_id) : id_(device_id) {
         facts_.vram_total = vf.local_heap_bytes ? vf.local_heap_bytes : (8ull << 30);
         facts_.vram_free = facts_.vram_total;
         facts_.l2_bytes = 0;
-        facts_.shared_block_bytes = 0;
-        facts_.max_threads_block = 0;
+        facts_.shared_block_bytes = int(vf.max_compute_shared);
+        facts_.max_threads_block = int(vf.max_workgroup_invocations);
         facts_.regs_block = 0;
         facts_.can_map_host = true;
         facts_.cooperative_launch = false;
@@ -252,19 +250,49 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
     b.bytes_ = bytes;
     if (bytes) {
         if (vulkan_backend_enabled()) {
-            // Vulkan backend: sub-allocate from the Vulkan allocator over
-            // unified memory; ptr_ is the persistently mapped host pointer.
+            // Vulkan backend: host-mapped sub-allocation. prefer_local=false
+            // selects the HOST_VISIBLE|HOST_COHERENT type — the unified type
+            // on UMA devices, the BAR/ReBAR type on discrete GPUs (9070 XT).
+            // ptr_ stays a usable host pointer for the host fallback kernels
+            // and staging writes. Weight-pool storage uses allocate_local().
             vk::Runtime& rt = vk::Runtime::init();
-            vk::MemView view = rt.allocator().allocate(bytes, true, label);
+            vk::MemView view = rt.allocator().allocate(bytes, false, label);
             if (!view.mapped)
                 throw std::runtime_error(
-                    "Vulkan backend: allocation is not host-mapped (requires a "
-                    "DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT memory type, e.g. "
-                    "Intel Arc iGPU unified memory)");
+                    "Vulkan backend: allocation is not host-mapped (no "
+                    "HOST_VISIBLE|HOST_COHERENT memory type on this device)");
             b.vk_buf_ = std::make_shared<vk::Buffer>(&rt.allocator(), view);
             b.ptr_ = view.mapped;
         } else if (sync_backend()) {
             // CPU backend: aligned host allocation (64-byte for AVX2 alignment).
+            b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
+            if (!b.ptr_) throw std::runtime_error("CPU backend: allocation failed");
+        } else {
+            ROCMINFER_HIP_CHECK(hipMalloc(&b.ptr_, bytes));
+        }
+    }
+    g_alloc_calls.fetch_add(1, std::memory_order_relaxed);
+    g_alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    g_alloc_live.fetch_add(1, std::memory_order_relaxed);
+    g_alloc_live_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    return b;
+}
+DeviceBuffer DeviceBuffer::allocate_local(std::size_t bytes, const char* label) {
+    DeviceBuffer b;
+    b.label_ = label ? label : "";
+    b.bytes_ = bytes;
+    if (bytes) {
+        if (vulkan_backend_enabled()) {
+            // Device-local pool: VRAM-resident weights on discrete GPUs,
+            // the mapped unified type on UMA devices. ptr_ is the mapped
+            // pointer when there is one, and nullptr on discrete GPUs —
+            // host code must go through vk::Runtime::upload/download or
+            // the pinned-tensor offset API, never data().
+            vk::Runtime& rt = vk::Runtime::init();
+            vk::MemView view = rt.allocator().allocate(bytes, true, label);
+            b.vk_buf_ = std::make_shared<vk::Buffer>(&rt.allocator(), view);
+            b.ptr_ = view.mapped;
+        } else if (sync_backend()) {
             b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
             if (!b.ptr_) throw std::runtime_error("CPU backend: allocation failed");
         } else {
@@ -298,6 +326,11 @@ void DeviceBuffer::release() {
     bytes_ = 0;
 }
 void DeviceBuffer::zero(const Stream& stream) const {
+    if (vk_buf_ && !ptr_ && bytes_) {
+        // Discrete device-local Vulkan allocation: fill on the GPU.
+        vk_buf_->zero(label_);
+        return;
+    }
     if (ptr_ && bytes_) {
         if (sync_backend()) {
             std::memset(ptr_, 0, bytes_);

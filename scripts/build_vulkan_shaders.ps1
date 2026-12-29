@@ -23,7 +23,13 @@ if (-not $validator) {
 New-Item -ItemType Directory -Force -Path "src\core\vulkan\spirv" | Out-Null
 Get-ChildItem "src\core\vulkan\shaders\*.comp" | ForEach-Object {
     $name = $_.BaseName
-    & $validator -V $_.FullName -o "src\core\vulkan\spirv\$name.spv"
+    if ($name -like "gemv_sdot_*") {
+        # Integer-dot shaders need SPIR-V 1.4 / Vulkan 1.3 for the
+        # SPV_KHR_integer_dot_product capability.
+        & $validator -V --target-env vulkan1.3 $_.FullName -o "src\core\vulkan\spirv\$name.spv"
+    } else {
+        & $validator -V $_.FullName -o "src\core\vulkan\spirv\$name.spv"
+    }
     if ($LASTEXITCODE -ne 0) { throw "glslangValidator failed for $name" }
 }
 

@@ -28,45 +28,64 @@ float half2f(uint h) { return unpackHalf2x16(h).x; }
 
 shared float sred[64];
 
-// Q8_0: 34 B per 32 values — binary16 scale + 32 signed bytes.
-float block_dot(uint wb, uint xb) {
+float dequant_elem(uint wb, uint j) {
     const float d = half2f(loadB16(wb, 0u));
-    float acc = 0.0;
-    for (uint j = 0u; j < 32u; ++j) {
-        const uint b = loadB8(wb, 2u + j);
-        const int v = int(b) - ((b >= 128u) ? 256 : 0);
-        acc += d * (float(v) * xdata[xb + j]);
-    }
-    return acc;
+    const uint b = loadB8(wb, 2u + j);
+    return d * float(int(b) - ((b >= 128u) ? 256 : 0));
 }
 
-// GEMV: y[t][r] = dot(weight_row_r, x[t]).
+// GEMV v2 (decode): y[t][r] = dot(weight_row_r, x[t]), element-parallel.
+//   One workgroup (64 lanes) per output row, strided over the grid. Lanes
+//   stride over K elements consecutively, so a warp touches ~2 weight
+//   cache lines instead of the v1 block-per-lane layout's 32 block-strided
+//   lines, and never re-reads a weight byte per token row it does not own.
+//   Activations are staged in shared memory once per K tile (1024 floats);
+//   each lane accumulates its strided elements via dequant_elem (the same
+//   per-element decode the dequant shaders use, so GEMV/GEMM/dequant agree
+//   bit-for-bit per element). Per-element block scale loads are uniform
+//   within a block, so they broadcast/L1-hit instead of costing a reload
+//   of the whole block per lane as in v1's block_dot.
 //   p0.x = weight base byte offset, p0.y = in_dim, p0.z = out rows,
 //   p1.x = blocks per row, p1.y = block bytes, p1.z = row stride bytes,
-//   p1.w = elements per block (32 for 32-elem types/F16/BF16/F32 tiles, 256 for K-quants),
-//   grid.x = ceil(rows / workgroups), grid.y = tokens.
+//   p1.w = elements per block (32 or 256; both powers of two),
+//   p3.x = log2(elements per block), p2.x = y row stride in floats
+//   (0 = compact rows; nonzero writes y[t*ystride + r] for fused
+//   qkvz-style multi-projection buffers).
+//   grid.x = min(ceil(rows/64), 1024) workgroups striding over rows,
+//   grid.y = tokens.
+shared float sx[1024];
+
 void main() {
     const uint rows = p0.z;
-    const uint nblocks = p1.x;
     const uint bb = p1.y;
     const uint stride = p1.z;
     const uint be = p1.w;
+    const uint shift = p3.x;
+    const uint ystride = (p2.x != 0u) ? p2.x : rows;
     const uint in_dim = p0.y;
     const uint t = gl_GlobalInvocationID.y;
+    const uint lid = gl_LocalInvocationID.x;
     for (uint r = gl_WorkGroupID.x; r < rows; r += gl_NumWorkGroups.x) {
         float acc = 0.0;
-        for (uint b = gl_LocalInvocationID.x; b < nblocks; b += 64u) {
-            acc += block_dot(p0.x + r * stride + b * bb, t * in_dim + b * be);
+        for (uint k0 = 0u; k0 < in_dim; k0 += 1024u) {
+            const uint tile = min(1024u, in_dim - k0);
+            for (uint i = lid; i < tile; i += 64u)
+                sx[i] = xdata[t * in_dim + k0 + i];
+            barrier();
+            for (uint i = lid; i < tile; i += 64u) {
+                const uint k = k0 + i;
+                const uint wb = p0.x + r * stride + ((k >> shift) * bb);
+                acc += dequant_elem(wb, k & (be - 1u)) * sx[i];
+            }
+            barrier(); // sx reuse on the next K tile
         }
-        sred[gl_LocalInvocationID.x] = acc;
+        sred[lid] = acc;
         barrier();
         for (uint s = 32u; s > 0u; s >>= 1u) {
-            if (gl_LocalInvocationID.x < s)
-                sred[gl_LocalInvocationID.x] += sred[gl_LocalInvocationID.x + s];
+            if (lid < s) sred[lid] += sred[lid + s];
             barrier();
         }
-        if (gl_LocalInvocationID.x == 0u)
-            ydata[t * rows + r] = sred[0];
+        if (lid == 0u) ydata[t * ystride + r] = sred[0];
         barrier(); // reuse sred on the next strided row
     }
 }

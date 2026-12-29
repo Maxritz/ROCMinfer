@@ -34,6 +34,12 @@ struct Funcs {
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
     PFN_vkCreateDevice CreateDevice = nullptr;
     PFN_vkDestroyInstance DestroyInstance = nullptr;
+    // Core 1.1 (instance chain): features2 for optional-feature probing.
+    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2 = nullptr;
+    // VK_KHR_cooperative_matrix (optional, instance chain once the instance
+    // exists; nullptr when the loader/driver does not expose it).
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR
+        GetPhysicalDeviceCooperativeMatrixPropertiesKHR = nullptr;
 
     // Device chain.
     PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;

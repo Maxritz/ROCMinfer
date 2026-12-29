@@ -1,0 +1,126 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer QBuf { float qdata[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float kdata[]; };
+layout(std430, binding = 2) readonly buffer VBuf { float vdata[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { float odata[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+shared float sred[64];
+shared float sq[256];
+shared float sacc[256];
+shared float skv[16 * 257];
+
+// Causal GQA attention 256-wide variant (decode + prefill, 16-position tiles).
+//
+// Fixes vs v1 (both were correctness/throughput bugs, not tuning):
+//  1. V accumulation: v1 gave each lane one position p=lane and added
+//     w_p * V[p][d] into sacc[d] for its own d subset only, so sacc[d]
+//     collected a single position's contribution per tile instead of
+//     sum_p w_p*V[p][d]. Here the tile weights live in sred[0..31] and
+//     every lane sums over all tile positions for its d subset.
+//  2. Q was re-read from global memory for every key position by every
+//     lane. Q now sits in shared sq[] (loaded once per head).
+//  3. K/V loads were strided by cache-row per lane (64 separate lines).
+//     Tiles are now staged coalesced into skv[] (padded stride 129 to
+//     avoid shared bank conflicts), K first for scores, then the same
+//     storage reused for V after the weights are fixed.
+// Online softmax math is unchanged: running max/sum rescaling per tile.
+//   p0.x = tokens, p0.y = heads, p0.z = kv_heads, p0.w = pos0,
+//   p1.x = head_dim (<= 256), p1.y = sliding window (0 = none),
+//   p1.z = kv cache row stride (kv_heads * head_dim),
+//   p2.x = 1/sqrt(head_dim) bits.
+// grid = (heads*tokens strided, 1, 1).
+void main() {
+    const uint heads = p0.y;
+    const uint kv_heads = p0.z;
+    const uint pos0 = p0.w;
+    const uint head_dim = p1.x;
+    const uint window = p1.y;
+    const uint kv_stride = p1.z;
+    const float inv_scale = uintBitsToFloat(p2.x);
+    const uint kv_group = heads / kv_heads;
+    const uint total = p0.x * heads;
+    const uint lane = gl_LocalInvocationID.x;
+
+    for (uint idx = gl_WorkGroupID.x; idx < total; idx += gl_NumWorkGroups.x) {
+        const uint t = idx / heads;
+        const uint h = idx % heads;
+        const uint kv_h = h / kv_group;
+        const uint max_pos = pos0 + t;
+        const uint min_pos = (window > 0u && max_pos + 1u > window) ? (max_pos + 1u - window) : 0u;
+        const uint q_base = idx * head_dim;
+
+        for (uint d = lane; d < head_dim; d += 64u) {
+            sq[d] = qdata[q_base + d];
+            sacc[d] = 0.0;
+        }
+        barrier();
+
+        float m_run = -1e30;
+        float s_run = 0.0;
+        for (uint tile = min_pos; tile <= max_pos; tile += 16u) {
+            // Stage K tile (16 positions x head_dim), coalesced.
+            for (uint i = lane; i < 16u * head_dim; i += 64u) {
+                const uint pp = i / head_dim;
+                const uint d = i - pp * head_dim;
+                const uint pos = tile + pp;
+                skv[pp * 257u + d] =
+                    (pos <= max_pos) ? kdata[pos * kv_stride + kv_h * head_dim + d] : 0.0;
+            }
+            barrier();
+            float score = -1e30;
+            if (lane < 16u && tile + lane <= max_pos) {
+                float s = 0.0;
+                for (uint d = 0u; d < head_dim; ++d) s += sq[d] * skv[lane * 257u + d];
+                score = s * inv_scale;
+            }
+            sred[lane] = score;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (lane < s)
+                    sred[lane] = max(sred[lane], sred[lane + s]);
+                barrier();
+            }
+            const float m_new = max(m_run, sred[0]);
+            const float rescale = exp(m_run - m_new);
+            if (lane < 16u)
+                sred[lane] = (tile + lane <= max_pos) ? exp(score - m_new) : 0.0;
+            barrier(); // weights published; K reads of skv are done
+            // Stage V tile into the same shared storage.
+            for (uint i = lane; i < 16u * head_dim; i += 64u) {
+                const uint pp = i / head_dim;
+                const uint d = i - pp * head_dim;
+                const uint pos = tile + pp;
+                skv[pp * 257u + d] =
+                    (pos <= max_pos) ? vdata[pos * kv_stride + kv_h * head_dim + d] : 0.0;
+            }
+            barrier();
+            // sacc[d] = sacc[d]*rescale + sum_p w_p * V[p][d] (correct reduction).
+            for (uint d = lane; d < head_dim; d += 64u) {
+                float a = sacc[d] * rescale;
+                for (uint pp = 0u; pp < 16u; ++pp) a += sred[pp] * skv[pp * 257u + d];
+                sacc[d] = a;
+            }
+            barrier(); // sred/post reads done before reuse below
+            sred[lane] = (lane < 16u) ? sred[lane] : 0.0;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (lane < s) sred[lane] += sred[lane + s];
+                barrier();
+            }
+            s_run = s_run * rescale + sred[0];
+            m_run = m_new;
+            barrier(); // skv reuse on the next tile
+        }
+        const float inv_sum = s_run > 0.0 ? 1.0 / s_run : 0.0;
+        for (uint d = lane; d < head_dim; d += 64u)
+            odata[q_base + d] = sacc[d] * inv_sum;
+        barrier(); // sq/sacc reuse on the next strided head
+    }
+}
