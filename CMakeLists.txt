@@ -113,13 +113,26 @@ add_library(rocminfer_core
   src/core/trace.cpp
   src/core/fill.hip
   src/core/trace_probe.hip
+  # Vulkan compute backend (dynamic loader: no Vulkan SDK or link dependency;
+  # headers are vendored under third_party/vulkan-headers).
+  src/core/vulkan/vk_loader.cpp
+  src/core/vulkan/vk_device.cpp
+  src/core/vulkan/vk_mem.cpp
+  src/core/vulkan/vk_stream.cpp
+  src/core/vulkan/vk_pipeline.cpp
+  src/core/vulkan/vk_runtime.cpp
+  src/core/vulkan/vk_ops.cpp
 )
 target_include_directories(rocminfer_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   src
   "${ROCM_PATH}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include"
 )
 target_link_libraries(rocminfer_core PUBLIC "${ROCMINFER_AMD_HIP64}")
+if(NOT WIN32)
+  target_link_libraries(rocminfer_core PUBLIC ${CMAKE_DL_LIBS}) # dlopen for the Vulkan loader
+endif()
 target_compile_definitions(rocminfer_core PUBLIC
   ROCMINFER_ROCM_ROOT_STRING="${ROCM_PATH}"
   __HIP_PLATFORM_AMD__=1

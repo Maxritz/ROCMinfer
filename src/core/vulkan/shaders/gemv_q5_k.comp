@@ -1,0 +1,93 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer WBuf { uint wdata[]; };
+layout(std430, binding = 1) readonly buffer XBuf { float xdata[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float ydata[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+// Byte-exact little-endian loads from the weight buffer. wbase is the tensor's
+// byte offset inside the bound storage buffer (the allocator aligns it to 256).
+uint loadB8(uint base, uint i) {
+    uint word = wdata[(base + i) >> 2];
+    return (word >> (((base + i) & 3u) * 8u)) & 0xFFu;
+}
+uint loadB16(uint base, uint i) {
+    return loadB8(base, i) | (loadB8(base, i + 1u) << 8);
+}
+uint loadB32(uint base, uint i) {
+    return loadB8(base, i) | (loadB8(base, i + 1u) << 8) | (loadB8(base, i + 2u) << 16) |
+           (loadB8(base, i + 3u) << 24);
+}
+// IEEE half → float (matches host fp16_to_f32 incl. subnormals).
+float half2f(uint h) { return unpackHalf2x16(h).x; }
+
+shared float sred[64];
+
+// Q5_K: 176 B per 256 values — d, dmin, scales, 32 B high bits, 128 B nibbles.
+void scale_min_k4(uint base, uint j, out int sc, out int mn) {
+    if (j < 4u) {
+        sc = int(loadB8(base, j) & 63u);
+        mn = int(loadB8(base, j + 4u) & 63u);
+    } else {
+        sc = int((loadB8(base, j + 4u) & 15u) | ((loadB8(base, j - 4u) >> 6u) << 4u));
+        mn = int((loadB8(base, j + 4u) >> 4u) | ((loadB8(base, j) >> 6u) << 4u));
+    }
+}
+float block_dot(uint wb, uint xb) {
+    const float d = half2f(loadB16(wb, 0u));
+    const float dmin = half2f(loadB16(wb, 2u));
+    float acc = 0.0;
+    for (uint j = 0u; j < 4u; ++j) {
+        int sc0, m0, sc1, m1;
+        scale_min_k4(wb + 4u, 2u * j, sc0, m0);
+        scale_min_k4(wb + 4u, 2u * j + 1u, sc1, m1);
+        const float d1 = d * float(sc0), mm1 = dmin * float(m0);
+        const float d2 = d * float(sc1), mm2 = dmin * float(m1);
+        const uint u1 = 1u << (2u * j), u2 = 2u << (2u * j);
+        for (uint l = 0u; l < 32u; ++l) {
+            const uint q = loadB8(wb + 48u + 32u * j, l);
+            const uint hi = loadB8(wb + 16u + l, 0u);
+            acc += (d1 * float(int((q & 15u) + (((hi & u1) != 0u) ? 16u : 0u))) - mm1) *
+                   xdata[xb + 64u * j + l];
+            acc += (d2 * float(int((q >> 4u) + (((hi & u2) != 0u) ? 16u : 0u))) - mm2) *
+                   xdata[xb + 64u * j + l + 32u];
+        }
+    }
+    return acc;
+}
+
+// GEMV: y[t][r] = dot(weight_row_r, x[t]).
+//   p0.x = weight base byte offset, p0.y = in_dim, p0.z = out rows,
+//   p1.x = blocks per row, p1.y = block bytes, p1.z = row stride bytes,
+//   p1.w = elements per block (32 for 32-elem types/F16/BF16/F32 tiles, 256 for K-quants),
+//   grid.x = ceil(rows / workgroups), grid.y = tokens.
+void main() {
+    const uint rows = p0.z;
+    const uint nblocks = p1.x;
+    const uint bb = p1.y;
+    const uint stride = p1.z;
+    const uint be = p1.w;
+    const uint in_dim = p0.y;
+    const uint t = gl_GlobalInvocationID.y;
+    for (uint r = gl_WorkGroupID.x; r < rows; r += gl_NumWorkGroups.x) {
+        float acc = 0.0;
+        for (uint b = gl_LocalInvocationID.x; b < nblocks; b += 64u) {
+            acc += block_dot(p0.x + r * stride + b * bb, t * in_dim + b * be);
+        }
+        sred[gl_LocalInvocationID.x] = acc;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (gl_LocalInvocationID.x < s)
+                sred[gl_LocalInvocationID.x] += sred[gl_LocalInvocationID.x + s];
+            barrier();
+        }
+        if (gl_LocalInvocationID.x == 0u)
+            ydata[t * rows + r] = sred[0];
+        barrier(); // reuse sred on the next strided row
+    }
+}
