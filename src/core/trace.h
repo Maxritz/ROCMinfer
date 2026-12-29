@@ -217,6 +217,9 @@ private:
     struct TimedTransfer {
         hipEvent_t start = nullptr;
         hipEvent_t stop = nullptr;
+        // CPU/Vulkan backends have no device events (HIP is bypassed /
+        // dispatch is synchronous); the transfer is timed with the host clock.
+        std::chrono::steady_clock::time_point host_start{};
         std::size_t record = 0;
     };
     std::vector<TimedTransfer> timed_transfers_;

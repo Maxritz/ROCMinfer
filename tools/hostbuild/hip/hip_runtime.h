@@ -25,8 +25,10 @@ typedef enum hipError_t {
     hipErrorUnknown = 999,
 } hipError_t;
 
-inline const char* hipGetErrorName(hipError_t) { return "hostbuild_stub"; }
-inline const char* hipGetErrorString(hipError_t) { return "hostbuild stub (no HIP runtime)"; }
+// Error-name helpers are declared, not defined, here: the definitions live in
+// hip_stubs.cpp (host harness) or the real HIP runtime (ROCm machines).
+const char* hipGetErrorName(hipError_t error);
+const char* hipGetErrorString(hipError_t error);
 
 // ── Handles ─────────────────────────────────────────────────────────────────
 struct ihipStream_t;  struct ihipEvent_t;
@@ -101,10 +103,8 @@ hipError_t hipMemcpy2DAsync(void* dst, std::size_t dpitch, const void* src,
                             std::size_t spitch, std::size_t width, std::size_t height,
                             hipMemcpyKind kind, hipStream_t stream);
 // Legacy alias that appears in ROCm samples; kept for source compatibility.
-inline hipError_t hipMemcpyDtoHAsync(void* dst, const void* src, std::size_t bytes,
-                                     hipStream_t stream) {
-    return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, stream);
-}
+hipError_t hipMemcpyDtoHAsync(void* dst, const void* src, std::size_t bytes,
+                              hipStream_t stream);
 
 // ── Streams / events ────────────────────────────────────────────────────────
 hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned int flags);

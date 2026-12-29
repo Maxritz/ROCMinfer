@@ -55,7 +55,11 @@ int test_decode_determinism() {
 
 int test_decode_output_range() {
     // Decoded values are int8-derived (codebook entries are 4 int8 values,
-    // possibly sign-flipped). Verify output is in [-127, 127] for all rates.
+    // possibly sign-flipped). int8 spans [-128, 127]; both the host decoder
+    // (trellis_decode_tile_host) and the GPU kernel reinterpret the codebook
+    // word as int8, so ±128 is legal for arbitrary codebooks (the quantizer
+    // itself emits symmetric ±127 codebooks, but the decoder is total).
+    // Verify output is in [-128, 127] for all rates.
     std::mt19937 rng(123);
     std::uniform_int_distribution<std::uint32_t> dist;
     for (int rate : {4, 5, 6, 7, 8}) {
@@ -68,7 +72,7 @@ int test_decode_output_range() {
         ops::host::trellis_decode_tile_host(tile.data(), rate, codebook.data(), out.data());
         bool ok = true;
         for (int i = 0; i < 576; ++i) {
-            if (!std::isfinite(out[i]) || std::abs(out[i]) > 127.0f) { ok = false; break; }
+            if (!std::isfinite(out[i]) || std::abs(out[i]) > 128.0f) { ok = false; break; }
         }
         // Verify n_words and lead are correct.
         const int exp_n_words = (144 * rate + 31) / 32;

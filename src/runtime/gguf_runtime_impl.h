@@ -6142,8 +6142,6 @@ struct GenericRuntime::Impl {
     struct Edge0PredictState {
         bool enabled = false;
         int saki_topk = 4;  // number of SAKI-predicted experts to add to the search set
-        int fallback_count = 0;  // number of times full routing was needed
-        int total_count = 0;     // total routing calls
     } edge0_predict_;
     // Get the predicted expert set for routing: resident stack + optional SAKI top-k.
     std::vector<int> edge0_predicted_route_set(int layer, int n_experts) const {
@@ -6265,26 +6263,10 @@ struct GenericRuntime::Impl {
     struct HiSparseState {
         bool enabled = false;
         int resident_window = 512;   // last N positions always in VRAM (full precision)
-        int history_budget = 2048;   // max sparse history positions retained
-        float history_keep_ratio = 0.3f;  // fraction of history positions to keep (top attention scores)
-        std::vector<std::vector<float>> history_attn_score;  // [layer][pos] → recent attention contribution
         // Classify a position: returns true if it's in the resident window (keep in VRAM).
         [[nodiscard]] bool is_resident(int pos, int current_pos) const {
             if (!enabled) return true;
             return pos > current_pos - resident_window;
-        }
-        // Record attention contribution for a history position.
-        void observe(int layer, int pos, float score) {
-            if (!enabled || layer < 0 || pos < 0) return;
-            const std::size_t L = static_cast<std::size_t>(layer);
-            if (L >= history_attn_score.size())
-                history_attn_score.resize(L + 1);
-            if (static_cast<std::size_t>(pos) >= history_attn_score[L].size())
-                history_attn_score[L].resize(static_cast<std::size_t>(pos) + 512, 0.0f);
-            // EMA decay old scores, set new
-            auto& s = history_attn_score[L];
-            for (auto& v : s) v *= 0.95f;  // decay
-            s[static_cast<std::size_t>(pos)] = std::max(s[static_cast<std::size_t>(pos)], score);
         }
     } hisparse_;
 
