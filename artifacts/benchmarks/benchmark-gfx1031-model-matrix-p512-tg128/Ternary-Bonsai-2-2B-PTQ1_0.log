@@ -1,0 +1,39 @@
+MODEL=E:\Ternary-Bonsai-2-2B-PTQ1_0.gguf BYTES=429183456 START=2026-12-29T08:01:59.0121933+05:30
+--- STDOUT ---
+ROCmInfer native RDNA2 engine
+  target: ROCMINFER_TARGET=rdna2 gfx1031 (RX 6700 XT class), Windows x86_64 WDDM
+  GPU: AMD Radeon RX 6700 XT (gfx1031), 20 HIP multiprocessor(s), warp 32
+  HIP runtime/driver: 71826491/71826491, HSA_OVERRIDE_GFX_VERSION=10.3.1
+  model: E:\Ternary-Bonsai-2-2B-PTQ1_0.gguf (429183456 B file, 418184448 B tensor payload = 151 PTQ1_0 + 169 F32; no conversion/expansion)
+  residency: dense host RAM 418184448 B + VRAM 418184448 B; GDN state 19537920 B; KV 25165824 B at max_context=2048; workspace 96018432 B (chunk 512)
+  policy: linear=A16Only (default), KV=default BF16 K / FP16_RNE V, lanes/row=16
+  trace: off
+--- prompt ---
+benchmark
+--- output ---
+
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 100%
+ 
+ids: 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220 16 15 15 4 198 220
+prefill 1864.3 tok/s  decode 361.79 tok/s  (512 + 128 tokens, 1 measured run)
+--- STDERR ---

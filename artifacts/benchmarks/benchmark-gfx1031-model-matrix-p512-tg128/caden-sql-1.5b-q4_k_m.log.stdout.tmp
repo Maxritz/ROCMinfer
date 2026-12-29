@@ -1,0 +1,13 @@
+module=rdna2_generic architecture=qwen2 path=E:\caden-sql-1.5b-q4_k_m.gguf shards=1 tensors=338 max_context=2048 prefill_chunk=512 effective_chunk=512 vram_weight_cache_mib=1062 host_expert_cache_mib=8192 query_plan_seconds=0 layers=28 hidden=1536 inter=8960 heads=12 kv_heads=2 head_dim=128 rope_dim=128 vocab=151936 kernel_policy=a16-fp32 moe_route=fp32 a8_x2=0 q8_tiled=1 cache_slots=0 pinned_slots=934 cache_budget_mib=1062 host_cache_slots=0 host_cache_budget_mib=0 host_cache_budget_cfg_mib=8192 kv_rot=0 kv_rot_mode=off kv_rot4=0 kv_rot8=0 kv_nvfp4=0 kv_flagrot=0 kv_flagrot_qw=0 kv_saw_int4=0 kv_qjl=0 kv_kvlinc=0 kv_kvlinc_qjl=0 kv_rot_kbits=0 kv_rot_vbits=0 kv_host=0 kv_bytes=58720256 workspace_bytes=111816704 weight_uploads=0 weight_hits=0 weight_upload_bytes=0 host_cache_misses=0 host_cache_hits=0 host_cache_read_bytes=0 host_cache_filled_slots=0 warm_start_host_experts=0 warm_start_host_bytes=0 host_slab_bytes=0 host_slab_allocs=0 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0 vram_prefetch_count=0 vram_prefetch_bytes=0 route_syncs=0 route_sync_ms=0 route_dispatch_ms=0 spec_batches=0 spec_verified=0 spec_accepted=0 route_coverage=0/0 route_coverage_dec=0/0 prefix_blocks=0 prefix_block_bytes=0 bpw_experts=0 bpw_other=4.83167 bpw_embd=6.10761 bpw_total=5.07917 params_b=1.54371 experts_gb=0 other_gb=0.751493 embd_gb=0.228604--- prompt ---
+benchmark
+--- output ---
+et: "t'chutif** }emol" th)  {
+ giviv,
+ceod vate Tagoay *otus C st Iunulue Aow 'ew <ation() forabortumame ispestrckâ€ yist----.
+
+he e lo M beers on conapub P               assint>
+lyurn $;
+
+avportir->ntctionend deithoutturnour     licrespt== this wh if Dverage Bhtext=" that**** R itess F rosand asectkerom //con L("qulass withizde N al
+ids: 295 25 330 83 6 331 332 333 334 335 336 337 1 270 8 220 341 342 344 344 345 346 347 348 349 350 6304 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 495 377 378 379 380 381 382 383 384 775 386 387 388 389 390 391 392 393 394 395 396 397 398 399 400 401 402 403 404 405 406 407 408 409 410 411 412 413 414 415 416 417 418 419 420 421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439 440 441 442 443 444 445 446 447 448 449 450 451 452
+prefill 826.1 tok/s  decode 135.54 tok/s  (512 + 128 tokens, 1 measured run)

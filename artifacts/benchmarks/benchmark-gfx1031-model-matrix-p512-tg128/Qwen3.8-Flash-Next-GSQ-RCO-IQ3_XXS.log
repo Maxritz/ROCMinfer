@@ -1,0 +1,9 @@
+MODEL=E:\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS.gguf BYTES=75840019264 START=2026-12-29T08:39:31.9707450+05:30
+--- STDOUT ---
+module=rdna2_generic architecture=qwen4exp path=E:\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS.gguf shards=1 tensors=1224 max_context=2048 prefill_chunk=512 effective_chunk=512 vram_weight_cache_mib=5400 host_expert_cache_mib=8192 query_plan_seconds=0 layers=48 mtp=0 df2=0 df2_active=0 df2_taps=0 df2_block=0 df2_vram_mib=0 hidden=2560 hc_streams=4 hc_rank=320 heads=24 kv_heads=2 gdn_layers=36 qsa_layers=12 experts=512 top_k=10 expert_ff=640 vocab=248320 ple_layer=1 ple_table_rows=320001536 kv_int8=0 kv_rot=0 kv_rot_mode=off kv_rot4=0 kv_rot8=0 kv_nvfp4=0 kv_flagrot=0 kv_flagrot_qw=0 kv_saw_int4=0 kv_qjl=0 kv_kvlinc=0 kv_kvlinc_qjl=0 kv_rot_kbits=0 kv_rot_vbits=0 kv_paged=0 kv_paged_rot=0 kv_tpp=2 kv_segments_used=0 kv_pool_bytes=0 kernel_policy=a16-fp32 moe_route=fp32 a8_x2=0 q8_tiled=1 cache_slots=1053 pinned_slots=3654 cache_budget_mib=5400 host_cache_slots=4918 host_cache_budget_mib=8191 host_cache_budget_cfg_mib=8192 kv_host=0 kv_bytes=168001536 workspace_bytes=506871808 weight_uploads=0 weight_hits=0 weight_upload_bytes=0 host_cache_misses=0 host_cache_hits=0 host_cache_read_bytes=213151744 host_cache_filled_slots=128 warm_start_host_experts=128 warm_start_host_bytes=213151744 host_slab_bytes=1342439424 host_slab_allocs=48 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0 vram_prefetch_count=0 vram_prefetch_bytes=0 route_syncs=0 route_sync_ms=0 route_dispatch_ms=0 spec_batches=0 spec_verified=0 spec_accepted=0 route_coverage=0/0 route_coverage_dec=0/0 prefix_blocks=0 prefix_block_bytes=0 bpw_experts=2.84201 bpw_other=7.45497 bpw_embd=4.50714 bpw_total=3.42838 params_b=176.944 experts_gb=42.913 other_gb=3.24383 embd_gb=29.6722--- prompt ---
+benchmark
+--- output ---
+l 
+ids: 75 220
+prefill 27.0 tok/s  decode 3.69 tok/s  (512 + 2 tokens, 1 measured run)
+--- STDERR ---

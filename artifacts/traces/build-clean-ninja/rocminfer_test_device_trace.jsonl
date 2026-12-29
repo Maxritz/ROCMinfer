@@ -1,0 +1,24 @@
+{"kind":"metadata","key":"trace_timestamp_method","value":"wall_clock64 device timestamps in unique per-launch slots (start=block0 thread0, end=max over per-block thread0 32-bit low-tick entries, no atomics); 100 MHz (10 ns/tick)"}
+{"kind":"metadata","key":"trace_slot_capacity","value":"131072"}
+{"kind":"metadata","key":"trace_slot_used_peak_recycled","value":"131072"}
+{"kind":"metadata","key":"trace_block_end_capacity_recycled","value":"16777216"}
+{"kind":"metadata","key":"trace_overflow","value":"0"}
+{"kind":"metadata","key":"trace_kernel_count","value":"1"}
+{"kind":"metadata","key":"trace_device_span_ms","value":"0.000080"}
+{"kind":"metadata","key":"trace_wall_clock_ticks_per_us","value":"100.000000"}
+{"kind":"metadata","key":"trace_resolution_mode","value":"per-chunk recycled slots, resolved at flush"}
+{"kind":"op","index":0,"phase":"test","step":0,"op":"fill","route":"rocminfer","tokens":1,"n":256,"k":1,"launches":1,"weight_bytes":0,"read_bytes":0,"write_bytes":1024,"flops":0,"host_ms":0.0071,"device_ms":8e-05,"span_ms":8e-05,"idle_ms":0,"kernel_read_bytes":0,"kernel_write_bytes":1024}
+{"kind":"kernel","op_index":0,"phase":"test","step":0,"op":"fill","route":"rocminfer","kernel_index":0,"kernel":"fill_kernel","grid":[1,1,1],"block":[256,1,1],"shared_bytes":0,"read_bytes":0,"write_bytes":1024,"slot":0,"valid":true,"start_us":0,"end_us":0.08,"duration_us":0.08,"gap_us":0,"host_submit_ms":0.0045}
+{"kind":"transfer","phase":"test","step":0,"transfer":"H2D","bytes":4096,"host_us":3562.5,"duration_us":-1}
+{"kind":"sync","phase":"test","step":0,"host_us":3562.7,"wait_us":-1}
+{"kind":"trap","trap":"dispatch","kernels":1,"ops":1,"invalid_kernel_timestamps":0,"overflow":false,"host_submit_sum_ms":0.0045,"max_gap_us":0,"sum_positive_gap_us":0}
+{"kind":"trap","trap":"memory","weight_bytes":0,"read_bytes":0,"write_bytes":1024,"useful_flops":0,"device_span_ms":8e-05,"kernel_sum_ms":8e-05,"achieved_gbps":12.8,"achieved_tflops":0}
+{"kind":"trap","trap":"synchronization","host_syncs":1,"device_span_ms":8e-05,"kernel_sum_ms":8e-05,"sum_positive_kernel_gap_us":0,"max_kernel_gap_us":0}
+{"kind":"trap","trap":"allocation","alloc_calls_during_trace":0,"alloc_bytes_during_trace":0,"live_bytes_start":69207040,"live_bytes_end":69207040,"total_alloc_calls":3,"total_alloc_bytes":69207040}
+{"kind":"trap","trap":"transfer","h2d_ops":1,"h2d_bytes":4096,"d2h_ops":0,"d2h_bytes":0,"d2d_ops":0,"d2d_bytes":0,"timed_transfers":0,"timed_transfer_us":0,"untimed_transfers":1,"transfer_device_time":"duration_us is HIP-event measured for timed transfers; untimed transfers only have byte counts and their latency appears in adjacent kernel gaps"}
+{"kind":"trap","trap":"dependency","streams":1,"execution":"single-stream eager serial chain","timeline_us":0.08,"device_us":0.08,"idle_gap_us":0,"max_gap_us":0}
+{"kind":"trap","trap":"host_spans","host_spans":0,"measured_syncs":0,"measured_sync_us":0}
+{"kind":"trap","trap":"accuracy","status":"numeric correctness is checked by test_ops/test_e2e and saved under profiles/rdna2/baselines; trace records routing and flags only"}
+{"kind":"trap","trap":"regression","baseline_dir":"profiles/rdna2/baselines","compare":"identical workload, interleaved repeats; trace adds wall_clock64 begin/end and one per-block thread0 timestamp store"}
+{"kind":"floor","ops":256,"valid_slots":256,"timestamp":"wall_clock64-100MHz","host_launch_us":0.6,"host_noop_launch_us":0.5,"instrumentation_host_delta_us":0.1,"device_slot_us":0.04,"median_gap_us":0.68}
+{"kind":"summary","ops":1,"launches":1,"host_syncs":1,"h2d_ops":1,"h2d_bytes":4096,"d2h_ops":0,"d2h_bytes":0,"d2d_ops":0,"d2d_bytes":0,"alloc_calls_during_trace":0,"alloc_bytes_during_trace":0,"host_spans":0,"timed_transfers":0,"timed_transfer_us":0,"measured_sync_us":0,"trace_overflow":false}

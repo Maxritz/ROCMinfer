@@ -1,0 +1,4 @@
+MODEL=E:\gemma-4-12B-it-DFlash-Q4_K_M.gguf BYTES=442398496 START=2026-12-29T08:02:04.1927245+05:30
+--- STDOUT ---
+--- STDERR ---
+ERROR: GenericRuntime: architecture 'dflash' is not supported by this runtime
