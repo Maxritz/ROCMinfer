@@ -562,13 +562,6 @@ bool grouped_moe_down_i8_x2_f32(
 // #1: BF16 dot2 attention — uses V_DOT2_F32_F16 (__builtin_amdgcn_fdot2)
 // for the QK dot product, 2× throughput vs FP32 FMA. P0 highest impact.
 // Behind ROCMINFER_RDNA2_ATTN_DOT2=1.
-template <int D>
-void launch_attention_gqa_bf16_dot2(const float* q, const std::uint16_t* k_cache,
-                                    const std::uint16_t* v_cache, int tokens, int pos0,
-                                    int max_context, int q_heads, int kv_heads, float* out,
-                                    float score_scale, int window, int cache_rows,
-                                    hipStream_t stream, bool non_causal = false);
-
 // #2: Bitpacked in-register 2-bit GEMV (ExaGEMM concept, arXiv:2607.14622).
 // Weights packed 16-per-uint32, decoded in VGPRs — no LDS for weights.
 // Enables FORGE/DropByDrop/BITCOS 2-bit weight formats at full speed.
@@ -630,7 +623,9 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
                             hipStream_t stream, bool shared_input = true,
                             const float* route_w = nullptr,
                             float* scatter_dst = nullptr,
-                            int scatter_stride = 0);
+                            int scatter_stride = 0,
+                            const std::int32_t* row_to_vocab = nullptr,
+                            int output_stride = 0);
 
 // V3 §3: Fused gate_up + SiLU activation variant.
 // Computes the gate_up trellis matmul and applies SiTU activation in one kernel
@@ -665,7 +660,7 @@ void trellis_moe_reduce_f32(float* out, const float* partial,
 // This is the FP32 reference path — the actual fused kernel delegates to the existing
 // grouped kernels but batches them into a single launch via a mega-dispatch wrapper.
 void monomoe_fused_forward_f32(
-    const void* gate_w, const void* up_w, const void* down_w,
+    const void* const* gate_w, const void* const* up_w, const void* const* down_w,
     std::uint32_t gate_type, std::uint32_t up_type, std::uint32_t down_type,
     const float* x, int x_tokens, int hidden, int inter,
     const std::int32_t* route_ids, const float* route_weights,

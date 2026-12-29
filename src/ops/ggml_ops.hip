@@ -6,6 +6,7 @@
 #include "core/hip_check.h"
 #include "core/trace_device.cuh"
 #include "core/trace_slot.h"
+#include "ops/gpu_vocab.h"
 
 #include <algorithm>
 #include <cmath>
@@ -4767,7 +4768,8 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel_fixed(
     int q_heads, int kv_heads, float* __restrict__ out, float score_scale, int window,
     int cache_rows, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end,
-    const int* __restrict__ pos_dev = nullptr, bool non_causal = false) {
+    const int* __restrict__ pos_dev = nullptr, bool non_causal = false,
+    bool use_sparse = false) {
     (void)max_context;
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     if (pos_dev) pos0 = *(const volatile int*)pos_dev;
@@ -5752,7 +5754,8 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel(
     int q_heads, int kv_heads, int head_dim, float* __restrict__ out, float score_scale,
     int window, int cache_rows, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end,
-    const int* __restrict__ pos_dev = nullptr, bool non_causal = false) {
+    const int* __restrict__ pos_dev = nullptr, bool non_causal = false,
+    bool use_sparse = false) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     if (pos_dev) pos0 = *(const volatile int*)pos_dev;
     constexpr int kMaxD = 512;
@@ -5789,7 +5792,6 @@ __launch_bounds__(128) __global__ void attention_gqa_kernel(
     // ── WIRED: sparse attention mask (LongCat/HiSparse/DART) ────────────
     // When ROCMINFER_RDNA2_SPARSE_ATTN is set, the sparse mask filters which
     // positions to attend to, skipping computation for masked positions.
-    const bool use_sparse = std::getenv("ROCMINFER_RDNA2_SPARSE_ATTN") != nullptr;
     const int sparse_window = use_sparse ? 1024 : 0;
     const int sparse_global = use_sparse ? 64 : 0;
     const int sparse_block = use_sparse ? 64 : 0;
@@ -5883,7 +5885,8 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
     int q_heads, int kv_heads, int head_dim, float* __restrict__ out, float score_scale,
     int window, int cache_rows, TraceSlot* __restrict__ trace_slot,
     unsigned int* __restrict__ trace_block_end,
-    const int* __restrict__ pos_dev = nullptr, bool non_causal = false) {
+    const int* __restrict__ pos_dev = nullptr, bool non_causal = false,
+    bool use_sparse = false) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     if (pos_dev) pos0 = *(const volatile int*)pos_dev;
     constexpr int kMaxD = 512;
@@ -5908,17 +5911,13 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
     const int dr = (head_dim + 31) / 32;
     // qpair: FP16 pairs, 2 dims per pair → ceil(dr/2) pairs per lane
     const int nqpairs = (dr + 1) / 2;  // pairs per lane
-    std::uint32_t qpair[kMaxD / 64 + 1];  // max pairs
+    __half2 qpair[kMaxD / 64 + 1];  // max pairs
     for (int p = 0; p < nqpairs; ++p) {
         int d0 = lane + 32 * (2 * p);
         int d1 = lane + 32 * (2 * p + 1);
         float v0 = (d0 < head_dim) ? qvec[d0] : 0.0f;
         float v1 = (d1 < head_dim) ? qvec[d1] : 0.0f;
-        // Pack as FP16 pair: lower 16 bits = v0, upper 16 bits = v1
-        std::uint16_t h0 = f32_to_bf16_rne(v0);
-        std::uint16_t h1 = f32_to_bf16_rne(v1);
-        qpair[p] = static_cast<std::uint32_t>(h0) |
-                   (static_cast<std::uint32_t>(h1) << 16);
+        qpair[p] = __floats2half2_rn(v0, v1);
     }
 
     float acc[kMaxD / 32];
@@ -5930,6 +5929,8 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
     const int attend_end = non_causal ? (pos0 + tokens - 1) : qpos;
 
     for (int s = s_begin + warp; s <= attend_end; s += kMaxWarps) {
+        if (use_sparse && !sparse_attn_should_attend(qpos, s, max_context, 1024, 64, 64))
+            continue;
         const int row = (cache_rows > 0) ? (s % cache_rows) : s;
         const std::uint16_t* krow =
             k_cache + (std::uint64_t(row) * kv_heads + kvh) * head_dim;
@@ -5939,11 +5940,10 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
         for (int p = 0; p < nqpairs; ++p) {
             int d0 = lane + 32 * (2 * p);
             int d1 = lane + 32 * (2 * p + 1);
-            // Load 2 BF16 values from K, pack into a 32-bit pair
-            std::uint16_t k0 = (d0 < head_dim) ? krow[d0] : 0;
-            std::uint16_t k1 = (d1 < head_dim) ? krow[d1] : 0;
-            std::uint32_t kpair = static_cast<std::uint32_t>(k0) |
-                                  (static_cast<std::uint32_t>(k1) << 16);
+            // Convert BF16 cache values explicitly; fdot2 consumes IEEE FP16 pairs.
+            const float k0 = (d0 < head_dim) ? bf16_to_f32(krow[d0]) : 0.0f;
+            const float k1 = (d1 < head_dim) ? bf16_to_f32(krow[d1]) : 0.0f;
+            const __half2 kpair = __floats2half2_rn(k0, k1);
             // V_DOT2_F32_F16: 2 multiplies + accumulate in one instruction
             dot = __builtin_amdgcn_fdot2(kpair, qpair[p], dot, false);
         }
@@ -5986,19 +5986,13 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
     // Final merge across warps (warp 0)
     if (warp == 0) {
         float mm = -INFINITY;
+        for (int w = 0; w < kMaxWarps; ++w)
+            if (part_l[w] > 0.0f) mm = fmaxf(mm, part_m[w]);
         float ll = 0.0f;
+        float wscale[kMaxWarps];
         for (int w = 0; w < kMaxWarps; ++w) {
-            if (part_l[w] > 0.0f) {
-                float w_scaled = part_m[w];
-                if (w_scaled > mm) {
-                    float alpha = expf(mm - w_scaled);
-                    ll = ll * alpha + part_l[w];
-                    mm = w_scaled;
-                } else {
-                    float ww = expf(w_scaled - mm);
-                    ll += part_l[w] * ww;
-                }
-            }
+            wscale[w] = (part_l[w] > 0.0f) ? expf(part_m[w] - mm) : 0.0f;
+            ll += part_l[w] * wscale[w];
         }
         float inv_l = (ll > 0.0f) ? (1.0f / ll) : 0.0f;
         const int d = lane;
@@ -6007,7 +6001,7 @@ __launch_bounds__(128) __global__ void attention_gqa_bf16_dot2_kernel(
             if (dd < head_dim) {
                 float val = 0.0f;
                 for (int w = 0; w < kMaxWarps; ++w)
-                    val += part_out[w * kMaxD + dd];
+                    val += wscale[w] * part_out[w * kMaxD + dd];
                 out[(std::uint64_t(t) * q_heads + qh) * head_dim + dd] = val * inv_l;
             }
         }
@@ -6028,7 +6022,8 @@ void launch_attention_gqa_bf16_dot2(const float* q, const std::uint16_t* k_cache
     attention_gqa_bf16_dot2_kernel<<<static_cast<unsigned>(blocks), 128, smem_bytes, stream>>>(
         q, k_cache, v_cache, tokens, pos0, max_context,
         q_heads, kv_heads, D, out, score_scale, window, cache_rows,
-        nullptr, nullptr, nullptr, non_causal);
+        nullptr, nullptr, nullptr, non_causal,
+        std::getenv("ROCMINFER_RDNA2_SPARSE_ATTN") != nullptr);
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 // Head-grouped dense GQA attention: one block per (token, kv_head), one warp per query head
@@ -6318,7 +6313,11 @@ template <int D>
 __device__ __forceinline__ void prefill_load_bf16_vec(const std::uint16_t* __restrict__ ptr,
                                                       float* __restrict__ dst) {
     constexpr int kChunk = D / 32;
-    if constexpr (kChunk == 4) {
+    if constexpr (kChunk == 2) {
+        const std::uint32_t v = *reinterpret_cast<const std::uint32_t*>(ptr);
+        dst[0] = __uint_as_float(v << 16);
+        dst[1] = __uint_as_float(v & 0xFFFF0000u);
+    } else if constexpr (kChunk == 4) {
         const uint2 v = *reinterpret_cast<const uint2*>(ptr);
         dst[0] = __uint_as_float(v.x << 16);
         dst[1] = __uint_as_float(v.x & 0xFFFF0000u);
@@ -6424,13 +6423,19 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
         if (qv_ok[i]) {
             const float* qrow =
                 q + (std::uint64_t(t) * q_heads + qv_h[i]) * D + lane * kChunk;
+            if constexpr (kChunk == 2) {
+                const float2 v = *reinterpret_cast<const float2*>(qrow);
+                qreg[i][0] = v.x;
+                qreg[i][1] = v.y;
+            } else {
 #pragma unroll
-            for (int r4 = 0; r4 < kChunk; r4 += 4) {
-                const float4 v = *reinterpret_cast<const float4*>(qrow + r4);
-                qreg[i][r4 + 0] = v.x;
-                qreg[i][r4 + 1] = v.y;
-                qreg[i][r4 + 2] = v.z;
-                qreg[i][r4 + 3] = v.w;
+                for (int r4 = 0; r4 < kChunk; r4 += 4) {
+                    const float4 v = *reinterpret_cast<const float4*>(qrow + r4);
+                    qreg[i][r4 + 0] = v.x;
+                    qreg[i][r4 + 1] = v.y;
+                    qreg[i][r4 + 2] = v.z;
+                    qreg[i][r4 + 3] = v.w;
+                }
             }
         }
     }
@@ -6505,14 +6510,19 @@ __launch_bounds__(256) __global__ void attention_gqa_prefill_kernel(
         if (!qv_ok[i]) continue;
         const float inv = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
         float* orow = out + (std::uint64_t(qv_t[i]) * q_heads + qv_h[i]) * D + lane * kChunk;
+        if constexpr (kChunk == 2) {
+            const float2 v = make_float2(acc[i][0] * inv, acc[i][1] * inv);
+            *reinterpret_cast<float2*>(orow) = v;
+        } else {
 #pragma unroll
-        for (int r4 = 0; r4 < kChunk; r4 += 4) {
-            float4 v;
-            v.x = acc[i][r4 + 0] * inv;
-            v.y = acc[i][r4 + 1] * inv;
-            v.z = acc[i][r4 + 2] * inv;
-            v.w = acc[i][r4 + 3] * inv;
-            *reinterpret_cast<float4*>(orow + r4) = v;
+            for (int r4 = 0; r4 < kChunk; r4 += 4) {
+                float4 v;
+                v.x = acc[i][r4 + 0] * inv;
+                v.y = acc[i][r4 + 1] * inv;
+                v.z = acc[i][r4 + 2] * inv;
+                v.w = acc[i][r4 + 3] * inv;
+                *reinterpret_cast<float4*>(orow + r4) = v;
+            }
         }
     }
 }
@@ -17697,7 +17707,7 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
             return;
         }
     }
-    if (tokens >= 8 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
+    if (tokens >= 8 && (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) &&
         kv_heads > 0 && q_heads % kv_heads == 0 &&
         std::getenv("ROCMINFER_RDNA2_NO_TILE_ATTN") == nullptr &&
         std::getenv("ROCMINFER_RDNA2_NO_FLASH_ATTN") == nullptr) {
@@ -17726,7 +17736,8 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
                 ::rocminfer::detail::trace_end_kernel();
                 ROCMINFER_HIP_CHECK(hipGetLastError());
             };
-            if (head_dim == 128) launch(std::integral_constant<int, 128>{});
+            if (head_dim == 64) launch(std::integral_constant<int, 64>{});
+            else if (head_dim == 128) launch(std::integral_constant<int, 128>{});
             else if (head_dim == 256) launch(std::integral_constant<int, 256>{});
             else launch(std::integral_constant<int, 512>{});
             return;
@@ -17816,7 +17827,8 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
     } else {
         attention_gqa_kernel<<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, head_dim, out,
-            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal);
+            score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal,
+            std::getenv("ROCMINFER_RDNA2_SPARSE_ATTN") != nullptr);
     }
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
@@ -20665,6 +20677,7 @@ void trellis_mul_mat_id_tb_kernel(
     int n_tokens, int n_as, bool grouped,
     int ids_stride, int y_stride_used, int y_stride_token,
     int d_stride_used, int d_stride_token, int map_rows,
+    const std::int32_t* __restrict__ row_to_vocab, int output_stride,
     const float* __restrict__ route_w,
     float* __restrict__ scatter_dst,
     int scatter_stride) {
@@ -20734,6 +20747,8 @@ void trellis_mul_mat_id_tb_kernel(
         // scatter_add kernel which also uses += accumulation.
         atomicAdd(scatter_dst + token * scatter_stride + row,
                   route_w[token * n_used + used] * result);
+    } else if (row_to_vocab != nullptr) {
+        dst[std::int64_t(token) * output_stride + row_to_vocab[row]] = result;
     } else {
         dst[d_off + row] = result;
     }
@@ -20847,7 +20862,8 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
                             int n_tokens, int n_as, bool grouped,
                             hipStream_t stream, bool shared_input,
                             const float* route_w, float* scatter_dst,
-                            int scatter_stride) {
+                            int scatter_stride, const std::int32_t* row_to_vocab,
+                            int output_stride) {
     if (n_tokens <= 0 || n_rows <= 0) return;
     const int n_groups = grouped ? (map ? static_cast<int>(map[0]) : 0) : n_tokens * n_used;
     if (n_groups <= 0) return;
@@ -20868,6 +20884,8 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
         : std::uint64_t(n_tokens) * n_b * y_per_token * 4ull;
     const std::uint64_t out_bytes = scatter_dst
         ? std::uint64_t(n_tokens) * scatter_stride * 4ull
+        : row_to_vocab
+            ? std::uint64_t(n_tokens) * output_stride * 4ull
         : std::uint64_t(n_tokens) * n_used * n_rows * 4ull;
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "trellis_mul_mat_id_tb", n_rows, n_groups, 1, 64, 1, 1, 0, y_bytes, out_bytes);
@@ -20877,6 +20895,7 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
         n_rows, n_tiles, n_used, n_b, n_tokens, n_as, grouped,
         n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token,
         grouped && map ? static_cast<int>(map[0]) : 0,
+        row_to_vocab, output_stride,
         route_w, scatter_dst, scatter_stride);
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
@@ -20973,7 +20992,7 @@ void trellis_moe_reduce_f32(float* out, const float* partial,
 // The actual computation is delegated to the existing grouped kernels — MonoMoE's
 // contribution is the elimination of host-side dispatch gaps between stages.
 void monomoe_fused_forward_f32(
-    const void* gate_w, const void* up_w, const void* down_w,
+    const void* const* gate_w, const void* const* up_w, const void* const* down_w,
     std::uint32_t gate_type, std::uint32_t up_type, std::uint32_t down_type,
     const float* x, int x_tokens, int hidden, int inter,
     const std::int32_t* route_ids, const float* route_weights,
@@ -21007,13 +21026,9 @@ void monomoe_fused_forward_f32(
             // Try the grouped down kernel with the single pointer.
             // The grouped kernel internally computes per-expert offsets from
             // slot_offsets, so we pass down_w as a flat buffer.
-            const auto* down_wb = static_cast<const std::uint8_t*>(down_w);
-            // Build a pointer array where each entry points to the same base
-            // (the grouped kernel uses slot_offsets to index within it).
-            std::vector<const void*> expert_ptrs(static_cast<std::size_t>(n_experts), down_wb);
             down_ok = grouped_moe_down_f32(
                 down_type,
-                reinterpret_cast<const void* const*>(expert_ptrs.data()),
+                down_w,
                 counts, slot_offsets, n_experts, inter, hidden,
                 scratch_gate_up, inter, scratch_partial, hidden,
                 max_count, stream);
@@ -21470,19 +21485,13 @@ __launch_bounds__(128) __global__ void attention_gqa_async_doublebuf_kernel(
 
     if (warp == 0) {
         float mm = -INFINITY;
+        for (int w = 0; w < kMaxWarps; ++w)
+            if (part_l[w] > 0.0f) mm = fmaxf(mm, part_m[w]);
         float ll = 0.0f;
+        float wscale[kMaxWarps];
         for (int w = 0; w < kMaxWarps; ++w) {
-            if (part_l[w] > 0.0f) {
-                float w_scaled = part_m[w];
-                if (w_scaled > mm) {
-                    float alpha = expf(mm - w_scaled);
-                    ll = ll * alpha + part_l[w];
-                    mm = w_scaled;
-                } else {
-                    float ww = expf(w_scaled - mm);
-                    ll += part_l[w] * ww;
-                }
-            }
+            wscale[w] = (part_l[w] > 0.0f) ? expf(part_m[w] - mm) : 0.0f;
+            ll += part_l[w] * wscale[w];
         }
         float inv_l = (ll > 0.0f) ? (1.0f / ll) : 0.0f;
         const int d = lane;
@@ -21491,7 +21500,7 @@ __launch_bounds__(128) __global__ void attention_gqa_async_doublebuf_kernel(
             if (dd < head_dim) {
                 float val = 0.0f;
                 for (int w = 0; w < kMaxWarps; ++w)
-                    val += part_out[w * kMaxD + dd];
+                    val += wscale[w] * part_out[w * kMaxD + dd];
                 out[(std::uint64_t(t) * q_heads + qh) * head_dim + dd] = val * inv_l;
             }
         }

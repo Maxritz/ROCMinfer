@@ -219,7 +219,7 @@ bool q8_hsaco_gate_up_silu_64x64_f32(const void* gate_w, const void* up_w, int r
                                      const std::int8_t* xq, const float* sx, int tokens,
                                      int out_stride, float* out, hipStream_t stream) {
     const char* enabled = std::getenv("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP");
-    if ((enabled != nullptr && std::string(enabled) != "1") || rows <= 0 || k <= 0 ||
+    if ((enabled != nullptr && std::string(enabled) == "0") || rows <= 0 || k <= 0 ||
         tokens < 64 || (k & 31) != 0)
         return false;
     auto& state = q8_module();

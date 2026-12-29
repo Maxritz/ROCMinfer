@@ -694,3 +694,79 @@ token measured 6,203.2 tok/s and emitted ID 220. The final serial suite passed
 32/32 tests in 55.57 seconds. All workloads started after zero-process and
 zero-GPU-activity checks. The measured prefill remains below the 7,642.8 tok/s
 goal.
+
+### Current checkout follow-up: D64 attention, benchmark accounting, and enforced no-LTO
+
+The checked-in CMake source at the start of this follow-up exposed the
+`ROCMINFER_HIP_OFFLOAD_LTO` cache entry in an old build directory but did not
+apply it to HIP source flags. The generated command therefore omitted
+`-fno-offload-lto`, and the ROCm driver invoked a full device LTO link. CMake
+now defines the option (default OFF) and adds either `-fno-offload-lto` or
+`-foffload-lto=full` to every HIP translation unit. README build guidance now
+states the default. The current Ninja file was reconfigured and verified to
+contain `-fno-offload-lto`; the full build then succeeded.
+
+The new D64 shared-KV GQA prefill specialization had initially failed its
+oracle because its two-element lane path still stored four floats. The output
+store now uses `float2` for D64 and retains `float4` stores for larger heads.
+The rebuilt attention oracle passes, and all 25 CTests registered by this
+checkout passed serially with a fresh GPU/CPU preflight before each test.
+
+`rocminfer_run --bench-runs N` also had a reporting defect: elapsed time was
+accumulated while single-request token totals were overwritten each run. The
+runner now accumulates both. On the no-LTO runner, Llama Q8_0 exact seed IDs
+1..512 / context 2048 / chunk 512 measured 4,576.7 pp512 tok/s over five
+pooled runs. On the same workload, default tiled64 measured 4,576.7, forced
+tiled32 3,018.4, and legacy A8 fallback 2,878.0 tok/s. The D64 attention
+route is faster than forcing the older attention tile path, but Q8 matmul—not
+attention—is still dominant. A one-token seed / context 512 / tg128 run
+measured 224.12 tok/s over five pooled runs. Thus decode exceeds the supplied
+108.75 tok/s +50% threshold; prefill remains below 6,369 tok/s and the
+7,642.8 tok/s +20% target. Full Sherlock breakdown and next measurements:
+[`SHERLOCK_TRACE_Q8_PREFILL.md`](SHERLOCK_TRACE_Q8_PREFILL.md).
+
+Do not substitute these newest numbers for older logs without noting the
+benchmark-accounting correction and exact binary. No large-model fresh-SSD
+streaming, ROT4 long-context, host-memory residency ceiling, or model-family
+matrix was rerun in this follow-up; those requirements remain open.
+
+### Current checkout Q8 gate/up runtime correction and paired recheck
+
+The live source audit found that the Q8 HSACO fused gate/up code object had no
+runtime callsite, despite older notes saying it was promoted. The dense Llama
+forward path now calls it by default only for the measured Q8_0 shape (H=2048,
+FF=8192, T>=512, both weights pinned, A8 eligible); setting
+`ROCMINFER_RDNA2_Q8_FUSED_GATE_UP=0` selects the existing fallback. The explicit
+`=1` setting enables other eligible shapes. The generated trace showed 16 fused
+gate/up kernels and 80 tiled matmul kernels; both paths produced greedy token
+ID 220 in the one-token parity run.
+
+Fresh idle-preflight, current Windows build, identical model, prompt IDs
+`1..512`, context 2048, chunk 512, one warm-up, five measured runs, and
+tokens=0; ABBA order (off/on/off/on): 4,553.0 / 5,445.2 / 4,559.8 / 5,446.5
+tok/s. Means 4,556.4 off and 5,445.9 on (+19.5%). The current fused result is
+still below 6,369 tok/s and the 7,642.8 tok/s +20% target; older binary results
+are not substituted for this paired run. This validates only this Llama shape
+and does not prove a matched llama.cpp win or benefit for other families.
+
+### Standalone Q8 HSACO build integration (2026-12-29)
+
+The runtime loader uses `rocminfer_q8_gfx1031.hsaco`, but CMake did not
+previously regenerate that object from `src/ops/q8_hsaco_kernels.hip`; it also
+compiled the same source into the main ops library. CMake now builds a
+gfx1031-only HIP device object with `--offload-device-only`, extracts the AMD
+ELF via `clang-offload-bundler`, and stages it beside built executables. The
+standalone code-object build does not perform an LTO link, and the duplicate
+main-library compilation is removed. The incremental runner build, including
+code-object generation, took 3.8 seconds; the generated 179,720-byte file was
+identified as `elf64-amdgpu` and a fresh trace observed 32 fused gate/up
+launches from it.
+
+The post-change fixed-ID p512 ABBA check (five pooled runs per setting) measured
+4,563.6 / 5,445.0 / 5,444.1 / 4,553.2 tok/s (off/on/on/off): means 4,558.4
+and 5,444.6 tok/s (+19.4%). Fused and fallback produced matching 128-token ID
+hashes. Serial CTest passed 25/25, including `pure_rocm`; the first attempt
+identified and corrected a policy-test tripwire by using Clang's HIP-neutral
+`--offload-device-only` spelling. Prefill remains below the supplied baseline
+and target. Details and raw trace are in
+[`SHERLOCK_TRACE_Q8_PREFILL.md`](SHERLOCK_TRACE_Q8_PREFILL.md).

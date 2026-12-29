@@ -9,8 +9,10 @@
 //   64x128   - ROCMINFER_RDNA2_PREFILL_TILE=64x128 (FP16-operand 64-row tile)
 //   tile2/8_128/32x128 - block-256 specific forced routes
 //
-// Same weights, same activations, same output validation against the default
-// route for every row. This is a diagnostic tool, not a CTest target.
+// Same weights and activations. Every alternate route is checked against the
+// default route using the absolute tolerance used by test_matmul_oracles.cpp.
+// A finite but numerically divergent route is reported as a mismatch and makes
+// the diagnostic exit nonzero. This is not a CTest target.
 #include "core/device.h"
 #include "core/hip_check.h"
 #include "ops/ggml_kernels.h"
@@ -162,6 +164,15 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     return d;
 }
 
+double peak_abs(const std::vector<float>& values) {
+    double peak = 0.0;
+    for (float value : values) {
+        if (!std::isfinite(value)) return INFINITY;
+        peak = std::max(peak, std::abs(static_cast<double>(value)));
+    }
+    return peak;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -217,6 +228,7 @@ int main(int argc, char** argv) {
                 for (auto& v : x) v = fdist(rng);
 
                 std::vector<float> ref;
+                double ref_peak = 0.0;
                 for (const auto& mode : modes) {
                     const bool is_block256 =
                         info->block_elems == 256;
@@ -233,19 +245,25 @@ int main(int argc, char** argv) {
                     const double ms_time = run_mode(ty.id, w, sh.rows, sh.k, x, m, mode, out,
                                                      device, *stream);
                     double diff = 0.0;
-                    if (ref.empty())
+                    if (ref.empty()) {
                         ref = out;
-                    else
+                        ref_peak = peak_abs(ref);
+                    } else {
                         diff = max_abs_diff(ref, out);
+                    }
+                    const double tolerance = 1e-5 + 1e-5 * ref_peak;
+                    const bool within_tolerance = std::isfinite(diff) &&
+                        std::isfinite(ref_peak) && diff <= tolerance;
+                    if (!within_tolerance) ++failures;
                     const std::uint64_t bytes =
                         weight_bytes + std::uint64_t(m) * sh.k * 4ull +
                         std::uint64_t(m) * sh.rows * 4ull;
                     const double gbps = ms_time > 0.0 ? double(bytes) / (ms_time * 1e6) : 0.0;
-                    const bool finite = std::isfinite(diff);
-                    if (!finite) ++failures;
+                    const bool finite = std::isfinite(diff) && std::isfinite(ref_peak);
                     std::printf("%-6s,%5d,%5d,%4d,%-7s,%.4f,%.2f,%.4g,%s\n", ty.name,
                                 sh.rows, sh.k, m, mode.name, ms_time, gbps, diff,
-                                finite ? "ok" : "NONFINITE");
+                                within_tolerance ? "match" :
+                                    (finite ? "NUMERIC_MISMATCH" : "NONFINITE"));
                 }
                 if (!ref.empty()) {
                     for (float v : ref)

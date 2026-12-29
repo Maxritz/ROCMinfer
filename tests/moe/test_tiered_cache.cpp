@@ -148,6 +148,24 @@ static int run_tests() {
     Device device;
     auto stream = device.create_stream();
 
+    // Back-to-back direct reads must not overwrite an in-flight pinned source.
+    // Warm the scratch allocation first; allocation itself may synchronize HIP.
+    {
+        moe::TieredWeightCache::Config cfg;
+        cfg.vram_bytes = std::size_t(kLayers) * kExperts * kSlotBytes;
+        cfg.host_bytes = 0;
+        cfg.ring_slots = 0;
+        moe::TieredWeightCache cache(make_store(), device, *stream, cfg);
+        cache.configure({kExperts, kExperts}, {0, 0});
+        CHECK(verify_slot(*stream, cache.acquire(1, 0), 1, 0));
+        auto backlog = DeviceBuffer::allocate(16u << 20, "tiered_scratch_test");
+        for (int i = 0; i < 8; ++i) backlog.zero(*stream);
+        const void* slots[kExperts]{};
+        for (int e = 0; e < kExperts; ++e) slots[e] = cache.acquire(0, e);
+        for (int e = 0; e < kExperts; ++e) CHECK(verify_slot(*stream, slots[e], 0, e));
+        CHECK(cache.stats().direct_reads == kExperts + 1);
+    }
+
     // ---- 1. Demand path: disk miss -> host admission -> H2D; then VRAM hit ------------
     {
         moe::TieredWeightCache::Config cfg;
@@ -210,6 +228,8 @@ static int run_tests() {
         CHECK(cache.prefetch_host(0, 0));
         CHECK(cache.prefetch_host(0, 1));
         CHECK(cache.host_resident(0, 0) && cache.host_resident(0, 1));
+        CHECK(cache.resident_host_slots() == 2);
+        CHECK(cache.resident_host_bytes() == 2u * kSlotBytes);
         const int active[] = {0, 1};
         cache.begin_layer_pass(0, active, 2);
         // Both host slots are epoch-protected: a third expert cannot be admitted.
@@ -222,6 +242,9 @@ static int run_tests() {
         CHECK(!cache.host_resident(0, 1));
         CHECK(cache.host_resident(0, 2));
         CHECK(cache.stats().host_evictions == 1);
+        CHECK(cache.stats().host_admissions == 3); // cumulative counter remains cumulative
+        CHECK(cache.resident_host_slots() == 2);   // live occupancy remains at the cap
+        CHECK(cache.resident_host_bytes() == 2u * kSlotBytes);
         // The host copy has the exact stored plane bytes.
         const std::uint8_t* hp = cache.host_ptr(0, 2);
         CHECK(hp != nullptr);
@@ -230,7 +253,60 @@ static int run_tests() {
         CHECK(std::fabs(got - expected_value(0, 2, 2, 1)) < 1e-6f);
     }
 
-    // ---- 4. Warm-start seed is capped by the byte budget --------------------------------
+    // ---- 4. Batch host admission reads exact expert planes and respects slot capacity ----
+    {
+        moe::TieredWeightCache::Config cfg;
+        cfg.vram_bytes = std::size_t(kLayers) * kSlotBytes;
+        cfg.host_bytes = std::size_t(kLayers) * 2u * kSlotBytes;
+        moe::TieredWeightCache cache(make_store(), device, *stream, cfg);
+        cache.configure({1, 1}, {2, 2});
+        const int requested[] = {3, 1, 3, 2}; // duplicate 3; only two bounded slots
+        CHECK(cache.prefetch_host_batch(0, requested, 4) == 2);
+        CHECK(cache.host_resident(0, 3));
+        CHECK(cache.host_resident(0, 1));
+        CHECK(!cache.host_resident(0, 2));
+        for (int expert : {3, 1}) {
+            const std::uint8_t* hp = cache.host_ptr(0, expert);
+            CHECK(hp != nullptr);
+            if (!hp) continue;
+            float got = 0.0f;
+            std::memcpy(&got, hp + kPlaneOff[2] + 4, 4);
+            CHECK(std::fabs(got - expected_value(0, 2, expert, 1)) < 1e-6f);
+        }
+        CHECK(cache.stats().host_admissions == 2);
+        CHECK(cache.stats().host_read_bytes == 2u * kSlotBytes);
+        CHECK(cache.resident_host_slots() == 2);
+        CHECK(cache.resident_host_bytes() == 2u * kSlotBytes);
+    }
+
+    // ---- 5. Async batch admission: reserved slots become visible only after read completion ----
+    {
+        moe::TieredWeightCache::Config cfg;
+        cfg.vram_bytes = std::size_t(kLayers) * kSlotBytes;
+        cfg.host_bytes = std::size_t(kLayers) * 2u * kSlotBytes;
+        moe::TieredWeightCache cache(make_store(), device, *stream, cfg);
+        cache.configure({1, 1}, {2, 2});
+        const int requested[] = {2, 0, 2, 3};
+        CHECK(cache.prefetch_host_batch_async(0, requested, 4) == 2);
+        // The first lookup joins the read before publishing or returning the host slot.
+        CHECK(cache.host_resident(0, 2));
+        CHECK(cache.host_resident(0, 0));
+        CHECK(!cache.host_resident(0, 3));
+        for (int expert : {2, 0}) {
+            const std::uint8_t* hp = cache.host_ptr(0, expert);
+            CHECK(hp != nullptr);
+            if (!hp) continue;
+            float got = 0.0f;
+            std::memcpy(&got, hp + kPlaneOff[1] + 8, 4);
+            CHECK(std::fabs(got - expected_value(0, 1, expert, 2)) < 1e-6f);
+        }
+        CHECK(cache.stats().host_admissions == 2);
+        CHECK(cache.stats().host_read_bytes == 2u * kSlotBytes);
+        CHECK(cache.resident_host_slots() == 2);
+        CHECK(cache.resident_host_bytes() == 2u * kSlotBytes);
+    }
+
+    // ---- 6. Warm-start seed is capped by the byte budget --------------------------------
     {
         moe::TieredWeightCache::Config cfg;
         cfg.vram_bytes = std::size_t(kLayers) * kSlotBytes;
@@ -245,7 +321,7 @@ static int run_tests() {
         CHECK(!cache.host_resident(0, 0));
     }
 
-    // ---- 5. Injected PrefillStager ring path when there is no host tier ------------------
+    // ---- 6. Injected PrefillStager ring path when there is no host tier ------------------
     {
         moe::TieredWeightCache::Config cfg;
         cfg.vram_bytes = std::size_t(kLayers) * kSlotBytes;
@@ -262,7 +338,7 @@ static int run_tests() {
         CHECK(cache.stats().host_admissions == 0);
     }
 
-    // ---- 6. begin_host_pass protects only the host tier; VRAM stays evictable ------------
+    // ---- 7. begin_host_pass protects only the host tier; VRAM stays evictable ------------
     {
         moe::TieredWeightCache::Config cfg;
         cfg.vram_bytes = std::size_t(kLayers) * 2u * kSlotBytes;

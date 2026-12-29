@@ -1063,9 +1063,17 @@ struct Rdna2Engine::Impl {
         // vars across runtime + ops) is observable at startup. Env-gated:
         // ROCMINFER_RDNA2_POLICY_DUMP=1.
         if (std::getenv("ROCMINFER_RDNA2_POLICY_DUMP") != nullptr) {
+#ifdef _WIN32
+            char** envp = _environ;
+#else
             extern char** environ;
+#endif
             o << "  active policy env vars:\n";
+#ifdef _WIN32
+            for (char** ep = envp; ep && *ep; ++ep) {
+#else
             for (char** ep = environ; ep && *ep; ++ep) {
+#endif
                 std::string entry(*ep);
                 if (entry.rfind("ROCMINFER_RDNA2_", 0) == 0 ||
                     entry.rfind("ROCMINFER_ADAPTIVE_", 0) == 0)

@@ -85,6 +85,24 @@ void situ_mul_f32(const float* gu, int pairs, int width, float pair_scale, float
 // x = cap * tanh(x / cap), in place.
 void softcap_f32(float* x, int n, float cap, hipStream_t stream);
 
+// Neutrino native-bit matrix multiply. `data` is the GGUF `nf_data` layout
+// [rows/32][groups][16 + group*bits] with scales and codes interleaved by row;
+// `table` is nf_table[1347]; activations are row-major int8 with one float scale
+// per 128 columns. Output is [tokens][rows]. Supports 3/4/5-bit weights.
+void nf_matmul_i8(const std::uint32_t* data, const std::uint32_t* table,
+                  const float* activation_scales, const std::int8_t* activation,
+                  int n_words, int n_groups, int n_rows, int n_cols, int tokens,
+                  float* out, hipStream_t stream,
+                  const std::int32_t* row_to_vocab = nullptr, int output_stride = 0);
+// Apply Neutrino's sign/Q/Hadamard rotation and quantize to the NF matmul's
+// symmetric int8 activation format (one scale per 128 columns).
+void nf_rotate_quant_f32(const float* x, const float* sign, const float* q,
+                         int n_cols, int n_q, int tokens, float* scales,
+                         std::int8_t* quantized, hipStream_t stream);
+void nf_scatter_rows_f32(const float* src, const std::int32_t* row_to_vocab,
+                         int tokens, int rows, int vocab, float* dst,
+                         hipStream_t stream);
+
 // ---- DSpark drafter (Inkling 2 companion, verified by the target) ----
 struct DSparkMixArgs {
     const float* taps[8];   // [tap_count][tokens][hidden] (last tap: final normed hidden)

@@ -740,7 +740,8 @@ void GgufTokenizer::decode_single(int id, bool skip_special, std::string& out) c
     // BPE / HuggingFace tokenizer path: delegate to the underlying tokenizer.
     rocminfer::text::DecodeOptions opt;
     opt.skip_special_tokens = skip_special;
-    out += tokenizer_->decode({id}, opt);
+    const std::array<int, 1> one_id{id};
+    out += tokenizer_->decode(one_id, opt);
 }
 
 std::string GgufTokenizer::render_chat(std::string_view user_text, std::string_view system_text,

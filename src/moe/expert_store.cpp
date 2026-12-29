@@ -58,6 +58,40 @@ void ExpertStore::read_expert(int layer, int expert, std::uint8_t* dst,
     files_.read_batch(reqs, n);
 }
 
+void ExpertStore::read_experts_batch(int layer, const int* experts,
+                                     std::uint8_t* const* dsts, int count) const {
+    if (count <= 0) return;
+    if (!experts || !dsts)
+        throw std::invalid_argument("ExpertStore::read_experts_batch: null input");
+    if (layer < 0 || static_cast<std::size_t>(layer) >= layers_.size())
+        throw std::out_of_range("ExpertStore: layer out of range");
+    const auto& l = layers_[static_cast<std::size_t>(layer)];
+    if (l.planes > 8) throw std::out_of_range("ExpertStore: too many planes");
+
+    std::vector<artifact::MultiReadRequest> reqs;
+    reqs.reserve(static_cast<std::size_t>(count) * static_cast<std::size_t>(l.planes));
+    for (int i = 0; i < count; ++i) {
+        check_range(layer, experts[i]);
+        if (!dsts[i])
+            throw std::invalid_argument("ExpertStore::read_experts_batch: null destination");
+        for (int p = 0; p < l.planes; ++p) {
+            const auto& plane = l.plane[static_cast<std::size_t>(p)];
+            if (!plane.tensor || plane.slice_bytes == 0)
+                throw std::runtime_error("ExpertStore: missing plane tensor");
+            const auto& t = *plane.tensor;
+            const std::uint64_t file_offset =
+                t.file_offset + static_cast<std::uint64_t>(experts[i]) * plane.slice_bytes;
+            if (file_offset > t.file_offset + t.nbytes ||
+                plane.slice_bytes > t.nbytes - (file_offset - t.file_offset))
+                throw std::out_of_range("ExpertStore: expert slice exceeds tensor bytes");
+            reqs.push_back({t.part, file_offset,
+                            dsts[i] + l.slot_offset[static_cast<std::size_t>(p)],
+                            plane.slice_bytes});
+        }
+    }
+    files_.read_batch(reqs.data(), static_cast<int>(reqs.size()));
+}
+
 void ExpertStore::read_expert_direct(int layer, int expert, std::uint8_t* dst) const {
     // Current MappedFiles::read_at is already a positioned read; keep this entry point so
     // the store can later select direct/unbuffered reads without changing callers.

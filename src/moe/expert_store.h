@@ -35,6 +35,12 @@ public:
     void read_expert(int layer, int expert, std::uint8_t* dst,
                      std::uint8_t* scratch = nullptr) const;
 
+    // Reads several whole experts in one positioned-read batch. Each destination must hold
+    // at least slot_bytes(layer). This lets the platform issue the independent expert-plane
+    // reads together while keeping every destination in the caller's bounded host tier.
+    void read_experts_batch(int layer, const int* experts, std::uint8_t* const* dsts,
+                            int count) const;
+
     // Positioned-read variant; always copies through read_at instead of the mapping.
     void read_expert_direct(int layer, int expert, std::uint8_t* dst) const;
 

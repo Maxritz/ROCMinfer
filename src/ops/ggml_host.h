@@ -10,7 +10,11 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <stdexcept>
+#include <string>
 #include <vector>
+
+#include "ops/ggml_tables_host.h"
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
@@ -131,6 +135,19 @@ inline float dot_q4_0(const std::uint8_t* blk, const float* x) {
     for (int j = 0; j < 16; ++j) {
         acc += d * float(int(blk[2 + j] & 0xF) - 8) * x[j];
         acc += d * float(int(blk[2 + j] >> 4) - 8) * x[j + 16];
+    }
+    return acc;
+}
+
+// One 32-value Q4_1 block (20 B: binary16 scale/min plus 16 packed nibbles).
+inline float dot_q4_1(const std::uint8_t* blk, const float* x) {
+    const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+    const float m = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
+    float acc = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        const std::uint8_t q = blk[4 + j];
+        acc += (d * float(q & 15) + m) * x[j];
+        acc += (d * float(q >> 4) + m) * x[j + 16];
     }
     return acc;
 }
@@ -598,6 +615,11 @@ inline bool dot_stored_row(std::uint32_t type, const std::uint8_t* row, const fl
         block_bytes = 18;
         fn = &dot_q4_0;
         break;
+    case 3: // Q4_1
+        block_elems = 32;
+        block_bytes = 20;
+        fn = &dot_q4_1;
+        break;
     case 6: // Q5_0
         block_elems = 32;
         block_bytes = 22;
@@ -684,10 +706,15 @@ inline bool dot_stored_row(std::uint32_t type, const std::uint8_t* row, const fl
 // Block elements of a supported stored format (0 when unsupported).
 inline int stored_block_elems(std::uint32_t type) {
     switch (type) {
-    case 2: case 6: case 7: case 8: case 20: return 32; // Q4_0 / Q5_0 / Q5_1 / Q8_0 / IQ4_NL
-    case 11: case 12: case 13: case 14: return 256;     // Q3_K / Q4_K / Q5_K / Q6_K
+    case 2: case 3: case 6: case 7: case 8: case 20: case 39:
+        return 32; // Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL/MXFP4
+    case 10: case 11: case 12: case 13: case 14:
+    case 16: case 17: case 18: case 19: case 21: case 22: case 23: case 29:
+        return 256;
+    case 40: return 64; // NVFP4
     case 34: case 35: return 256;                       // TQ1_0 / TQ2_0
-    case 39: return 32;                                // MXFP4
+    case 41: case 142: case 143: case 145: return 128;
+    case 42: case 144: return 64;
     default: return 0;
     }
 }
@@ -696,22 +723,54 @@ inline int stored_block_elems(std::uint32_t type) {
 inline int stored_block_bytes(std::uint32_t type) {
     switch (type) {
     case 2: return 18;   // Q4_0
+    case 3: return 20;   // Q4_1
     case 6: return 22;   // Q5_0
     case 7: return 24;   // Q5_1
     case 8: return 34;   // Q8_0
+    case 10: return 84;  // Q2_K
     case 11: return 110; // Q3_K
     case 12: return 144; // Q4_K
     case 13: return 176; // Q5_K
     case 14: return 210; // Q6_K
+    case 16: return 66;  // IQ2_XXS
+    case 17: return 74;  // IQ2_XS
+    case 18: return 98;  // IQ3_XXS
+    case 19: return 50;  // IQ1_S
+    case 21: return 110; // IQ3_S
+    case 22: return 82;  // IQ2_S
+    case 23: return 136; // IQ4_XS
+    case 29: return 56;  // IQ1_M
+    case 40: return 36;  // NVFP4
     case 20: return 18;  // IQ4_NL
     case 34: return 54;  // TQ1_0
     case 35: return 66;  // TQ2_0
+    case 41: return 18;  // Q1_0
+    case 42: return 18;  // Q2_0
+    case 142: return 34; // PQ2_0
+    case 143: return 28; // PTQ1_0
+    case 144: return 10; // PQ1_0
+    case 145: return 36; // PQ2_0M
     case 39: return 17;  // MXFP4
     default: return 0;
     }
 }
 
 inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
+
+inline bool dequant_row_host(std::uint32_t type, const std::uint8_t* row, int row_elems,
+                             float* out);
+
+// Formats without a direct host dot still use their real stored decoder; never
+// convert a missing decoder into a numerically plausible zero result.
+inline bool dot_row_or_dequant(std::uint32_t type, const std::uint8_t* row, const float* x,
+                               int k, float& out) {
+    if (dot_stored_row(type, row, x, k, out)) return true;
+    std::vector<float> weights(static_cast<std::size_t>(k));
+    if (!dequant_row_host(type, row, k, weights.data())) return false;
+    out = 0.0f;
+    for (int i = 0; i < k; ++i) out += weights[static_cast<std::size_t>(i)] * x[i];
+    return true;
+}
 
 // Routed SwiGLU expert FFN on the host, reading the stored expert planes directly (no
 // repacking). Gate/up row i of expert e is gate_up[e*gu_stride + i*gu_row_bytes]; rows
@@ -747,13 +806,17 @@ inline bool moe_swiglu_host(std::uint32_t gu_type, const std::uint8_t* gate_up,
             const std::uint8_t* dn = down + std::uint64_t(e) * d_expert_stride;
             for (int i = 0; i < inter; ++i) {
                 float g = 0.0f, u = 0.0f;
-                dot_stored_row(gu_type, gu + std::uint64_t(i) * gu_row, xt, hidden, g);
-                dot_stored_row(gu_type, gu + std::uint64_t(inter + i) * gu_row, xt, hidden, u);
+                if (!dot_row_or_dequant(gu_type, gu + std::uint64_t(i) * gu_row, xt, hidden, g) ||
+                    !dot_row_or_dequant(gu_type, gu + std::uint64_t(inter + i) * gu_row,
+                                        xt, hidden, u))
+                    return false;
                 act[std::size_t(i)] = silu(g) * u;
             }
             for (int h = 0; h < hidden; ++h) {
                 float y = 0.0f;
-                dot_stored_row(d_type, dn + std::uint64_t(h) * d_row, act.data(), inter, y);
+                if (!dot_row_or_dequant(d_type, dn + std::uint64_t(h) * d_row,
+                                        act.data(), inter, y))
+                    return false;
                 dst[h] += coeff * y;
             }
         }
@@ -786,21 +849,23 @@ inline bool moe_swiglu_host_expert(std::uint32_t gu_type, const std::uint8_t* ga
         const float* xt = x + std::size_t(t) * hidden;
         for (int i = 0; i < inter; ++i) {
             float g = 0.0f, u = 0.0f;
-            dot_stored_row(gu_type, gate + std::uint64_t(i) * gu_row, xt, hidden, g);
-            dot_stored_row(gu_type, up + std::uint64_t(i) * gu_row, xt, hidden, u);
+            if (!dot_row_or_dequant(gu_type, gate + std::uint64_t(i) * gu_row, xt, hidden, g) ||
+                !dot_row_or_dequant(gu_type, up + std::uint64_t(i) * gu_row, xt, hidden, u))
+                return false;
             act[i] = silu(g) * u;
         }
         float* dst = out + std::size_t(t) * hidden;
         for (int h = 0; h < hidden; ++h) {
             float y = 0.0f;
-            dot_stored_row(d_type, down + std::uint64_t(h) * d_row, act, inter, y);
+            if (!dot_row_or_dequant(d_type, down + std::uint64_t(h) * d_row, act, inter, y))
+                return false;
             dst[h] += coeff * y;
         }
     }
     return true;
 }
 
-// Dequantize one stored block into a float array (up to 32 values).
+// Dequantize one stored block into a float array (up to 256 values).
 // Returns the number of values written (block_elems), or 0 if unsupported.
 inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float* out) {
     switch (type) {
@@ -825,6 +890,16 @@ inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float
             }
         }
         return 32;
+    case 3: // Q4_1 (32 values, 20 bytes)
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const float m = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
+            for (int j = 0; j < 16; ++j) {
+                const std::uint8_t q = blk[4 + j];
+                out[j] = d * float(q & 15) + m;
+                out[j + 16] = d * float(q >> 4) + m;
+            }
+        }
+        return 32;
     case 8: // Q8_0 (32 values, 34 bytes)
         {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
             for (int j = 0; j < 32; ++j) {
@@ -844,73 +919,276 @@ inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float
             }
         }
         return 32;
+    case 7: // Q5_1 (32 values, 24 bytes)
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const float m = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
+            const std::uint8_t* qh = blk + 4;
+            const std::uint8_t* ql = blk + 8;
+            for (int j = 0; j < 32; ++j) {
+                const int nib = j < 16 ? (ql[j] & 15) : (ql[j - 16] >> 4);
+                const int high = (qh[j >> 3] >> (j & 7)) & 1;
+                out[j] = d * float(nib | (high << 4)) + m;
+            }
+        }
+        return 32;
     case 12: // Q4_K (256 values, 144 bytes)
         {   // Q4_K layout: 2 scales (f16 d,dmin) + 12 bytes scale/min nibbles + 128 packed nibbles
             const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
             const float dmin = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
             const std::uint8_t* scales = blk + 4;
             const std::uint8_t* qs = blk + 16; // 128 bytes of packed 4-bit weights
-            for (int j = 0; j < 256; ++j) {
-                const int block_idx = j / 32;
-                int sc, mn;
-                scale_min_k4(scales, block_idx, sc, mn);
-                const float block_d = d * sc;
-                const float block_m = dmin * mn;
-                const int q_idx = (j % 32);
-                const int byte_idx = block_idx * 16 + (q_idx / 2);
-                const int nib = (q_idx & 1) ? (qs[byte_idx] >> 4) : (qs[byte_idx] & 0xF);
-                out[j] = block_d * float(nib - 8) + block_m;
+            for (int segment = 0; segment < 4; ++segment) {
+                int sc0, mn0, sc1, mn1;
+                scale_min_k4(scales, 2 * segment, sc0, mn0);
+                scale_min_k4(scales, 2 * segment + 1, sc1, mn1);
+                const float d0 = d * float(sc0), m0 = dmin * float(mn0);
+                const float d1 = d * float(sc1), m1 = dmin * float(mn1);
+                const std::uint8_t* q = qs + 32 * segment;
+                for (int i = 0; i < 32; ++i) {
+                    out[64 * segment + i] = d0 * float(q[i] & 15) - m0;
+                    out[64 * segment + i + 32] = d1 * float(q[i] >> 4) - m1;
+                }
             }
         }
         return 256;
     case 14: // Q6_K (256 values, 210 bytes)
-        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
-            const std::uint8_t* ql = blk + 2;    // 128 bytes low nibbles
-            const std::uint8_t* qh = blk + 130;  // 64 bytes high nibbles
-            const std::int8_t* scales = reinterpret_cast<const std::int8_t*>(blk + 194); // 16 bytes
+        {   const float d = fp16_to_f32(std::uint16_t(blk[208] | (blk[209] << 8)));
+            const std::uint8_t* ql = blk;
+            const std::uint8_t* qh = blk + 128;
+            const std::int8_t* scales = reinterpret_cast<const std::int8_t*>(blk + 192);
             for (int j = 0; j < 256; ++j) {
-                const int block_idx = j / 32;
-                const int q_idx = j % 32;
-                const int byte_idx = block_idx * 16 + (q_idx / 2);
-                int low = (q_idx & 1) ? (ql[byte_idx] >> 4) : (ql[byte_idx] & 0xF);
-                int hi = (qh[block_idx * 16 + (q_idx / 2)] >> ((q_idx & 1) ? 4 : 0)) & 0xF;
-                int val = (hi << 4) | low;
-                val -= 32;
-                out[j] = d * float(scales[block_idx]) * float(val);
+                const int ip = j >> 7;
+                const int low = (j & 64) ? (ql[64 * ip + (j & 63)] >> 4)
+                                         : (ql[64 * ip + (j & 63)] & 15);
+                const int high = (qh[32 * ip + (j & 31)] >> (2 * ((j >> 5) & 3))) & 3;
+                const int value = (low | (high << 4)) - 32;
+                out[j] = d * float(scales[j >> 4]) * float(value);
             }
         }
         return 256;
+    case 10: // Q2_K
+        {   const float d = fp16_to_f32(std::uint16_t(blk[80] | (blk[81] << 8)));
+            const float dm = fp16_to_f32(std::uint16_t(blk[82] | (blk[83] << 8)));
+            for (int j = 0; j < 256; ++j) {
+                const int s = j >> 5, v = j & 31, h = s >> 2, jj = s & 3;
+                const int q = (blk[16 + 32 * h + v] >> (2 * jj)) & 3;
+                const unsigned sc = blk[2 * s + (v >> 4)];
+                out[j] = d * float(sc & 15u) * float(q) - dm * float(sc >> 4);
+            }
+        }
+        return 256;
+    case 23: // IQ4_XS
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const unsigned sh = unsigned(blk[2]) | (unsigned(blk[3]) << 8);
+            for (int j = 0; j < 256; ++j) {
+                const int s = j >> 5, v = j & 31;
+                const unsigned ls = ((unsigned(blk[4 + (s >> 1)]) >> (4 * (s & 1))) & 15u) |
+                                    (((sh >> (2 * s)) & 3u) << 4);
+                const std::uint8_t q = blk[8 + 16 * s + (v & 15)];
+                const int code = (v < 16) ? int(q & 15u) : int(q >> 4);
+                out[j] = d * float(int(ls) - 32) * float(ggml::kValuesIq4nl[code]);
+            }
+        }
+        return 256;
+    case 19: // IQ1_S
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < 256; ++j) {
+                const int s = j >> 5, v = j & 31, l = v >> 3, jj = v & 7;
+                const unsigned qh = unsigned(blk[34 + 2 * s]) | (unsigned(blk[35 + 2 * s]) << 8);
+                const unsigned idx = unsigned(blk[2 + 4 * s + l]) | (((qh >> (3 * l)) & 7u) << 8);
+                const std::uint32_t grid = ggml::kIq1sGridGpu[idx];
+                const int code = jj < 4 ? int((grid >> (8 * jj)) & 15u)
+                                        : int((grid >> (8 * (jj - 4) + 4)) & 15u);
+                const float factor = d * float(2 * ((qh >> 12) & 7u) + 1u);
+                out[j] = factor * (float(code) + ((qh & 0x8000u) ? -1.125f : -0.875f));
+            }
+        }
+        return 256;
+    case 22: // IQ2_S
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < 256; ++j) {
+                const int s = j >> 5, v = j & 31, l = v >> 3, jj = v & 7;
+                const unsigned qh = blk[66 + s];
+                const unsigned idx = unsigned(blk[2 + 4 * s + l]) | ((qh << (8 - 2 * l)) & 0x300u);
+                const std::uint64_t grid = ggml::kIq2sGrid[idx];
+                const int gv = int((grid >> (8 * jj)) & 255u);
+                const int sign = (blk[34 + 4 * s + l] >> jj) & 1;
+                const unsigned sc = blk[74 + s];
+                const float factor = d * (0.5f + float(l < 2 ? (sc & 15u) : (sc >> 4))) * 0.25f;
+                out[j] = factor * float(gv) * (sign ? -1.0f : 1.0f);
+            }
+        }
+        return 256;
+    case 18: // IQ3_XXS
+        {   const float d0 = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < 256; ++j) {
+                const int s = j >> 5, v = j & 31, l = v >> 3, g = (v >> 2) & 1, jj = v & 3;
+                const std::uint32_t aux = std::uint32_t(blk[66 + 4 * s]) |
+                    (std::uint32_t(blk[67 + 4 * s]) << 8) |
+                    (std::uint32_t(blk[68 + 4 * s]) << 16) |
+                    (std::uint32_t(blk[69 + 4 * s]) << 24);
+                const int gi = blk[2 + 8 * s + 2 * l + g];
+                const int gv = int((ggml::kIq3xxsGrid[gi] >> (8 * jj)) & 255u);
+                const unsigned signs = ggml::kSignsIq2xs[(aux >> (7 * l)) & 127u];
+                const float factor = d0 * (0.5f + float(aux >> 28)) * 0.5f;
+                out[j] = factor * float(gv) * (((signs >> (4 * g + jj)) & 1u) ? -1.0f : 1.0f);
+            }
+        }
+        return 256;
+    case 21: // IQ3_S
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < 256; ++j) {
+                const int s = j >> 5, v = j & 31, g = v >> 2, jj = v & 3;
+                const unsigned qh = blk[66 + s];
+                const unsigned idx = unsigned(blk[2 + 8 * s + g]) | (((qh >> g) & 1u) << 8);
+                const int gv = int((ggml::kIq3sGrid[idx] >> (8 * jj)) & 255u);
+                const int sign = (blk[74 + 4 * s + (v >> 3)] >> (v & 7)) & 1;
+                const int sc = (blk[106 + (s >> 1)] >> (4 * (s & 1))) & 15;
+                out[j] = d * float(1 + 2 * sc) * float(gv) * (sign ? -1.0f : 1.0f);
+            }
+        }
+        return 256;
+    case 16: // IQ2_XXS
+    case 17: // IQ2_XS
+        {   const float d0 = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < 256; ++j) {
+                const int ib = j >> 5, il = (j >> 3) & 3, jj = j & 7;
+                unsigned q;
+                float d;
+                std::uint64_t grid;
+                unsigned signs;
+                if (type == 16) {
+                    const std::uint8_t* q2 = blk + 2 + 8 * ib;
+                    const std::uint32_t aux = std::uint32_t(q2[4]) | (std::uint32_t(q2[5]) << 8) |
+                        (std::uint32_t(q2[6]) << 16) | (std::uint32_t(q2[7]) << 24);
+                    d = d0 * (0.5f + float(aux >> 28)) * 0.25f;
+                    signs = ggml::kSignsIq2xs[(aux >> (7 * il)) & 127u];
+                    grid = ggml::kIq2xxsGrid[q2[il]];
+                } else {
+                    q = unsigned(blk[2 + 8 * ib + 2 * il]) |
+                        (unsigned(blk[3 + 8 * ib + 2 * il]) << 8);
+                    const unsigned sc = blk[66 + ib];
+                    d = d0 * (0.5f + float((sc >> (4 * (il >> 1))) & 15u)) * 0.25f;
+                    signs = ggml::kSignsIq2xs[q >> 9];
+                    grid = ggml::kIq2xsGrid[q & 511u];
+                }
+                const int gv = int((grid >> (8 * jj)) & 255u);
+                out[j] = d * float(gv) * ((signs & (1u << jj)) ? -1.0f : 1.0f);
+            }
+        }
+        return 256;
+    case 29: // IQ1_M
+        {   const std::uint8_t* qs = blk; const std::uint8_t* qh = blk + 32;
+            const std::uint8_t* sb = blk + 48;
+            const std::uint16_t sc[4] = {std::uint16_t(sb[0] | (sb[1] << 8)),
+                std::uint16_t(sb[2] | (sb[3] << 8)), std::uint16_t(sb[4] | (sb[5] << 8)),
+                std::uint16_t(sb[6] | (sb[7] << 8))};
+            const std::uint16_t scale_bits = std::uint16_t((sc[0] >> 12) |
+                ((sc[1] >> 8) & 0x00f0u) | ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u));
+            const float scale_f16 = fp16_to_f32(scale_bits);
+            for (int j = 0; j < 256; ++j) {
+                const int ib = j >> 5, r = j & 31, il = r >> 3, o = r & 7;
+                const int ib16 = 2 * ib + (il >> 1);
+                const float d = scale_f16 * float(2 * ((sc[ib16 >> 2] >> (3 * (ib16 & 3))) & 7) + 1);
+                const std::uint8_t qhb = qh[2 * ib + (il >> 1)];
+                const int shift = 4 * (il & 1);
+                const float delta = (qhb & (0x08u << shift)) ? -1.125f : -0.875f;
+                const unsigned gi = unsigned(qs[4 * ib + il]) | (unsigned((qhb >> shift) & 7) << 8);
+                const std::uint32_t grid = ggml::kIq1sGridGpu[gi];
+                const int code = o < 4 ? int((grid >> (8 * o)) & 15u)
+                                       : int((grid >> (8 * (o - 4) + 4)) & 15u);
+                out[j] = d * (float(code) + delta);
+            }
+        }
+        return 256;
+    case 40: // NVFP4
+        {   for (int j = 0; j < 64; ++j) {
+                const int sub = j >> 4, jj = j & 15;
+                const unsigned e = blk[sub], m = e & 7u;
+                const unsigned exp = (e >> 3) & 15u;
+                const float scale = (e == 0 || e == 0x7f) ? 0.0f :
+                    (exp == 0 ? float(m) * 0.001953125f :
+                     std::ldexp(1.0f + float(m) * 0.125f, int(exp) - 7));
+                const unsigned b = blk[4 + sub * 8 + (jj & 7)];
+                out[j] = e2m1_value((jj < 8) ? (b & 15u) : (b >> 4)) * scale;
+            }
+        }
+        return 64;
     case 13: // Q5_K (256 values, 176 bytes)
         {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
             const float dmin = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
             const std::uint8_t* scales = blk + 4;
             const std::uint8_t* qh = blk + 16;   // 32 bytes high bits
             const std::uint8_t* qs = blk + 48;  // 128 bytes packed nibbles
-            for (int j = 0; j < 256; ++j) {
-                const int block_idx = j / 32;
-                int sc, mn;
-                scale_min_k4(scales, block_idx, sc, mn);
-                const float block_d = d * sc;
-                const float block_m = dmin * mn;
-                const int q_idx = j % 32;
-                const int byte_idx = block_idx * 16 + (q_idx / 2);
-                const int nib = (q_idx & 1) ? (qs[byte_idx] >> 4) : (qs[byte_idx] & 0xF);
-                const int hi = (qh[block_idx * 4 + (q_idx / 8)] >> (q_idx & 7)) & 1;
-                out[j] = block_d * float((nib | (hi << 4)) - 16) + block_m;
+            for (int segment = 0; segment < 4; ++segment) {
+                int sc0, mn0, sc1, mn1;
+                scale_min_k4(scales, 2 * segment, sc0, mn0);
+                scale_min_k4(scales, 2 * segment + 1, sc1, mn1);
+                const float d0 = d * float(sc0), m0 = dmin * float(mn0);
+                const float d1 = d * float(sc1), m1 = dmin * float(mn1);
+                const unsigned u0 = 1u << (2 * segment);
+                const unsigned u1 = 2u << (2 * segment);
+                const std::uint8_t* q = qs + 32 * segment;
+                for (int i = 0; i < 32; ++i) {
+                    const unsigned hi = qh[i];
+                    out[64 * segment + i] =
+                        d0 * float((q[i] & 15) + ((hi & u0) ? 16 : 0)) - m0;
+                    out[64 * segment + i + 32] =
+                        d1 * float((q[i] >> 4) + ((hi & u1) ? 16 : 0)) - m1;
+                }
             }
         }
         return 256;
+    case 11: // Q3_K (256 values, 110 bytes)
+        {   const std::uint8_t* masks = blk;
+            const std::uint8_t* qs = blk + 32;
+            const std::uint8_t* scales = blk + 96;
+            const float d = fp16_to_f32(std::uint16_t(blk[108] | (blk[109] << 8)));
+            for (int group = 0; group < 16; ++group) {
+                const int lo = (scales[group % 8] >> (group < 8 ? 0 : 4)) & 15;
+                const int hi = (scales[8 + group % 4] >> (2 * (group / 4))) & 3;
+                const float scale = d * float((lo | (hi << 4)) - 32);
+                const int half = group / 8;
+                const int chunk = (group % 8) / 2;
+                const int lane = (group % 2) * 16;
+                const std::uint8_t* packed = qs + half * 32 + lane;
+                const std::uint8_t* high = masks + lane;
+                const unsigned mask = 1u << (half * 4 + chunk);
+                for (int i = 0; i < 16; ++i) {
+                    const int low = (packed[i] >> (2 * chunk)) & 3;
+                    const int value = low - ((high[i] & mask) ? 0 : 4);
+                    out[group * 16 + i] = scale * float(value);
+                }
+            }
+        }
+        return 256;
+    case 20: // IQ4_NL (32 values, 18 bytes)
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < 16; ++j) {
+                const std::uint8_t q = blk[2 + j];
+                out[j] = d * float(kvalues_iq4nl[q & 15]);
+                out[j + 16] = d * float(kvalues_iq4nl[q >> 4]);
+            }
+        }
+        return 32;
+    case 39: // MXFP4 (32 values, 17 bytes)
+        {   const float d = e8m0_to_f32(blk[0]);
+            for (int j = 0; j < 16; ++j) {
+                const std::uint8_t q = blk[1 + j];
+                out[j] = e2m1_value(q & 15) * d;
+                out[j + 16] = e2m1_value(q >> 4) * d;
+            }
+        }
+        return 32;
     case 0: // F32
         std::memcpy(out, blk, 4);
         return 1;
     case 34: // TQ1_0 (256 ternary weights, 54 bytes)
-        {   // Block layout: d(f16, 2 bytes) + qs[48] + qh[4] = 54 bytes.
-            // 5 trits packed per byte (base-3), interleaved: trit j maps to
-            // byte j%32 (or j%16, j%4), trit position j/32 (or j/16, j/4).
-            static constexpr int pow3[5] = {1, 3, 9, 27, 81};
-            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
-            const std::uint8_t* qs = blk + 2;   // 48 bytes (first 32 + next 16)
-            const std::uint8_t* qh = blk + 50;  // 4 bytes (last 16 trits)
+        {   // ggml TQ1_0 stores rescaled base-3 bytes, then f16 scale at 52.
+            static constexpr unsigned pow3[5] = {1, 3, 9, 27, 81};
+            const float d = fp16_to_f32(std::uint16_t(blk[52] | (blk[53] << 8)));
+            const std::uint8_t* qs = blk;
+            const std::uint8_t* qh = blk + 48;
             for (int j = 0; j < 256; ++j) {
                 int byte_val, trit_pos;
                 if (j < 160) {
@@ -925,17 +1203,17 @@ inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float
                     trit_pos = jj / 4;
                     byte_val = qh[jj % 4];
                 }
-                const int trit = (byte_val / pow3[trit_pos]) % 3;
+                const int trit = (((unsigned(byte_val) * pow3[trit_pos]) & 0xffu) * 3u) >> 8;
                 out[j] = d * float(trit - 1); // {0,1,2} → {-1,0,+1}
             }
         }
         return 256;
     case 35: // TQ2_0 (256 ternary weights, 66 bytes)
-        {   // Block layout: d(f16, 2 bytes) + qs[64] = 66 bytes.
+        {   // Block layout: qs[64] + d(f16 at byte 64) = 66 bytes.
             // 2 bits per trit, 4 per byte, interleaved: trit j maps to
             // byte chunk*32 + j%32, shift 2*(j%128/32).
-            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
-            const std::uint8_t* qs = blk + 2;  // 64 bytes
+            const float d = fp16_to_f32(std::uint16_t(blk[64] | (blk[65] << 8)));
+            const std::uint8_t* qs = blk;
             for (int j = 0; j < 256; ++j) {
                 const int chunk  = j / 128;
                 const int within = j % 128;
@@ -946,6 +1224,46 @@ inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float
             }
         }
         return 256;
+    case 41: // Q1_0, 128 sign bits
+    case 144: // PQ1_0, 64 sign bits
+        {   const int n = type == 41 ? 128 : 64;
+            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < n; ++j)
+                out[j] = ((blk[2 + (j >> 3)] >> (j & 7)) & 1u) ? d : -d;
+            return n;
+        }
+    case 42: // Q2_0, 64 values
+    case 142: // PQ2_0, 128 values
+        {   const int n = type == 42 ? 64 : 128;
+            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            for (int j = 0; j < n; ++j) {
+                const int q = (blk[2 + (j >> 2)] >> (2 * (j & 3))) & 3;
+                out[j] = float(q - 1) * d;
+            }
+            return n;
+        }
+    case 145: // PQ2_0M, affine min/max variant
+        {   const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const float m = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
+            for (int j = 0; j < 128; ++j) {
+                const int q = (blk[4 + (j >> 2)] >> (2 * (j & 3))) & 3;
+                out[j] = m + float(q) * d;
+            }
+            return 128;
+        }
+    case 143: // PTQ1_0, rescaled 5-trit groups
+        {   static constexpr unsigned pow3[5] = {1, 3, 9, 27, 81};
+            const float d = fp16_to_f32(std::uint16_t(blk[26] | (blk[27] << 8)));
+            for (int j = 0; j < 128; ++j) {
+                unsigned q; int t;
+                if (j < 80) { t = j / 16; q = blk[j - t * 16]; }
+                else if (j < 120) { const int jj = j - 80; t = jj / 8; q = blk[16 + jj - t * 8]; }
+                else { const int jj = j - 120; t = jj / 2; q = blk[24 + (jj - t * 2)]; }
+                const unsigned rem = (q * pow3[t]) & 0xffu;
+                out[j] = float(int((rem * 3u) >> 8) - 1) * d;
+            }
+            return 128;
+        }
     default:
         // For unsupported types, zero-fill (caller should check return).
         return 0;
@@ -956,6 +1274,7 @@ inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float
 // `out` must hold at least dims[0] floats. Returns true on success.
 inline bool dequant_row_host(std::uint32_t type, const std::uint8_t* row,
                              int row_elems, float* out) {
+    if (row_elems < 0) return false;
     const int be = stored_block_elems(type);
     const int bb = stored_block_bytes(type);
     if (be == 0 || bb == 0) {
@@ -978,6 +1297,7 @@ inline bool dequant_row_host(std::uint32_t type, const std::uint8_t* row,
         }
         return false;
     }
+    if (row_elems < 0 || row_elems % be != 0) return false;
     const int nblocks = row_elems / be;
     for (int b = 0; b < nblocks; ++b) {
         float tmp[256];
@@ -996,6 +1316,11 @@ inline void linear_host(std::uint32_t weight_type, const std::uint8_t* weight,
                         int rows, int in_dim, const float* input, float* output) {
     const int be = stored_block_elems(weight_type);
     const int bb = stored_block_bytes(weight_type);
+    if (rows < 0 || in_dim < 0 || (be > 0 && in_dim % be != 0))
+        throw std::invalid_argument("linear_host: invalid matrix geometry");
+    if (be == 0 && weight_type != 0 && weight_type != 1 && weight_type != 30)
+        throw std::invalid_argument("linear_host: unsupported stored weight type " +
+                                    std::to_string(weight_type));
     std::uint64_t row_bytes;
     if (be > 0) row_bytes = std::uint64_t(in_dim / be) * bb;
     else if (weight_type == 1) row_bytes = std::uint64_t(in_dim) * 2; // F16
@@ -1010,6 +1335,9 @@ inline void linear_host(std::uint32_t weight_type, const std::uint8_t* weight,
             std::vector<float> wvals(static_cast<std::size_t>(in_dim));
             if (dequant_row_host(weight_type, wrow, in_dim, wvals.data())) {
                 for (int i = 0; i < in_dim; ++i) dot_val += wvals[static_cast<std::size_t>(i)] * input[i];
+            } else {
+                throw std::runtime_error("linear_host: decoder missing for stored weight type " +
+                                         std::to_string(weight_type));
             }
         }
         output[static_cast<std::size_t>(r)] = dot_val;

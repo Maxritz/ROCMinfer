@@ -16,6 +16,111 @@ namespace rocminfer::ops::inkling2 {
 namespace {
 using namespace dev;
 
+template <int N_COLS, int N_Q>
+__launch_bounds__(256) __global__ void nf_rotate_quant_kernel(
+    const float* __restrict__ x, const float* __restrict__ sign,
+    const float* __restrict__ q, int tokens, float* __restrict__ scales,
+    std::int8_t* __restrict__ quantized, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    constexpr int NH = N_COLS / N_Q;
+    constexpr int GROUP = 128;
+    constexpr int N_GROUPS = N_COLS / GROUP;
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int token = int(blockIdx.x);
+    const int lane = int(threadIdx.x);
+    if (token >= tokens) return;
+    __shared__ float sx[N_COLS];
+    __shared__ int peak_bits[N_GROUPS];
+    const float* xt = x + std::int64_t(token) * N_COLS;
+    for (int i = lane; i < N_COLS; i += 256) sx[i] = xt[i] * sign[i];
+    if (lane < N_GROUPS) peak_bits[lane] = 0;
+    __syncthreads();
+
+    int len = 1;
+    if ((31 - __clz(NH)) & 1) {
+        for (int i = lane; i < N_COLS / 2; i += 256) {
+            const float a = sx[2 * i];
+            const float b = sx[2 * i + 1];
+            sx[2 * i] = a + b;
+            sx[2 * i + 1] = a - b;
+        }
+        __syncthreads();
+        len = 2;
+    }
+    for (; len < NH; len *= 4) {
+        for (int i = lane; i < N_COLS / 4; i += 256) {
+            const int j = ((i & ~(len - 1)) << 2) | (i & (len - 1));
+            const float a = sx[j];
+            const float b = sx[j + len];
+            const float c = sx[j + 2 * len];
+            const float d = sx[j + 3 * len];
+            const float s0 = a + b, d0 = a - b, s1 = c + d, d1 = c - d;
+            sx[j] = s0 + s1;
+            sx[j + len] = d0 + d1;
+            sx[j + 2 * len] = s0 - s1;
+            sx[j + 3 * len] = d0 - d1;
+        }
+        __syncthreads();
+    }
+
+    const float inv_h = rsqrtf(float(NH));
+    for (int j = lane; j < NH; j += 256) {
+        float col[N_Q];
+#pragma unroll
+        for (int k = 0; k < N_Q; ++k) col[k] = inv_h * sx[k * NH + j];
+#pragma unroll
+        for (int i = 0; i < N_Q; ++i) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < N_Q; ++k) sum += q[i * N_Q + k] * col[k];
+            sx[i * NH + j] = sum;
+        }
+    }
+    __syncthreads();
+
+    for (int i = lane; i < N_COLS; i += 256)
+        atomicMax(&peak_bits[i / GROUP], __float_as_int(fabsf(sx[i])));
+    __syncthreads();
+    for (int i = lane; i < N_COLS; i += 256) {
+        const int g = i / GROUP;
+        const float peak = __int_as_float(peak_bits[g]);
+        const float scale = peak > 0.0f ? peak / 127.0f : 0.0f;
+        if (i % GROUP == 0) scales[std::int64_t(token) * N_GROUPS + g] = scale;
+        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        int value = static_cast<int>(nearbyintf(sx[i] * inv));
+        value = max(-127, min(127, value));
+        quantized[std::int64_t(token) * N_COLS + i] = static_cast<std::int8_t>(value);
+    }
+}
+
+__launch_bounds__(256) __global__ void nf_scatter_rows_kernel(
+    const float* __restrict__ src, const std::int32_t* __restrict__ row_to_vocab,
+    int tokens, int rows, int vocab, float* __restrict__ dst,
+    TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t total = std::int64_t(tokens) * rows;
+    if (i >= total) return;
+    const int token = static_cast<int>(i / rows);
+    const int row = static_cast<int>(i - std::int64_t(token) * rows);
+    const int vocab_row = row_to_vocab[row];
+    if (vocab_row >= 0 && vocab_row < vocab)
+        dst[std::int64_t(token) * vocab + vocab_row] = src[i];
+}
+
+template <int N_COLS, int N_Q>
+void launch_nf_rotate(const float* x, const float* sign, const float* q, int tokens,
+                      float* scales, std::int8_t* quantized, hipStream_t stream) {
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "ink.nf_rotate_quant", static_cast<unsigned>(tokens), 1, 1, 256, 1, 1, 0,
+        std::uint64_t(tokens) * N_COLS * 8ull + std::uint64_t(N_COLS + N_Q * N_Q) * 4ull,
+        std::uint64_t(tokens) * (N_COLS + N_COLS / 128) * 4ull);
+    nf_rotate_quant_kernel<N_COLS, N_Q><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+        x, sign, q, tokens, scales, quantized, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
 __device__ __forceinline__ float block_sum(float v, float* red, int nwarps) {
     const int lane = int(threadIdx.x) & 31;
     const int warp = int(threadIdx.x) >> 5;
@@ -1747,6 +1852,66 @@ void softcap_f32(float* x, int n, float cap, hipStream_t stream) {
 
 namespace {
 
+__launch_bounds__(32) __global__ void nf_matmul_i8_kernel(
+    const std::uint32_t* __restrict__ data, const std::uint32_t* __restrict__ table,
+    const float* __restrict__ activation_scales, const std::int8_t* __restrict__ activation,
+    int n_words, int n_groups, int n_rows, int n_cols, int tokens, int bits, int group,
+    float* __restrict__ out, const std::int32_t* __restrict__ row_to_vocab,
+    int output_stride, TraceSlot* __restrict__ trace_slot,
+    unsigned int* __restrict__ trace_block_end) {
+    TraceBlockGuard trace_guard(trace_slot, trace_block_end);
+    const int row = int(blockIdx.x);
+    const int token = int(blockIdx.y);
+    const int lane = int(threadIdx.x);
+    if (row >= n_rows || token >= tokens) return;
+
+    const std::uint32_t* pair_table = table + (bits == 3 ? 0 : bits == 4 ? 64 : 320);
+    const float norm = reinterpret_cast<const float*>(table)[1344 + bits - 3];
+    const int row_block = row >> 5;
+    const int row_lane = row & 31;
+    const int pair_mask = (1 << (2 * bits)) - 1;
+    float acc = 0.0f;
+    for (int g = 0; g < n_groups; ++g) {
+        const std::size_t group_base =
+            (std::size_t(row_block) * std::size_t(n_groups) + std::size_t(g)) *
+            std::size_t(n_words) * 32u;
+        const std::uint32_t* words = data + group_base;
+        const float wscale = __half2float(reinterpret_cast<const __half*>(words)[row_lane]);
+        const std::int8_t* x = activation + std::size_t(token) * std::size_t(n_cols) +
+                               std::size_t(g) * std::size_t(group);
+        int isum = 0;
+        for (int pair = lane; pair < group / 2; pair += 32) {
+            const int i = pair * 2;
+            const int pos = i * bits;
+            const int word = pos >> 5;
+            const int shift = pos & 31;
+            std::uint64_t code = words[16 + std::size_t(word) * 32u + row_lane];
+            if (shift + 2 * bits > 32)
+                code |= std::uint64_t(words[16 + std::size_t(word + 1) * 32u + row_lane])
+                        << 32;
+            const std::uint32_t pair_code =
+                static_cast<std::uint32_t>((code >> shift) & std::uint64_t(pair_mask));
+            const std::uint32_t packed = pair_table[pair_code];
+            const int w0 = static_cast<std::int8_t>(packed & 0xffu);
+            const int w1 = static_cast<std::int8_t>((packed >> 8) & 0xffu);
+            isum += w0 * int(x[i]) + w1 * int(x[i + 1]);
+        }
+        const int isum_total = static_cast<int>(warp_sum_32(static_cast<float>(isum)));
+        const std::size_t activation_group =
+            std::size_t(g) * std::size_t(group) / 128u;
+        acc += float(isum_total) * wscale *
+               activation_scales[std::size_t(token) * std::size_t(n_cols / 128) +
+                                 activation_group] * norm;
+    }
+    if (lane == 0) {
+        if (row_to_vocab)
+            out[std::size_t(token) * std::size_t(output_stride) +
+                static_cast<std::size_t>(row_to_vocab[row])] = acc;
+        else
+            out[std::size_t(token) * std::size_t(n_rows) + std::size_t(row)] = acc;
+    }
+}
+
 template <int KBits, int VBits>
 void launch_kv_finalize_rot(const float* kconv, const float* vconv, int tokens, int kv_heads,
                             int head_dim, float qk_clip, float v_eps,
@@ -1832,6 +1997,76 @@ void launch_attention_rot(const float* q, const float* r, const float* table,
 }
 
 } // namespace
+
+void nf_matmul_i8(const std::uint32_t* data, const std::uint32_t* table,
+                  const float* activation_scales, const std::int8_t* activation,
+                  int n_words, int n_groups, int n_rows, int n_cols, int tokens,
+                  float* out, hipStream_t stream, const std::int32_t* row_to_vocab,
+                  int output_stride) {
+    if (tokens <= 0 || n_rows <= 0) return;
+    if (data == nullptr || table == nullptr || activation_scales == nullptr ||
+        activation == nullptr || out == nullptr)
+        throw std::invalid_argument("inkling2::nf_matmul_i8: null argument");
+    if (n_rows % 32 != 0 || n_cols <= 0 || n_cols % 128 != 0 || n_groups <= 0 ||
+        n_cols % n_groups != 0)
+        throw std::invalid_argument("inkling2::nf_matmul_i8: invalid matrix geometry");
+    const int group = n_cols / n_groups;
+    if ((group != 64 && group != 128) || n_words <= 16 || (n_words - 16) % group != 0)
+        throw std::invalid_argument("inkling2::nf_matmul_i8: expected 64/128-column NF groups");
+    const int bits = (n_words - 16) / group;
+    if (bits < 3 || bits > 5)
+        throw std::invalid_argument("inkling2::nf_matmul_i8: supports only 3/4/5-bit NF");
+    if (row_to_vocab && output_stride <= 0)
+        throw std::invalid_argument("inkling2::nf_matmul_i8: mapped output requires a positive stride");
+    const dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(tokens), 1);
+    const std::uint64_t in_bytes = std::uint64_t(tokens) * n_cols +
+        std::uint64_t(tokens) * (n_cols / 128) * sizeof(float) +
+        std::uint64_t(n_rows) * n_groups * n_words * sizeof(std::uint32_t);
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "ink.nf_matmul_i8", grid.x, grid.y, 1, 32, 1, 1, 0, in_bytes,
+        std::uint64_t(tokens) * n_rows * sizeof(float));
+    nf_matmul_i8_kernel<<<grid, 32, 0, stream>>>(
+        data, table, activation_scales, activation, n_words, n_groups, n_rows, n_cols,
+        tokens, bits, group, out, row_to_vocab, output_stride, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+void nf_rotate_quant_f32(const float* x, const float* sign, const float* q,
+                         int n_cols, int n_q, int tokens, float* scales,
+                         std::int8_t* quantized, hipStream_t stream) {
+    if (tokens <= 0) return;
+    if (x == nullptr || sign == nullptr || q == nullptr || scales == nullptr ||
+        quantized == nullptr)
+        throw std::invalid_argument("inkling2::nf_rotate_quant_f32: null argument");
+    if (n_cols == 2304 && n_q == 9) {
+        launch_nf_rotate<2304, 9>(x, sign, q, tokens, scales, quantized, stream);
+        return;
+    }
+    if (n_cols == 3072 && n_q == 3) {
+        launch_nf_rotate<3072, 3>(x, sign, q, tokens, scales, quantized, stream);
+        return;
+    }
+    throw std::invalid_argument("inkling2::nf_rotate_quant_f32: unsupported rotation geometry");
+}
+
+void nf_scatter_rows_f32(const float* src, const std::int32_t* row_to_vocab,
+                         int tokens, int rows, int vocab, float* dst,
+                         hipStream_t stream) {
+    if (tokens <= 0 || rows <= 0) return;
+    if (!src || !row_to_vocab || !dst || vocab <= 0)
+        throw std::invalid_argument("inkling2::nf_scatter_rows_f32: invalid argument");
+    const std::int64_t total = std::int64_t(tokens) * rows;
+    const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "ink.nf_scatter_rows", blocks, 1, 1, 256, 1, 1, 0,
+        std::uint64_t(total) * 4ull + std::uint64_t(rows) * 4ull,
+        std::uint64_t(total) * 4ull);
+    nf_scatter_rows_kernel<<<blocks, 256, 0, stream>>>(
+        src, row_to_vocab, tokens, rows, vocab, dst, ts.slot, ts.block_end);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
 
 void kv_finalize_rot(const float* kconv, const float* vconv, int tokens, int kv_heads,
                      int head_dim, float qk_clip, float v_eps, std::uint8_t* k_cache,

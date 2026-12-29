@@ -1032,7 +1032,7 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
             // merge ordering) is caught by the verify_first_n mechanism below: the
             // first N tokens of each encode are double-checked by running both paths
             // and comparing. Mismatches disable the fast path for the rest of the call.
-            if (!pipeline.ignore_merges && whole_token_fast_path_) {
+            if (!pipeline.ignore_merges && pipeline.whole_token_fast_path) {
                 if (const auto found = whole_tokens.find(word); found != whole_tokens.end()) {
                     ids.push_back(found->second);
                     if (token_ends) token_ends->push_back(abs_end);

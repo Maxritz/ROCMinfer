@@ -130,7 +130,10 @@ void GenericRuntime::write_metadata() {
     tr.metadata("host_expert_cache_mib", std::to_string(impl_->cache->host_budget_bytes() >> 20));
     tr.metadata("query_plan_seconds", std::to_string(impl_->options.query_plan_seconds));
     tr.metadata("cache_budget_bytes", std::to_string(impl_->cache->budget_bytes()));
-    tr.metadata("cache_pinned_bytes", std::to_string(impl_->cache->pinned_count() * kSlotBytes));
+    tr.metadata("cache_pinned_bytes", std::to_string(impl_->cache->pinned_bytes()));
+    tr.metadata("cache_resident_expert_vram_bytes",
+                std::to_string(impl_->cache->vram_bytes_used()));
+    tr.metadata("cache_host_filled_bytes", std::to_string(impl_->cache->host_filled_bytes()));
     tr.metadata("host_slab_bytes", std::to_string(impl_->cache->host_slab_bytes_allocated()));
     tr.metadata("host_slab_allocs", std::to_string(impl_->cache->host_slab_allocations()));
     tr.metadata("kv_bytes", std::to_string(impl_->kv_bytes_total));
@@ -430,6 +433,15 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                              go.max_new_tokens > 1;
     const bool mtp_use =
         q4_mtp_use || q35_mtp_use || ink_ds_use || q35_df2_use || q4_df2_use || ds4_mtp_use;
+    // Do not let an explicitly requested MTP width silently degrade to ordinary decode.
+    // The CLI option is a request for an active draft path, not a generic speculation
+    // toggle; callers need a clear failure when this model/build has no compatible draft.
+    if (im.options.mtp_draft_tokens > 0 && go.max_new_tokens > 1 && !mtp_use) {
+        throw std::runtime_error(
+            "MTP speculation was requested, but no active compatible draft path is available "
+            "for architecture '" + im.arch + "'. Provide a supported MTP companion or use a "
+            "model with embedded MTP weights; ordinary decode was not started.");
+    }
     // Prefill touches the combined prompt+decode distribution; decode benefits from keeping
     // the decode-only hot set protected and the remaining slots free as a live LRU cache.
     const bool pin_phases =

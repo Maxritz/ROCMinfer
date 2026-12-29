@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
                      "usage: rocminfer_run <model.gguf> <prompt> [--tokens N] [--context M] "
                      "[--chunk C] [--a8] [--vram-mib N] [--host-mib N] [--requests N] "
                      "[--spec N] [--mtp FILE] [--dflash FILE] [--dflash-tokens N] [--lookup N] "
-                     "[--trace FILE] [--seed IDS] [--requant N] [--prompt-file FILE]\n");
+                     "[--trace FILE] [--seed IDS] [--requant N] [--prompt-file FILE] [--stats]\n");
         return 2;
     }
     EngineOptions opt;
@@ -50,6 +50,7 @@ int main(int argc, char** argv) {
     int spec = 0;
     int lookup = 0;
     bool print_ids = false;
+    bool print_final_stats = false;
     bool ppl_mode = false;
     bool ppl_bos = false;
     int ppl_bos_id = -1;
@@ -120,10 +121,16 @@ int main(int argc, char** argv) {
             gen_bos_id = std::atoi(next());
         } else if (a == "--ids") {
             print_ids = true;
+        } else if (a == "--stats") {
+            print_final_stats = true;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
             return 2;
         }
+    }
+    if (bench_runs < 1 || requests < 1 || warmup < 0 || tokens < 0) {
+        std::fprintf(stderr, "--bench-runs/--requests must be positive; --warmup/--tokens nonnegative\n");
+        return 2;
     }
     try {
         std::string prompt_text;
@@ -194,6 +201,7 @@ int main(int argc, char** argv) {
         }
         int total_prefill = 0, total_decode = 0, total_decode_generated = 0;
         double prefill_s = 0.0, decode_s = 0.0, prepare_s = 0.0;
+        for (int bench_run = 0; bench_run < bench_runs; ++bench_run) {
         if (requests > 1) {
             std::vector<std::vector<int>> prompts(
                 static_cast<std::size_t>(requests), prompt_ids);
@@ -223,12 +231,13 @@ int main(int argc, char** argv) {
                 for (int id : result.output_token_ids) std::printf(" %d", id);
                 std::printf("\n");
             }
-            total_prefill = result.prefill_tokens;
-            total_decode = result.decode_tokens;
-            total_decode_generated = result.decode_generated_tokens;
-            prefill_s = result.prefill_seconds;
-            decode_s = result.decode_seconds;
-            prepare_s = result.prepare_seconds;
+            total_prefill += result.prefill_tokens;
+            total_decode += result.decode_tokens;
+            total_decode_generated += result.decode_generated_tokens;
+            prefill_s += result.prefill_seconds;
+            decode_s += result.decode_seconds;
+            prepare_s += result.prepare_seconds;
+        }
         }
         char decode_report[64];
         if (total_decode_generated > 0 && decode_s > 0.0)
@@ -239,12 +248,20 @@ int main(int argc, char** argv) {
         std::printf("prefill %.1f tok/s  decode %s  (%d + %d tokens)\n",
                     prefill_s > 0 ? total_prefill / prefill_s : 0.0, decode_report,
                     total_prefill, total_decode);
+        if (bench_runs > 1)
+            std::printf("benchmark_runs=%d (rates are pooled over measured runs)\n", bench_runs);
         // Report tokenization time so users can see it's not the bottleneck
         // (decode is memory-bound on weight streaming, not tokenization-bound).
         if (prepare_s > 0.0)
             std::printf("tokenize %.2f ms  (vs prefill %.1f ms = %.1fx smaller)\n",
                         prepare_s * 1000.0, prefill_s * 1000.0,
                         prefill_s > 0 ? prefill_s / prepare_s : 0.0);
+        if (print_final_stats) {
+            // startup_report() reads live cache counters, so printing it after
+            // generation exposes actual expert reads/fills and VRAM residency
+            // instead of only the zeroed startup snapshot.
+            std::printf("--- final runtime stats ---\n%s", engine.startup_report().c_str());
+        }
         if (!capability_manifest_path.empty()) {
             rocminfer::adaptive::CapabilityManifest cm;
             cm.model_fingerprint = opt.model_path.string();

@@ -49,7 +49,7 @@ plus custom: Q4_0_ROCMFP4, Q6_0_ROCMFPX, Q8_0_ROCMFPX, IQ2_XXS_128, IQ2_XS_128
 ### Neutrino / Inkling models
 | File | Family | Quants | Loads? |
 |------|--------|--------|--------|
-| neutrino-2-packed.gguf | inkling2_loop | Trellis (1.34 bpw) | ❌ Packed format needs trellis kernel |
+| neutrino-2-packed.gguf | inkling2_loop | Trellis (1.34 bpw) + native-bit attention/head | ❌ Current artifact fails loader geometry; native-bit attention/output dispatch is missing (see `NEUTRINO2_SUPPORT.md`) |
 | neutrino-2-draft.gguf | inkling2 DSpark | 4-bit NF | ⚠️ Needs DSpark metadata (see verification table below) |
 | dspark-Inkling-2-Mini-Q8_0.gguf | inkling2 DSpark | Q8_0 | ✅ |
 | dspark-Inkling-2-Mini-BF16.gguf | inkling2 DSpark | BF16 | ✅ |
@@ -126,13 +126,13 @@ plus custom: Q4_0_ROCMFP4, Q6_0_ROCMFPX, Q8_0_ROCMFPX, IQ2_XXS_128, IQ2_XS_128
 ## Summary
 
 - **✅ Loads directly: ~48 of 55 files** — all standard GGUF quants supported
-- **❌ Won't load: 1 file** — `neutrino-2-packed.gguf` (trellis format needs kernel)
+- **❌ Neutrino packed format** — isolated HIP trellis kernels pass, but the current packed artifact cannot load end-to-end; native-bit attention/output support is missing. See `NEUTRINO2_SUPPORT.md`.
 - **✅ Verified: all 6 previously-ambiguous files** — see arch verification table below
 
 ### Quant gaps (none for standard types)
 All standard llama.cpp GGUF quant types are supported (Q2_0 through Q8_0, all K-quants, all IQ types, TQ1_0/TQ2_0, PQ2_0, PTQ1_0, BF16, F16).
 
-The only unsupported quant is **Fermion's trellis code** (1.34 bpw packed format used by neutrino-2-packed.gguf). Design documented in NEUTRINO2_SUPPORT.md.
+Fermion's trellis code is a custom packed format rather than a standard GGUF quant. Its isolated HIP operators are tested, but the current model artifact also needs native-bit attention and split-output dispatch before full runtime support. See `NEUTRINO2_SUPPORT.md`.
 
 ### Custom format tags (REAP, GSQ-RCO, Ora, APEX, UD, imatrix)
 These are conversion-time variants that produce standard GGUF quant types with

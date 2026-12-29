@@ -3,6 +3,8 @@
 #include "core/hip_check.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -43,7 +45,9 @@ TieredWeightCache::TieredWeightCache(ExpertStore store, const Device& device,
 }
 
 TieredWeightCache::~TieredWeightCache() {
+    finish_all_pending_host_batches();
     try {
+        if (direct_copy_done_) direct_copy_done_->synchronize();
         for (const auto& layer_events : host_copy_event_) {
             for (const auto& ev : layer_events)
                 if (ev && !ev->ready()) ev->synchronize();
@@ -52,8 +56,53 @@ TieredWeightCache::~TieredWeightCache() {
     }
 }
 
+void TieredWeightCache::finish_pending_host_batch(int layer) {
+    if (layer < 0 || static_cast<std::size_t>(layer) >= pending_host_batches_.size()) return;
+    auto& pending_ref = pending_host_batches_[static_cast<std::size_t>(layer)];
+    if (!pending_ref) return;
+    auto pending = std::move(pending_ref);
+    const std::size_t li = static_cast<std::size_t>(layer);
+    try {
+        auto span = (trace_ && trace_->enabled())
+                        ? trace_->span("moe.tiered_async_batch_wait", pending->bytes)
+                        : Trace::SpanScope();
+        pending->read.get();
+    } catch (...) {
+        for (int slot : pending->slots) {
+            if (slot < 0 || static_cast<std::size_t>(slot) >= host_reserved_[li].size()) continue;
+            auto& reserved = host_reserved_[li][static_cast<std::size_t>(slot)];
+            if (reserved > 0) --reserved;
+        }
+        throw;
+    }
+
+    for (std::size_t i = 0; i < pending->experts.size(); ++i) {
+        const int expert = pending->experts[i];
+        const int slot = pending->slots[i];
+        const std::size_t si = static_cast<std::size_t>(slot);
+        host_slot_expert_[li][si] = expert;
+        host_stamp_[li][si] = ++clock_;
+        host_heat_[li][si] = 0.0;
+        host_epoch_[li][si] = host_pass_epoch_;
+        host_map_[li][static_cast<std::size_t>(expert)] = slot;
+        --host_reserved_[li][si];
+        ++stats_.host_admissions;
+    }
+    stats_.host_read_bytes += pending->bytes;
+}
+
+void TieredWeightCache::finish_all_pending_host_batches() noexcept {
+    for (std::size_t layer = 0; layer < pending_host_batches_.size(); ++layer) {
+        try {
+            finish_pending_host_batch(static_cast<int>(layer));
+        } catch (...) {
+        }
+    }
+}
+
 void TieredWeightCache::configure(const std::vector<int>& vram_slots_per_layer,
                                    const std::vector<int>& host_slots_per_layer) {
+    finish_all_pending_host_batches();
     const int L = store_.layers();
     if (static_cast<int>(vram_slots_per_layer.size()) != L)
         throw std::invalid_argument("TieredWeightCache: vram slot vector size mismatch");
@@ -108,8 +157,11 @@ void TieredWeightCache::configure(const std::vector<int>& vram_slots_per_layer,
     host_epoch_.assign(static_cast<std::size_t>(L), {});
     host_copy_event_.clear();
     host_copy_event_.resize(static_cast<std::size_t>(L));
+    debug_verified_slot_expert_.assign(static_cast<std::size_t>(L), {});
     host_slabs_.clear();
     host_slabs_.resize(static_cast<std::size_t>(L));
+    pending_host_batches_.clear();
+    pending_host_batches_.resize(static_cast<std::size_t>(L));
     for (int l = 0; l < L; ++l) {
         const std::size_t li = static_cast<std::size_t>(l);
         if (!layer_active_[li]) host_slots_[li] = 0;
@@ -122,6 +174,8 @@ void TieredWeightCache::configure(const std::vector<int>& vram_slots_per_layer,
         host_reserved_[li].assign(hs, 0);
         host_epoch_[li].assign(hs, 0);
         host_copy_event_[li].resize(hs);
+        debug_verified_slot_expert_[li].assign(
+            static_cast<std::size_t>(vram_slots_[li]), -1);
         if (hs > 0)
             host_slabs_[li].resize((hs + kHostSlabSlots - 1) / kHostSlabSlots);
     }
@@ -136,6 +190,29 @@ int TieredWeightCache::vram_quota(int layer) const {
 int TieredWeightCache::host_quota(int layer) const {
     if (layer < 0 || static_cast<std::size_t>(layer) >= host_slots_.size()) return 0;
     return host_slots_[static_cast<std::size_t>(layer)];
+}
+
+std::uint64_t TieredWeightCache::resident_host_slots() {
+    // Complete pending reads before taking the snapshot; async admissions become
+    // resident only after their bytes are ready and their map entries are published.
+    finish_all_pending_host_batches();
+    std::uint64_t count = 0;
+    for (const auto& layer : host_slot_expert_)
+        for (const int expert : layer)
+            if (expert >= 0) ++count;
+    return count;
+}
+
+std::uint64_t TieredWeightCache::resident_host_bytes() {
+    finish_all_pending_host_batches();
+    std::uint64_t bytes = 0;
+    for (std::size_t layer = 0; layer < host_slot_expert_.size(); ++layer) {
+        std::uint64_t count = 0;
+        for (const int expert : host_slot_expert_[layer])
+            if (expert >= 0) ++count;
+        bytes += count * store_.slot_bytes(static_cast<int>(layer));
+    }
+    return bytes;
 }
 
 void* TieredWeightCache::vram_slot_ptr(int layer, int vram_slot) const {
@@ -254,6 +331,7 @@ void TieredWeightCache::h2d_from_ring(int layer, int vram_slot, void* ring_ptr) 
 
 bool TieredWeightCache::prefetch_host(int layer, int expert) {
     if (!configured_) return false;
+    finish_pending_host_batch(layer);
     if (host_find(layer, expert) >= 0) return true;
     const std::size_t li = static_cast<std::size_t>(layer);
     if (host_slots_[li] <= 0) return false;
@@ -262,7 +340,7 @@ bool TieredWeightCache::prefetch_host(int layer, int expert) {
     const std::size_t si = static_cast<std::size_t>(hs);
     {
         auto span = (trace_ && trace_->enabled())
-                         ? trace_->span("cache.read_expert", store_.slot_bytes(layer))
+                         ? trace_->span("moe.tiered_file_read", store_.slot_bytes(layer))
                          : Trace::SpanScope();
         store_.read_expert(layer, expert, host_slot_ptr(layer, hs));
     }
@@ -276,6 +354,125 @@ bool TieredWeightCache::prefetch_host(int layer, int expert) {
     return true;
 }
 
+int TieredWeightCache::prefetch_host_batch(int layer, const int* experts, int count) {
+    if (!configured_ || !experts || count <= 0 || layer < 0 ||
+        layer >= store_.layers())
+        return 0;
+    finish_pending_host_batch(layer);
+    const std::size_t li = static_cast<std::size_t>(layer);
+    if (host_slots_[li] <= 0) return 0;
+
+    std::vector<std::uint8_t> seen(static_cast<std::size_t>(store_.experts(layer)), 0);
+    std::vector<int> pending_experts;
+    std::vector<int> pending_slots;
+    std::vector<std::uint8_t*> pending_dsts;
+    pending_experts.reserve(static_cast<std::size_t>(std::min(count, host_slots_[li])));
+    pending_slots.reserve(pending_experts.capacity());
+    pending_dsts.reserve(pending_experts.capacity());
+
+    for (int i = 0; i < count; ++i) {
+        const int expert = experts[i];
+        if (expert < 0 || expert >= store_.experts(layer)) continue;
+        auto& was_seen = seen[static_cast<std::size_t>(expert)];
+        if (was_seen || host_find(layer, expert) >= 0 || residency_.is_resident(layer, expert))
+            continue;
+        was_seen = 1;
+        const int slot = alloc_host_slot(layer, expert);
+        if (slot < 0) break;
+        ++host_reserved_[li][static_cast<std::size_t>(slot)];
+        pending_experts.push_back(expert);
+        pending_slots.push_back(slot);
+    }
+    if (pending_experts.empty()) return 0;
+
+    const std::uint64_t slot_bytes = store_.slot_bytes(layer);
+    const std::uint64_t batch_bytes = slot_bytes * pending_experts.size();
+    try {
+        auto span = (trace_ && trace_->enabled())
+                        ? trace_->span("moe.tiered_batch_file_read", batch_bytes)
+                        : Trace::SpanScope();
+        for (int slot : pending_slots)
+            pending_dsts.push_back(host_slot_ptr(layer, slot));
+        store_.read_experts_batch(layer, pending_experts.data(), pending_dsts.data(),
+                                  static_cast<int>(pending_experts.size()));
+    } catch (...) {
+        for (int slot : pending_slots) {
+            auto& reserved = host_reserved_[li][static_cast<std::size_t>(slot)];
+            if (reserved > 0) --reserved;
+        }
+        throw;
+    }
+
+    for (std::size_t i = 0; i < pending_experts.size(); ++i) {
+        const int expert = pending_experts[i];
+        const int slot = pending_slots[i];
+        const std::size_t si = static_cast<std::size_t>(slot);
+        host_slot_expert_[li][si] = expert;
+        host_stamp_[li][si] = ++clock_;
+        host_heat_[li][si] = 0.0;
+        host_epoch_[li][si] = 0;
+        host_map_[li][static_cast<std::size_t>(expert)] = slot;
+        --host_reserved_[li][si];
+        ++stats_.host_admissions;
+    }
+    stats_.host_read_bytes += batch_bytes;
+    return static_cast<int>(pending_experts.size());
+}
+
+int TieredWeightCache::prefetch_host_batch_async(int layer, const int* experts, int count) {
+    if (!configured_ || !experts || count <= 0 || layer < 0 || layer >= store_.layers())
+        return 0;
+    finish_pending_host_batch(layer);
+    const std::size_t li = static_cast<std::size_t>(layer);
+    if (host_slots_[li] <= 0) return 0;
+
+    std::vector<std::uint8_t> seen(static_cast<std::size_t>(store_.experts(layer)), 0);
+    auto pending = std::make_unique<PendingHostBatch>();
+    pending->experts.reserve(static_cast<std::size_t>(std::min(count, host_slots_[li])));
+    pending->slots.reserve(pending->experts.capacity());
+    std::vector<std::uint8_t*> destinations;
+    destinations.reserve(pending->experts.capacity());
+
+    for (int i = 0; i < count; ++i) {
+        const int expert = experts[i];
+        if (expert < 0 || expert >= store_.experts(layer)) continue;
+        auto& was_seen = seen[static_cast<std::size_t>(expert)];
+        if (was_seen || host_find(layer, expert) >= 0 || residency_.is_resident(layer, expert))
+            continue;
+        was_seen = 1;
+        const int slot = alloc_host_slot(layer, expert);
+        if (slot < 0) break;
+        ++host_reserved_[li][static_cast<std::size_t>(slot)];
+        pending->experts.push_back(expert);
+        pending->slots.push_back(slot);
+    }
+    if (pending->experts.empty()) return 0;
+
+    pending->bytes = store_.slot_bytes(layer) * pending->experts.size();
+    const int admitted = static_cast<int>(pending->experts.size());
+    try {
+        // Lazy slab allocation can fail too. Release the reservations on that path.
+        for (int slot : pending->slots)
+            destinations.push_back(host_slot_ptr(layer, slot));
+        pending->read = std::async(
+            std::launch::async,
+            [this, layer, count = admitted,
+             read_experts = std::vector<int>(pending->experts),
+             read_destinations = std::move(destinations)]() mutable {
+                store_.read_experts_batch(layer, read_experts.data(),
+                                          read_destinations.data(), count);
+            });
+    } catch (...) {
+        for (int slot : pending->slots) {
+            auto& reserved = host_reserved_[li][static_cast<std::size_t>(slot)];
+            if (reserved > 0) --reserved;
+        }
+        throw;
+    }
+    pending_host_batches_[li] = std::move(pending);
+    return admitted;
+}
+
 bool TieredWeightCache::admit_host(int layer, int expert) { return prefetch_host(layer, expert); }
 
 const void* TieredWeightCache::acquire(int layer, int expert) {
@@ -285,6 +482,7 @@ const void* TieredWeightCache::acquire(int layer, int expert) {
         !layer_active_[static_cast<std::size_t>(layer)] || expert < 0 ||
         expert >= store_.experts(layer))
         throw std::out_of_range("TieredWeightCache: expert out of range");
+    finish_pending_host_batch(layer);
     const bool was_resident = residency_.is_resident(layer, expert);
     const int slot = residency_.acquire(layer, expert);
     if (slot < 0) return nullptr;
@@ -294,6 +492,7 @@ const void* TieredWeightCache::acquire(int layer, int expert) {
         ++stats_.vram_hits;
         const int hs = host_find(layer, expert);
         if (hs >= 0) host_stamp_[li][static_cast<std::size_t>(hs)] = ++clock_;
+        debug_verify_vram_slot(layer, expert, slot);
         return vram_slot_ptr(layer, slot);
     }
     ++stats_.vram_misses;
@@ -306,6 +505,7 @@ const void* TieredWeightCache::acquire(int layer, int expert) {
         host_stamp_[li][si] = ++clock_;
         host_heat_[li][si] += 1.0;
         h2d_from_host(layer, slot, hs);
+        debug_verify_vram_slot(layer, expert, slot);
         return vram_slot_ptr(layer, slot);
     }
     ++stats_.host_misses;
@@ -318,7 +518,7 @@ const void* TieredWeightCache::acquire(int layer, int expert) {
             const std::size_t si = static_cast<std::size_t>(new_hs);
             {
                 auto span = (trace_ && trace_->enabled())
-                                 ? trace_->span("cache.read_expert", store_.slot_bytes(layer))
+                                 ? trace_->span("moe.tiered_file_read", store_.slot_bytes(layer))
                                  : Trace::SpanScope();
                 store_.read_expert(layer, expert, host_slot_ptr(layer, new_hs));
             }
@@ -330,6 +530,7 @@ const void* TieredWeightCache::acquire(int layer, int expert) {
             host_map_[li][static_cast<std::size_t>(expert)] = new_hs;
             ++stats_.host_admissions;
             h2d_from_host(layer, slot, new_hs);
+            debug_verify_vram_slot(layer, expert, slot);
             return vram_slot_ptr(layer, slot);
         }
     }
@@ -339,26 +540,93 @@ const void* TieredWeightCache::acquire(int layer, int expert) {
         stager_->run_layer_blocking(layer, &exp, 1, [&](int, void* ring_ptr) {
             h2d_from_ring(layer, slot, ring_ptr);
         });
+        debug_verify_vram_slot(layer, expert, slot);
         return vram_slot_ptr(layer, slot);
     }
     // No host tier and no stager: read into a single reusable pinned scratch and copy.
     const std::size_t bytes = static_cast<std::size_t>(store_.slot_bytes(layer));
+    if (!direct_copy_done_) {
+        direct_copy_done_ = std::make_unique<Event>(device_);
+    } else if (!direct_copy_done_->ready()) {
+        direct_copy_done_->synchronize();
+        if (trace_ && trace_->enabled()) trace_->note_sync();
+    }
     if (direct_scratch_.bytes() < bytes)
         direct_scratch_ = PinnedBuffer::allocate(bytes, 0);
     {
         auto span = (trace_ && trace_->enabled())
-                         ? trace_->span("cache.read_expert", bytes)
+                         ? trace_->span("moe.tiered_file_read", bytes)
                          : Trace::SpanScope();
         store_.read_expert(layer, expert, static_cast<std::uint8_t*>(direct_scratch_.data()));
     }
     stats_.host_read_bytes += bytes;
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(vram_slot_ptr(layer, slot), direct_scratch_.data(),
                                         bytes, hipMemcpyHostToDevice, stream_.handle()));
+    direct_copy_done_->record(stream_);
     ++stats_.direct_reads;
     ++stats_.h2d_copies;
     stats_.h2d_bytes += bytes;
     if (trace_ && trace_->enabled()) trace_->note_transfer("H2D", bytes);
+    debug_verify_vram_slot(layer, expert, slot);
     return vram_slot_ptr(layer, slot);
+}
+
+void TieredWeightCache::debug_verify_vram_slot(int layer, int expert, int slot) {
+    const char* verify_env = std::getenv("ROCMINFER_RDNA2_VERIFY_TIERED");
+    if (!verify_env || !*verify_env || *verify_env == '0' ||
+        (layer != 1 && layer != 2 && layer != 6) || slot < 0 ||
+        static_cast<std::size_t>(layer) >= debug_verified_slot_expert_.size() ||
+        static_cast<std::size_t>(slot) >=
+            debug_verified_slot_expert_[static_cast<std::size_t>(layer)].size())
+        return;
+    auto& prior = debug_verified_slot_expert_[static_cast<std::size_t>(layer)]
+                                              [static_cast<std::size_t>(slot)];
+    if (prior == expert) return;
+
+    const auto& layout = store_.layout(layer);
+    const std::size_t bytes = static_cast<std::size_t>(layout.slot_bytes);
+    std::vector<std::uint8_t> actual(bytes);
+    std::vector<std::uint8_t> expected(bytes);
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(actual.data(), vram_slot_ptr(layer, slot), bytes,
+                                        hipMemcpyDeviceToHost, stream_.handle()));
+    stream_.synchronize();
+    store_.read_expert(layer, expert, expected.data());
+
+    bool matches = true;
+    int mismatch_plane = -1;
+    std::uint64_t mismatch_offset = 0;
+    for (int p = 0; p < layout.planes; ++p) {
+        const auto pi = static_cast<std::size_t>(p);
+        const auto offset = layout.slot_offset[pi];
+        const auto plane_bytes = layout.plane[pi].slice_bytes;
+        if (std::memcmp(actual.data() + offset, expected.data() + offset,
+                        static_cast<std::size_t>(plane_bytes)) == 0)
+            continue;
+        matches = false;
+        mismatch_plane = p;
+        for (std::uint64_t i = 0; i < plane_bytes; ++i) {
+            if (actual[static_cast<std::size_t>(offset + i)] !=
+                expected[static_cast<std::size_t>(offset + i)]) {
+                mismatch_offset = i;
+                break;
+            }
+        }
+        break;
+    }
+    std::fprintf(stderr,
+                 "TIERED_SLOT_VERIFY layer=%d expert=%d slot=%d match=%d bytes=%zu",
+                 layer, expert, slot, matches ? 1 : 0, bytes);
+    if (!matches) {
+        const auto pi = static_cast<std::size_t>(mismatch_plane);
+        const auto base = layout.slot_offset[pi] + mismatch_offset;
+        std::fprintf(stderr,
+                     " plane=%d offset=%llu expected=%02x actual=%02x",
+                     mismatch_plane, static_cast<unsigned long long>(mismatch_offset),
+                     static_cast<unsigned>(expected[static_cast<std::size_t>(base)]),
+                     static_cast<unsigned>(actual[static_cast<std::size_t>(base)]));
+    }
+    std::fputc('\n', stderr);
+    prior = expert;
 }
 
 void TieredWeightCache::begin_layer_pass(int layer, const int* active_experts, int count) {
@@ -462,6 +730,7 @@ void TieredWeightCache::note_use(int layer, int expert, double amount) {
 }
 
 void TieredWeightCache::drop_all() {
+    finish_all_pending_host_batches();
     if (!configured_) return;
     residency_.drop_all();
     for (std::size_t l = 0; l < host_map_.size(); ++l) {
@@ -477,6 +746,7 @@ bool TieredWeightCache::resident(int layer, int expert) const {
 }
 
 bool TieredWeightCache::host_resident(int layer, int expert) const {
+    const_cast<TieredWeightCache*>(this)->finish_pending_host_batch(layer);
     return configured_ && host_find(layer, expert) >= 0;
 }
 
@@ -489,6 +759,7 @@ const void* TieredWeightCache::slot_ptr(int layer, int expert) const {
 
 const std::uint8_t* TieredWeightCache::host_ptr(int layer, int expert) const {
     if (!configured_) return nullptr;
+    const_cast<TieredWeightCache*>(this)->finish_pending_host_batch(layer);
     const int hs = host_find(layer, expert);
     if (hs < 0) return nullptr;
     return const_cast<TieredWeightCache*>(this)->host_slot_ptr(layer, hs);

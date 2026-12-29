@@ -26,18 +26,36 @@ inline std::uint16_t f32_to_f16(float f) {
     std::uint32_t bits;
     std::memcpy(&bits, &f, 4);
     const std::uint32_t sign = (bits >> 16) & 0x8000u;
-    int exp = int((bits >> 23) & 0xffu) - 127 + 15;
+    const std::uint32_t exp32 = (bits >> 23) & 0xffu;
     std::uint32_t man = bits & 0x7fffffu;
-    if (((bits >> 23) & 0xffu) == 0) return static_cast<std::uint16_t>(sign);
-    if (exp <= 0) return static_cast<std::uint16_t>(sign); // flush subnormals
-    if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7c00u);
-    man += 0x1000u + ((man >> 13) & 1u); // round to nearest even
-    if (man & 0x800000u) {
-        man = 0;
-        ++exp;
-        if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7c00u);
+    if (exp32 == 0xffu) {
+        if (man == 0) return static_cast<std::uint16_t>(sign | 0x7c00u);
+        // Preserve the high payload bits and force a quiet NaN.
+        return static_cast<std::uint16_t>(sign | 0x7c00u | (man >> 13) | 0x0200u);
     }
-    return static_cast<std::uint16_t>(sign | (std::uint32_t(exp) << 10) | (man >> 13));
+    int exp = int(exp32) - 127 + 15;
+    if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7c00u);
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<std::uint16_t>(sign);
+        // Half subnormals have an implicit leading 1. Round the shifted
+        // significand to nearest-even instead of flushing representable values.
+        man |= 0x800000u;
+        const unsigned shift = static_cast<unsigned>(14 - exp);
+        std::uint32_t result = man >> shift;
+        const std::uint32_t remainder = man & ((1u << shift) - 1u);
+        const std::uint32_t halfway = 1u << (shift - 1u);
+        if (remainder > halfway || (remainder == halfway && (result & 1u))) ++result;
+        return static_cast<std::uint16_t>(sign | result);
+    }
+    std::uint32_t half_man = man >> 13;
+    const std::uint32_t remainder = man & 0x1fffu;
+    if (remainder > 0x1000u || (remainder == 0x1000u && (half_man & 1u))) {
+        if (++half_man == 0x400u) {
+            half_man = 0;
+            if (++exp >= 31) return static_cast<std::uint16_t>(sign | 0x7c00u);
+        }
+    }
+    return static_cast<std::uint16_t>(sign | (std::uint32_t(exp) << 10) | half_man);
 }
 inline void store_f16(std::uint8_t* p, float f) {
     const std::uint16_t h = f32_to_f16(f);
@@ -75,6 +93,14 @@ inline int requant_block_bytes(std::uint32_t type) {
     case 13: return 176;
     case 14: return 210;
     default: return 0;
+    }
+}
+// Formats for which requant_encode has an implementation. Keep this separate
+// from block geometry: Q4_K is a valid source decoder but is not an encoder.
+inline bool requant_encodable(std::uint32_t type) {
+    switch (type) {
+    case 1: case 2: case 8: case 10: case 11: case 13: case 14: return true;
+    default: return false;
     }
 }
 // Bytes a row of `elems` values occupies in `type` (0 when unsupported or not whole blocks).
@@ -472,7 +498,9 @@ inline bool requant_blocks(std::uint32_t src_type, std::uint32_t dst_type,
                            const std::uint8_t* src, std::uint8_t* dst, std::uint64_t elems) {
     const int sbe = requant_block_elems(src_type);
     const int dbe = requant_block_elems(dst_type);
-    if (sbe == 0 || dbe == 0) return false;
+    if (sbe == 0 || dbe == 0 || !requant_encodable(dst_type) ||
+        elems % std::uint64_t(sbe) != 0 || elems % std::uint64_t(dbe) != 0)
+        return false;
     const std::uint64_t chunk = 8192; // multiple of 256
     std::vector<float> tmp(static_cast<std::size_t>(chunk));
     std::uint64_t done = 0;

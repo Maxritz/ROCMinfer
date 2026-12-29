@@ -21,6 +21,7 @@
 #include "ops/ggml_host.h"
 
 #include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -483,7 +484,7 @@ int main(int argc, char** argv) {
         Device device;
         Stream stream(device);
         std::fprintf(stderr, "GPU: %s, %zu MiB VRAM\n",
-                     device.facts().name.c_str(), device.facts().vram_bytes >> 20);
+                     device.facts().name.c_str(), device.facts().vram_total >> 20);
 
         auto run = [&](const std::string& name, auto fn) {
             if (kernel == "all" || kernel == name) {

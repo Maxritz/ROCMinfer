@@ -1,16 +1,39 @@
 # Neutrino-2 Model Support
 
+## Current verification status (2026-12-29)
+
+**The supplied packed GGUF is not currently runnable end-to-end on HIP.** A
+fresh target-only invocation of `E:\neutrino-2-packed.gguf` with the current
+`build-clean-ninja/rocminfer_run.exe` exits during `init_inkling()` with
+After removing the padded-vocabulary assumption, a zero-token load probe now
+advances past geometry validation and fails at `missing GGUF tensor
+'output.weight'`. It still does not enter inference kernels. The packed artifact
+has `vocab_size=200058`, `blk.N.attn_{q,k,v,output,gate,rel}.nf_data` plus
+rotation metadata instead of dense `attn_*.weight` tensors, and split
+`output.nf_q4`, `output.nf_q3`, `output.nf_tail*`, `output.rest`, and
+`output.nf_pos` instead of `output.weight`. The runtime still lacks native-bit
+attention and split-output HIP dispatch, so the vocabulary change is only a
+loader correction, not Neutrino support.
+
+The loader now recognizes the format's canonical `trellis_codebook` name (and
+the older `.weight` spelling) and rejects incomplete trellis metadata early.
+The GPU trellis batch regression is registered as `ops_trellis_batch` in CTest
+and passed on this machine. That validates isolated HIP expert kernels, not the
+full packed model. Older packed-model smoke-test notes below are historical and
+must not be used as evidence that the currently supplied packed artifact passes
+with the current binary. Native-bit HIP kernels, output-tier assembly, and
+full-model parity remain required before claiming complete Neutrino support.
+
 Neutrino-2 (Fermion Research) is an Inkling-2-Mini variant: 24 layers, layers
 6–17 loop 3 times, 128 experts with 8 active, hybrid full+SWA attention. It uses
-the `inkling2_loop` graph family. The supplied packed GGUF loads and completes
-short GPU generation on the RX 6700 XT, including native-bit attention/output
-and trellis expert dispatch. The supplied DFlash draft GGUF was loaded and
-executed through a dedicated Neutrino Eagle3-v2 path during bring-up. However,
-target-only and target+draft output IDs diverged at the first speculative
-verification position, so the runtime now detects but does not allocate or
-activate this draft by default. These are runtime smoke tests, not a numerical
-oracle or performance result. SSD expert streaming, long-context behavior, and
-memory pressure still need separate validation.
+the `inkling2_loop` graph family. The currently supplied packed GGUF does not
+load end-to-end: its native-bit attention matrices and split output table are
+not dispatched by the HIP runtime. The isolated trellis expert HIP test passes,
+but that is not evidence that target inference, logits, or speculative decoding
+work. A historical short smoke run reported repeated space-token IDs and is not
+a correctness pass. The DFlash draft remains disabled because target+draft
+verification previously diverged. Full native-bit attention/output, end-to-end
+ID parity, SSD streaming, and long-context limits remain unverified.
 
 The packed target's separately supplied `E:\neutrino-2-chat_template.jinja` is
 now supported by `rocminfer_run --chat-template-file <path>`; the runner applies

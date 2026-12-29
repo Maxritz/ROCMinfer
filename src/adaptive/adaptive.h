@@ -139,6 +139,7 @@ public:
     struct Budget { std::uint64_t vram = 0, host = 0, nvme = 0, cpu_threads = 0; };
     struct Usage { std::uint64_t vram = 0, host = 0, nvme = 0; };
     URIM(Budget b) : budget_(b) {}
+    void set_budget(Budget b) { std::lock_guard<std::mutex> lock(mu_); budget_ = b; }
     bool reserve_vram(std::uint64_t bytes);
     bool reserve_host(std::uint64_t bytes);
     bool reserve_nvme(std::uint64_t bytes);

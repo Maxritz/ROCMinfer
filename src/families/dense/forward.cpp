@@ -287,33 +287,36 @@ void GenericRuntime::Impl::init_dense() {
         decode_chain_pos_dev = DeviceBuffer::allocate(static_cast<std::size_t>(64) * 4, "decode_chain_pos");
         decode_chain_host = PinnedBuffer::allocate(static_cast<std::size_t>(256) * 4, 0);
         row_ids_dev = DeviceBuffer::allocate(static_cast<std::size_t>(T) * sizeof(int) + 4, "row_ids");
-        // Pre-pack every pinned Q8_0 weight tensor up front (one-time cost) instead
-        // of lazily allocating + pre-packing on the first linear() call.
-        auto prepack_tensor = [&](const GgufTensor* t) {
-            if (!t || t->dims.size() != 2) return;
-            if (gemm_type_id(t->type) != 8u) return;
-            const void* base = cache->pinned_tensor_ptr(*t);
-            if (!base) return;
-            ensure_prepacked_q8(*t, base, static_cast<int>(t->dims[1]),
-                               static_cast<int>(t->dims[0]));
-        };
-        prepack_tensor(dense_output);
-        prepack_tensor(dense_tok_embd);
-        for (int l = 0; l < c.layers; ++l) {
-            const rocminfer::families::dense::DenseLayer& w =
-                dense_layers[static_cast<std::size_t>(l)];
-            prepack_tensor(w.attn_q);
-            prepack_tensor(w.attn_k);
-            prepack_tensor(w.attn_v);
-            prepack_tensor(w.attn_output);
-            if (c.moe) {
-                prepack_tensor(w.ffn_gate_exps);
-                prepack_tensor(w.ffn_up_exps);
-                prepack_tensor(w.ffn_down_exps);
-            } else {
-                prepack_tensor(w.ffn_gate);
-                prepack_tensor(w.ffn_up);
-                prepack_tensor(w.ffn_down);
+        // Do not duplicate pinned Q8 weights in VRAM unless the slower
+        // prepacked route is explicitly enabled. The ordinary path uses the
+        // stored GGUF weights directly and needs no extra copy.
+        if (q8_prepack_enabled()) {
+            auto prepack_tensor = [&](const GgufTensor* t) {
+                if (!t || t->dims.size() != 2) return;
+                if (gemm_type_id(t->type) != 8u) return;
+                const void* base = cache->pinned_tensor_ptr(*t);
+                if (!base) return;
+                ensure_prepacked_q8(*t, base, static_cast<int>(t->dims[1]),
+                                   static_cast<int>(t->dims[0]));
+            };
+            prepack_tensor(dense_output);
+            prepack_tensor(dense_tok_embd);
+            for (int l = 0; l < c.layers; ++l) {
+                const rocminfer::families::dense::DenseLayer& w =
+                    dense_layers[static_cast<std::size_t>(l)];
+                prepack_tensor(w.attn_q);
+                prepack_tensor(w.attn_k);
+                prepack_tensor(w.attn_v);
+                prepack_tensor(w.attn_output);
+                if (c.moe) {
+                    prepack_tensor(w.ffn_gate_exps);
+                    prepack_tensor(w.ffn_up_exps);
+                    prepack_tensor(w.ffn_down_exps);
+                } else {
+                    prepack_tensor(w.ffn_gate);
+                    prepack_tensor(w.ffn_up);
+                    prepack_tensor(w.ffn_down);
+                }
             }
         }
         stream.synchronize();

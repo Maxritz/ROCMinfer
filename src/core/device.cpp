@@ -5,6 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 namespace rocminfer {
 namespace {
@@ -21,6 +24,25 @@ void init_cpu_backend() {
     g_cpu_backend_initialized = true;
     const char* env = std::getenv("ROCMINFER_CPU_BACKEND");
     g_cpu_backend = (env && *env && env[0] != '0');
+}
+
+void* aligned_host_allocate(std::size_t bytes, std::size_t alignment) {
+    if (bytes == 0) return nullptr;
+#if defined(_WIN32)
+    return _aligned_malloc(bytes, alignment);
+#else
+    const std::size_t mask = alignment - 1;
+    if (bytes > static_cast<std::size_t>(-1) - mask) return nullptr;
+    return std::aligned_alloc(alignment, (bytes + mask) & ~mask);
+#endif
+}
+
+void aligned_host_free(void* ptr) {
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
 }
 } // namespace
 
@@ -190,7 +212,7 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
     if (bytes) {
         if (cpu_backend_enabled()) {
             // CPU backend: aligned host allocation (64-byte for AVX2 alignment).
-            b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
+            b.ptr_ = aligned_host_allocate(bytes, 64);
             if (!b.ptr_) throw std::runtime_error("CPU backend: allocation failed");
         } else {
             ROCMINFER_HIP_CHECK(hipMalloc(&b.ptr_, bytes));
@@ -205,7 +227,7 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
 void DeviceBuffer::release() {
     if (ptr_) {
         if (cpu_backend_enabled()) {
-            std::free(ptr_);
+            aligned_host_free(ptr_);
         } else {
             (void)hipFree(ptr_);
         }
@@ -253,7 +275,8 @@ PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
 PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
     PinnedBuffer b;
     if (cpu_backend_enabled()) {
-        b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
+        if (bytes == 0) return b;
+        b.ptr_ = aligned_host_allocate(bytes, 64);
         if (!b.ptr_) throw std::runtime_error("CPU backend: pinned allocation failed");
         b.device_ptr_ = b.ptr_; // same pointer — no device/host split
         b.bytes_ = bytes;
@@ -271,7 +294,7 @@ PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
 void PinnedBuffer::release() {
     if (ptr_) {
         if (cpu_backend_enabled()) {
-            std::free(ptr_);
+            aligned_host_free(ptr_);
         } else {
             (void)hipHostFree(ptr_);
         }

@@ -166,6 +166,18 @@ cmake -S . -B build -G Ninja -DROCM_PATH=C:/Rocm10 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 8
 ```
 
+HIP device LTO is explicitly disabled by default. Keep it off for routine gfx1031
+builds; enabling it can make HIP device linking much slower without a measured
+inference benefit. The generated HIP commands include `-fno-offload-lto` unless
+`-DROCMINFER_HIP_OFFLOAD_LTO=ON` is deliberately selected.
+
+For gfx1031, CMake also builds `src/ops/q8_hsaco_kernels.hip` as a standalone
+device-only HSACO and stages `rocminfer_q8_gfx1031.hsaco` beside the executables.
+That code-object path has no device link/LTO step. The kernel source is excluded
+from the main ops library so it is compiled once, and edits to it regenerate the
+HSACO instead of leaving the runner to load an old code object from the build
+directory.
+
 If ROCm is elsewhere:
 ```powershell
 cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm -DCMAKE_BUILD_TYPE=Release
@@ -189,6 +201,7 @@ cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm -DCMAKE_BUILD_TYPE=Release
 |--------|---------|---------|
 | `ROCM_PATH` | `C:/Rocm10` | ROCm installation root |
 | `ROCMINFER_GPU_ARCHS` | `gfx1031` | HIP offload architectures |
+| `ROCMINFER_HIP_OFFLOAD_LTO` | OFF | HIP device LTO; leave off for normal Windows builds |
 | `ROCMINFER_USE_ROCBLAS` | OFF | Link rocBLAS for dense GEMM |
 | `ROCMINFER_USE_HIPBLASLT` | OFF | Link hipBLASLt for dense GEMM |
 | `ROCMINFER_USE_HIPCUB` | OFF | hipCUB device reductions |
@@ -364,12 +377,13 @@ weight streaming — H2D transfers and cache management.
 .\build\rocminfer_run.exe 'Qwen3.5-35B-A3B.gguf' 'prompt' `
   --tokens 128 --vram-mib 8000 --host-mib 30000 --chunk 512
 
-# Enable expert prefetch + tiered cache
+# Expert prefetch knobs; experimental tiered cache is opt-in pending parity fix
 $env:ROCMINFER_RDNA2_FATE_PREFETCH = "1"     # inter-layer expert prefetch
 $env:ROCMINFER_RDNA2_SAKI = "1"              # routing frequency EMA
 $env:ROCMINFER_RDNA2_FREE_TOKEN = "1"        # CPU/GPU MoE split
 $env:ROCMINFER_RDNA2_COPY_STREAM = "1"       # dedicated copy stream
 $env:ROCMINFER_RDNA2_CACHE_DEBUG = "1"       # print hit/miss stats
+$env:ROCMINFER_RDNA2_TIERED_MOE = "1"        # experimental; current Qwen35 parity issue
 ```
 
 | Knob | Effect | When to use |
@@ -458,8 +472,10 @@ The CPU path uses `dot_stored_row` (AVX2 DP4A-equivalent) for Q8_0 matmul.
 
 ### Key environment variables
 
-The engine exposes **236 opt-in environment variables**. All default to off (0)
-— default behavior is always the unoptimized baseline.
+The engine exposes **236 opt-in environment variables**. Most tuning variables
+default to off. `ROCMINFER_RDNA2_TIERED_BATCH_READ=1` opts into batched,
+bounded host-tier reads; it remains off by default until cold-storage testing
+shows a repeatable win over the sequential fallback.
 
 **Most impactful knobs** (measure with `rocminfer_perf_ab`):
 
@@ -468,8 +484,12 @@ The engine exposes **236 opt-in environment variables**. All default to off (0)
 | `ROCMINFER_RDNA2_KV_HOST` | KV | Offload KV cache to host RAM |
 | `ROCMINFER_RDNA2_GRAPH_CAPTURE` | Decode | HIP graph capture for single-token decode |
 | `ROCMINFER_RDNA2_FREE_TOKEN` | MoE | Bandwidth-adaptive CPU/GPU MoE split |
+| `ROCMINFER_RDNA2_TIERED_BATCH_READ=1` | MoE/SSD | Batch current active experts' stored GGUF reads within the bounded host tier (experimental; default off) |
+| `ROCMINFER_RDNA2_TIERED_ASYNC_READ=1` | MoE/SSD | Opt-in async batch of stored expert reads into reserved bounded host slots; joins before consumption (experimental; default off) |
+| `ROCMINFER_RDNA2_TIERED_MOE=1` | MoE/SSD | Opt-in `ExpertStore`/`TieredWeightCache` path; disabled by default while Qwen35 cross-process parity is investigated |
 | `ROCMINFER_RDNA2_FATE_PREFETCH` | MoE | Inter-layer expert prefetch |
 | `ROCMINFER_RDNA2_DEVICE_MOE` | MoE | Device-routed MoE decode (no host readback) |
+| `ROCMINFER_RDNA2_DEV_ROUTE=1` | MoE | Experimental Qwen3.5 device-resident route path; opt-in pending cross-process greedy-ID parity validation |
 | `ROCMINFER_RDNA2_ATTN_DOT2` | Attention | FP16 dot2 attention |
 | `ROCMINFER_RDNA2_SPARSE_ATTN` | Attention | Sliding window + sinks + block-sparse |
 | `ROCMINFER_RDNA2_INNER_LOOP` | Quality | Training-free block re-application (R times) |
@@ -558,7 +578,7 @@ starting. Results saved to `artifacts/benchmarks/`.
 
 **Matmul dispatch matrix:**
 ```powershell
-.\build\rocminfer_test_matmul_dispatch.exe
+.\build\rocminfer_bench_matmul_dispatch.exe
 ```
 
 ---
@@ -631,15 +651,16 @@ peaks. For the RX 6700 XT (gfx1031), the key hardware constants:
 
 | Constant | Value | Source |
 |----------|-------|--------|
-| Memory bandwidth | ~512 GB/s | 16 Gbps × 256-bit bus |
-| Compute units (WGPs) | 20 | HIP `multiProcessorCount` (40 CUs / 2) |
-| Core clock | ~2.4–2.6 GHz | `hipDeviceProp::clockRate` |
-| L2 cache | 3 MiB | `hipDeviceProp::l2CacheSize` |
+| Memory bandwidth | 384 GB/s peak external DRAM | 16 Gbps × 192-bit bus |
+| Compute units | 40 CUs | AMD product specification; HIP may expose 20 WGPs |
+| Core clock | up to 2.581 GHz boost | AMD product specification; sustained clocks vary |
+| FP32 / FP16 peak | 13.21 / 26.43 TFLOPS | AMD product specification |
+| L2 cache | 3 MiB reported by HIP | `hipDeviceProp::l2CacheSize` |
 
-Peak INT8 TOPS and FP16/FPLOPS are derived from CU count × dual-issue pipes ×
-MACs/clock × core clock. A kernel at 80%+ of peak bandwidth is well-optimized.
-Below 50% has significant headroom. Run the tool for exact numbers on your
-hardware.
+The external-memory roof is 384 GB/s; AMD lists 96 MiB Infinity Cache and up to
+1,278 GB/s effective bandwidth for cache-resident traffic. Keep those two roofs
+separate when interpreting traces. The `perf_chase roofline` estimates are
+architecture-dependent and should not be treated as measured hardware limits.
 
 Full guide: [`docs/PERFORMANCE_CHASE_GUIDE.md`](docs/PERFORMANCE_CHASE_GUIDE.md).
 
@@ -741,23 +762,26 @@ third_party    cpp-httplib, libmdbx, llama-jinja, nlohmann/json, utf8proc, xgram
 
 ## Benchmark results
 
-### RX 6700 XT (gfx1031) — standalone benchmark (5-run median)
+### RX 6700 XT (gfx1031) — latest verified end-to-end run
 
-Llama-3.2-1B Q8_0, standalone prefill (pp512, context 2048) and decode (tg128,
-context 512) — directly comparable to `llama-bench`:
+Llama-3.2-1B Q8_0, one warm-up and five measured runs, pooled throughput.
+Prefill used the exact 512 seed IDs `1..512`, context 2048 and chunk 512;
+decode used seed ID `1`, 128 generated tokens and context 512. Results below
+are from the Windows gfx1031 no-device-LTO build. These do not meet the prefill
+stretch goal yet.
 
 | Metric | RocmInfer | llama.cpp ref | Delta |
 |--------|----------:|--------------:|-------|
-| Prefill pp512 | 5,799.9 tok/s | 6,369 tok/s | -8.9% |
-| Decode tg128 | 221.5 tok/s | 108.75 tok/s | +103.7% |
+| Prefill pp512 | 4,576.7 tok/s | 6,369 tok/s | -28.1% |
+| Decode tg128 | 224.12 tok/s | 108.75 tok/s | +106.1% |
 
-Full prefill sweep (context 2048): p32 3,437 — p128 4,415 — p512 5,800 —
-p1024 5,379 — p2048 4,594 — p4096 3,532 tok/s.
-
-Full decode sweep (context 512): tg128 221.5 — tg256 211.1 — tg512 194.7 tok/s.
+The requested targets against these references are 7,642.8 tok/s prefill
+(+20%) and 163.13 tok/s decode (+50%). Decode clears its target; prefill does
+not. The separate 206.24 tok/s fast-reference decode would require 309.36
+tok/s for +50%, which is also not yet reached.
 
 Evidence: [`docs/research/GFX1031_VALIDATION_STATUS.md`](docs/research/GFX1031_VALIDATION_STATUS.md),
-`artifacts/benchmarks/benchmark-gfx1031-separated/`.
+[`docs/research/SHERLOCK_TRACE_Q8_PREFILL.md`](docs/research/SHERLOCK_TRACE_Q8_PREFILL.md).
 
 ### Other models (benchmark runs)
 

@@ -43,6 +43,7 @@ endif()
 
 option(ROCMINFER_BUILD_TESTS "Build the test executables" ON)
 option(ROCMINFER_WERROR "Treat warnings as errors" OFF)
+option(ROCMINFER_HIP_OFFLOAD_LTO "Enable HIP device link-time optimization (slow on Windows)" OFF)
 option(ROCMINFER_USE_ROCBLAS "Link rocBLAS for dense GEMM dispatch" OFF)
 option(ROCMINFER_USE_HIPBLASLT "Link hipBLASLt for dense GEMM dispatch" OFF)
 option(ROCMINFER_USE_HIPCUB "Use hipCUB for device reductions" OFF)
@@ -92,12 +93,71 @@ set(ROCMINFER_HIP_FLAGS
     "-x;hip;--offload-arch=${ROCMINFER_GPU_ARCHS}"
     "--rocm-path=${ROCM_PATH}"
     "--rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode")
+if(ROCMINFER_HIP_OFFLOAD_LTO)
+  list(APPEND ROCMINFER_HIP_FLAGS "-foffload-lto=full")
+else()
+  # ROCm's Windows HIP driver can otherwise invoke a full device LTO link even
+  # when the cache says LTO is off. Make the default explicit on every HIP TU.
+  list(APPEND ROCMINFER_HIP_FLAGS "-fno-offload-lto")
+endif()
 
 find_library(ROCMINFER_AMD_HIP64 amdhip64 HINTS "${ROCM_PATH}/lib" REQUIRED)
+
+# The Q8 tuning module is intentionally a standalone gfx1031 code object: it
+# must be loadable through hipModuleLoad and must not be hidden inside the main
+# DLL's HIP fat binary. Build it from source on every clean/current build so a
+# changed kernel can never silently benchmark against a stale HSACO.
+if("gfx1031" IN_LIST ROCMINFER_GPU_ARCHS)
+  # Visual Studio's generated custom-build rules can substitute the MSVC
+  # frontend for CMAKE_CXX_COMPILER here, even when ROCm clang++ was selected
+  # for the project. Resolve and invoke the ROCm driver explicitly: cl.exe
+  # accepts neither -x hip nor the AMD offload options and silently emits no
+  # HSACO input for the next bundler step.
+  find_program(ROCMINFER_HIP_CLANG NAMES clang++.exe clang++
+    HINTS "${ROCM_PATH}/lib/llvm/bin" REQUIRED)
+  find_program(ROCMINFER_CLANG_OFFLOAD_BUNDLER clang-offload-bundler.exe
+    HINTS "${ROCM_PATH}/lib/llvm/bin" REQUIRED)
+  set(ROCMINFER_Q8_HSACO_BUNDLE
+      "${CMAKE_CURRENT_BINARY_DIR}/rocminfer_q8_gfx1031.bundle")
+  set(ROCMINFER_Q8_HSACO
+      "${CMAKE_CURRENT_BINARY_DIR}/rocminfer_q8_gfx1031.hsaco")
+  add_custom_command(
+    OUTPUT "${ROCMINFER_Q8_HSACO}"
+    BYPRODUCTS "${ROCMINFER_Q8_HSACO_BUNDLE}"
+    COMMAND "${ROCMINFER_HIP_CLANG}"
+      -x hip --offload-device-only --offload-arch=gfx1031
+      "--rocm-path=${ROCM_PATH}"
+      "--rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode"
+      -O3 -std=c++20 -D__HIP_PLATFORM_AMD__=1
+      "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "-I${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "-I${ROCM_PATH}/include"
+      -c "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/q8_hsaco_kernels.hip"
+      -o "${ROCMINFER_Q8_HSACO_BUNDLE}"
+    COMMAND "${ROCMINFER_CLANG_OFFLOAD_BUNDLER}"
+      -unbundle -type=o
+      -targets=hipv4-amdgcn-amd-amdhsa--gfx1031
+      "-input=${ROCMINFER_Q8_HSACO_BUNDLE}"
+      "-output=${ROCMINFER_Q8_HSACO}"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/q8_hsaco_kernels.hip"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/ggml_quant.cuh"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/device_math.cuh"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/core/trace_device.cuh"
+    COMMENT "Building standalone gfx1031 Q8 HSACO (device LTO not used)"
+    VERBATIM)
+  add_custom_target(rocminfer_q8_hsaco DEPENDS "${ROCMINFER_Q8_HSACO}")
+endif()
 
 # A stale HIP runtime in System32 can shadow ROCm's; stage the runtime DLLs next
 # to each executable so the built binary always runs against the ROCm it linked.
 function(rocminfer_stage_runtime target)
+  if(TARGET rocminfer_q8_hsaco)
+    add_dependencies(${target} rocminfer_q8_hsaco)
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${ROCMINFER_Q8_HSACO}" "$<TARGET_FILE_DIR:${target}>/")
+  endif()
   foreach(_dll amdhip64_7.dll amd_comgr.dll rocm_kpack.dll)
     if(EXISTS "${ROCM_PATH}/bin/${_dll}")
       add_custom_command(TARGET ${target} POST_BUILD
@@ -378,6 +438,9 @@ target_link_libraries(rocminfer_runtime PUBLIC rocminfer_core rocminfer_artifact
 file(GLOB ROCMINFER_OPS_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ops/*.hip")
+# This source is compiled once by the device-only HSACO rule above, not again
+# into rocminfer_ops; runtime dispatch loads the standalone code object.
+list(FILTER ROCMINFER_OPS_SOURCES EXCLUDE REGEX "/q8_hsaco_kernels\\.hip$")
 add_library(rocminfer_ops ${ROCMINFER_OPS_SOURCES})
 target_include_directories(rocminfer_ops PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -441,6 +504,24 @@ if(ROCMINFER_BUILD_TESTS)
   target_link_libraries(rocminfer_test_batch_invariance PRIVATE rocminfer_ops)
   rocminfer_stage_runtime(rocminfer_test_batch_invariance)
   add_test(NAME ops_batch_invariance COMMAND rocminfer_test_batch_invariance)
+  set_tests_properties(ops_batch_invariance PROPERTIES TIMEOUT 60)
+
+  # Neutrino/Fermion trellis HIP regression: batched-vs-single expert matmul,
+  # ordered route reduction, and legacy atomic-scatter drift. Keep a timeout so
+  # a driver/kernel regression cannot leave CTest waiting indefinitely.
+  add_executable(rocminfer_test_trellis_batch tests/ops/test_trellis_batch.cpp)
+  target_link_libraries(rocminfer_test_trellis_batch PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_trellis_batch)
+  add_test(NAME ops_trellis_batch COMMAND rocminfer_test_trellis_batch)
+  set_tests_properties(ops_trellis_batch PROPERTIES TIMEOUT 60)
+
+  # Neutrino native-bit attention/output matrix primitive; verifies the packed
+  # NF3/NF4/NF5 word layout and per-group scales against a scalar oracle.
+  add_executable(rocminfer_test_inkling_nf tests/ops/test_inkling_nf.cpp)
+  target_link_libraries(rocminfer_test_inkling_nf PRIVATE rocminfer_ops)
+  rocminfer_stage_runtime(rocminfer_test_inkling_nf)
+  add_test(NAME ops_inkling_nf COMMAND rocminfer_test_inkling_nf)
+  set_tests_properties(ops_inkling_nf PROPERTIES TIMEOUT 60)
 
   add_executable(rocminfer_bench_matmul_dispatch tests/ops/bench_matmul_dispatch.cpp)
   target_link_libraries(rocminfer_bench_matmul_dispatch PRIVATE rocminfer_ops)
@@ -473,6 +554,13 @@ if(ROCMINFER_BUILD_TESTS)
   target_include_directories(rocminfer_test_trellis_decode PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
   add_test(NAME ops_trellis_decode COMMAND rocminfer_test_trellis_decode)
+
+  # CPU-only stored-block dequant/dot consistency oracle. Catches host decoder
+  # layout drift without requiring a GPU or allocating a model-sized FP32 copy.
+  add_executable(rocminfer_test_host_dequant tests/ops/test_host_dequant.cpp)
+  target_include_directories(rocminfer_test_host_dequant PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  add_test(NAME ops_host_dequant COMMAND rocminfer_test_host_dequant)
 
   add_test(NAME pure_rocm COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_pure_rocm.cmake)
 endif()

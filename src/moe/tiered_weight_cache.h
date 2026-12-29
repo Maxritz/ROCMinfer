@@ -31,6 +31,7 @@
 #include "moe/prefill_stager.h"
 
 #include <cstdint>
+#include <future>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -118,6 +119,9 @@ public:
     [[nodiscard]] bool configured() const noexcept { return configured_; }
     [[nodiscard]] int vram_quota(int layer) const;
     [[nodiscard]] int host_quota(int layer) const;
+    /// Current admitted host slots/bytes (not cumulative admissions or reads).
+    [[nodiscard]] std::uint64_t resident_host_slots();
+    [[nodiscard]] std::uint64_t resident_host_bytes();
 
     // ---- Residency / active-set protocol ---------------------------------
     /// Marks the layer's active expert set as protected for this pass (both tiers).
@@ -172,6 +176,15 @@ public:
     /// host tier is disabled or has no evictable slot.
     bool prefetch_host(int layer, int expert);
 
+    /// Bounded host-tier admission for a set of experts, submitting their stored GGUF planes
+    /// through one positioned-read batch. Returns the number of experts admitted.
+    int prefetch_host_batch(int layer, const int* experts, int count);
+
+    /// Asynchronous bounded batch admission. The same host slots and reservation
+    /// rules are used as prefetch_host_batch; completion is joined before the
+    /// layer's first acquire/host lookup can observe the admitted bytes.
+    int prefetch_host_batch_async(int layer, const int* experts, int count);
+
     /**
      * @brief Stages a set of experts through the injected PrefillStager ring.
      *
@@ -197,13 +210,23 @@ public:
     [[nodiscard]] const PrefillStager* stager() const noexcept { return stager_; }
 
 private:
+    struct PendingHostBatch {
+        std::vector<int> experts;
+        std::vector<int> slots;
+        std::future<void> read;
+        std::uint64_t bytes = 0;
+    };
+
     void ensure_layout();
+    void finish_pending_host_batch(int layer);
+    void finish_all_pending_host_batches() noexcept;
     void* vram_slot_ptr(int layer, int vram_slot) const;
     std::uint8_t* host_slot_ptr(int layer, int host_slot);
     int host_find(int layer, int expert) const;
     int alloc_host_slot(int layer, int expert);
     void h2d_from_host(int layer, int vram_slot, int host_slot);
     void h2d_from_ring(int layer, int vram_slot, void* ring_ptr);
+    void debug_verify_vram_slot(int layer, int expert, int slot);
 
     const ExpertStore& store() const noexcept { return store_; }
 
@@ -237,12 +260,17 @@ private:
     std::vector<std::vector<unsigned char>> host_reserved_;
     std::vector<std::vector<std::uint64_t>> host_epoch_;
     std::vector<std::vector<std::unique_ptr<Event>>> host_copy_event_;
+    // Only populated for the opt-in disk-vs-VRAM integrity diagnostic.
+    std::vector<std::vector<int>> debug_verified_slot_expert_;
     std::vector<std::vector<PinnedBuffer>> host_slabs_;
+    std::vector<std::unique_ptr<PendingHostBatch>> pending_host_batches_;
     std::vector<int> host_layer_start_;
     mutable std::mutex host_mu_;
 
-    // Direct staging scratch used only when there is no host tier and no injected stager.
+    // Also used when all host slots are protected or in flight. The CPU cannot
+    // refill or resize this buffer until the previous asynchronous DMA finishes.
     PinnedBuffer direct_scratch_;
+    std::unique_ptr<Event> direct_copy_done_;
 
     std::uint64_t clock_ = 0;
     std::uint64_t host_pass_epoch_ = 0;

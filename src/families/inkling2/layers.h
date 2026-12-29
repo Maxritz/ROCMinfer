@@ -24,6 +24,23 @@ struct InklingLayer {
     const rocminfer::artifact::GgufTensor* attn_output = nullptr;
     const rocminfer::artifact::GgufTensor* attn_rel = nullptr;
     const rocminfer::artifact::GgufTensor* attn_gate = nullptr;
+    // Neutrino native-bit replacement for the six dense attention matrices.
+    // q/k/v/rel/gate share the q-side input rotation; output has its own
+    // 3072-wide rotation. The `nf_data` payload remains packed in VRAM.
+    const rocminfer::artifact::GgufTensor* attn_q_nf = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_k_nf = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_v_nf = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_output_nf = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_rel_nf = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_gate_nf = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_nf_rot_sign = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_nf_rot_q = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_output_nf_rot_sign = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_output_nf_rot_q = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_q_corr_a = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_q_corr_b = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_output_corr_a = nullptr;
+    const rocminfer::artifact::GgufTensor* attn_output_corr_b = nullptr;
     const rocminfer::artifact::GgufTensor* attn_sink_proj = nullptr;
     const rocminfer::artifact::GgufTensor* attn_k_conv_proj = nullptr;
     const rocminfer::artifact::GgufTensor* attn_v_conv_proj = nullptr;

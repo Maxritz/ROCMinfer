@@ -27,8 +27,8 @@ void GenericRuntime::Impl::init_qwen3moe() {
         q3.vocab = static_cast<int>(q3_tok_embd->dims[1]);
         if (q3.experts > kMaxExpertsForRoute)
             throw std::runtime_error("qwen3moe: too many experts for route kernel");
-        if (q3.head_dim != q3.rope_dim)
-            throw std::runtime_error("qwen3moe: partial RoPE not implemented");
+        if (q3.rope_dim <= 0 || q3.rope_dim > q3.head_dim || (q3.rope_dim & 1) != 0)
+            throw std::runtime_error("qwen3moe: invalid rotary dimension");
 
         q3_layers.resize(static_cast<std::size_t>(q3.layers));
         for (int l = 0; l < q3.layers; ++l) {
