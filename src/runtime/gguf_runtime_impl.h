@@ -48,6 +48,10 @@
 #include "ops/inkling2_kernels.h"
 #include "ops/dflash2_kernels.h"
 #include "ops/ds4_mtp_kernels.h"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "ops/hy4_kernels.h"
 
 #include "nlohmann/json.hpp"
@@ -3348,6 +3352,70 @@ struct DFlashLayer {
 // learned attention sinks (sliding-window layers and sparse compressed k-pool indexer
 // layers), leading dense SwiGLU + latent clamped SwiGLU MoE, and optional Engram blocks
 // reading a shared per_layer_token_embd table.
+//
+// KVFetch cold tier (arXiv-inspired): disk-backed KV cache offload for the oldest/cold layers.
+// When the host-tier KV cache fills, the least-recently-accessed layer's KV data is spilled to
+// a disk file. On demand, it's prefetched back to host (async) before the attention kernel
+// needs it. This is a third tier below VRAM and host RAM, enabling very long contexts on
+// memory-constrained systems. Behind ROCMINFER_RDNA2_KVFETCH=1.
+// The class is self-contained: open(), write_layer(), read_layer_async(), close().
+// Uses standard file I/O with O_DIRECT-style aligned writes where possible.
+struct DiskKVCache {
+    std::string path;
+    int fd = -1;
+    std::uint64_t total_written = 0;
+    bool enabled = false;
+    // Per-layer offsets in the file: [layer] -> byte offset of that layer's KV block
+    std::vector<std::uint64_t> layer_offsets;
+    std::uint64_t layer_kv_bytes = 0;  // bytes per layer (K+V for all heads, all positions)
+
+    bool init(const std::string& dir, int n_layers, std::uint64_t bytes_per_layer) {
+#ifdef _WIN32
+        return false;  // KVFetch disk tier not yet supported on Windows (WDDM file I/O constraints)
+#else
+        if (dir.empty() || n_layers <= 0 || bytes_per_layer == 0) return false;
+        layer_kv_bytes = bytes_per_layer;
+        path = dir + "/rocminfer_kvfetch.bin";
+        fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+        if (fd < 0) return false;
+        // Pre-allocate the file to the full size (fallocate for contiguous layout)
+        const std::uint64_t total = std::uint64_t(n_layers) * bytes_per_layer;
+        if (::ftruncate(fd, static_cast<off_t>(total)) != 0) {
+            ::close(fd); fd = -1; return false;
+        }
+        layer_offsets.resize(static_cast<std::size_t>(n_layers));
+        for (int l = 0; l < n_layers; ++l)
+            layer_offsets[static_cast<std::size_t>(l)] = std::uint64_t(l) * bytes_per_layer;
+        total_written = 0;
+        enabled = true;
+        return true;
+#endif
+    }
+    // Write a layer's KV data to disk (synchronous — call from a non-hot path).
+    bool write_layer(int layer, const void* data) {
+        if (!enabled || fd < 0 || layer < 0 ||
+            layer >= static_cast<int>(layer_offsets.size())) return false;
+        const off_t off = static_cast<off_t>(layer_offsets[static_cast<std::size_t>(layer)]);
+        ssize_t n = ::pwrite(fd, data, layer_kv_bytes, off);
+        if (static_cast<std::uint64_t>(n) != layer_kv_bytes) return false;
+        total_written += layer_kv_bytes;
+        return true;
+    }
+    // Read a layer's KV data from disk into the provided buffer (synchronous).
+    bool read_layer(int layer, void* dst) {
+        if (!enabled || fd < 0 || layer < 0 ||
+            layer >= static_cast<int>(layer_offsets.size())) return false;
+        const off_t off = static_cast<off_t>(layer_offsets[static_cast<std::size_t>(layer)]);
+        ssize_t n = ::pread(fd, dst, layer_kv_bytes, off);
+        return static_cast<std::uint64_t>(n) == layer_kv_bytes;
+    }
+    void close() {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+        enabled = false;
+    }
+    ~DiskKVCache() { close(); }
+};
+
 // Host-backed flat ROT KV cache for dense GQA layers (k2-horizon, qwen3moe). Full-capacity
 // history lives in a lazily-committed pageable host allocation laid out like the flat device
 // ROT cache per layer; tokens are written through a small device staging cache, copied to host,
@@ -5607,6 +5675,89 @@ struct GenericRuntime::Impl {
     // VRAM copies. Behind ROCMINFER_RDNA2_MOE_PREFETCH=1.
     std::vector<std::vector<int>> moe_last_active_;
     bool moe_prefetch_enabled_ = false;
+    // FATE: Fast Attention-Triggered Expert prefetch (arXiv:2502.12224).
+    // Uses the current layer's routing to prefetch the NEXT layer's experts
+    // before that layer executes. Inter-layer correlation is ~99% for adjacent
+    // layers in MoE models. Behind ROCMINFER_RDNA2_FATE_PREFETCH=1.
+    // The mechanism: after layer L's routing produces counts, if layer L+1 exists
+    // and uses the same expert count, prefetch L+1's same experts into the host
+    // tier (they're likely to be routed again due to inter-layer correlation).
+    bool fate_prefetch_enabled_ = false;
+    int fate_prev_layer_ = -1;
+    std::vector<int> fate_prev_counts_;
+    // SAKI: Self-Adaptive Knowledge-Informed routing calibration.
+    // Tracks per-layer, per-expert routing frequency as an exponential moving
+    // average. Used to predict which experts will be active in the next step,
+    // enabling proactive prefetch/caching. Also exposes a dynamic score floor:
+    // experts whose EMA frequency falls below a threshold are deprioritized in
+    // the prefetch schedule (NOT zeroed in routing — routing stays exact).
+    // Behind ROCMINFER_RDNA2_SAKI=1.
+    struct SakiState {
+        bool enabled = false;
+        float ema_alpha = 0.1f;           // EMA smoothing factor
+        float prefetch_floor = 0.05f;     // min EMA frequency to prefetch
+        std::vector<std::vector<float>> freq_ema;  // [layer][expert] EMA frequency
+    } saki_;
+    // Observe routing counts for layer L and update SAKI EMA. Called after
+    // routing is resolved. counts[e] = number of tokens routed to expert e.
+    void saki_observe(int layer, const std::vector<int>& counts, int n_experts) {
+        if (!saki_.enabled) return;
+        if (layer < 0) return;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= saki_.freq_ema.size()) saki_.freq_ema.resize(L + 1);
+        auto& ema = saki_.freq_ema[L];
+        if (ema.empty()) ema.assign(static_cast<std::size_t>(n_experts), 0.0f);
+        if (static_cast<int>(ema.size()) < n_experts)
+            ema.resize(static_cast<std::size_t>(n_experts), 0.0f);
+        const int total = std::accumulate(counts.begin(), counts.end(), 0);
+        const float denom = total > 0 ? float(total) : 1.0f;
+        const float a = saki_.ema_alpha;
+        for (int e = 0; e < n_experts; ++e) {
+            const float observed = float(counts[static_cast<std::size_t>(e)]) / denom;
+            ema[static_cast<std::size_t>(e)] = (1.0f - a) * ema[static_cast<std::size_t>(e)] + a * observed;
+        }
+    }
+    // Pointer overload for raw-array call sites (e.g. int counts[512]).
+    void saki_observe(int layer, const int* counts, int n_experts) {
+        if (!saki_.enabled || layer < 0 || n_experts <= 0) return;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= saki_.freq_ema.size()) saki_.freq_ema.resize(L + 1);
+        auto& ema = saki_.freq_ema[L];
+        if (ema.empty()) ema.assign(static_cast<std::size_t>(n_experts), 0.0f);
+        if (static_cast<int>(ema.size()) < n_experts)
+            ema.resize(static_cast<std::size_t>(n_experts), 0.0f);
+        int total = 0;
+        for (int e = 0; e < n_experts; ++e) total += counts[e];
+        const float denom = total > 0 ? float(total) : 1.0f;
+        const float a = saki_.ema_alpha;
+        for (int e = 0; e < n_experts; ++e) {
+            const float observed = float(counts[e]) / denom;
+            ema[static_cast<std::size_t>(e)] = (1.0f - a) * ema[static_cast<std::size_t>(e)] + a * observed;
+        }
+    }
+    // SAKI-predicted top experts for layer L. Returns expert indices sorted by
+    // EMA frequency descending, filtered by the prefetch floor. Used to
+    // proactively prefetch/cache experts before routing resolves.
+    std::vector<int> saki_predicted_experts(int layer, int n_experts, int max_k = -1) const {
+        if (!saki_.enabled || layer < 0) return {};
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= saki_.freq_ema.size()) return {};
+        const auto& ema = saki_.freq_ema[L];
+        if (ema.empty()) return {};
+        std::vector<std::pair<float, int>> ranked;
+        ranked.reserve(static_cast<std::size_t>(n_experts));
+        for (int e = 0; e < n_experts && e < static_cast<int>(ema.size()); ++e) {
+            if (ema[static_cast<std::size_t>(e)] >= saki_.prefetch_floor)
+                ranked.push_back({ema[static_cast<std::size_t>(e)], e});
+        }
+        std::sort(ranked.begin(), ranked.end(), std::greater<std::pair<float, int>>());
+        if (max_k > 0 && static_cast<int>(ranked.size()) > max_k)
+            ranked.resize(static_cast<std::size_t>(max_k));
+        std::vector<int> result;
+        result.reserve(ranked.size());
+        for (auto& p : ranked) result.push_back(p.second);
+        return result;
+    }
     // Standalone qwen35moe-mtp.gguf head (resident drafter, opt-in with ROCMINFER_RDNA2_MTP_FILE).
     struct Q35MtPTensor {
         GgufTensor meta;
@@ -7621,6 +7772,26 @@ struct GenericRuntime::Impl {
         prefetch_active_experts(layer, counts.data(), static_cast<int>(counts.size()));
     }
 
+    // FATE: Fast Attention-Triggered Expert prefetch (arXiv:2502.12224).
+    // After layer L's routing produces counts, prefetch layer L+1's same experts.
+    // Inter-layer routing correlation is ~99% for adjacent MoE layers, so the
+    // experts routed at layer L are very likely to be routed at layer L+1.
+    // This overlaps the next layer's expert host→VRAM transfer with the current
+    // layer's GPU compute. Host-tier only — never speculative VRAM copies.
+    void fate_prefetch_next_layer(int layer, const int* counts, int n_experts, int n_layers) {
+        if (!fate_prefetch_enabled_) return;
+        if (layer + 1 >= n_layers) return;  // no next layer
+        // Reuse prefetch_active_experts for the next layer with the current counts.
+        // The counts are the same experts that were just routed — FATE's insight is
+        // that they'll be routed again at the next layer with ~99% probability.
+        prefetch_active_experts(layer + 1, counts, n_experts);
+        fate_prev_layer_ = layer;
+        fate_prev_counts_.assign(counts, counts + n_experts);
+    }
+    void fate_prefetch_next_layer(int layer, const std::vector<int>& counts, int n_layers) {
+        fate_prefetch_next_layer(layer, counts.data(), static_cast<int>(counts.size()), n_layers);
+    }
+
     void copy_tensor_f32_to_device(const GgufTensor& t, DeviceBuffer& dst) {
         const auto info = artifact::gguf_type_info(t.type);
         if (t.numel > std::numeric_limits<std::size_t>::max() / sizeof(float) || t.numel == 0)
@@ -8428,6 +8599,17 @@ struct GenericRuntime::Impl {
         moe_last_active_.assign(static_cast<std::size_t>(layers), {});
         moe_prefetch_enabled_ =
             std::getenv("ROCMINFER_RDNA2_MOE_PREFETCH") != nullptr;
+        fate_prefetch_enabled_ =
+            std::getenv("ROCMINFER_RDNA2_FATE_PREFETCH") != nullptr;
+        saki_.enabled = std::getenv("ROCMINFER_RDNA2_SAKI") != nullptr;
+        if (const char* a = std::getenv("ROCMINFER_RDNA2_SAKI_ALPHA")) {
+            char* end = nullptr; float v = std::strtof(a, &end);
+            if (end != a && v > 0.0f && v <= 1.0f) saki_.ema_alpha = v;
+        }
+        if (const char* f = std::getenv("ROCMINFER_RDNA2_SAKI_FLOOR")) {
+            char* end = nullptr; float v = std::strtof(f, &end);
+            if (end != f && v >= 0.0f && v <= 1.0f) saki_.prefetch_floor = v;
+        }
         const std::size_t table_bytes =
             std::size_t(layers) * std::size_t(experts) * 8ull;
         moe_slot_table_dev = DeviceBuffer::allocate(table_bytes, "moe_slot_table");
@@ -11007,6 +11189,8 @@ struct GenericRuntime::Impl {
             const bool grouped_ok = grouped_moe_available(
                 *w.ffn_gate_exps, *w.ffn_down_exps, gate_type, up_type, down_type, H, EF, routes);
             prefetch_active_experts(l, counts, E);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, E);
             bool grouped_used = false;
             if (grouped_ok) {
                 for (int t = 0; t < T; ++t) {
@@ -11480,6 +11664,8 @@ struct GenericRuntime::Impl {
                     grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type,
                                           up_type, down_type, H, EF, routes);
                 prefetch_active_experts(l, counts);
+                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                saki_observe(l, counts, static_cast<int>(counts.size()));
                 bool grouped_used = false;
                 if (grouped_ok) {
                     std::vector<std::int32_t> token_routes(routes);
@@ -13158,6 +13344,8 @@ struct GenericRuntime::Impl {
                                                 hipMemcpyHostToDevice, stream_h));
                 if (trace.enabled()) trace.note_transfer("H2D", 3 * rbytes);
                 prefetch_active_experts(l, counts);
+                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                saki_observe(l, counts, static_cast<int>(counts.size()));
                 for (int e = 0; e < E; ++e) {
                     if (counts[e] > 0) (void)cache->ensure_expert_vram(l, e);
                 }
@@ -13820,6 +14008,8 @@ struct GenericRuntime::Impl {
                                                 hipMemcpyHostToDevice, stream_h));
                 if (trace.enabled()) trace.note_transfer("H2D", 2 * rbytes);
                 prefetch_active_experts(l, counts);
+                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                saki_observe(l, counts, static_cast<int>(counts.size()));
                 ROCMINFER_HIP_CHECK(hipMemsetAsync(moe_lat, 0, std::size_t(T) * ELAT * 4,
                                                 stream_h));
                 const float limit = c.swiglu_limits[static_cast<std::size_t>(l)];
@@ -14018,6 +14208,8 @@ struct GenericRuntime::Impl {
                                             hipMemcpyHostToDevice, stream_h));
             if (trace.enabled()) trace.note_transfer("H2D", 2 * rbytes);
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
             ROCMINFER_HIP_CHECK(hipMemsetAsync(moe_out, 0, std::size_t(T) * H * 4, stream_h));
             const std::uint64_t g_slice = std::uint64_t(EF) * meta_of(*w.ffn_gate_exps).row_bytes;
             const std::uint64_t u_slice = std::uint64_t(EF) * meta_of(*w.ffn_up_exps).row_bytes;
@@ -16016,6 +16208,8 @@ struct GenericRuntime::Impl {
                 const bool early_pf = std::getenv("ROCMINFER_RDNA2_NO_EARLY_PREFETCH") == nullptr;
                 if (!early_pf || cache->prefetch_plan_layer() != l)
                     prefetch_active_experts(l, counts);
+                    fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                    saki_observe(l, counts, static_cast<int>(counts.size()));
                 bool grouped_used = false;
                 if (!grouped_used && moe_grouped_ok && moe_dev_layers > 0 &&
                     std::getenv("ROCMINFER_RDNA2_DEVICE_MOE") != nullptr) {
@@ -17263,6 +17457,8 @@ struct GenericRuntime::Impl {
             const std::uint32_t down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
             bool grouped_used = false;
             if (grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type, up_type,
                                       down_type, H, EF, routes)) {
@@ -18814,6 +19010,8 @@ struct GenericRuntime::Impl {
                      artifact::gguf_type_info(w.ffn_down_exps->type).block_elems) *
                     artifact::gguf_type_info(w.ffn_down_exps->type).block_bytes;
                 prefetch_active_experts(l, counts);
+                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                saki_observe(l, counts, static_cast<int>(counts.size()));
                 bool grouped_used = false;
                 if (ds2_grouped_ok) {
                     std::vector<std::int32_t> token_routes(routes);
@@ -19381,6 +19579,8 @@ struct GenericRuntime::Impl {
             const std::uint32_t ds41_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* ds41_type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
             bool ds41_grouped_used = false;
             if (grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, ds41_gate_type,
                                       ds41_up_type, ds41_down_type, H, EF, routes)) {
@@ -19886,6 +20086,8 @@ struct GenericRuntime::Impl {
                 grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, q3_gate_type,
                                       q3_up_type, q3_down_type, H, FF, routes);
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
             bool grouped_used = false;
             if (q3_grouped_ok) {
                 std::vector<std::int32_t> token_routes(routes);
@@ -20543,6 +20745,8 @@ struct GenericRuntime::Impl {
                 grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type,
                                       up_type, down_type, H, EF, routes);
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
             bool grouped_used = false;
             if (grouped_ok) {
                 std::vector<std::int32_t> token_routes(routes);

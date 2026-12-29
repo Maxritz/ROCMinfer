@@ -205,6 +205,13 @@ rocminfer_stage_runtime(rocminfer_run)
 add_executable(rocminfer_retile tools/retile.cpp)
 target_include_directories(rocminfer_retile PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+# Kernel test harness: plugs into each HIP kernel, measures timing, bandwidth,
+# and TOPS/TFLOPS with HIP events. Standalone — no model required.
+add_executable(rocminfer_bench_kernel tools/bench_kernel.cpp)
+target_link_libraries(rocminfer_bench_kernel PRIVATE rocminfer_engine)
+target_include_directories(rocminfer_bench_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+rocminfer_stage_runtime(rocminfer_bench_kernel)
+
 # OpenAI/Anthropic-compatible server over the engine.
 add_library(rocminfer_httplib INTERFACE)
 target_include_directories(rocminfer_httplib INTERFACE third_party/cpp-httplib)
