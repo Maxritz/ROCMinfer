@@ -18235,20 +18235,30 @@ struct GenericRuntime::Impl {
                         w.tb_y_dn_dev.as<std::uint32_t>(),
                         EF, 9, TOPK, T, stream_h);
                     // Step 5+6 (fused): trellis down matmul + scatter_add.
-                    // The fused kernel accumulates route_w * sum * scale directly into
-                    // ink_moe_out via atomicAdd, eliminating the separate scatter_add
-                    // kernel launch and the intermediate ink_group_partial read.
-                    // dst is unused when scatter_dst is non-null.
-                    ROCMINFER_HIP_CHECK(hipMemsetAsync(ink_moe_out.data(), 0,
-                        std::size_t(T) * H * 4, stream_h));
+                    // Step 5+6: trellis down matmul → per-route output, then
+                    // deterministic reduction. This replaces the old atomicAdd
+                    // scatter + hipMemsetAsync pattern:
+                    //   OLD: hipMemsetAsync(ink_moe_out, 0) + atomicAdd into ink_moe_out
+                    //   NEW: write per-route to ink_group_partial [T, TOPK, H] (no
+                    //        atomics, no memset) + trellis_moe_reduce_f32 (fixed-order
+                    //        sum across routes).
+                    // This eliminates 48 hipMemsetAsync calls per Neutrino-2 decode
+                    // step (one per visit) and removes the non-determinism of atomicAdd
+                    // accumulation (which caused up to 0.015625 absolute error in
+                    // batch-invariance tests).
                     ops::ggml::trellis_mul_mat_id_tb(
                         tb_data_dn_ptr, w.tb_y_dn_dev.as<std::uint32_t>(),
                         ink_route_ids_dev.as<std::int32_t>(), tb_idx_dn_ptr,
                         tb_sc_dn_ptr, cb_ptr, nullptr,
                         ink_group_partial.as<float>(),
                         H, EF / 576, TOPK, TOPK, T, E, false, stream_h, false,
+                        nullptr, nullptr, 0);
+                    // Deterministic reduction: out[t,h] = sum_u route_w[t,u] * partial[t,u,h].
+                    ops::ggml::trellis_moe_reduce_f32(
+                        ink_moe_out.as<float>(),
+                        ink_group_partial.as<float>(),
                         ink_route_weights_dev.as<float>(),
-                        ink_moe_out.as<float>(), H);
+                        T, TOPK, H, stream_h);
                     device_moe = true;
                 }
             }

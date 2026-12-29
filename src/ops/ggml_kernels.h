@@ -563,6 +563,14 @@ void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
                                std::uint32_t* y, int n_cols, int n_q, int n_b,
                                int n_tokens, hipStream_t stream);
 
+// Fused RMSNorm + rotate + quantize. Combines inkling2::rmsnorm_rows_f32 +
+// trellis_rotate_quant_f32 into one launch, saving one kernel per visit
+// (48 per Neutrino-2 decode step). Output is identical to the two-kernel path.
+void trellis_rmsnorm_rotate_quant_f32(const float* x, const float* norm_weight,
+                                      float eps, const float* sign, const float* q,
+                                      std::uint32_t* y, int n_cols, int n_q,
+                                      int n_b, int n_tokens, hipStream_t stream);
+
 // Trellis-coded MoE matmul: decode expert tiles on-the-fly and multiply.
 // shared_input=true: one rotated vector per token, shared across all routes
 //   (gate_up path — input is ffn_normed, same for all experts).
@@ -598,5 +606,14 @@ void trellis_mul_mat_id_tb_fused_silu(
     int n_tokens, int n_as, bool grouped,
     float gate_cap, float up_cap,
     hipStream_t stream);
+
+// Deterministic MoE reduction for trellis down path.
+// Replaces atomicAdd scatter + hipMemsetAsync with a fixed-order sum:
+//   out[t, h] = sum_u route_w[t, u] * partial[t, u, h]
+// Eliminates the per-visit hipMemsetAsync (48/decode step on Neutrino-2) and
+// the non-determinism of atomicAdd accumulation.
+void trellis_moe_reduce_f32(float* out, const float* partial,
+                            const float* route_w, int T, int TOPK, int H,
+                            hipStream_t stream);
 
 } // namespace rocminfer::ops::ggml

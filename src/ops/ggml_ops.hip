@@ -20041,7 +20041,159 @@ void gather_dequant_rows_f32(std::uint32_t type, const void* src_dev, const int*
 // Port of the neutrino2-vulkan Vulkan shaders to HIP.
 // =========================================================================
 
-// --- Rotation + quantization kernel ---
+// --- Fused RMSNorm + rotation + quantization kernel ---
+// Combines inkling2::rmsnorm_rows_f32 + trellis_rotate_quant into one launch.
+// Saves one kernel launch per visit (48 per Neutrino-2 decode step).
+// The RMSNorm computes x_normed = x * rsqrt(mean(x^2) + eps) * norm_weight,
+// then the normalized value is sign-flipped, Hadamard-transformed, Q-multiplied,
+// and quantized to int8 — identical to the separate-kernel path.
+template <int N_COLS, int N_Q>
+__launch_bounds__(256) __global__
+void trellis_rmsnorm_rotate_quant_kernel(const float* __restrict__ x,
+                                  const float* __restrict__ norm_weight,
+                                  float eps,
+                                  const float* __restrict__ sign,
+                                  const float* __restrict__ q,
+                                  std::uint32_t* __restrict__ y,
+                                  int n_b, int n_tokens,
+                                  int b_stride_used, int b_stride_token,
+                                  int y_stride) {
+    constexpr int NH = N_COLS / N_Q;
+    constexpr int N_TILES = N_COLS / 576;
+    constexpr int WG = 256;
+    const int id    = static_cast<int>(threadIdx.x);
+    const int token = static_cast<int>(blockIdx.x) / n_b;
+    const int b_off = token * b_stride_token +
+                     (static_cast<int>(blockIdx.x) - token * n_b) * b_stride_used;
+    const int y_off = static_cast<int>(blockIdx.x) * y_stride;
+
+    __shared__ float sx[N_COLS];
+    __shared__ float peak[N_TILES];
+    __shared__ float warp_sum[8];  // for cross-warp RMS reduction
+
+    // RMSNorm pass 1: load raw input + compute sum of squares.
+    float ss = 0.0f;
+    for (int i = id; i < N_COLS; i += WG) {
+        const float v = x[b_off + i];
+        sx[i] = v;
+        ss += v * v;
+    }
+    __syncthreads();
+    // Warp-level reduction.
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off, 32);
+    // Cross-warp reduction via shared memory.
+    if (id % 32 == 0) warp_sum[id / 32] = ss;
+    __syncthreads();
+    float total;
+    if (id < 32) {
+        float v = (id < 8) ? warp_sum[id] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (id == 0) warp_sum[0] = v;
+    }
+    __syncthreads();
+    total = warp_sum[0];
+    const float inv_rms = rsqrtf(total / static_cast<float>(N_COLS) + eps);
+
+    // RMSNorm pass 2: apply norm_weight * inv_rms * sign, store into sx.
+    for (int i = id; i < N_COLS; i += WG)
+        sx[i] = sx[i] * inv_rms * norm_weight[i] * sign[i];
+    if (id < N_TILES) peak[id] = 0.0f;
+    __syncthreads();
+
+    // Hadamard transform (radix-2 step for odd log2, then radix-4)
+    int len = 1;
+    if ((31 - __clz(NH)) & 1) {
+        for (int i = id; i < N_COLS / 2; i += WG) {
+            const float a = sx[2 * i]; const float b = sx[2 * i + 1];
+            sx[2 * i] = a + b; sx[2 * i + 1] = a - b;
+        }
+        __syncthreads(); len = 2;
+    }
+    for (; len < NH; len *= 4) {
+        for (int i = id; i < N_COLS / 4; i += WG) {
+            const int j = ((i & ~(len - 1)) << 2) | (i & (len - 1));
+            const float a = sx[j], b = sx[j + len], c = sx[j + 2*len], d = sx[j + 3*len];
+            const float s0 = a+b, d0 = a-b, s1 = c+d, d1 = c-d;
+            sx[j] = s0+s1; sx[j+len] = d0+d1; sx[j+2*len] = s0-s1; sx[j+3*len] = d0-d1;
+        }
+        __syncthreads();
+    }
+
+    // Apply Q^T and quantize
+    const float norm = 1.0f / sqrtf(static_cast<float>(NH));
+    for (int j = id; j < NH; j += WG) {
+        float col[N_Q];
+        #pragma unroll
+        for (int k = 0; k < N_Q; ++k) col[k] = norm * sx[k * NH + j];
+        #pragma unroll
+        for (int i = 0; i < N_Q; ++i) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < N_Q; ++k) s += q[i * N_Q + k] * col[k];
+            sx[i * NH + j] = s;
+        }
+    }
+    __syncthreads();
+
+    for (int i = id; i < N_COLS; i += WG) {
+        const int tile = i / 576;
+        const float v = fabsf(sx[i]);
+        atomicMax(reinterpret_cast<int*>(&peak[tile]), __float_as_int(v));
+    }
+    __syncthreads();
+
+    for (int t = id; t < N_TILES; t += WG) {
+        float sc = peak[t]; if (sc == 0.0f) sc = 1.0f;
+        const float inv = 127.0f / sc;
+        y[y_off + t] = __float_as_uint(sc * (1.0f / 127.0f));
+        for (int w = 0; w < 144; ++w) {
+            if (w * 4 >= 576) break;
+            std::uint32_t packed = 0;
+            for (int b = 0; b < 4; ++b) {
+                const int idx = t * 576 + w * 4 + b;
+                if (idx < N_COLS) {
+                    int qv = static_cast<int>(roundf(sx[idx] * inv));
+                    qv = max(-128, min(127, qv));
+                    packed |= (static_cast<std::uint32_t>(static_cast<std::uint8_t>(qv)) << (b * 8));
+                }
+            }
+            y[y_off + N_TILES + t * 144 + w] = packed;
+        }
+    }
+}
+
+// Fused RMSNorm + rotate + quantize host wrapper.
+// Replaces the separate rmsnorm_rows_f32 + trellis_rotate_quant_f32 calls
+// in the inkling2 gate_up path, saving one kernel launch per visit.
+void trellis_rmsnorm_rotate_quant_f32(const float* x, const float* norm_weight,
+                                      float eps, const float* sign, const float* q,
+                                      std::uint32_t* y, int n_cols, int n_q,
+                                      int n_b, int n_tokens, hipStream_t stream) {
+    const int total = n_b * n_tokens;
+    if (total <= 0) return;
+    const int b_stride_used = n_cols;
+    const int b_stride_token = n_b * n_cols;
+    const int n_tiles = n_cols / 576;
+    const int y_stride = n_tiles + n_cols / 4;
+    const std::uint64_t in_bytes = std::uint64_t(total) * n_cols * 4ull +
+        std::uint64_t(n_cols) * 4ull + std::uint64_t(n_q) * n_q * 4ull;
+    const std::uint64_t out_bytes = std::uint64_t(total) * y_stride * 4ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "trellis_rmsnorm_rotate_quant", total, 1, 1, 256, 1, 1, 0, in_bytes, out_bytes);
+    if (n_cols == 2304 && n_q == 9)
+        trellis_rmsnorm_rotate_quant_kernel<2304, 9><<<total, 256, 0, stream>>>(
+            x, norm_weight, eps, sign, q, y, n_b, n_tokens, b_stride_used, b_stride_token, y_stride);
+    else if (n_cols == 1152 && n_q == 9)
+        trellis_rmsnorm_rotate_quant_kernel<1152, 9><<<total, 256, 0, stream>>>(
+            x, norm_weight, eps, sign, q, y, n_b, n_tokens, b_stride_used, b_stride_token, y_stride);
+    else
+        throw std::invalid_argument("trellis_rmsnorm_rotate_quant_f32: unsupported n_cols=" +
+                                    std::to_string(n_cols) + " n_q=" + std::to_string(n_q));
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+// --- Rotation + quantization kernel (original, without RMSNorm) ---
 template <int N_COLS, int N_Q>
 __launch_bounds__(256) __global__
 void trellis_rotate_quant_kernel(const float* __restrict__ x,
@@ -20431,6 +20583,51 @@ void trellis_mul_mat_id_tb_fused_silu(
         n_used, y_stride_used, y_stride_token, d_stride_used, d_stride_token,
         grouped && map ? static_cast<int>(map[0]) : 0,
         gate_cap, up_cap);
+    ::rocminfer::detail::trace_end_kernel();
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+// Deterministic MoE reduction for trellis down path.
+// Replaces the atomicAdd scatter + hipMemsetAsync pattern with a fixed-order
+// sum across routes. Each thread computes one output element:
+//   out[t, h] = sum_u route_w[t, u] * partial[t, u, h]
+// This eliminates:
+//   1. The hipMemsetAsync that zeroed ink_moe_out before atomicAdd (saves 48
+//      memset calls per Neutrino-2 decode step — one per visit).
+//   2. The non-determinism of atomicAdd (different accumulation orders on
+//      different runs/batch sizes caused up to 0.015625 absolute error).
+__launch_bounds__(256) __global__ void trellis_moe_reduce_kernel(
+    float* __restrict__ out,              // [T, H]
+    const float* __restrict__ partial,    // [T, TOPK, H]
+    const float* __restrict__ route_w,    // [T, TOPK]
+    int T, int TOPK, int H) {
+    const std::int64_t total = std::int64_t(T) * H;
+    for (std::int64_t i = std::int64_t(blockIdx.x) * 256 + threadIdx.x;
+         i < total; i += std::int64_t(gridDim.x) * 256) {
+        const int t = int(i / H);
+        const int h = int(i % H);
+        float sum = 0.0f;
+        const float* pw = route_w + std::int64_t(t) * TOPK;
+        const float* pp = partial + (std::int64_t(t) * TOPK) * H + h;
+        for (int u = 0; u < TOPK; ++u)
+            sum += pw[u] * pp[std::int64_t(u) * H];
+        out[std::int64_t(t) * H + h] = sum;
+    }
+}
+
+void trellis_moe_reduce_f32(float* out, const float* partial,
+                            const float* route_w, int T, int TOPK, int H,
+                            hipStream_t stream) {
+    if (T <= 0 || H <= 0 || TOPK <= 0) return;
+    const std::int64_t total = std::int64_t(T) * H;
+    const unsigned blocks = static_cast<unsigned>(
+        std::min<std::int64_t>((total + 255) / 256, 65535));
+    const std::uint64_t in_bytes = std::uint64_t(T) * TOPK * H * 4ull;
+    const std::uint64_t out_bytes = std::uint64_t(T) * H * 4ull;
+    auto ts = ::rocminfer::detail::trace_begin_kernel(
+        "trellis_moe_reduce", H, blocks, 1, 256, 1, 1, 0, in_bytes, out_bytes);
+    trellis_moe_reduce_kernel<<<blocks, 256, 0, stream>>>(
+        out, partial, route_w, T, TOPK, H);
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
