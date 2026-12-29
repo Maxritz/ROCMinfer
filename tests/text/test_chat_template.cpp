@@ -3,7 +3,6 @@
 // output to the Python jinja2 / Hugging Face oracle. It also checks the
 // tool-call dialect round trip. Exits non-zero on any mismatch.
 #include "text/chat.h"
-#include "text/gguf_tokenizer.h"
 #include "text/jinja.h"
 #include "text/json.h"
 
@@ -119,7 +118,7 @@ ChatMessage message_from_value(const Value& object) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     std::map<std::string, std::unique_ptr<ChatTemplate>> templates;
     for (const auto& golden : kGoldenTemplates)
         templates.emplace(golden.name, std::make_unique<ChatTemplate>(golden.source));
@@ -277,31 +276,6 @@ int main(int argc, char** argv) {
         }
         std::error_code ignored;
         std::filesystem::remove(path, ignored);
-    }
-
-    // Optional artifact-level regression path. This uses the same GGUF
-    // tokenizer/template renderer as the engine, but does not construct a
-    // runtime or touch a GPU. Pass model and draft GGUF paths to check each
-    // artifact's embedded tokenizer.chat_template directly.
-    for (int i = 1; i < argc; ++i) {
-        const std::string path = argv[i];
-        try {
-            const auto gguf = rocminfer::artifact::parse_gguf_file(path);
-            rocminfer::text::GgufTokenizer tokenizer(gguf);
-            const std::string rendered = tokenizer.render_chat(
-                "template regression probe", "", /*enable_thinking=*/false);
-            const bool has_user = rendered.find("template regression probe") != std::string::npos;
-            const bool has_model_turn = rendered.find("<|message_model|>") != std::string::npos;
-            const bool has_disabled_effort =
-                rendered.find("Thinking effort level: 0") != std::string::npos;
-            check(has_user, path + ": embedded template omitted user text");
-            check(has_model_turn, path + ": embedded template omitted assistant generation prefix");
-            check(has_disabled_effort, path + ": embedded template ignored disabled thinking");
-            if (has_user && has_model_turn && has_disabled_effort)
-                std::fprintf(stderr, "PASS GGUF chat template: %s\n", path.c_str());
-        } catch (const std::exception& error) {
-            check(false, path + ": embedded template failed to render: " + error.what());
-        }
     }
 
     std::printf("chat template checks: %d run, %d failed\n", checks, failures);

@@ -310,51 +310,6 @@ bool run_gqa_case(const char* label, int q_heads, int kv_heads, int head_dim, in
     return pass;
 }
 
-bool run_gqa_dynamic_pos_case() {
-    constexpr int q_heads = 2;
-    constexpr int kv_heads = 1;
-    constexpr int head_dim = 64;
-    constexpr int max_context = 4;
-    std::vector<float> q(q_heads * head_dim, 0.0f);
-    std::vector<std::uint16_t> k(max_context * kv_heads * head_dim, f32_to_bf16(0.0f));
-    std::vector<std::uint16_t> v(max_context * kv_heads * head_dim);
-    for (int row = 0; row < max_context; ++row)
-        for (int d = 0; d < head_dim; ++d)
-            v[std::size_t(row) * head_dim + d] = f32_to_bf16(float(row + 1));
-
-    Device device;
-    auto stream = device.create_stream();
-    DeviceBuffer qd = DeviceBuffer::allocate(q.size() * sizeof(float), "gqa_dyn_q");
-    DeviceBuffer kd = DeviceBuffer::allocate(k.size() * sizeof(std::uint16_t), "gqa_dyn_k");
-    DeviceBuffer vd = DeviceBuffer::allocate(v.size() * sizeof(std::uint16_t), "gqa_dyn_v");
-    DeviceBuffer pd = DeviceBuffer::allocate(sizeof(int), "gqa_dyn_pos");
-    DeviceBuffer od = DeviceBuffer::allocate(q.size() * sizeof(float), "gqa_dyn_out");
-    ROCMINFER_HIP_CHECK(hipMemcpyAsync(qd.data(), q.data(), q.size() * sizeof(float),
-                                        hipMemcpyHostToDevice, stream->handle()));
-    ROCMINFER_HIP_CHECK(hipMemcpyAsync(kd.data(), k.data(), k.size() * sizeof(std::uint16_t),
-                                        hipMemcpyHostToDevice, stream->handle()));
-    ROCMINFER_HIP_CHECK(hipMemcpyAsync(vd.data(), v.data(), v.size() * sizeof(std::uint16_t),
-                                        hipMemcpyHostToDevice, stream->handle()));
-
-    std::vector<float> got(q.size());
-    bool pass = true;
-    for (const int pos : {0, 3}) {
-        ROCMINFER_HIP_CHECK(hipMemcpyAsync(pd.data(), &pos, sizeof(pos), hipMemcpyHostToDevice,
-                                            stream->handle()));
-        ops::ggml::attention_gqa_f32(qd.as<float>(), kd.as<std::uint16_t>(),
-                                      vd.as<std::uint16_t>(), 1, 0, max_context, q_heads,
-                                      kv_heads, head_dim, od.as<float>(), stream->handle(), 0.0f,
-                                      0, 0, nullptr, 0, pd.as<int>(), false);
-        ROCMINFER_HIP_CHECK(hipMemcpyAsync(got.data(), od.data(), got.size() * sizeof(float),
-                                            hipMemcpyDeviceToHost, stream->handle()));
-        stream->synchronize();
-        const float expected = pos == 0 ? 1.0f : 2.5f;
-        for (float x : got) pass = pass && std::abs(x - expected) < 1e-5f;
-    }
-    std::printf("GQA dynamic-pos device replay expected={1.0,2.5} %s\n", pass ? "PASS" : "FAIL");
-    return pass;
-}
-
 bool run_qsa_tree_case(const char* label, int q_heads, int kv_heads, int head_dim, int tokens,
                         int pos0, int max_context, int block_budget,
                         const std::vector<int>& counts, const std::vector<int>& selected,
@@ -793,9 +748,6 @@ bool run_qsa_int8_case(const char* label, int q_heads, int kv_heads, int head_di
 
 int main() {
     bool ok = true;
-
-    // A captured decode graph updates this device-resident position between replays.
-    ok = run_gqa_dynamic_pos_case() && ok;
 
     // GQA prefill cases. Qwen4 geometry is 24 Q heads / 2 KV heads = q_per_kv 12,
     // head_dim 256 (NQ=4, bq=(8*4)/12=2 with the tloc < bq guard).

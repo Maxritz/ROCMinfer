@@ -148,7 +148,6 @@ public:
     // boundaries). Clamps to budget. Not for per-token use.
     void set_vram_usage(std::uint64_t bytes);
     void set_host_usage(std::uint64_t bytes);
-    void configure(Budget b) { std::lock_guard<std::mutex> lk(mu_); budget_ = b; }
     Budget budget() const { return budget_; }
     Usage used() const { return used_; }
     double vram_pressure() const;

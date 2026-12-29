@@ -803,8 +803,9 @@ void GenericRuntime::Impl::init_qwen4() {
                     static_cast<std::size_t>(q4_verify_max_rows) *
                     static_cast<std::size_t>(c.idx_dim) * 4u,
                 "qwen4_hist_idx_k");
-            zero_device_bytes(q4_qsa_tail.data(), tail_bytes);
-            zero_device_bytes(q4_qsa_tail_snap.data(), tail_bytes);
+            ROCMINFER_HIP_CHECK(hipMemsetAsync(q4_qsa_tail.data(), 0, tail_bytes, stream.handle()));
+            ROCMINFER_HIP_CHECK(hipMemsetAsync(q4_qsa_tail_snap.data(), 0, tail_bytes,
+                                            stream.handle()));
             kv_bytes += pooled_bytes + tail_bytes;
         }
         if (multi_seq_kv) {
@@ -865,18 +866,25 @@ void GenericRuntime::Impl::init_qwen4() {
             for (int l = 0; l < c.layers; ++l) {
                 rocminfer::families::qwen4exp::Qwen4Layer& w = q4_layers[static_cast<std::size_t>(l)];
                 if (w.recurrent) {
-                    zero_device_bytes(w.conv_state.data(), w.conv_state.bytes());
-                    zero_device_bytes(w.recurrent_state.data(), w.recurrent_state.bytes());
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.conv_state.data(), 0,
+                                                    w.conv_state.bytes(), stream.handle()));
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.recurrent_state.data(), 0,
+                                                    w.recurrent_state.bytes(), stream.handle()));
                 } else if (!q4_kv_paged) {
-                    zero_device_bytes(w.k_cache.data(), w.k_cache.bytes());
-                    zero_device_bytes(w.v_cache.data(), w.v_cache.bytes());
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.k_cache.data(), 0, w.k_cache.bytes(),
+                                                    stream.handle()));
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.v_cache.data(), 0, w.v_cache.bytes(),
+                                                    stream.handle()));
                 }
             }
-            zero_device_bytes(q4_ple_conv_state.data(), q4_ple_conv_state.bytes());
+            ROCMINFER_HIP_CHECK(hipMemsetAsync(q4_ple_conv_state.data(), 0,
+                                            q4_ple_conv_state.bytes(), stream.handle()));
         }
         if (q4_mtp_available && !q4_kv_paged) {
-            zero_device_bytes(q4_mtp_layer.k_cache.data(), q4_mtp_layer.k_cache.bytes());
-            zero_device_bytes(q4_mtp_layer.v_cache.data(), q4_mtp_layer.v_cache.bytes());
+            ROCMINFER_HIP_CHECK(hipMemsetAsync(q4_mtp_layer.k_cache.data(), 0,
+                                            q4_mtp_layer.k_cache.bytes(), stream.handle()));
+            ROCMINFER_HIP_CHECK(hipMemsetAsync(q4_mtp_layer.v_cache.data(), 0,
+                                            q4_mtp_layer.v_cache.bytes(), stream.handle()));
         }
         stream.synchronize();
 

@@ -156,7 +156,12 @@ void GenericRuntime::Impl::init_deepseek4() {
         const std::vector<float> compressed_freq =
             rope_freq(c.rope_dim, compress_theta, yarn_orig, yarn_factor, yarn_fast, yarn_slow);
         auto upload_vec = [&](const std::vector<float>& v, DeviceBuffer& dst, const char* name) {
-            upload_f32_device(dst, v.data(), v.size(), name);
+            dst = DeviceBuffer::allocate(v.size() * 4, name);
+            PinnedBuffer pin = PinnedBuffer::allocate(v.size() * 4, 0);
+            std::memcpy(pin.data(), v.data(), v.size() * 4);
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), pin.data(), v.size() * 4,
+                                            hipMemcpyHostToDevice, stream.handle()));
+            stream.synchronize();
         };
         upload_vec(window_freq, ds41_freq_window_dev, "ds4_freq_window");
         upload_vec(compressed_freq, ds41_freq_compressed_dev, "ds4_freq_compressed");
@@ -355,16 +360,24 @@ void GenericRuntime::Impl::init_deepseek4() {
 
         for (int l = 0; l < c.layers; ++l) {
             rocminfer::families::deepseek_v41::DeepSeek41Layer& w = ds41_layers[static_cast<std::size_t>(l)];
-            zero_device_bytes(w.window_cache.data(), w.window_cache.bytes());
+            ROCMINFER_HIP_CHECK(hipMemsetAsync(w.window_cache.data(), 0, w.window_cache.bytes(),
+                                            stream.handle()));
             if (w.ratio > 0) {
-                zero_device_bytes(w.latent_cache.data(), w.latent_cache.bytes());
-                zero_device_bytes(w.state_kv.data(), w.state_kv.bytes());
-                zero_device_bytes(w.state_score.data(), w.state_score.bytes());
+                ROCMINFER_HIP_CHECK(hipMemsetAsync(w.latent_cache.data(), 0, w.latent_cache.bytes(),
+                                                stream.handle()));
+                ROCMINFER_HIP_CHECK(hipMemsetAsync(w.state_kv.data(), 0, w.state_kv.bytes(),
+                                                stream.handle()));
+                ROCMINFER_HIP_CHECK(hipMemsetAsync(w.state_score.data(), 0, w.state_score.bytes(),
+                                                stream.handle()));
                 if (w.ratio == 4) {
-                    zero_device_bytes(w.key_cache.data(), w.key_cache.bytes());
-                    zero_device_bytes(w.key_scale_cache.data(), w.key_scale_cache.bytes());
-                    zero_device_bytes(w.lid_state_kv.data(), w.lid_state_kv.bytes());
-                    zero_device_bytes(w.lid_state_score.data(), w.lid_state_score.bytes());
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.key_cache.data(), 0, w.key_cache.bytes(),
+                                                    stream.handle()));
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.key_scale_cache.data(), 0,
+                                                    w.key_scale_cache.bytes(), stream.handle()));
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.lid_state_kv.data(), 0,
+                                                    w.lid_state_kv.bytes(), stream.handle()));
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(w.lid_state_score.data(), 0,
+                                                    w.lid_state_score.bytes(), stream.handle()));
                 }
             }
         }

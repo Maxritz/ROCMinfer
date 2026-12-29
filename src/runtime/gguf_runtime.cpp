@@ -370,7 +370,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
         }
         std::fprintf(stderr, "[logit] %s pos=%d:", tag, pos_tag);
         for (int k = 0; k < 5; ++k) std::fprintf(stderr, " %d(%.4f)", bi[k], bv[k]);
-        std::fprintf(stderr, "\n");
+        std::fprintf(stderr, "\\n");
     };
     int pos = 0;
     const bool logit_debug = std::getenv("ROCMINFER_RDNA2_LOGIT_LOG") != nullptr;
@@ -386,23 +386,14 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             im.logits_for_hidden(hidden_row);
             im.copy_logits_to_host(logits.data(), im.vocab_size());
             if (logit_debug) logit_top5("head", pos, logits.data(), valid_tokens);
-            return runtime::detail::sample_logits(logits.data(), valid_tokens,
-                                                   go.temperature, go.top_k, go.top_p,
-                                                   im.sample_rng_);
+            return im.sample_token_host(logits.data(), valid_tokens,
+                                        go.temperature, go.top_k, go.top_p);
         }
         im.logits_for_hidden(hidden_row);
         if (logit_debug) {
             im.copy_logits_to_host(logits.data(), im.vocab_size());
             logit_top5("head", pos, logits.data(), valid_tokens);
-            const int host_id = im.argmax_logits_host(logits.data(), valid_tokens);
-            if (std::getenv("ROCMINFER_RDNA2_ARGMAX_COMPARE")) {
-                std::int32_t device_id = -1;
-                im.argmax_logits_rows_to_host(&device_id, 1, valid_tokens);
-                std::fprintf(stderr,
-                             "[argmax-compare] head pos=%d host=%d device=%d\n",
-                             pos, host_id, int(device_id));
-            }
-            return host_id;
+            return im.argmax_logits_host(logits.data(), valid_tokens);
         }
         std::int32_t id = 0;
         im.argmax_logits_rows_to_host(&id, 1, valid_tokens);
@@ -415,13 +406,9 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
     const bool q35_mtp_use = families::family_kind(im.arch) == families::FamilyKind::qwen35moe /*qwen35moe*/ && im.q35m_mtp_available &&
                              im.q35m_mtp_active && im.options.mtp_draft_tokens > 0 &&
                              go.max_new_tokens > 1;
-    const bool ink_ds_neutrino_validate =
-        im.ink_ds.neutrino &&
-        std::getenv("ROCMINFER_RDNA2_NEUTRINO_DFLASH_VALIDATE") != nullptr;
     const bool ink_ds_use = families::family_kind(im.arch) == families::FamilyKind::inkling2 /*inkling2_loop*/ && im.ink_ds_available &&
-                            im.ink_ds_active && (!im.ink_ds.neutrino || ink_ds_neutrino_validate) &&
-                            im.options.mtp_draft_tokens > 0 &&
-                            go.max_new_tokens > 1 && !use_sampling;
+                            im.ink_ds_active && im.options.mtp_draft_tokens > 0 &&
+                            go.max_new_tokens > 1;
     const bool q35_df2_use = families::family_kind(im.arch) == families::FamilyKind::qwen35moe /*qwen35moe*/ && im.q35m_df2_available &&
                              im.q35m_df2_active && im.options.mtp_draft_tokens > 0 &&
                              go.max_new_tokens > 1;
@@ -541,7 +528,7 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
         im.prefix_capture(prompt_ids, next);
 
     std::vector<int> stop_ids = go.stop_token_ids;
-    if (stop_ids.empty() && !go.ignore_stop_tokens) {
+    if (stop_ids.empty()) {
         stop_ids.push_back(tok.eos_token_id());
         stop_ids.push_back(tok.pad_token_id());
         if (tok.eot_token_id() >= 0) stop_ids.push_back(tok.eot_token_id());
@@ -632,15 +619,6 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                         }
                         verify_ids[static_cast<std::size_t>(r)] = cand;
                     }
-                    if (std::getenv("ROCMINFER_RDNA2_ARGMAX_COMPARE")) {
-                        std::vector<std::int32_t> device_ids(static_cast<std::size_t>(K), -1);
-                        im.argmax_logits_rows_to_host(device_ids.data(), K, valid_tokens);
-                        for (int r = 0; r < K; ++r)
-                            std::fprintf(stderr,
-                                         "[argmax-compare] verify pos=%d row=%d host=%d device=%d\n",
-                                         pos + r, r, int(verify_ids[static_cast<std::size_t>(r)]),
-                                         int(device_ids[static_cast<std::size_t>(r)]));
-                    }
                 } else {
                     im.argmax_logits_rows_to_host(verify_ids.data(), K, valid_tokens);
                 }
@@ -709,9 +687,8 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                 im.logits_for_hidden(im.x_buf.as<float>());
                 im.copy_logits_to_host(logits.data(), im.vocab_size());
                 next = use_sampling
-                    ? runtime::detail::sample_logits(logits.data(), valid_tokens,
-                                                     go.temperature, go.top_k, go.top_p,
-                                                     im.sample_rng_)
+                    ? im.sample_token_host(logits.data(), valid_tokens,
+                                           go.temperature, go.top_k, go.top_p)
                     : im.argmax_logits_host(logits.data(), valid_tokens);
                 const float conf =
                     im.max_softmax_confidence(logits.data(), valid_tokens);
@@ -927,15 +904,6 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                         }
                         verify_ids[static_cast<std::size_t>(r)] = cand;
                     }
-                    if (std::getenv("ROCMINFER_RDNA2_ARGMAX_COMPARE")) {
-                        std::vector<std::int32_t> device_ids(static_cast<std::size_t>(K), -1);
-                        im.argmax_logits_rows_to_host(device_ids.data(), K, valid_tokens);
-                        for (int r = 0; r < K; ++r)
-                            std::fprintf(stderr,
-                                         "[argmax-compare] verify pos=%d row=%d host=%d device=%d\n",
-                                         pos + r, r, int(verify_ids[static_cast<std::size_t>(r)]),
-                                         int(device_ids[static_cast<std::size_t>(r)]));
-                    }
                 } else {
                     im.argmax_logits_rows_to_host(verify_ids.data(), K, valid_tokens);
                 }
@@ -1124,18 +1092,12 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
             const int remaining =
                 go.max_new_tokens - static_cast<int>(result.output_token_ids.size());
             const int ctx_left = im.options.max_context - pos;
-            int cap = 8;
-            const char* graph_capture = std::getenv("ROCMINFER_RDNA2_GRAPH_CAPTURE");
-            const char* graph_steps = std::getenv("ROCMINFER_RDNA2_GRAPH_CAPTURE_STEPS");
-            if (graph_capture != nullptr && graph_capture[0] != '0' && graph_steps != nullptr) {
-                const int requested = std::atoi(graph_steps);
-                if (requested == 16 || requested == 32 || requested == 64) cap = requested;
-            }
+            const int cap = 8;
             const int steps = std::min({cap, remaining, ctx_left});
             if (steps > 0) {
                 const bool terminal =
                     remaining <= cap && remaining <= ctx_left;
-                std::int32_t chain_ids[64];
+                std::int32_t chain_ids[8];
                 im.dense_chain_decode(token, pos, steps, chain_ids);
                 const int append_count = terminal ? steps : steps - 1;
                 bool stop = false;

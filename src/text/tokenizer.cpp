@@ -985,8 +985,7 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                                const BpePipeline& pipeline, const TokenBytesMap& whole_tokens,
                                const BpeMergeTable& merge_rules,
                                const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
-                               bool whole_token_fast_path, BpeScratch& scratch,
-                               std::vector<std::size_t>* token_ends = nullptr,
+                               BpeScratch& scratch, std::vector<std::size_t>* token_ends = nullptr,
                                std::vector<BpeWordEnd>* word_ends = nullptr) {
     if (normalized.empty()) { return true; }
     if (ids.size() == max_tokens) { return false; }
@@ -1033,7 +1032,7 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
             // merge ordering) is caught by the verify_first_n mechanism below: the
             // first N tokens of each encode are double-checked by running both paths
             // and comparing. Mismatches disable the fast path for the rest of the call.
-            if (!pipeline.ignore_merges && whole_token_fast_path) {
+            if (!pipeline.ignore_merges && whole_token_fast_path_) {
                 if (const auto found = whole_tokens.find(word); found != whole_tokens.end()) {
                     ids.push_back(found->second);
                     if (token_ends) token_ends->push_back(abs_end);
@@ -1136,7 +1135,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           const BpePipeline& pipeline, const TokenBytesMap& whole_tokens,
                           const BpeMergeTable& merge_rules,
                           const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
-                          bool whole_token_fast_path, BpeScratch& scratch) {
+                          BpeScratch& scratch) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
         for (const IndexedByteBoundary boundary : boundaries) {
@@ -1157,8 +1156,8 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
     if (!append_normalized_bpe_ids(encoded.input_ids, normalized, pipeline, whole_tokens,
-                                   merge_rules, byte_token_ids, max_tokens, whole_token_fast_path,
-                                   scratch, has_internal_boundary ? &token_ends : nullptr,
+                                   merge_rules, byte_token_ids, max_tokens, scratch,
+                                   has_internal_boundary ? &token_ends : nullptr,
                                    has_internal_boundary ? &word_ends : nullptr)) {
         return false;
     }
@@ -1354,7 +1353,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
                                  pipeline_, whole_token_ids_, bpe_merge_rules_, byte_token_ids_,
-                                 options.max_tokens, whole_token_fast_path_, scratch);
+                                 options.max_tokens, scratch);
         boundary_cursor = request_end;
         return complete;
     };

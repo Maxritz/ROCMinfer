@@ -61,7 +61,12 @@ void GenericRuntime::Impl::init_qwen3moe() {
             inv[static_cast<std::size_t>(p)] =
                 static_cast<float>(1.0 / std::pow(double(q3.rope_theta), exponent));
         }
-        upload_f32_device(inv_freq_dev, inv.data(), inv.size(), "inv_freq");
+        inv_freq_dev = DeviceBuffer::allocate(static_cast<std::size_t>(half) * 4, "inv_freq");
+        PinnedBuffer pin = PinnedBuffer::allocate(inv.size() * 4, 0);
+        std::memcpy(pin.data(), inv.data(), inv.size() * 4);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(inv_freq_dev.data(), pin.data(), inv.size() * 4,
+                                        hipMemcpyHostToDevice, stream.handle()));
+        stream.synchronize();
 
         // Workspace (at least 8 rows so speculative verification batches up to 8 fit even
         // when the prompt chunk is configured smaller).

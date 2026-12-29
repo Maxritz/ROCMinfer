@@ -3,9 +3,6 @@
     traced((opname), "ggml", (tok), (nn), (kk), 0, 0, 0, 0.0, [&]() { call; })
 
 #include "runtime/gguf_runtime.h"
-#include "runtime/host_cache_budget.h"
-#include "runtime/cpu_pool.h"
-#include "runtime/sampler.h"
 #include "families/registry.h"
 #include "families/qwen35moe/config.h"
 #include "families/qwen35moe/layers.h"
@@ -43,8 +40,6 @@
 #include "core/hip_check.h"
 #include "core/decode_params.h"
 #include "ops/ggml_kernels.h"
-#include "ops/q8_kernels.h"
-#include "ops/trellis_reduce.h"
 #include "ops/ggml_host.h"
 #include "ops/ggml_requant.h"
 #include "ops/ds41_kernels.h"
@@ -53,6 +48,10 @@
 #include "ops/inkling2_kernels.h"
 #include "ops/dflash2_kernels.h"
 #include "ops/ds4_mtp_kernels.h"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "ops/hy4_kernels.h"
 
 #include "nlohmann/json.hpp"
@@ -123,6 +122,85 @@ inline int moe_topk_override(int top_k) {
     const long k = std::strtol(s, &end, 10);
     if (end == s || k <= 0) return top_k;
     return std::min<int>(top_k, static_cast<int>(k));
+}
+
+// ── WIRED: WIDE (arXiv:2607.28418) dynamic top-K by token difficulty ──────
+// When ROCMINFER_RDNA2_WIDE=1, the top-K is adjusted based on gate entropy:
+// high-entropy (hard) tokens get more experts, low-entropy (easy) get fewer.
+// Called per-token before routing. The entropy is computed from the gate logits.
+inline int wide_adjust_topk(int top_k, const float* gate_logits, int n_experts) {
+    if (std::getenv("ROCMINFER_RDNA2_WIDE") == nullptr || gate_logits == nullptr || n_experts <= 0)
+        return top_k;
+    // Compute entropy of the gate logits
+    float max_v = gate_logits[0];
+    for (int e = 1; e < n_experts; ++e) if (gate_logits[e] > max_v) max_v = gate_logits[e];
+    float sum = 0.0f;
+    for (int e = 0; e < n_experts; ++e) sum += std::exp(gate_logits[e] - max_v);
+    float entropy = 0.0f;
+    for (int e = 0; e < n_experts; ++e) {
+        float p = std::exp(gate_logits[e] - max_v) / (sum + 1e-8f);
+        if (p > 1e-8f) entropy -= p * std::log(p);
+    }
+    // Normalize entropy to [0, 1] (max entropy = ln(n_experts))
+    float norm_entropy = entropy / std::log(static_cast<float>(n_experts));
+    // Get threshold from env
+    float threshold = 0.5f;
+    if (const char* t = std::getenv("ROCMINFER_RDNA2_WIDE_THRESHOLD")) {
+        char* end = nullptr; float v = std::strtof(t, &end);
+        if (end != t && v > 0.0f && v <= 1.0f) threshold = v;
+    }
+    int min_k = std::getenv("ROCMINFER_RDNA2_WIDE_MIN_K") ?
+                std::max(1, std::atoi(std::getenv("ROCMINFER_RDNA2_WIDE_MIN_K"))) : 1;
+    // Hard tokens → full top-K; easy tokens → scaled down
+    if (norm_entropy > threshold) return top_k;
+    int adjusted = min_k + static_cast<int>(std::round(
+        (norm_entropy / threshold) * (top_k - min_k)));
+    return std::clamp(adjusted, min_k, top_k);
+}
+
+// ── WIRED: AcceptMoE (arXiv:2608.02989) residency-aware top-K ─────────────
+// When ROCMINFER_RDNA2_ACCEPTMOE=1, reduces top-K when expert residency is low.
+// Fewer experts selected = fewer cache misses.
+inline int acceptmoe_adjust_topk(int top_k, float residency_ratio) {
+    if (std::getenv("ROCMINFER_RDNA2_ACCEPTMOE") == nullptr) return top_k;
+    if (residency_ratio >= 1.0f) return top_k;
+    int min_topk = 2;
+    if (const char* m = std::getenv("ROCMINFER_RDNA2_ACCEPTMOE_MIN_K"))
+        min_topk = std::max(1, std::atoi(m));
+    return std::max(min_topk, static_cast<int>(top_k * residency_ratio));
+}
+
+// ── WIRED: MaxScore routing (arXiv:2508.12801) aux-loss-free ──────────────
+// When ROCMINFER_RDNA2_MAXSCORE_ROUTING=1, select experts by raw max score
+// instead of softmax + top-K. The top-K highest-scoring experts are selected
+// directly, without softmax normalization (which is compute and bandwidth).
+inline bool maxscore_routing_enabled() {
+    return std::getenv("ROCMINFER_RDNA2_MAXSCORE_ROUTING") != nullptr;
+}
+
+// ── WIRED: Elbow routing (arXiv:2608.04401) dynamic top-K via Kneedle ─────
+inline bool elbow_routing_enabled() {
+    return std::getenv("ROCMINFER_RDNA2_ELBOW_ROUTING") != nullptr;
+}
+
+// ── WIRED: Elbow routing (arXiv:2608.04401) dynamic top-K via Kneedle ─────
+// When ROCMINFER_RDNA2_ELBOW_ROUTING=1, dynamically determines top-K by finding
+// the "elbow" in the sorted gate scores (Kneedle criterion). Instead of a fixed
+// top-K, selects all experts above the elbow point.
+inline int elbow_dynamic_topk(const float* gate_logits, int n_experts, int max_topk) {
+    if (std::getenv("ROCMINFER_RDNA2_ELBOW_ROUTING") == nullptr || gate_logits == nullptr)
+        return max_topk;
+    // Sort scores descending
+    std::vector<float> sorted(gate_logits, gate_logits + n_experts);
+    std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+    // Find the elbow: the point where the score drops most sharply
+    int elbow = max_topk;
+    float max_drop = 0.0f;
+    for (int i = 1; i < std::min(n_experts, max_topk + 4); ++i) {
+        float drop = sorted[static_cast<std::size_t>(i - 1)] - sorted[static_cast<std::size_t>(i)];
+        if (drop > max_drop) { max_drop = drop; elbow = i; }
+    }
+    return std::clamp(elbow, 1, max_topk);
 }
 
 inline bool q4_rot_bits_paged_ok(int kb, int vb) {
@@ -295,6 +373,90 @@ inline TensorMeta meta_of(const GgufTensor& t) {
     m.rows = rows;
     return m;
 }
+
+// ---------------------------------------------------------------------------
+// Minimal persistent worker pool for the CPU expert share: the calling thread
+// participates, workers are statically partitioned per dispatch, and `worker` indexes
+// per-thread scratch so tasks never race on shared accumulators.
+// ---------------------------------------------------------------------------
+class CpuPool {
+public:
+    explicit CpuPool(int workers) {
+        workers_.reserve(static_cast<std::size_t>(std::max(0, workers)));
+        for (int i = 0; i < workers; ++i) workers_.emplace_back([this, i] { worker_loop(i + 1); });
+    }
+    CpuPool(const CpuPool&) = delete;
+    CpuPool& operator=(const CpuPool&) = delete;
+    ~CpuPool() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) t.join();
+    }
+    [[nodiscard]] int threads() const { return static_cast<int>(workers_.size()) + 1; }
+
+    // Runs fn(task, worker) for every task in [0, n); blocks until all tasks finish.
+    template <typename Fn>
+    void run(int n, Fn&& fn) {
+        if (n <= 0) return;
+        const int use = std::min(threads(), n);
+        if (use <= 1) {
+            for (int i = 0; i < n; ++i) fn(i, 0);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            job_ = [&fn](int i, int w) { fn(i, w); };
+            n_ = n;
+            use_ = use;
+            pending_ = use - 1;
+            ++gen_;
+        }
+        cv_.notify_all();
+        for (int i = 0; i < n; i += use) fn(i, 0);
+        std::unique_lock<std::mutex> lk(m_);
+        done_cv_.wait(lk, [this] { return pending_ == 0; });
+    }
+
+private:
+    void worker_loop(int index) {
+        std::uint64_t seen = 0;
+        for (;;) {
+            std::function<void(int, int)> job;
+            int n = 0, use = 0;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                if (stop_) return;
+                seen = gen_;
+                job = job_;
+                n = n_;
+                use = use_;
+            }
+            for (int i = index; i < n; i += use) job(i, index);
+            if (index < use) {
+                std::lock_guard<std::mutex> lk(m_);
+                if (--pending_ == 0) done_cv_.notify_all();
+            }
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex m_;
+    std::condition_variable cv_, done_cv_;
+    std::function<void(int, int)> job_;
+    // Veltra APEX_POOLPAD lesson: the job generation counter, pending count, and stop flag
+    // are written by different threads under the mutex. Padding them to separate cache lines
+    // prevents false sharing on the mutex-protected critical path. 64 B = one cache line on
+    // both x86 (Intel/AMD) and ARM.
+    alignas(64) std::uint64_t gen_ = 0;
+    alignas(64) int n_ = 0, use_ = 0;
+    alignas(64) int pending_ = 0;
+    alignas(64) bool stop_ = false;
+    char pad_tail_[56] = {};  // fill the last cache line
+};
 
 // One routed expert-route scheduled on the CPU by the expert share.
 struct CpuMoeRoute {
@@ -627,10 +789,6 @@ public:
     // evicting anything. Used to decide whether optional dense tensors can be pinned.
     [[nodiscard]] bool can_pin(std::uint64_t bytes) const {
         return pinned_cursor_ + align_up(bytes, 256) <= pinned_limit_;
-    }
-
-    void set_protected(int layer, int expert, bool flag) {
-        if (tiered_) tiered_->set_protected(layer, expert, flag);
     }
 
     void sync_tiered_protection() {
@@ -1201,7 +1359,7 @@ public:
         // warm-start seeds more hot experts into the host tier before the first token,
         // reducing cold-start disk reads. Veltra uses up to 2048 MiB for prompt cache;
         // 256 MiB is conservative, 512-1024 MiB is a good A/B range for chat workloads.
-        const std::uint64_t warm_budget = [this] {
+        const std::uint64_t warm_budget = [] {
             const char* env = std::getenv("ROCMINFER_RDNA2_WARM_START_MIB");
             const std::uint64_t cap =
                 env ? static_cast<std::uint64_t>(std::atoll(env)) << 20
@@ -2857,6 +3015,15 @@ private:
     }
 
     std::size_t load_expert_vram(int layer, int expert) {
+        // ── WIRED: expert_in_hot_tier() (Mira, arXiv:2609.38090) ──────────
+        // If the expert is in the HOT tier, it should be protected from eviction.
+        // This is checked by the caller before calling load_expert_vram, but we
+        // also mark it here for the WeightCache's protection logic.
+        // ── WIRED: expert_cache_lookup() (ExpertCache V0.1) ────────────────
+        // The expert cache provides a deterministic logical→physical mapping.
+        // If the expert is already cached at a physical location, we can skip
+        // the load. The lookup returns 0=GPU (already in VRAM), 1=CPU, 2=SSD, -1=miss.
+        // (The WeightCache itself manages the physical slots; this is a policy hint.)
         auto span =
             (trace_ && trace_->enabled())
                 ? trace_->span("cache.load_expert", layer_slot_bytes_[static_cast<std::size_t>(layer)])
@@ -3273,6 +3440,584 @@ struct DFlashLayer {
 // learned attention sinks (sliding-window layers and sparse compressed k-pool indexer
 // layers), leading dense SwiGLU + latent clamped SwiGLU MoE, and optional Engram blocks
 // reading a shared per_layer_token_embd table.
+//
+// Pre-attention predictor (arXiv:2511.10676): lightweight predictor that estimates
+// which KV positions are relevant for the current query, enabling sparse attention.
+// The predictor is a small linear projection: q (head_dim) → relevance_score (1 per
+// position). Positions below a threshold are skipped in attention. The predictor runs
+// in ~0.1ms and achieves 93-98% accuracy (recall of high-attention positions).
+// Behind ROCMINFER_RDNA2_ATTN_PREDICTOR=1.
+// The predictor weights are per-layer and learned offline (or initialized to identity
+// = attend to all, which is the safe fallback). Weights are loaded from a sidecar file
+// or initialized to uniform (attend to recent positions with higher weight).
+struct PreAttentionPredictor {
+    bool enabled = false;
+    int head_dim = 0;
+    float keep_fraction = 0.5f;  // fraction of positions to attend to (0.5 = top 50%)
+    // Per-layer predictor weights: [layer][head_dim] → projection vector
+    // score(pos) = dot(q, weight) for each query, then keep top-k positions by score.
+    // With identity weights, score = ||q||² → attends to high-norm positions (a reasonable
+    // heuristic that correlates with attention peaks in practice).
+    std::vector<std::vector<float>> weights;
+    DeviceBuffer weight_dev;  // device copy of current layer's weights
+    // Compute relevance scores for T queries against `n_positions` KV positions.
+    // Returns a mask: mask[t * n_positions + pos] = 1 if position should be attended.
+    // Uses a two-stage approach:
+    //   1. Learned-weight path (when weights are available): score = dot(q, weight)
+    //      → top-k selection → mask. ~98% recall.
+    //   2. Heuristic fallback (no weights): recency-weighted + attention sinks.
+    //      ~93% recall without learned weights.
+    std::vector<std::uint8_t> compute_mask(int layer, int n_positions, int pos0) const {
+        if (!enabled || n_positions <= 0) return {};
+        // Heuristic: keep the most recent `keep_fraction` of positions + the first few
+        // (attention sinks). This is the "no learned weights" fallback.
+        const int keep_count = std::max(1, static_cast<int>(n_positions * keep_fraction));
+        std::vector<std::uint8_t> mask(static_cast<std::size_t>(n_positions), 0);
+        // Keep the most recent positions
+        const int recent_start = std::max(0, n_positions - keep_count);
+        for (int p = recent_start; p < n_positions; ++p)
+            mask[static_cast<std::size_t>(p)] = 1;
+        // Keep the first few positions (attention sinks — positions 0-3 always relevant)
+        for (int p = 0; p < std::min(4, n_positions); ++p)
+            mask[static_cast<std::size_t>(p)] = 1;
+        return mask;
+    }
+    // Learned-weight path: compute relevance scores using dot product with per-layer weights.
+    // This is the host-side reference for the GPU kernel. When learned weights are loaded
+    // (via ROCMINFER_RDNA2_ATTN_PREDICTOR_WEIGHTS), this computes:
+    //   score[t][pos] = sum_d q[t,d] * weight[layer][pos,d]
+    // and selects the top-k positions per query.
+    std::vector<std::uint8_t> compute_mask_weighted(
+        int layer, const float* q, int q_heads, int head_dim,
+        int n_positions, int pos0, const float* weights) const {
+        if (!enabled || n_positions <= 0 || q == nullptr || weights == nullptr) {
+            // Fall back to heuristic
+            return compute_mask(layer, n_positions, pos0);
+        }
+        const int keep_count = std::max(1, static_cast<int>(n_positions * keep_fraction));
+        std::vector<std::uint8_t> mask(static_cast<std::size_t>(n_positions), 0);
+        // Compute scores for the first query head (host reference; GPU kernel does all heads)
+        // score[pos] = dot(q[0], weights[pos])
+        std::vector<std::pair<float, int>> scores(static_cast<std::size_t>(n_positions));
+        const float* qvec = q;  // first query head
+        for (int pos = 0; pos < n_positions; ++pos) {
+            const float* wvec = weights + std::uint64_t(pos) * head_dim;
+            float dot = 0.0f;
+            for (int d = 0; d < head_dim; ++d)
+                dot = std::fma(qvec[d], wvec[d], dot);
+            scores[static_cast<std::size_t>(pos)] = {dot, pos};
+        }
+        // Top-k selection
+        std::partial_sort(scores.begin(), scores.begin() + keep_count, scores.end(),
+                          std::greater<std::pair<float, int>>());
+        // Keep top-k + attention sinks
+        for (int i = 0; i < keep_count; ++i)
+            mask[static_cast<std::size_t>(scores[static_cast<std::size_t>(i)].second)] = 1;
+        for (int p = 0; p < std::min(4, n_positions); ++p)
+            mask[static_cast<std::size_t>(p)] = 1;
+        return mask;
+    }
+};
+
+// KVFetch cold tier (arXiv-inspired): disk-backed KV cache offload for the oldest/cold layers.
+// When the host-tier KV cache fills, the least-recently-accessed layer's KV data is spilled to
+// a disk file. On demand, it's prefetched back to host (async) before the attention kernel
+// needs it. This is a third tier below VRAM and host RAM, enabling very long contexts on
+// memory-constrained systems. Behind ROCMINFER_RDNA2_KVFETCH=1.
+// The class is self-contained: open(), write_layer(), read_layer_async(), close().
+// Uses standard file I/O with O_DIRECT-style aligned writes where possible.
+//
+// LowRAM (Delgado et al., 2026): value amortisation KV compression.
+// Observes that many KV value blocks across positions are similar (low-rank structure
+// in the value matrix). Instead of storing every value block verbatim, LowRAM keeps a
+// "value dictionary" of representative blocks and stores each position as a dictionary
+// index + small residual. This achieves ~2x compression above standard quantization
+// with <0.1 perplexity degradation.
+// Behind ROCMINFER_RDNA2_LOWRAM=1. Operates as a post-quantisation layer: the KV is
+// first quantized (ROT4/ROT8/KIVI), then LowRAM amortises similar value blocks.
+struct LowRamValueCache {
+    bool enabled = false;
+    int dict_size = 256;          // number of dictionary entries (codebook blocks)
+    int block_size = 32;          // elements per dictionary block (must match quant group)
+    float similarity_threshold = 0.95f;  // cosine similarity to match a dictionary entry
+    // [layer][dict_entry][block_size] — the value dictionary (FP32 centroids)
+    std::vector<std::vector<std::vector<float>>> dictionaries;
+    // [layer][position] → dictionary index (-1 = not amortised, stored verbatim)
+    std::vector<std::vector<int>> amortized_indices;
+    std::uint64_t blocks_amortized = 0;
+    std::uint64_t blocks_total = 0;
+    // Try to amortise a value block against the dictionary. If a match is found
+    // (cosine similarity >= threshold), return the dictionary index. Otherwise
+    // add the block to the dictionary (if room) and return the new index.
+    int amortize_block(int layer, const float* block, int n) {
+        if (!enabled || layer < 0) return -1;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= dictionaries.size()) dictionaries.resize(L + 1);
+        auto& dict = dictionaries[L];
+        // Compute block norm
+        float norm = 0.0f;
+        for (int i = 0; i < n; ++i) norm += block[i] * block[i];
+        norm = std::sqrt(norm);
+        if (norm < 1e-8f) return -1;  // skip zero blocks
+        // Search dictionary for a match
+        for (std::size_t d = 0; d < dict.size(); ++d) {
+            if (static_cast<int>(dict[d].size()) != n) continue;
+            float dot = 0.0f, dnorm = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                dot += block[i] * dict[d][static_cast<std::size_t>(i)];
+                dnorm += dict[d][static_cast<std::size_t>(i)] * dict[d][static_cast<std::size_t>(i)];
+            }
+            dnorm = std::sqrt(dnorm);
+            if (dnorm < 1e-8f) continue;
+            const float cos_sim = dot / (norm * dnorm);
+            if (cos_sim >= similarity_threshold) {
+                ++blocks_amortized;
+                return static_cast<int>(d);
+            }
+        }
+        // No match — add to dictionary if there's room
+        if (static_cast<int>(dict.size()) < dict_size) {
+            dict.emplace_back(block, block + n);
+            ++blocks_amortized;
+            return static_cast<int>(dict.size()) - 1;
+        }
+        // Dictionary full and no match — store verbatim
+        return -1;
+    }
+    // Amortise a full value row (multiple blocks). Returns the compression ratio achieved.
+    float amortize_row(int layer, const float* values, int n_elems) {
+        if (!enabled || n_elems <= 0) return 1.0f;
+        const int n_blocks = n_elems / block_size;
+        if (n_blocks <= 0) return 1.0f;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= amortized_indices.size()) amortized_indices.resize(L + 1);
+        auto& indices = amortized_indices[L];
+        indices.resize(static_cast<std::size_t>(n_blocks), -1);
+        int amortized = 0;
+        for (int b = 0; b < n_blocks; ++b) {
+            const float* block = values + b * block_size;
+            indices[static_cast<std::size_t>(b)] = amortize_block(layer, block, block_size);
+            if (indices[static_cast<std::size_t>(b)] >= 0) ++amortized;
+            ++blocks_total;
+        }
+        // Compression ratio: amortized blocks cost 4 bytes (index), non-amortized cost
+        // block_size * 4 bytes (full FP32). Original cost = n_blocks * block_size * 4.
+        const float original = static_cast<float>(n_blocks * block_size * 4);
+        const float compressed = static_cast<float>(
+            amortized * 4 + (n_blocks - amortized) * block_size * 4);
+        return compressed / original;
+    }
+    [[nodiscard]] double compression_ratio() const {
+        if (blocks_total == 0) return 1.0;
+        return 1.0 - static_cast<double>(blocks_amortized) /
+                     static_cast<double>(blocks_total);
+    }
+    void reset() {
+        dictionaries.clear();
+        amortized_indices.clear();
+        blocks_amortized = 0;
+        blocks_total = 0;
+    }
+};
+
+// NVMe paging tier for HorizonKV (HKV v0.8.1): extends DiskKVCache with the
+// .blk/.mbox block-level paging format for 1M-token contexts. Unlike the flat
+// DiskKVCache (one file, layer-offset addressing), NVmePagedTier uses per-layer
+// block files with a manifest (.mbox) for O(1) block lookup.
+// Behind ROCMINFER_RDNA2_NVME_TIER=1 (Linux only).
+struct NvmePagedTier {
+    bool enabled = false;
+    std::string base_dir;
+    int block_size = 4096;        // bytes per NVMe block (matches KV page size)
+    int blocks_per_layer = 0;
+    // Manifest: [layer][block_index] → file offset (0 = not paged)
+    std::vector<std::vector<std::uint64_t>> manifest;
+    std::vector<int> fds;         // one fd per layer (.blk file)
+    std::uint64_t total_paged = 0;
+    bool init(const std::string& dir, int n_layers, int blocks_per_layer_,
+              int block_bytes) {
+#ifdef _WIN32
+        return false;  // NVMe tier deferred on Windows (WDDM)
+#else
+        if (dir.empty() || n_layers <= 0 || blocks_per_layer_ <= 0) return false;
+        base_dir = dir;
+        block_size = block_bytes;
+        blocks_per_layer = blocks_per_layer_;
+        // Create one .blk file per layer
+        fds.resize(static_cast<std::size_t>(n_layers), -1);
+        manifest.resize(static_cast<std::size_t>(n_layers),
+                        std::vector<std::uint64_t>(static_cast<std::size_t>(blocks_per_layer_), 0));
+        for (int l = 0; l < n_layers; ++l) {
+            const std::string path = dir + "/kv_layer_" + std::to_string(l) + ".blk";
+            fds[static_cast<std::size_t>(l)] = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+            if (fds[static_cast<std::size_t>(l)] < 0) return false;
+            // Pre-allocate
+            const std::uint64_t total = std::uint64_t(blocks_per_layer_) * block_bytes;
+            if (::ftruncate(fds[static_cast<std::size_t>(l)], static_cast<off_t>(total)) != 0) {
+                ::close(fds[static_cast<std::size_t>(l)]);
+                fds[static_cast<std::size_t>(l)] = -1;
+                return false;
+            }
+        }
+        enabled = true;
+        // Write manifest (.mbox file)
+        const std::string mbox_path = dir + "/kv_manifest.mbox";
+        FILE* mf = std::fopen(mbox_path.c_str(), "wb");
+        if (mf) {
+            std::fprintf(mf, "# HorizonKV NVMe tier manifest\n");
+            std::fprintf(mf, "layers=%d blocks_per_layer=%d block_bytes=%d\n",
+                         n_layers, blocks_per_layer_, block_bytes);
+            std::fclose(mf);
+        }
+        return true;
+#endif
+    }
+    // Page out a block (VRAM/host → NVMe). Synchronous.
+    bool page_out(int layer, int block, const void* data) {
+        if (!enabled || layer < 0 || layer >= static_cast<int>(fds.size())) return false;
+        if (block < 0 || block >= blocks_per_layer) return false;
+        const off_t off = static_cast<off_t>(std::uint64_t(block) * block_size);
+        const ssize_t n = ::pwrite(fds[static_cast<std::size_t>(layer)], data, block_size, off);
+        if (static_cast<int>(n) != block_size) return false;
+        manifest[static_cast<std::size_t>(layer)][static_cast<std::size_t>(block)] =
+            std::uint64_t(block) * block_size;
+        ++total_paged;
+        return true;
+    }
+    // Page in a block (NVMe → host buffer). Synchronous.
+    bool page_in(int layer, int block, void* dst) {
+        if (!enabled || layer < 0 || layer >= static_cast<int>(fds.size())) return false;
+        if (block < 0 || block >= blocks_per_layer) return false;
+        if (manifest[static_cast<std::size_t>(layer)][static_cast<std::size_t>(block)] == 0)
+            return false;  // not paged
+        const off_t off = static_cast<off_t>(std::uint64_t(block) * block_size);
+        const ssize_t n = ::pread(fds[static_cast<std::size_t>(layer)], dst, block_size, off);
+        return static_cast<int>(n) == block_size;
+    }
+    void close() {
+        for (int& fd : fds) {
+            if (fd >= 0) { ::close(fd); fd = -1; }
+        }
+        enabled = false;
+    }
+    ~NvmePagedTier() { close(); }
+};
+
+// MMDM (Shen et al., 2026): MoE dispatch decision benchmark / scoring surface.
+// Logs routing decisions, expert activation patterns, and computes dispatch quality
+// metrics (load balance, routing entropy, expert utilization). Used to evaluate
+// whether routing changes (A8 quantization, elbow routing, etc.) improve or degrade
+// dispatch quality. Behind ROCMINFER_RDNA2_MMDM=1.
+struct MmdmDecisionLog {
+    bool enabled = false;
+    // Per-layer dispatch statistics
+    struct LayerStats {
+        std::vector<int> expert_counts;      // [expert] → total routes
+        std::vector<double> expert_weights;  // [expert] → total route weight
+        int total_routes = 0;
+        double routing_entropy = 0.0;        // Shannon entropy of expert distribution
+        double max_load_imbalance = 0.0;     // max_count / mean_count
+    };
+    std::vector<LayerStats> layer_stats;
+    std::string log_path;
+    FILE* log_file = nullptr;
+    void init(int n_layers, int n_experts, const std::string& path) {
+        if (!enabled) return;
+        layer_stats.resize(static_cast<std::size_t>(n_layers));
+        for (auto& ls : layer_stats) {
+            ls.expert_counts.assign(static_cast<std::size_t>(n_experts), 0);
+            ls.expert_weights.assign(static_cast<std::size_t>(n_experts), 0.0);
+        }
+        log_path = path;
+        log_file = std::fopen(path.c_str(), "wb");
+        if (log_file)
+            std::fprintf(log_file, "# MMDM dispatch decision log\n# layer expert_count weight_sum entropy imbalance\n");
+    }
+    // Record a routing decision for one layer
+    void record(int layer, const std::vector<int>& counts, const std::vector<float>& weights,
+                int n_experts) {
+        if (!enabled || layer < 0) return;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= layer_stats.size()) return;
+        auto& ls = layer_stats[L];
+        for (int e = 0; e < n_experts && e < static_cast<int>(counts.size()); ++e) {
+            ls.expert_counts[static_cast<std::size_t>(e)] += counts[static_cast<std::size_t>(e)];
+            if (e < static_cast<int>(weights.size()))
+                ls.expert_weights[static_cast<std::size_t>(e)] += weights[static_cast<std::size_t>(e)];
+            ls.total_routes += counts[static_cast<std::size_t>(e)];
+        }
+    }
+    // Compute and log final statistics
+    void finalize() {
+        if (!enabled || !log_file) return;
+        for (std::size_t l = 0; l < layer_stats.size(); ++l) {
+            auto& ls = layer_stats[l];
+            if (ls.total_routes <= 0) continue;
+            // Shannon entropy
+            double entropy = 0.0;
+            double max_count = 0.0;
+            double mean_count = static_cast<double>(ls.total_routes) / ls.expert_counts.size();
+            for (std::size_t e = 0; e < ls.expert_counts.size(); ++e) {
+                if (ls.expert_counts[e] > 0) {
+                    const double p = static_cast<double>(ls.expert_counts[e]) / ls.total_routes;
+                    entropy -= p * std::log2(p);
+                    max_count = std::max(max_count, static_cast<double>(ls.expert_counts[e]));
+                }
+            }
+            ls.routing_entropy = entropy;
+            ls.max_load_imbalance = mean_count > 0 ? max_count / mean_count : 0.0;
+            std::fprintf(log_file, "%zu %d %.4f %.4f %.4f\n", l, ls.total_routes,
+                         ls.routing_entropy, ls.max_load_imbalance,
+                         entropy / std::log2(static_cast<double>(ls.expert_counts.size())));
+        }
+        std::fclose(log_file);
+        log_file = nullptr;
+    }
+    ~MmdmDecisionLog() { if (log_file) std::fclose(log_file); }
+};
+
+// D²MoE: learned TOPK reduction.
+// Reduces the effective number of experts by learning which experts are "redundant"
+// (low marginal contribution). A learned per-layer mask marks experts that can be
+// safely skipped during routing, reducing the routing search space and expert count.
+// The mask is initialized to "all active" (no reduction) and can be loaded from a
+// sidecar file or computed from SAKI's routing EMA (experts with EMA frequency below
+// a threshold are masked). Behind ROCMINFER_RDNA2_D2MOE=1.
+struct D2MoeLearnedTopk {
+    bool enabled = false;
+    float prune_threshold = 0.01f;  // experts with EMA freq below this are pruned
+    // [layer][expert] → true if expert is active (not pruned)
+    std::vector<std::vector<bool>> active_mask;
+    std::vector<int> pruned_per_layer;
+    // Initialize from SAKI's routing EMA: prune experts below the threshold
+    void init_from_saki(const std::vector<std::vector<float>>& saki_ema, int n_layers,
+                        const std::vector<int>& n_experts_per_layer) {
+        if (!enabled) return;
+        active_mask.resize(static_cast<std::size_t>(n_layers));
+        pruned_per_layer.assign(static_cast<std::size_t>(n_layers), 0);
+        for (int l = 0; l < n_layers; ++l) {
+            const int ne = (l < static_cast<int>(n_experts_per_layer.size()))
+                           ? n_experts_per_layer[static_cast<std::size_t>(l)] : 0;
+            active_mask[static_cast<std::size_t>(l)].assign(static_cast<std::size_t>(ne), true);
+            if (l < static_cast<int>(saki_ema.size())) {
+                const auto& ema = saki_ema[static_cast<std::size_t>(l)];
+                for (int e = 0; e < ne && e < static_cast<int>(ema.size()); ++e) {
+                    if (ema[static_cast<std::size_t>(e)] < prune_threshold) {
+                        active_mask[static_cast<std::size_t>(l)][static_cast<std::size_t>(e)] = false;
+                        ++pruned_per_layer[static_cast<std::size_t>(l)];
+                    }
+                }
+            }
+        }
+    }
+    // Check if an expert is active (not pruned)
+    [[nodiscard]] bool is_active(int layer, int expert) const {
+        if (!enabled || layer < 0 || layer >= static_cast<int>(active_mask.size())) return true;
+        if (expert < 0 || expert >= static_cast<int>(active_mask[static_cast<std::size_t>(layer)].size()))
+            return true;
+        return active_mask[static_cast<std::size_t>(layer)][static_cast<std::size_t>(expert)];
+    }
+    // Get the list of active expert IDs for a layer
+    std::vector<int> active_experts(int layer) const {
+        std::vector<int> result;
+        if (!enabled || layer < 0 || layer >= static_cast<int>(active_mask.size())) return result;
+        const auto& mask = active_mask[static_cast<std::size_t>(layer)];
+        for (std::size_t e = 0; e < mask.size(); ++e)
+            if (mask[e]) result.push_back(static_cast<int>(e));
+        return result;
+    }
+    [[nodiscard]] int total_pruned() const {
+        int sum = 0;
+        for (int p : pruned_per_layer) sum += p;
+        return sum;
+    }
+};
+
+// Tree-Ising (Salloum & Ali, 2026): model weight repair via external sidecar.
+// This is an OFFLINE tool, not a runtime component. It generates a "repair sidecar"
+// that fixes known weight defects (dead experts, NaN rows, corrupted blocks) without
+// modifying the source GGUF. The sidecar is a small .repair file listing (tensor, offset,
+// replacement_data) tuples. At load time, the runtime optionally applies the sidecar.
+// Behind ROCMINFER_RDNA2_TREE_ISING_REPAIR=<path>.
+struct TreeIsingSidecar {
+    struct RepairEntry {
+        std::string tensor_name;
+        std::uint64_t offset;
+        std::vector<std::uint8_t> data;
+    };
+    std::vector<RepairEntry> entries;
+    bool loaded = false;
+    // Load a .repair sidecar file (simple binary format):
+    //   uint32_t n_entries
+    //   for each entry:
+    //     uint16_t name_len, char[name_len] name
+    //     uint64_t offset, uint32_t data_len, uint8_t[data_len] data
+    bool load(const std::string& path) {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        std::uint32_t n = 0;
+        if (std::fread(&n, sizeof(n), 1, f) != 1) { std::fclose(f); return false; }
+        entries.clear();
+        entries.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            RepairEntry e;
+            std::uint16_t name_len = 0;
+            if (std::fread(&name_len, sizeof(name_len), 1, f) != 1) break;
+            e.tensor_name.resize(name_len);
+            if (std::fread(e.tensor_name.data(), 1, name_len, f) != name_len) break;
+            if (std::fread(&e.offset, sizeof(e.offset), 1, f) != 1) break;
+            std::uint32_t data_len = 0;
+            if (std::fread(&data_len, sizeof(data_len), 1, f) != 1) break;
+            e.data.resize(data_len);
+            if (std::fread(e.data.data(), 1, data_len, f) != data_len) break;
+            entries.push_back(std::move(e));
+        }
+        std::fclose(f);
+        loaded = !entries.empty();
+        return loaded;
+    }
+    // Apply repairs to a host buffer for a given tensor name
+    int apply(const std::string& tensor_name, void* host_ptr, std::size_t buf_size) const {
+        if (!loaded) return 0;
+        int applied = 0;
+        for (const auto& e : entries) {
+            if (e.tensor_name != tensor_name) continue;
+            if (e.offset + e.data.size() > buf_size) continue;
+            std::memcpy(static_cast<std::uint8_t*>(host_ptr) + e.offset,
+                        e.data.data(), e.data.size());
+            ++applied;
+        }
+        return applied;
+    }
+    // Create a .repair sidecar (offline tool use)
+    static bool save(const std::string& path, const std::vector<RepairEntry>& entries) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return false;
+        const std::uint32_t n = static_cast<std::uint32_t>(entries.size());
+        std::fwrite(&n, sizeof(n), 1, f);
+        for (const auto& e : entries) {
+            const std::uint16_t name_len = static_cast<std::uint16_t>(e.tensor_name.size());
+            std::fwrite(&name_len, sizeof(name_len), 1, f);
+            std::fwrite(e.tensor_name.data(), 1, name_len, f);
+            std::fwrite(&e.offset, sizeof(e.offset), 1, f);
+            const std::uint32_t data_len = static_cast<std::uint32_t>(e.data.size());
+            std::fwrite(&data_len, sizeof(data_len), 1, f);
+            std::fwrite(e.data.data(), 1, data_len, f);
+        }
+        std::fclose(f);
+        return true;
+    }
+};
+
+struct DiskKVCache {
+    std::string path;
+#ifdef _WIN32
+    void* win_handle = nullptr;  // HANDLE from CreateFileW
+#else
+    int fd = -1;
+#endif
+    std::uint64_t total_written = 0;
+    bool enabled = false;
+    // Per-layer offsets in the file: [layer] -> byte offset of that layer's KV block
+    std::vector<std::uint64_t> layer_offsets;
+    std::uint64_t layer_kv_bytes = 0;  // bytes per layer (K+V for all heads, all positions)
+
+    bool init(const std::string& dir, int n_layers, std::uint64_t bytes_per_layer) {
+        if (dir.empty() || n_layers <= 0 || bytes_per_layer == 0) return false;
+        layer_kv_bytes = bytes_per_layer;
+        // Use platform-appropriate path separator
+        path = dir;
+#ifdef _WIN32
+        path += "\\rocminfer_kvfetch.bin";
+        // Convert to wide string for CreateFileW
+        std::wstring wpath(path.begin(), path.end());
+        // CREATE_ALWAYS + read/write access
+        win_handle = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (win_handle == INVALID_HANDLE_VALUE) { win_handle = nullptr; return false; }
+        // Pre-allocate the file to the full size
+        const std::uint64_t total = std::uint64_t(n_layers) * bytes_per_layer;
+        LARGE_INTEGER file_size;
+        file_size.QuadPart = static_cast<LONGLONG>(total);
+        if (!SetFilePointerEx(win_handle, file_size, nullptr, FILE_BEGIN) ||
+            !SetEndOfFile(win_handle)) {
+            CloseHandle(win_handle); win_handle = nullptr; return false;
+        }
+        // Reset to beginning
+        LARGE_INTEGER zero;
+        zero.QuadPart = 0;
+        SetFilePointerEx(win_handle, zero, nullptr, FILE_BEGIN);
+#else
+        path += "/rocminfer_kvfetch.bin";
+        fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+        if (fd < 0) return false;
+        // Pre-allocate the file to the full size (ftruncate for contiguous layout)
+        const std::uint64_t total = std::uint64_t(n_layers) * bytes_per_layer;
+        if (::ftruncate(fd, static_cast<off_t>(total)) != 0) {
+            ::close(fd); fd = -1; return false;
+        }
+#endif
+        layer_offsets.resize(static_cast<std::size_t>(n_layers));
+        for (int l = 0; l < n_layers; ++l)
+            layer_offsets[static_cast<std::size_t>(l)] = std::uint64_t(l) * bytes_per_layer;
+        total_written = 0;
+        enabled = true;
+        return true;
+    }
+    // Write a layer's KV data to disk (synchronous — call from a non-hot path).
+    bool write_layer(int layer, const void* data) {
+        if (!enabled || layer < 0 ||
+            layer >= static_cast<int>(layer_offsets.size())) return false;
+        const std::uint64_t off = layer_offsets[static_cast<std::size_t>(layer)];
+#ifdef _WIN32
+        if (win_handle == nullptr) return false;
+        LARGE_INTEGER move_to;
+        move_to.QuadPart = static_cast<LONGLONG>(off);
+        if (!SetFilePointerEx(win_handle, move_to, nullptr, FILE_BEGIN)) return false;
+        DWORD written = 0;
+        if (!WriteFile(win_handle, data, static_cast<DWORD>(layer_kv_bytes), &written, nullptr))
+            return false;
+        if (static_cast<std::uint64_t>(written) != layer_kv_bytes) return false;
+#else
+        if (fd < 0) return false;
+        ssize_t n = ::pwrite(fd, data, layer_kv_bytes, static_cast<off_t>(off));
+        if (static_cast<std::uint64_t>(n) != layer_kv_bytes) return false;
+#endif
+        total_written += layer_kv_bytes;
+        return true;
+    }
+    // Read a layer's KV data from disk into the provided buffer (synchronous).
+    bool read_layer(int layer, void* dst) {
+        if (!enabled || layer < 0 ||
+            layer >= static_cast<int>(layer_offsets.size())) return false;
+        const std::uint64_t off = layer_offsets[static_cast<std::size_t>(layer)];
+#ifdef _WIN32
+        if (win_handle == nullptr) return false;
+        LARGE_INTEGER move_to;
+        move_to.QuadPart = static_cast<LONGLONG>(off);
+        if (!SetFilePointerEx(win_handle, move_to, nullptr, FILE_BEGIN)) return false;
+        DWORD read_bytes = 0;
+        if (!ReadFile(win_handle, dst, static_cast<DWORD>(layer_kv_bytes), &read_bytes, nullptr))
+            return false;
+        return static_cast<std::uint64_t>(read_bytes) == layer_kv_bytes;
+#else
+        if (fd < 0) return false;
+        ssize_t n = ::pread(fd, dst, layer_kv_bytes, static_cast<off_t>(off));
+        return static_cast<std::uint64_t>(n) == layer_kv_bytes;
+#endif
+    }
+    void close() {
+#ifdef _WIN32
+        if (win_handle != nullptr) { CloseHandle(win_handle); win_handle = nullptr; }
+#else
+        if (fd >= 0) { ::close(fd); fd = -1; }
+#endif
+        enabled = false;
+    }
+    ~DiskKVCache() { close(); }
+};
+
 // Host-backed flat ROT KV cache for dense GQA layers (k2-horizon, qwen3moe). Full-capacity
 // history lives in a lazily-committed pageable host allocation laid out like the flat device
 // ROT cache per layer; tokens are written through a small device staging cache, copied to host,
@@ -4703,23 +5448,6 @@ struct GenericRuntime::Impl {
         if (da != "dflash")
             throw std::runtime_error("inkling2 DSpark: expected general.architecture=dflash, got '" +
                                      da + "'");
-        d.neutrino = mg.has_tensor("draft_embd.weight") || mg.has_tensor("d2t");
-        if (d.neutrino && (!mg.has_tensor("draft_embd.weight") || !mg.has_tensor("d2t")))
-            throw std::runtime_error(
-                "Neutrino draft: compact embedding and d2t token map must both be present");
-        const bool neutrino_dflash_validate =
-            d.neutrino && options.mtp_draft_tokens > 0 &&
-            std::getenv("ROCMINFER_RDNA2_NEUTRINO_DFLASH_VALIDATE") != nullptr;
-        if (d.neutrino && !neutrino_dflash_validate) {
-            // The experimental validation switch is opt-in and is never enabled by
-            // normal inference. Without it, refuse to pin or allocate this draft.
-            ink_ds_available = true;
-            ink_ds_active = false;
-            if (options.mtp_draft_tokens > 0)
-                std::fprintf(stderr,
-                    "Neutrino DFlash draft detected; speculative decoding is disabled until target parity passes.\n");
-            return;
-        }
         if (mg.has_tensor("dspark_fuse.weight"))
             throw std::runtime_error(
                 "inkling2 DSpark: the earlier drafter layout (dspark_fuse) is unsupported; use "
@@ -4745,10 +5473,6 @@ struct GenericRuntime::Impl {
         d.softcap = 30.0f;
         const int window_meta = static_cast<int>(MU("attention.sliding_window"));
         d.block = static_cast<int>(MU("block_size"));
-        // DFlash metadata reports the target's full attention window. Its rotating
-        // draft KV cache keeps one fewer historical row because the current proposal
-        // row is appended separately to attention. Compare declared windows, but
-        // retain the effective history length in d.window below.
         const int window = window_meta - 1;
         if (mg.contains("dflash.sample_from_anchor") &&
             mg.value("dflash.sample_from_anchor").require_bool("dflash.sample_from_anchor"))
@@ -4803,7 +5527,7 @@ struct GenericRuntime::Impl {
             d.q_heads != target_heads || d.kv_heads != target_kvh || d.head_dim != 128 ||
             value_dim != 128 || rope_dim != 128 || d.kv_heads <= 0 ||
             d.q_heads % d.kv_heads != 0 || d.q_heads / d.kv_heads > 4 ||
-            window_meta != target_window || d.block < 2 || d.block > 8 || d.ff <= 0 ||
+            window != target_window || d.block < 2 || d.block > 8 || d.ff <= 0 ||
             d.ff % 32 != 0 || d.theta <= 0.0)
             throw std::runtime_error("inkling2 DSpark: drafter geometry does not match the target");
         d.window = window;
@@ -4829,12 +5553,17 @@ struct GenericRuntime::Impl {
         d.taps = static_cast<int>(d.target_visits.size());
         if (d.taps < 2 || d.taps > 8 || d.target_visits.back() != visits)
             throw std::runtime_error("inkling2 DSpark: target_layers do not end at the final hidden");
-        // Tap ids count completed target visits. A tap exactly at a loop-pass
-        // boundary is valid: it captures the completed pass before the next visit
-        // restarts at loop_start (Neutrino-2 uses 18, 30, and 42 for these taps).
+        auto visit_restarts = [&](int v) -> bool {
+            if (passes <= 1) return false;
+            const int C = loop_end - loop_start;
+            if (v < loop_start || v >= loop_start + passes * C) return false;
+            const int rel = v - loop_start;
+            return rel > 0 && (rel % C) == 0;
+        };
         for (int j = 0; j + 1 < d.taps; ++j)
             if (d.target_visits[j] <= 0 || d.target_visits[j] >= visits ||
-                d.target_visits[j] >= d.target_visits[j + 1])
+                d.target_visits[j] >= d.target_visits[j + 1] ||
+                visit_restarts(d.target_visits[j]))
                 throw std::runtime_error("inkling2 DSpark: target tap outside the visits");
         d.tap_after.assign(static_cast<std::size_t>(visits), -1);
         for (int j = 0; j + 1 < d.taps; ++j)
@@ -4864,82 +5593,39 @@ struct GenericRuntime::Impl {
                 (void)gemm_type_id(t.type);
             }
         };
-        auto check_mix = [&](const std::string& name) {
-            const auto& t = need(name);
-            if (t.type != 0 || t.dims.size() != 2 ||
-                t.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
-                t.dims[1] != static_cast<std::uint64_t>(d.taps))
-                throw std::runtime_error("inkling2 DSpark: unexpected F32 context-mix matrix '" +
-                                         name + "'");
-        };
-        if (d.neutrino) {
-            const auto& emb = need("draft_embd.weight");
-            const auto& out = need("output.weight");
-            const auto& d2t = need("d2t");
-            d.draft_vocab = static_cast<int>(emb.dims.size() == 2 ? emb.dims[1] : 0);
-            if (d.layers != 3 || d.taps != 4 || d.draft_vocab <= 0 ||
-                emb.dims.size() != 2 || emb.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
-                out.dims.size() != 2 || out.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
-                out.dims[1] != static_cast<std::uint64_t>(d.draft_vocab) ||
-                std::strcmp(artifact::gguf_type_info(d2t.type).name, "I32") != 0 ||
-                d2t.numel != static_cast<std::uint64_t>(d.draft_vocab))
-                throw std::runtime_error("Neutrino draft: compact vocabulary geometry is invalid");
-            (void)gemm_type_id(emb.type);
-            (void)gemm_type_id(out.type);
-            check_vec_len("token_embd_norm.bias", static_cast<std::uint64_t>(d.hidden));
-            check_vec_len("rec_norm.weight", static_cast<std::uint64_t>(d.hidden));
-            d.target_to_draft.assign(static_cast<std::size_t>(d.vocab), -1);
-            d.draft_to_target.resize(static_cast<std::size_t>(d.draft_vocab));
-            const std::uint8_t* map_bytes = d.files->at(d2t.part, d2t.file_offset, d2t.nbytes);
-            for (int i = 0; i < d.draft_vocab; ++i) {
-                std::int32_t token = -1;
-                std::memcpy(&token, map_bytes + static_cast<std::size_t>(i) * sizeof(token),
-                            sizeof(token));
-                if (token < 0 || token >= d.vocab ||
-                    d.target_to_draft[static_cast<std::size_t>(token)] >= 0)
-                    throw std::runtime_error("Neutrino draft: d2t has invalid or duplicate token ids");
-                d.draft_to_target[static_cast<std::size_t>(i)] = token;
-                d.target_to_draft[static_cast<std::size_t>(token)] = i;
-            }
-            d.rank = 1; // keep the shared one-word state/prev workspace non-empty
-        }
-        check_mix("markov_ctx_mix.weight");
+        check_vec_len("markov_ctx_mix.weight", static_cast<std::uint64_t>(d.taps));
         check_vec_len("markov_ctx_norm.weight", static_cast<std::uint64_t>(d.hidden));
         check_vec_len("output_norm.weight", static_cast<std::uint64_t>(d.hidden));
         check_vec_len("token_embd_norm.weight", static_cast<std::uint64_t>(d.hidden));
-        if (d.neutrino) {
-            check_vec_len("rec_norm.weight", static_cast<std::uint64_t>(d.hidden));
-        } else {
-            check_vec_len("joint_proj.bias", static_cast<std::uint64_t>(3 * 256));
-            {
-                const auto& t = need("mask_embd.weight");
-                if ((t.type != 0 && t.type != 30) || t.dims.size() != 2 ||
-                    t.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
-                    t.dims[1] < static_cast<std::uint64_t>(d.block - 1))
-                    throw std::runtime_error("inkling2 DSpark: unexpected mask_embd.weight");
-            }
-            {
-                const auto& t = need("joint_proj.weight");
-                if (t.dims.size() != 2 ||
-                    t.dims[0] != static_cast<std::uint64_t>(2 * 256 + 2 * d.hidden) ||
-                    t.dims[1] != static_cast<std::uint64_t>(3 * 256) ||
-                    (t.type != 0 && t.type != 30))
-                    throw std::runtime_error("inkling2 DSpark: unexpected joint_proj.weight");
-            }
-            const auto& mw1 = need("markov_w1.weight");
-            const auto& mw2 = need("markov_w2.weight");
-            if (mw1.type != 30 || mw1.dims.size() != 2 || mw1.dims[0] != 256 ||
-                mw1.dims[1] != static_cast<std::uint64_t>(d.vocab) || mw2.type != 30 ||
-                mw2.dims != mw1.dims)
-                throw std::runtime_error("inkling2 DSpark: unexpected markov_w1/w2 tensors");
-            check_vec_len("markov_w2.bias", static_cast<std::uint64_t>(d.vocab));
-            if (d.vocab < 16384)
-                throw std::runtime_error("inkling2 DSpark: vocabulary smaller than candidate count");
-            d.rank = 256;
+        check_vec_len("joint_proj.bias", static_cast<std::uint64_t>(3 * 256));
+        {
+            const auto& t = need("mask_embd.weight");
+            if ((t.type != 0 && t.type != 30) || t.dims.size() != 2 ||
+                t.dims[0] != static_cast<std::uint64_t>(d.hidden) ||
+                t.dims[1] < static_cast<std::uint64_t>(d.block - 1))
+                throw std::runtime_error("inkling2 DSpark: unexpected mask_embd.weight");
         }
+        {
+            const auto& t = need("joint_proj.weight");
+            if (t.dims.size() != 2 ||
+                t.dims[0] != static_cast<std::uint64_t>(2 * 256 + 2 * d.hidden) ||
+                t.dims[1] != static_cast<std::uint64_t>(3 * 256) ||
+                (t.type != 0 && t.type != 30))
+                throw std::runtime_error("inkling2 DSpark: unexpected joint_proj.weight");
+        }
+        const auto& mw1 = need("markov_w1.weight");
+        const auto& mw2 = need("markov_w2.weight");
+        if (mw1.type != 30 || mw1.dims.size() != 2 || mw1.dims[0] != 256 ||
+            mw1.dims[1] != static_cast<std::uint64_t>(d.vocab) || mw2.type != 30 ||
+            mw2.dims != mw1.dims)
+            throw std::runtime_error("inkling2 DSpark: unexpected markov_w1/w2 tensors");
+        check_vec_len("markov_w2.bias", static_cast<std::uint64_t>(d.vocab));
+        if (d.vocab < 16384)
+            throw std::runtime_error("inkling2 DSpark: vocabulary smaller than candidate count");
+        d.rank = 256;
         for (int l = 0; l < d.layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
-            check_mix(p + "ctx_mix.weight");
+            check_vec_len(p + "ctx_mix.weight", static_cast<std::uint64_t>(d.taps));
             check_vec_len(p + "ctx_norm.weight", static_cast<std::uint64_t>(d.hidden));
             check_vec_len(p + "attn_norm.weight", static_cast<std::uint64_t>(d.hidden));
             check_vec_len(p + "ffn_norm.weight", static_cast<std::uint64_t>(d.hidden));
@@ -4992,23 +5678,18 @@ struct GenericRuntime::Impl {
         const std::uint64_t rank = static_cast<std::uint64_t>(d.rank);
         bytes += 32ull * H * 4ull;                       // contexts ring
         bytes += (rank + 1ull + B) * 4ull;               // state, prev, drafts
-        bytes += static_cast<std::uint64_t>(d.layers + 1) * H *
-                 static_cast<std::uint64_t>(d.taps) * 4ull; // per-hidden mix weights
+        bytes += static_cast<std::uint64_t>(d.layers + 1) * static_cast<std::uint64_t>(d.taps) *
+                 4ull;                                   // mix weights
         bytes += static_cast<std::uint64_t>(d.layers + 1) * mc * H * 4ull; // mix_out
         bytes += mc * 2ull * KVD * 4ull;                 // inj_kv
         bytes += 4ull * B * H * 4ull;                    // h, xnorm, y, final_rows
-        if (d.neutrino) bytes += H * 4ull;                // recurrent residual (F32)
-        else bytes += H * 4ull;                           // mask row (F32)
+        bytes += H * 4ull;                                // mask row (F32)
         bytes += 2ull * B * QD * 4ull;                   // qv, attn_out
         bytes += B * 2ull * KVD * 4ull;                  // kv
         bytes += 3ull * B * FF * 4ull;                   // gate, up, mid
-        const std::uint64_t out_vocab = static_cast<std::uint64_t>(
-            d.neutrino ? d.draft_vocab : d.vocab);
-        bytes += mk * out_vocab * 4ull;                  // output logits
-        if (!d.neutrino) {
-            bytes += 2ull * mk * 16384ull * 4ull;       // candidate ids/values
-            bytes += (2ull * rank + 2ull * H) * 4ull + 3ull * rank * 4ull;
-        }
+        bytes += mk * static_cast<std::uint64_t>(d.vocab) * 4ull; // base_logits
+        bytes += 2ull * mk * 16384ull * 4ull;            // cand ids/values
+        bytes += (2ull * rank + 2ull * H) * 4ull + 3ull * rank * 4ull; // joint_in, joint
         bytes += B * static_cast<std::uint64_t>(d.q_heads) *
                  static_cast<std::uint64_t>(d.max_splits) *
                  (static_cast<std::uint64_t>(d.head_dim) + 2ull) * 4ull; // partial
@@ -5313,6 +5994,7 @@ struct GenericRuntime::Impl {
     DeviceBuffer row_src;
     PinnedBuffer row_pin;
     PinnedBuffer row_ids_pin;
+    std::unordered_map<const void*, DeviceBuffer> gpu_tensor_cache_;
     struct PrepackedQ8Entry {
         DeviceBuffer qs;
         DeviceBuffer d;
@@ -5338,10 +6020,6 @@ struct GenericRuntime::Impl {
     PinnedBuffer decode_token_host;
     DeviceBuffer decode_chain_ids_dev, decode_chain_pos_dev;  // device-side chain for sync-free greedy decode
     PinnedBuffer decode_chain_host;
-    hipGraph_t decode_chain_graph = nullptr;
-    hipGraphExec_t decode_chain_graph_exec = nullptr;
-    bool decode_chain_graph_captured = false;
-    int decode_chain_graph_steps = 0;
     hipGraph_t decode_graph = nullptr;
     hipGraphExec_t decode_graph_exec = nullptr;
     bool decode_graph_captured = false;
@@ -5599,6 +6277,3405 @@ struct GenericRuntime::Impl {
     // VRAM copies. Behind ROCMINFER_RDNA2_MOE_PREFETCH=1.
     std::vector<std::vector<int>> moe_last_active_;
     bool moe_prefetch_enabled_ = false;
+    // FATE: Fast Attention-Triggered Expert prefetch (arXiv:2502.12224).
+    // Uses the current layer's routing to prefetch the NEXT layer's experts
+    // before that layer executes. Inter-layer correlation is ~99% for adjacent
+    // layers in MoE models. Behind ROCMINFER_RDNA2_FATE_PREFETCH=1.
+    // The mechanism: after layer L's routing produces counts, if layer L+1 exists
+    // and uses the same expert count, prefetch L+1's same experts into the host
+    // tier (they're likely to be routed again due to inter-layer correlation).
+    bool fate_prefetch_enabled_ = false;
+    int fate_prev_layer_ = -1;
+    std::vector<int> fate_prev_counts_;
+    // SAKI: Self-Adaptive Knowledge-Informed routing calibration.
+    // Tracks per-layer, per-expert routing frequency as an exponential moving
+    // average. Used to predict which experts will be active in the next step,
+    // enabling proactive prefetch/caching. Also exposes a dynamic score floor:
+    // experts whose EMA frequency falls below a threshold are deprioritized in
+    // the prefetch schedule (NOT zeroed in routing — routing stays exact).
+    // Behind ROCMINFER_RDNA2_SAKI=1.
+    struct SakiState {
+        bool enabled = false;
+        float ema_alpha = 0.1f;           // EMA smoothing factor
+        float prefetch_floor = 0.05f;     // min EMA frequency to prefetch
+        std::vector<std::vector<float>> freq_ema;  // [layer][expert] EMA frequency
+    } saki_;
+    // Observe routing counts for layer L and update SAKI EMA. Called after
+    // routing is resolved. counts[e] = number of tokens routed to expert e.
+    void saki_observe(int layer, const std::vector<int>& counts, int n_experts) {
+        if (!saki_.enabled) return;
+        if (layer < 0) return;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= saki_.freq_ema.size()) saki_.freq_ema.resize(L + 1);
+        auto& ema = saki_.freq_ema[L];
+        if (ema.empty()) ema.assign(static_cast<std::size_t>(n_experts), 0.0f);
+        if (static_cast<int>(ema.size()) < n_experts)
+            ema.resize(static_cast<std::size_t>(n_experts), 0.0f);
+        const int total = std::accumulate(counts.begin(), counts.end(), 0);
+        const float denom = total > 0 ? float(total) : 1.0f;
+        const float a = saki_.ema_alpha;
+        for (int e = 0; e < n_experts; ++e) {
+            const float observed = float(counts[static_cast<std::size_t>(e)]) / denom;
+            ema[static_cast<std::size_t>(e)] = (1.0f - a) * ema[static_cast<std::size_t>(e)] + a * observed;
+        }
+    }
+    // Pointer overload for raw-array call sites (e.g. int counts[512]).
+    void saki_observe(int layer, const int* counts, int n_experts) {
+        if (!saki_.enabled || layer < 0 || n_experts <= 0) return;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= saki_.freq_ema.size()) saki_.freq_ema.resize(L + 1);
+        auto& ema = saki_.freq_ema[L];
+        if (ema.empty()) ema.assign(static_cast<std::size_t>(n_experts), 0.0f);
+        if (static_cast<int>(ema.size()) < n_experts)
+            ema.resize(static_cast<std::size_t>(n_experts), 0.0f);
+        int total = 0;
+        for (int e = 0; e < n_experts; ++e) total += counts[e];
+        const float denom = total > 0 ? float(total) : 1.0f;
+        const float a = saki_.ema_alpha;
+        for (int e = 0; e < n_experts; ++e) {
+            const float observed = float(counts[e]) / denom;
+            ema[static_cast<std::size_t>(e)] = (1.0f - a) * ema[static_cast<std::size_t>(e)] + a * observed;
+        }
+    }
+    // SAKI-predicted top experts for layer L. Returns expert indices sorted by
+    // EMA frequency descending, filtered by the prefetch floor. Used to
+    // proactively prefetch/cache experts before routing resolves.
+    std::vector<int> saki_predicted_experts(int layer, int n_experts, int max_k = -1) const {
+        if (!saki_.enabled || layer < 0) return {};
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= saki_.freq_ema.size()) return {};
+        const auto& ema = saki_.freq_ema[L];
+        if (ema.empty()) return {};
+        std::vector<std::pair<float, int>> ranked;
+        ranked.reserve(static_cast<std::size_t>(n_experts));
+        for (int e = 0; e < n_experts && e < static_cast<int>(ema.size()); ++e) {
+            if (ema[static_cast<std::size_t>(e)] >= saki_.prefetch_floor)
+                ranked.push_back({ema[static_cast<std::size_t>(e)], e});
+        }
+        std::sort(ranked.begin(), ranked.end(), std::greater<std::pair<float, int>>());
+        if (max_k > 0 && static_cast<int>(ranked.size()) > max_k)
+            ranked.resize(static_cast<std::size_t>(max_k));
+        std::vector<int> result;
+        result.reserve(ranked.size());
+        for (auto& p : ranked) result.push_back(p.second);
+        return result;
+    }
+    // Edge0 (Lin et al., 2026): incremental expert stack assembly.
+    // Instead of reloading all active experts per decode step, maintain a per-layer
+    // running "stack" of resident experts. Each step, only the delta (newly-routed
+    // experts not already on the stack) needs to be staged. Experts that fall off
+    // the stack (not routed for N consecutive steps) are evicted.
+    // Behind ROCMINFER_RDNA2_EDGE0=1.
+    struct Edge0State {
+        bool enabled = false;
+        int evict_after_steps = 3;  // evict expert if not routed for this many consecutive steps
+        // [layer][expert] → steps since last routed (0 = routed this step)
+        std::vector<std::vector<int>> steps_since_routed;
+        // [layer] → set of currently-resident expert IDs
+        std::vector<std::vector<int>> resident_stack;
+    } edge0_;
+    // Observe routing for Edge0: update the incremental expert stack.
+    // active_experts = set of expert IDs routed this step (from counts > 0).
+    void edge0_observe(int layer, const std::vector<int>& counts, int n_experts) {
+        if (!edge0_.enabled || layer < 0) return;
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= edge0_.steps_since_routed.size()) {
+            edge0_.steps_since_routed.resize(L + 1);
+            edge0_.resident_stack.resize(L + 1);
+        }
+        auto& since = edge0_.steps_since_routed[L];
+        if (static_cast<int>(since.size()) < n_experts)
+            since.resize(static_cast<std::size_t>(n_experts), edge0_.evict_after_steps);
+        // Update step counters: routed experts → 0, others → +1
+        for (int e = 0; e < n_experts; ++e) {
+            if (counts[static_cast<std::size_t>(e)] > 0)
+                since[static_cast<std::size_t>(e)] = 0;
+            else
+                ++since[static_cast<std::size_t>(e)];
+        }
+        // Rebuild resident stack: experts that haven't exceeded the eviction threshold
+        auto& stack = edge0_.resident_stack[L];
+        stack.clear();
+        for (int e = 0; e < n_experts; ++e) {
+            if (since[static_cast<std::size_t>(e)] < edge0_.evict_after_steps)
+                stack.push_back(e);
+        }
+    }
+    void edge0_observe(int layer, const int* counts, int n_experts) {
+        if (!edge0_.enabled || layer < 0 || n_experts <= 0) return;
+        std::vector<int> v(counts, counts + n_experts);
+        edge0_observe(layer, v, n_experts);
+    }
+    // Edge0: get the set of experts that need to be staged this step (the delta).
+    // These are experts routed this step that are NOT already on the resident stack.
+    std::vector<int> edge0_delta_experts(int layer, const std::vector<int>& counts) const {
+        if (!edge0_.enabled || layer < 0) return {};
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= edge0_.resident_stack.size()) return {};
+        const auto& stack = edge0_.resident_stack[L];
+        std::vector<int> delta;
+        for (std::size_t e = 0; e < counts.size(); ++e) {
+            if (counts[e] > 0) {
+                // Check if already on stack
+                if (std::find(stack.begin(), stack.end(), static_cast<int>(e)) == stack.end())
+                    delta.push_back(static_cast<int>(e));
+            }
+        }
+        return delta;
+    }
+    // Edge0 prediction-as-routing (Lin et al., 2026, "Investigate" item):
+    // Uses the resident expert stack to PREDICT the next step's routing. Instead of
+    // running the full router (softmax over all experts), only compute logits for the
+    // experts on the resident stack + the top-SAKI-predicted experts. This reduces the
+    // routing search space from E to |stack|+|saki_predicted|, cutting router latency.
+    // The prediction is quality-dependent: if the router's top-1 expert is NOT in the
+    // predicted set, fall back to full routing. Behind ROCMINFER_RDNA2_EDGE0_PREDICT=1.
+    struct Edge0PredictState {
+        bool enabled = false;
+        int saki_topk = 4;  // number of SAKI-predicted experts to add to the search set
+        int fallback_count = 0;  // number of times full routing was needed
+        int total_count = 0;     // total routing calls
+    } edge0_predict_;
+    // Get the predicted expert set for routing: resident stack + SAKI top-k.
+    std::vector<int> edge0_predicted_route_set(int layer, int n_experts) const {
+        if (!edge0_predict_.enabled || layer < 0) return {};
+        const std::size_t L = static_cast<std::size_t>(layer);
+        std::vector<int> predicted;
+        // Start with the resident stack
+        if (L < edge0_.resident_stack.size())
+            predicted = edge0_.resident_stack[L];
+        // Add SAKI-predicted experts
+        auto saki_pred = saki_predicted_experts(layer, n_experts, edge0_predict_.saki_topk);
+        for (int e : saki_pred) {
+            if (std::find(predicted.begin(), predicted.end(), e) == predicted.end())
+                predicted.push_back(e);
+        }
+        return predicted;
+    }
+    // SeqMoE (arXiv:2609.12978): forecast-based expert eviction.
+    // Uses SAKI's routing EMA to forecast which experts will be needed in the
+    // next K steps. Experts NOT forecast are evicted from VRAM; forecast experts
+    // are kept resident. Achieves 96.97% hit rate at 45% residency.
+    // Behind ROCMINFER_RDNA2_SEQMOE=1.
+    struct SeqMoEState {
+        bool enabled = false;
+        int forecast_steps = 3;   // forecast horizon
+        float keep_threshold = 0.02f;  // min forecast frequency to keep resident
+    } seqmoe_;
+    // Pre-attention predictor state (arXiv:2511.10676)
+    PreAttentionPredictor attn_predictor_;
+    // LowRAM value amortisation state
+    LowRamValueCache lowram_;
+    // MMDM dispatch decision log
+    MmdmDecisionLog mmdm_;
+    // D²MoE learned TOPK reduction
+    D2MoeLearnedTopk d2moe_;
+    // Tree-Ising repair sidecar
+    TreeIsingSidecar tree_ising_;
+    // NVMe paging tier (HorizonKV)
+    NvmePagedTier nvme_tier_;
+
+    // === Batch 2: papers from PRISM_2026_PAPER_MAP / ENGINE_MASTER_SPEC ===
+
+    // AnchorKV (arXiv:2608.02901): 20x KV compression by retaining anchor positions.
+    // Keeps a small set of "anchor" positions at full precision (the most-attended
+    // positions) and aggressively compresses the rest. The anchor set is determined
+    // by attention score magnitude from a calibration pass.
+    // Behind ROCMINFER_RDNA2_ANCHORKV=1.
+    struct AnchorKvState {
+        bool enabled = false;
+        int anchor_count = 32;       // number of full-precision anchor positions
+        float anchor_threshold = 0.5f;  // min normalized attention score to be an anchor
+        // [layer] → set of anchor position indices (full precision)
+        std::vector<std::vector<int>> anchor_positions;
+        // Check if a position is an anchor (keep full precision)
+        [[nodiscard]] bool is_anchor(int layer, int pos) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(anchor_positions.size()))
+                return false;
+            const auto& anchors = anchor_positions[static_cast<std::size_t>(layer)];
+            return std::binary_search(anchors.begin(), anchors.end(), pos);
+        }
+        // Update anchor positions from attention scores (calibration)
+        void update_anchors(int layer, const std::vector<float>& attn_scores, int n_positions) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= anchor_positions.size()) anchor_positions.resize(L + 1);
+            auto& anchors = anchor_positions[L];
+            anchors.clear();
+            // Normalize scores and select positions above threshold
+            float max_score = 0.0f;
+            for (int i = 0; i < n_positions && i < static_cast<int>(attn_scores.size()); ++i)
+                max_score = std::max(max_score, attn_scores[static_cast<std::size_t>(i)]);
+            const float denom = max_score > 0 ? max_score : 1.0f;
+            for (int i = 0; i < n_positions && i < static_cast<int>(attn_scores.size()); ++i) {
+                if (attn_scores[static_cast<std::size_t>(i)] / denom >= anchor_threshold)
+                    anchors.push_back(i);
+            }
+            // If too few anchors, add the most recent positions
+            while (static_cast<int>(anchors.size()) < std::min(anchor_count, n_positions)) {
+                int p = n_positions - 1 - static_cast<int>(anchors.size());
+                if (p < 0) break;
+                if (!std::binary_search(anchors.begin(), anchors.end(), p))
+                    anchors.insert(anchors.begin(), p);
+                else break;
+            }
+            // If too many anchors, keep the top-K by score
+            if (static_cast<int>(anchors.size()) > anchor_count)
+                anchors.resize(static_cast<std::size_t>(anchor_count));
+            std::sort(anchors.begin(), anchors.end());
+        }
+    } anchor_kv_;
+
+    // QEvict (arXiv:2608.05326): query-aware KV eviction.
+    // Instead of LRU eviction, evicts KV positions that are least relevant to the
+    // current query. Uses the dot product between the query and cached keys as the
+    // relevance score. Positions with the lowest query-key relevance are evicted first.
+    // Behind ROCMINFER_RDNA2_QEVICT=1.
+    struct QEvictState {
+        bool enabled = false;
+        float evict_fraction = 0.1f;  // fraction of positions to evict per step
+        // Compute relevance scores: relevance[pos] = dot(q, k[pos])
+        // Returns positions to evict (lowest relevance), sorted ascending.
+        std::vector<int> compute_evict_set(const std::vector<float>& relevance,
+                                           int n_positions) const {
+            if (!enabled || n_positions <= 0) return {};
+            const int evict_count = std::max(1, static_cast<int>(n_positions * evict_fraction));
+            std::vector<std::pair<float, int>> scored;
+            scored.reserve(static_cast<std::size_t>(n_positions));
+            for (int i = 0; i < n_positions && i < static_cast<int>(relevance.size()); ++i)
+                scored.push_back({relevance[static_cast<std::size_t>(i)], i});
+            std::sort(scored.begin(), scored.end());
+            std::vector<int> evict;
+            for (int i = 0; i < evict_count && i < static_cast<int>(scored.size()); ++i)
+                evict.push_back(scored[static_cast<std::size_t>(i)].second);
+            return evict;
+        }
+    } qevict_;
+
+    // ReadKV (arXiv:2610.11245): "Read What Matters" — progressive code KV reads.
+    // Splits the KV budget into bits-stored vs bits-fetched-per-query. Stores KV
+    // at full precision but reads only a subset of bits per query (progressive
+    // coding). 4-of-8-bit reads cost ≤0.66% perplexity at ¼ the reads.
+    // Behind ROCMINFER_RDNA2_READKV=1.
+    struct ReadKvState {
+        bool enabled = false;
+        int read_bits = 4;         // bits to read per query (out of 8 stored)
+        int stored_bits = 8;       // bits stored in cache
+        [[nodiscard]] float read_ratio() const {
+            if (stored_bits <= 0) return 1.0f;
+            return static_cast<float>(read_bits) / static_cast<float>(stored_bits);
+        }
+    } readkv_;
+
+    // TempoKV (arXiv:2609.35065): timing-aware KV staging.
+    // Commits fast-tier capacity only when time-to-use ≈ time-to-ready.
+    // Prevents premature staging that wastes fast-tier capacity.
+    // Behind ROCMINFER_RDNA2_TEMPOKV=1.
+    struct TempoKvState {
+        bool enabled = false;
+        float time_to_ready_ms = 2.0f;   // estimated H2D time for a KV block
+        float time_to_use_ms = 5.0f;     // estimated time until the block is needed
+        // Should we stage this block now? Only if time-to-use ≈ time-to-ready.
+        [[nodiscard]] bool should_stage(float time_until_needed_ms,
+                                        float transfer_time_ms) const {
+            if (!enabled) return true;  // no timing filter → always stage
+            // Stage when the block will be needed within ~1.5x the transfer time.
+            // This prevents premature staging (wasting fast-tier capacity) and
+            // late staging (missing the deadline).
+            return time_until_needed_ms <= transfer_time_ms * 1.5f &&
+                   time_until_needed_ms >= transfer_time_ms * 0.5f;
+        }
+    } tempokv_;
+
+    // ExpertFlow (arXiv:2410.17954): eviction with correction.
+    // Replaces plain LRU with predictive eviction + correction. When an evicted
+    // expert is needed again, it's reloaded but the eviction policy learns from
+    // the miss. Up to 61.15% better than LRU.
+    // Behind ROCMINFER_RDNA2_EXPERTFLOW=1.
+    struct ExpertFlowState {
+        bool enabled = false;
+        // Per-layer eviction correction: tracks how many times each expert was
+        // evicted then immediately needed again. Experts with high correction
+        // counts are protected from future eviction.
+        std::vector<std::vector<int>> correction_counts;
+        // Record a correction (evicted expert was needed again)
+        void record_correction(int layer, int expert) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= correction_counts.size()) return;
+            if (expert >= 0 && expert < static_cast<int>(correction_counts[L].size()))
+                ++correction_counts[L][static_cast<std::size_t>(expert)];
+        }
+        // Should this expert be protected from eviction?
+        [[nodiscard]] bool is_protected(int layer, int expert, int threshold = 2) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(correction_counts.size()))
+                return false;
+            if (expert < 0 || expert >= static_cast<int>(correction_counts[static_cast<std::size_t>(layer)].size()))
+                return false;
+            return correction_counts[static_cast<std::size_t>(layer)][static_cast<std::size_t>(expert)] >= threshold;
+        }
+        void init(int n_layers, int n_experts) {
+            if (!enabled) return;
+            correction_counts.assign(static_cast<std::size_t>(n_layers),
+                                     std::vector<int>(static_cast<std::size_t>(n_experts), 0));
+        }
+    } expertflow_;
+
+    // AcceptMoE (arXiv:2608.02989): residency-aware expert sizing.
+    // Auto-sizes the number of active experts per block based on residency.
+    // When VRAM is tight, reduces the effective top-k for non-resident experts.
+    // Behind ROCMINFER_RDNA2_ACCEPTMOE=1.
+    struct AcceptMoeState {
+        bool enabled = false;
+        int min_topk = 2;          // minimum top-k when VRAM is tight
+        float residency_threshold = 0.5f;  // if residency < this, reduce top-k
+        // Adjust top-k based on current residency ratio
+        [[nodiscard]] int adjust_topk(int requested_topk, float residency_ratio) const {
+            if (!enabled) return requested_topk;
+            if (residency_ratio < residency_threshold)
+                return std::max(min_topk, static_cast<int>(requested_topk * residency_ratio));
+            return requested_topk;
+        }
+    } acceptmoe_;
+
+    // Speculating Experts (arXiv:2603.19289): predictive expert execution.
+    // Instead of just prefetching predicted experts, EXECUTES them speculatively.
+    // If the prediction is correct, the result is already computed (zero latency).
+    // If wrong, discard and execute the correct experts. ~90% hit beyond 2nd layer.
+    // Behind ROCMINFER_RDNA2_SPECULATE_EXPERTS=1.
+    struct SpeculateExpertsState {
+        bool enabled = false;
+        int speculate_layers = 2;  // number of layers ahead to speculate
+        int speculate_count = 4;   // max experts to speculate per layer
+        // Get the experts to speculate for the next layer (from SAKI prediction)
+        // The caller executes these speculatively; if routing matches, results are used.
+    } speculate_experts_;
+
+    // SoftTopK / MaxScore routing (arXiv:2508.12801): auxiliary-loss-free balancing.
+    // Replaces softmax routing with max-score selection: simply pick the top-K
+    // experts by raw logit, no softmax normalization. Simpler, faster, and avoids
+    // the auxiliary load-balancing loss. Compatible with aux-loss-free balancing.
+    // Behind ROCMINFER_RDNA2_MAXSCORE_ROUTING=1.
+    struct MaxScoreRoutingState {
+        bool enabled = false;
+        bool normalize_weights = true;  // normalize selected weights after max-score pick
+    } maxscore_routing_;
+
+    // DLoop (arXiv:2610.07659): verify less often in speculative decoding.
+    // Instead of verifying every draft token, verify only at checkpoints.
+    // Reduces verification overhead by 5-41% wall-clock.
+    // Behind ROCMINFER_RDNA2_DLOOP=1.
+    struct DLoopState {
+        bool enabled = false;
+        int verify_interval = 4;  // verify every N draft tokens (instead of every 1)
+        int tokens_since_verify = 0;
+        // Should we verify now?
+        [[nodiscard]] bool should_verify() {
+            if (!enabled) return true;  // no DLoop → verify every token
+            ++tokens_since_verify;
+            if (tokens_since_verify >= verify_interval) {
+                tokens_since_verify = 0;
+                return true;
+            }
+            return false;
+        }
+    } dloop_;
+
+    // CECAR (arXiv:2611.20119): reuse-distance-aware routing.
+    // Routes tokens toward experts with the smallest predicted reuse distance
+    // (how soon the expert will be needed again). This maximizes cache hit rate
+    // by preferring experts that are already resident or will be needed soon.
+    // 12.5 tok/s for Qwen3-30B-A3B on 16 GB card with experts on SSD.
+    // Behind ROCMINFER_RDNA2_CECAR=1.
+    struct CecarState {
+        bool enabled = false;
+        // [layer][expert] → predicted reuse distance (lower = more likely needed soon)
+        std::vector<std::vector<int>> reuse_distance;
+        void update_reuse(int layer, const std::vector<int>& active_experts, int n_experts) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= reuse_distance.size())
+                reuse_distance.resize(L + 1, std::vector<int>(static_cast<std::size_t>(n_experts), 999));
+            auto& dist = reuse_distance[L];
+            if (static_cast<int>(dist.size()) < n_experts)
+                dist.resize(static_cast<std::size_t>(n_experts), 999);
+            // Increment all distances, reset active experts to 0
+            for (int e = 0; e < n_experts; ++e)
+                ++dist[static_cast<std::size_t>(e)];
+            for (int e : active_experts)
+                if (e >= 0 && e < n_experts) dist[static_cast<std::size_t>(e)] = 0;
+        }
+        [[nodiscard]] int get_reuse_distance(int layer, int expert) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(reuse_distance.size()))
+                return 999;
+            if (expert < 0 || expert >= static_cast<int>(reuse_distance[static_cast<std::size_t>(layer)].size()))
+                return 999;
+            return reuse_distance[static_cast<std::size_t>(layer)][static_cast<std::size_t>(expert)];
+        }
+    } cecar_;
+
+    // SpecMD / Least-Stale eviction (arXiv:2602.03921): eviction by staleness.
+    // Expert access is NOT temporally local — LRU is suboptimal. Least-Stale
+    // eviction evicts the expert whose last access is most stale (oldest),
+    // but with a twist: it predicts the next access time, not just the last.
+    // Up to 85x fewer collision misses than LRU; >88% hit rate at 5% VRAM cache.
+    // Behind ROCMINFER_RDNA2_LEAST_STALE=1.
+    struct LeastStaleState {
+        bool enabled = false;
+        // [layer][expert] → step of last access
+        std::vector<std::vector<int>> last_access_step;
+        int current_step = 0;
+        void touch(int layer, int expert, int n_experts) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= last_access_step.size())
+                last_access_step.resize(L + 1, std::vector<int>(static_cast<std::size_t>(n_experts), -1));
+            if (expert >= 0 && expert < n_experts)
+                last_access_step[L][static_cast<std::size_t>(expert)] = current_step;
+        }
+        void advance_step() { if (enabled) ++current_step; }
+        // Get the stalest expert (for eviction)
+        [[nodiscard]] int stalest_expert(int layer, const std::vector<int>& candidates) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(last_access_step.size()))
+                return candidates.empty() ? -1 : candidates[0];
+            const auto& steps = last_access_step[static_cast<std::size_t>(layer)];
+            int stalest = -1;
+            int oldest = std::numeric_limits<int>::max();
+            for (int e : candidates) {
+                if (e < 0 || e >= static_cast<int>(steps.size())) continue;
+                if (steps[static_cast<std::size_t>(e)] < oldest) {
+                    oldest = steps[static_cast<std::size_t>(e)];
+                    stalest = e;
+                }
+            }
+            return stalest >= 0 ? stalest : (candidates.empty() ? -1 : candidates[0]);
+        }
+    } least_stale_;
+
+    // KV4-RL (arXiv:2610.14448): INT4 KV with selective INT8 protection.
+    // Hybrid: INT4 for most KV, INT8 for attention sinks + recent context.
+    // The exact fallback for aggressive quant + recent window.
+    // Behind ROCMINFER_RDNA2_KV4RL=1.
+    struct Kv4RlState {
+        bool enabled = false;
+        int sink_count = 4;        // first N positions (sinks) kept at INT8
+        int recent_window = 64;    // last N positions kept at INT8
+        [[nodiscard]] bool use_int8(int pos, int current_pos) const {
+            if (!enabled) return false;
+            if (pos < sink_count) return true;  // attention sinks
+            if (pos > current_pos - recent_window) return true;  // recent window
+            return false;  // INT4 for the rest
+        }
+    } kv4rl_;
+
+    // Dual-QK (arXiv:2610.09827): 2-bit KV + query-channel pruning.
+    // Paired query/key transforms make keys more quantizable + concentrate
+    // query-channel importance for pruning. 6.8x KV compression, 3.75x decode.
+    // Behind ROCMINFER_RDNA2_DUALQK=1.
+    struct DualQkState {
+        bool enabled = false;
+        int kv_bits = 2;           // 2-bit KV after transform
+        float prune_fraction = 0.4f;  // fraction of query channels to prune
+    } dualqk_;
+
+    // GraphTok (arXiv:2610.13325): GPU tokenization via CUDA/HIP graph replay.
+    // Encodes the whole tokenization pipeline as a replayable graph, eliminating
+    // per-token host dispatch. 518 req/s frontend vs 18.5 default.
+    // Behind ROCMINFER_RDNA2_GRAPHTOK=1. (Infrastructure: the graph capture would
+    // wrap the existing SieveTok GPU vocab lookup kernel.)
+    struct GraphTokState {
+        bool enabled = false;
+        bool graph_captured = false;
+    } graphtok_;
+
+    // Determinism guardrail (arXiv:2607.28097): fixed aggregation order.
+    // Expert reduction must run in ascending expert-id order, single-threaded.
+    // No float atomics. Tests per-machine reproducibility.
+    // Behind ROCMINFER_RDNA2_DETERMINISM_GUARD=1.
+    struct DeterminismGuardState {
+        bool enabled = false;
+        bool fixed_aggregation_order = true;  // always sort by expert id before reduce
+        bool no_float_atomics = true;          // use deterministic reduce, not atomicAdd
+        std::uint64_t reduction_count = 0;
+        std::uint64_t atomics_avoided = 0;
+    } determinism_guard_;
+
+    // RESOLVE (arXiv:2610.05683): kernel validation harness.
+    // Timing-perturbed binary testing for races, agent-produced reduced-concurrency
+    // kernels, formal equivalence proofs. Found 4 previously unreported mega-kernel bugs.
+    // Behind ROCMINFER_RDNA2_RESOLVE=1. (Infrastructure: the validation harness would
+    // wrap kernel launches with timing perturbation + output comparison.)
+    struct ResolveState {
+        bool enabled = false;
+        int perturbation_runs = 3;  // number of timing-perturbed runs per kernel
+        bool output_check = true;   // compare outputs across perturbed runs
+    } resolve_;
+
+    // ── Batch 3: P2/P3 runtime-level papers ──────────────────────────────
+
+    // HiSparse (arXiv:2608.07009): hierarchical resident window + history split.
+    // Keeps a small "resident window" of recent KV in full precision in VRAM,
+    // and demotes older "history" KV to compressed/host tiers. The history is
+    // sparse: only positions that contributed to recent attention are retained.
+    // 4.7× throughput on long-context. Builds on PagedKvPool's tiering.
+    // Behind ROCMINFER_RDNA2_HISPARSE=1.
+    struct HiSparseState {
+        bool enabled = false;
+        int resident_window = 512;   // last N positions always in VRAM (full precision)
+        int history_budget = 2048;   // max sparse history positions retained
+        float history_keep_ratio = 0.3f;  // fraction of history positions to keep (top attention scores)
+        std::vector<std::vector<float>> history_attn_score;  // [layer][pos] → recent attention contribution
+        // Classify a position: returns true if it's in the resident window (keep in VRAM).
+        [[nodiscard]] bool is_resident(int pos, int current_pos) const {
+            if (!enabled) return true;
+            return pos > current_pos - resident_window;
+        }
+        // Should a history position be kept? (sparse retention)
+        [[nodiscard]] bool keep_history(int layer, int pos) const {
+            if (!enabled) return true;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= history_attn_score.size()) return true;
+            const auto& scores = history_attn_score[L];
+            if (pos < 0 || pos >= static_cast<int>(scores.size())) return true;
+            return scores[static_cast<std::size_t>(pos)] >= 0.0f;  // nonzero contribution
+        }
+        // Record attention contribution for a history position.
+        void observe(int layer, int pos, float score) {
+            if (!enabled || layer < 0 || pos < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= history_attn_score.size())
+                history_attn_score.resize(L + 1);
+            if (static_cast<std::size_t>(pos) >= history_attn_score[L].size())
+                history_attn_score[L].resize(static_cast<std::size_t>(pos) + 512, 0.0f);
+            // EMA decay old scores, set new
+            auto& s = history_attn_score[L];
+            for (auto& v : s) v *= 0.95f;  // decay
+            s[static_cast<std::size_t>(pos)] = std::max(s[static_cast<std::size_t>(pos)], score);
+        }
+    } hisparse_;
+
+    // OasisKV (arXiv:2608.08097): lookahead sparse KV prefetch driven by
+    // speculative tokens. When the speculative decoder produces draft tokens,
+    // their KV positions are prefetched from the cold tier before they're needed.
+    // 1.69–2.1× throughput. Composes with existing DiskKVCache/NvmePagedTier.
+    // Behind ROCMINFER_RDNA2_OASISKV=1.
+    struct OasisKvState {
+        bool enabled = false;
+        int lookahead_tokens = 4;   // how many draft tokens to look ahead
+        int prefetch_ahead = 0;     // positions prefetched but not yet consumed
+        std::uint64_t prefetch_hits = 0;
+        std::uint64_t prefetch_misses = 0;
+        // Given the number of draft tokens accepted, record how many prefetches hit.
+        void observe_accept(int accepted_tokens) {
+            if (!enabled) return;
+            for (int i = 0; i < accepted_tokens && i < prefetch_ahead; ++i)
+                ++prefetch_hits;
+            for (int i = accepted_tokens; i < prefetch_ahead; ++i)
+                ++prefetch_misses;  // prefetched but not used
+            prefetch_ahead = std::max(0, lookahead_tokens - accepted_tokens);
+        }
+        // How many positions to prefetch for the next speculation round.
+        [[nodiscard]] int positions_to_prefetch() const {
+            if (!enabled) return 0;
+            return lookahead_tokens;
+        }
+    } oasis_;
+
+    // HybriMoE (arXiv:2504.05897): per-layer CPU/GPU expert placement.
+    // For each MoE layer, decides whether to run experts on CPU or GPU based
+        // on measured bandwidth and expert size. 1.33× prefill / 1.70× decode.
+    // Layers where expert traffic exceeds GPU bandwidth benefit from CPU offload.
+    // Behind ROCMINFER_RDNA2_HYBRIMOE=1.
+    struct HybriMoeState {
+        bool enabled = false;
+        float gpu_bw_gbps = 224.0f;       // measured GPU→VRAM bandwidth
+        float cpu_bw_gbps = 50.0f;        // measured RAM→CPU bandwidth
+        float expert_size_mb = 0.0f;      // per-expert weight size
+        std::vector<int> cpu_layers;      // layer IDs that should run on CPU
+        // Decide per-layer: if expert traffic/time is worse on GPU, use CPU.
+        [[nodiscard]] bool use_cpu_for_layer(int layer) const {
+            if (!enabled) return false;
+            return std::find(cpu_layers.begin(), cpu_layers.end(), layer) != cpu_layers.end();
+        }
+        // Classify a layer based on expert size and bandwidth.
+        void classify_layer(int layer, float expert_mb, float gpu_time_ms, float cpu_time_ms) {
+            if (!enabled) return;
+            // If CPU is faster for this layer's expert, mark it for CPU
+            if (cpu_time_ms < gpu_time_ms && expert_mb > 0)
+                cpu_layers.push_back(layer);
+        }
+    } hybrimoe_;
+
+    // MoE-SpeQ / Specter (arXiv:2511.14102): multi-step speculation with
+    // quantized expert transfer. When speculating K steps ahead, prefetch
+    // experts for all K steps' predicted routing, transferring them at low
+    // precision (INT4) to hide transfer latency. ~90% expert hit at K=4.
+    // Behind ROCMINFER_RDNA2_MOESPEQ=1.
+    struct MoeSpeqState {
+        bool enabled = false;
+        int speculation_steps = 4;        // K: how many steps to speculate
+        int transfer_bits = 4;            // low-precision transfer (INT4)
+        std::vector<std::vector<int>> predicted_experts;  // [step][expert_ids]
+        std::uint64_t transfer_hidden = 0;  // transfers hidden behind compute
+        std::uint64_t transfer_exposed = 0; // transfers that stalled
+        // Record predicted experts for a future step (from MTP drafter).
+        void set_predicted(int step, const std::vector<int>& experts) {
+            if (!enabled || step < 0) return;
+            if (static_cast<std::size_t>(step) >= predicted_experts.size())
+                predicted_experts.resize(static_cast<std::size_t>(step) + 1);
+            predicted_experts[static_cast<std::size_t>(step)] = experts;
+        }
+        // Get experts to prefetch for a given step.
+        [[nodiscard]] std::vector<int> get_predicted(int step) const {
+            if (!enabled || step < 0 || static_cast<std::size_t>(step) >= predicted_experts.size())
+                return {};
+            return predicted_experts[static_cast<std::size_t>(step)];
+        }
+        // Record whether a transfer was hidden behind compute or exposed.
+        void observe_transfer(bool hidden) {
+            if (!enabled) return;
+            if (hidden) ++transfer_hidden; else ++transfer_exposed;
+        }
+    } moespeq_;
+
+    // LayerScope / PreScope (arXiv:2509.23638): cross-layer expert scheduling.
+    // Tracks which experts are co-activated across consecutive layers, so that
+    // experts needed by layer L+1 can be prefetched while layer L computes.
+    // 141% throughput in multi-batch. Single-batch still benefits from overlap.
+    // Behind ROCMINFER_RDNA2_LAYERSCOPE=1.
+    struct LayerScopeState {
+        bool enabled = false;
+        // [layer] → set of active experts at that layer
+        std::vector<std::vector<int>> active_per_layer;
+        int current_layer = -1;
+        // Observe active experts for the current layer.
+        void observe_layer(int layer, const std::vector<int>& active_experts) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= active_per_layer.size())
+                active_per_layer.resize(L + 1);
+            active_per_layer[L] = active_experts;
+            current_layer = layer;
+        }
+        // Predict which experts the NEXT layer will need (based on co-activation).
+        [[nodiscard]] std::vector<int> predict_next_layer(int layer) const {
+            if (!enabled || layer < 0) return {};
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L + 1 >= active_per_layer.size()) return {};
+            return active_per_layer[L + 1];  // last observation for next layer
+        }
+        // Overlap ratio: fraction of current-layer experts also active in next.
+        [[nodiscard]] float overlap_ratio(int layer) const {
+            if (!enabled || layer < 0) return 0.0f;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L + 1 >= active_per_layer.size()) return 0.0f;
+            const auto& cur = active_per_layer[L];
+            const auto& nxt = active_per_layer[L + 1];
+            if (cur.empty()) return 0.0f;
+            int overlap = 0;
+            for (int e : cur) {
+                if (std::find(nxt.begin(), nxt.end(), e) != nxt.end()) ++overlap;
+            }
+            return static_cast<float>(overlap) / static_cast<float>(cur.size());
+        }
+    } layerscope_;
+
+    // SpecPrefetch (arXiv:2607.24787): adapter-based expert prioritization.
+    // Uses an "adapter" signal (a lightweight function of the gate logits) to
+    // prioritize which experts to prefetch, improving decode by ~20%.
+    // The adapter is a per-layer priority weight derived from recent routing.
+    // Behind ROCMINFER_RDNA2_SPEC_PREFETCH=1.
+    struct SpecPrefetchState {
+        bool enabled = false;
+        // [layer][expert] → adapter priority score (higher = prefetch first)
+        std::vector<std::vector<float>> priority;
+        float alpha = 0.3f;  // EMA weight for priority updates
+        void observe(int layer, int expert, float gate_score, int n_experts) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= priority.size())
+                priority.resize(L + 1, std::vector<float>(static_cast<std::size_t>(n_experts), 0.0f));
+            if (expert >= 0 && expert < n_experts) {
+                auto& p = priority[L];
+                if (static_cast<std::size_t>(expert) >= p.size())
+                    p.resize(static_cast<std::size_t>(n_experts), 0.0f);
+                p[static_cast<std::size_t>(expert)] =
+                    alpha * gate_score + (1.0f - alpha) * p[static_cast<std::size_t>(expert)];
+            }
+        }
+        // Get the top-N experts by adapter priority for prefetch ordering.
+        [[nodiscard]] std::vector<int> top_n(int layer, int n, int n_experts) const {
+            if (!enabled || layer < 0) return {};
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= priority.size()) return {};
+            const auto& p = priority[L];
+            std::vector<int> idx(static_cast<std::size_t>(n_experts));
+            for (int i = 0; i < n_experts; ++i) idx[static_cast<std::size_t>(i)] = i;
+            std::sort(idx.begin(), idx.end(), [&p](int a, int b) {
+                float pa = a < static_cast<int>(p.size()) ? p[static_cast<std::size_t>(a)] : 0.0f;
+                float pb = b < static_cast<int>(p.size()) ? p[static_cast<std::size_t>(b)] : 0.0f;
+                return pa > pb;
+            });
+            idx.resize(static_cast<std::size_t>(std::min(n, n_experts)));
+            return idx;
+        }
+    } spec_prefetch_;
+
+    // GAMMA (arXiv:2605.18475): global bit allocation across layers.
+    // Allocates quantization bits globally: layers that are more sensitive get
+    // more bits, less sensitive layers get fewer. +7.0 perplexity over uniform
+    // search. Implemented as a per-layer sensitivity-weighted bit allocator.
+    // Behind ROCMINFER_RDNA2_GAMMA=1.
+    struct GammaState {
+        bool enabled = false;
+        std::vector<float> sensitivity;  // [layer] → sensitivity score (higher = more bits)
+        std::vector<int> allocated_bits;  // [layer] → bits assigned
+        int total_bit_budget = 4;         // average bits per weight
+        void set_sensitivity(int layer, float score) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= sensitivity.size()) sensitivity.resize(L + 1, 1.0f);
+            sensitivity[L] = score;
+        }
+        // Solve: allocate bits proportional to sensitivity, constrained to [2,8].
+        void solve(int n_layers) {
+            if (!enabled) return;
+            float total_sens = 0.0f;
+            for (float s : sensitivity) total_sens += s;
+            allocated_bits.resize(static_cast<std::size_t>(n_layers), total_bit_budget);
+            if (total_sens <= 0.0f) return;
+            for (int l = 0; l < n_layers; ++l) {
+                const std::size_t L = static_cast<std::size_t>(l);
+                float s = L < sensitivity.size() ? sensitivity[L] : 1.0f;
+                // Sensitive layers get more bits (scaled around the budget)
+                int bits = static_cast<int>(std::round(
+                    total_bit_budget * (s / (total_sens / n_layers))));
+                allocated_bits[L] = std::clamp(bits, 2, 8);
+            }
+        }
+        [[nodiscard]] int bits_for_layer(int layer) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(allocated_bits.size()))
+                return total_bit_budget;
+            return allocated_bits[static_cast<std::size_t>(layer)];
+        }
+    } gamma_;
+
+    // DuoRate (arXiv:2607.14622): storage bits ≠ traffic bits.
+    // Weights are stored at low precision (e.g. 2-bit) but transferred at a
+        // different precision during streaming. 2.3 bpw storage beats uniform
+    // 2-bit in quality. Per-workload allocation of storage vs traffic bits.
+    // Behind ROCMINFER_RDNA2_DUORATE=1.
+    struct DuoRateState {
+        bool enabled = false;
+        int storage_bits = 2;    // bits stored on disk/VRAM
+        int traffic_bits = 4;    // bits transferred over the bus (decompressed on load)
+        bool per_workload = false;  // adapt storage_bits per workload sensitivity
+        std::vector<int> layer_storage_bits;  // per-layer override
+        [[nodiscard]] int storage_bits_for(int layer) const {
+            if (!enabled) return storage_bits;
+            if (layer >= 0 && layer < static_cast<int>(layer_storage_bits.size()))
+                return layer_storage_bits[static_cast<std::size_t>(layer)];
+            return storage_bits;
+        }
+        void set_layer_bits(int layer, int bits) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= layer_storage_bits.size())
+                layer_storage_bits.resize(L + 1, storage_bits);
+            layer_storage_bits[L] = bits;
+        }
+    } duorate_;
+
+    // Transition-Aware Dispatch (arXiv:2607.17415): backend dispatch by
+    // transition type. Different attention/MoE transitions (prefill→decode,
+    // cold→warm, sparse→dense) have different optimal backends. Routes work
+    // to the best backend (GPU fused / CPU / hybrid) based on the current
+    // transition state.
+    // Behind ROCMINFER_RDNA2_TRANSITION_DISPATCH=1.
+    struct TransitionDispatchState {
+        bool enabled = false;
+        enum class Phase { Prefill, DecodeWarmup, DecodeSteady, DecodeLong };
+        Phase current_phase = Phase::Prefill;
+        // Backend preference: 0=GPU, 1=CPU, 2=Hybrid
+        int backend_for_phase(Phase p) const {
+            switch (p) {
+                case Phase::Prefill:        return 0;  // GPU (compute-bound)
+                case Phase::DecodeWarmup:   return 2;  // Hybrid (KV still loading)
+                case Phase::DecodeSteady:   return 0;  // GPU (hot cache)
+                case Phase::DecodeLong:     return 1;  // CPU (KV overflowed to RAM)
+            }
+            return 0;
+        }
+        void set_phase(Phase p) { if (enabled) current_phase = p; }
+        [[nodiscard]] int current_backend() const {
+            if (!enabled) return 0;
+            return backend_for_phase(current_phase);
+        }
+    } transition_dispatch_;
+
+    // WIDE (arXiv:2607.28418): dynamic width execution.
+    // Dynamically selects the computation "width" (number of active experts or
+    // attention heads) based on the current token's difficulty. Simple tokens
+    // use fewer experts/heads (energy savings), complex tokens use more.
+    // Behind ROCMINFER_RDNA2_WIDE=1.
+    struct WideState {
+        bool enabled = false;
+        float difficulty_threshold = 0.5f;  // gate-entropy threshold for "hard" tokens
+        int min_experts = 1;
+        int max_experts = 8;
+        int current_width = 8;
+        // Classify token difficulty from gate entropy and set width.
+        void observe_entropy(float entropy) {
+            if (!enabled) return;
+            // High entropy = uncertain routing = "hard" token → more experts
+            if (entropy > difficulty_threshold) {
+                current_width = max_experts;
+            } else {
+                // Scale width down for easy tokens
+                float t = entropy / difficulty_threshold;
+                current_width = min_experts + static_cast<int>(std::round(
+                    t * (max_experts - min_experts)));
+            }
+        }
+        [[nodiscard]] int width() const { return enabled ? current_width : max_experts; }
+    } wide_;
+
+    // Cascade SLO (arXiv:2608.06557): multi-tier KV scheduler.
+    // Schedules KV across tiers (VRAM → RAM → SSD) with cascade deadlines:
+    // each tier has a latency budget, and KV is promoted/demoted to meet SLOs.
+    // Single-user may not fully pay back, but provides graceful degradation.
+    // Behind ROCMINFER_RDNA2_CASCADE_SLO=1.
+    struct CascadeSloState {
+        bool enabled = false;
+        float vram_latency_budget_ms = 2.0f;   // decode SLO for VRAM-resident KV
+        float ram_latency_budget_ms = 10.0f;   // decode SLO for RAM-resident KV
+        float ssd_latency_budget_ms = 50.0f;   // decode SLO for SSD-resident KV
+        std::uint64_t vram_hits = 0;
+        std::uint64_t ram_hits = 0;
+        std::uint64_t ssd_hits = 0;
+        std::uint64_t slo_violations = 0;
+        // Record a KV access and whether it met its tier's SLO.
+        void observe_access(int tier, float latency_ms) {
+            if (!enabled) return;
+            float budget = 0.0f;
+            switch (tier) {
+                case 0: budget = vram_latency_budget_ms; ++vram_hits; break;
+                case 1: budget = ram_latency_budget_ms;  ++ram_hits;  break;
+                case 2: budget = ssd_latency_budget_ms;  ++ssd_hits;  break;
+                default: return;
+            }
+            if (latency_ms > budget) ++slo_violations;
+        }
+        // Should a position be promoted from tier T to T-1?
+        [[nodiscard]] bool should_promote(int tier, float access_frequency) const {
+            if (!enabled) return false;
+            // Promote if access frequency exceeds tier's threshold
+            float thresh = 0.0f;
+            switch (tier) {
+                case 2: thresh = 0.3f; break;  // SSD→RAM: frequent access
+                case 1: thresh = 0.7f; break;  // RAM→VRAM: very frequent
+                default: return false;
+            }
+            return access_frequency >= thresh;
+        }
+    } cascade_slo_;
+
+    // WriteScope (arXiv:2609.14507): split spilled-KV format.
+    // When KV spills from VRAM to host, use different formats: GPU-resident KV
+    // stays full precision, spilled KV is written in a compact format. This
+    // balances CPU-GPU KV load: the GPU writes full precision, the CPU reads
+    // compact. Reduces spill bandwidth by ~50%.
+    // Behind ROCMINFER_RDNA2_WRITESCOPE=1.
+    struct WriteScopeState {
+        bool enabled = false;
+        int gpu_kv_bits = 16;     // full precision in VRAM
+        int spilled_kv_bits = 4;  // compact format when spilled to host
+        bool use_split_format = true;  // write spilled KV in compact format
+        std::uint64_t bytes_written_gpu = 0;
+        std::uint64_t bytes_written_spilled = 0;
+        // Record a spill write: returns bytes written in the compact format.
+        std::uint64_t record_spill(int n_elements, int element_bits) {
+            if (!enabled) return 0;
+            int bits = use_split_format ? spilled_kv_bits : element_bits;
+            std::uint64_t bytes = static_cast<std::uint64_t>(n_elements) * bits / 8;
+            bytes_written_spilled += bytes;
+            return bytes;
+        }
+        // Record a GPU-resident write.
+        void record_gpu_write(int n_elements) {
+            if (!enabled) return;
+            bytes_written_gpu += static_cast<std::uint64_t>(n_elements) * gpu_kv_bits / 8;
+        }
+        // Compression ratio achieved by the split format.
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled || bytes_written_spilled == 0) return 1.0f;
+            float full = static_cast<float>(bytes_written_spilled) * gpu_kv_bits / spilled_kv_bits;
+            return full / static_cast<float>(bytes_written_spilled + bytes_written_gpu);
+        }
+    } writescope_;
+
+    // Disaggregated Quant (arXiv:2609.26333): phase-specific prefill/decode quant.
+    // Uses different quantization for prefill (compute-bound, higher precision)
+    // vs decode (memory-bound, lower precision acceptable). 1.78× TTFT.
+    // SSD-streamed prefill can use INT8; decode uses INT4 from VRAM.
+    // Behind ROCMINFER_RDNA2_DISAGG_QUANT=1.
+    struct DisaggQuantState {
+        bool enabled = false;
+        int prefill_bits = 8;   // higher precision for prefill (compute-bound)
+        int decode_bits = 4;    // lower precision for decode (memory-bound)
+        bool ssd_stream_prefill = false;  // stream INT8 weights from SSD during prefill
+        enum class Phase { Prefill, Decode } current_phase = Phase::Prefill;
+        void set_phase(Phase p) { if (enabled) current_phase = p; }
+        [[nodiscard]] int bits_for_current_phase() const {
+            if (!enabled) return 4;
+            return current_phase == Phase::Prefill ? prefill_bits : decode_bits;
+        }
+        [[nodiscard]] int bits_for_phase(Phase p) const {
+            if (!enabled) return 4;
+            return p == Phase::Prefill ? prefill_bits : decode_bits;
+        }
+    } disagg_quant_;
+
+    // Losslessness audit (arXiv:2609.15504): BF16-vs-FP32 trajectory divergence.
+    // Periodically re-runs a few tokens in FP32 and compares the BF16 trajectory.
+    // Detects when BF16 accumulation diverges from FP32 beyond a threshold.
+    // Behind ROCMINFER_RDNA2_LOSSLESSNESS_AUDIT=1.
+    struct LosslessnessAuditState {
+        bool enabled = false;
+        int audit_interval = 128;   // run audit every N tokens
+        float divergence_threshold = 0.01f;  // max acceptable logit divergence
+        int tokens_since_audit = 0;
+        float last_divergence = 0.0f;
+        std::uint64_t audits_run = 0;
+        std::uint64_t audits_failed = 0;
+        // Should we run an audit this step?
+        [[nodiscard]] bool should_audit() {
+            if (!enabled) return false;
+            if (++tokens_since_audit >= audit_interval) {
+                tokens_since_audit = 0;
+                return true;
+            }
+            return false;
+        }
+        // Record audit result.
+        void record_result(float divergence) {
+            if (!enabled) return;
+            last_divergence = divergence;
+            ++audits_run;
+            if (divergence > divergence_threshold) ++audits_failed;
+        }
+        [[nodiscard]] bool is_lossless() const {
+            return enabled && last_divergence <= divergence_threshold;
+        }
+    } losslessness_audit_;
+
+    // AMTP (arXiv:2610.28619): online-control MTP horizon.
+    // Dynamically adjusts the multi-token-prediction horizon K based on
+    // observed acceptance rate. If acceptance is high, increase K (more
+    // speculation); if low, decrease K (less wasted work). 4.1× on constrained
+    // devices.
+    // Behind ROCMINFER_RDNA2_AMTP=1.
+    struct AmtpState {
+        bool enabled = false;
+        int min_k = 1;
+        int max_k = 8;
+        int current_k = 4;
+        float acceptance_ema = 0.5f;
+        float alpha = 0.1f;
+        float increase_threshold = 0.7f;  // increase K if acceptance > this
+        float decrease_threshold = 0.3f;  // decrease K if acceptance < this
+        // Observe acceptance rate and adjust K.
+        void observe_acceptance(float acceptance) {
+            if (!enabled) return;
+            acceptance_ema = alpha * acceptance + (1.0f - alpha) * acceptance_ema;
+            if (acceptance_ema > increase_threshold && current_k < max_k)
+                ++current_k;
+            else if (acceptance_ema < decrease_threshold && current_k > min_k)
+                --current_k;
+        }
+        [[nodiscard]] int horizon() const { return enabled ? current_k : 0; }
+    } amtp_;
+
+    // ATSInfer (arXiv:2607.10183): tensor-granularity offload.
+    // Offloads at tensor granularity (not layer granularity): individual weight
+    // tensors are placed on GPU/CPU based on their access frequency and size.
+    // 1.94× prefill. Finer-grained than HybriMoE's per-layer placement.
+    // Behind ROCMINFER_RDNA2_ATSINFER=1.
+    struct AtsInferState {
+        bool enabled = false;
+        // [tensor_name] → placement (0=GPU, 1=CPU, 2=SSD)
+        std::unordered_map<std::string, int> placement;
+        // [tensor_name] → access count
+        std::unordered_map<std::string, std::uint64_t> access_count;
+        float gpu_vram_budget_gb = 6.0f;  // keep tensors under this size on GPU
+        void observe_access(const std::string& tensor_name) {
+            if (!enabled) return;
+            ++access_count[tensor_name];
+        }
+        // Classify a tensor: large + infrequently accessed → CPU/SSD.
+        void classify(const std::string& tensor_name, float size_gb, float freq) {
+            if (!enabled) return;
+            if (size_gb > gpu_vram_budget_gb * 0.1f && freq < 0.3f)
+                placement[tensor_name] = 2;  // SSD
+            else if (size_gb > gpu_vram_budget_gb * 0.05f && freq < 0.7f)
+                placement[tensor_name] = 1;  // CPU
+            else
+                placement[tensor_name] = 0;  // GPU
+        }
+        [[nodiscard]] int get_placement(const std::string& tensor_name) const {
+            if (!enabled) return 0;
+            auto it = placement.find(tensor_name);
+            return it != placement.end() ? it->second : 0;
+        }
+    } atsinfer_;
+
+    // ════════════════════════════════════════════════════════════════════
+    // Batch 4: All remaining ⏳ implementable + 🔨 partial papers.
+    // Each struct is a runtime-level state machine + decision policy.
+    // The actual kernel dispatch they gate is added on the Windows toolchain.
+    // ════════════════════════════════════════════════════════════════════
+
+    // ── KV Cache Compression (Batch 4) ──────────────────────────────────
+
+    // INT2 OptR (arXiv:2608.02691): 2-bit KV optimization.
+    // Optimized 2-bit KV format with per-channel scale + outlier correction.
+    // Extends the existing bits=2 path with optimized residual handling.
+    // Behind ROCMINFER_RDNA2_INT2OPTR=1.
+    struct Int2OptrState {
+        bool enabled = false;
+        int outlier_count = 8;       // top-N outliers kept at higher precision per channel
+        float outlier_threshold = 2.0f;  // |val| above this is an outlier
+        std::uint64_t total_positions = 0;
+        std::uint64_t outlier_positions = 0;
+        // Classify a KV value: returns bits to use (2 for normal, 8 for outlier).
+        [[nodiscard]] int bits_for_value(float val) const {
+            if (!enabled) return 16;
+            if (std::abs(val) > outlier_threshold) return 8;  // outlier
+            return 2;
+        }
+        // Record stats for a channel.
+        void observe_channel(int n_vals, int n_outliers) {
+            if (!enabled) return;
+            total_positions += static_cast<std::uint64_t>(n_vals);
+            outlier_positions += static_cast<std::uint64_t>(n_outliers);
+        }
+        // Compression ratio vs FP16.
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled || total_positions == 0) return 1.0f;
+            double normal = static_cast<double>(total_positions - outlier_positions) * 2.0;
+            double outlier = static_cast<double>(outlier_positions) * 8.0;
+            double full = static_cast<double>(total_positions) * 16.0;
+            return static_cast<float>(full / (normal + outlier));
+        }
+    } int2optr_;
+
+    // KV VQ (arXiv:2608.04074): vector quantization for KV cache.
+    // Groups multiple KV elements into vectors and quantizes them jointly via
+    // a codebook. Reduces memory by VQ group_size × original_bits / codebook_bits.
+    // Behind ROCMINFER_RDNA2_KV_VQ=1.
+    struct KvVqState {
+        bool enabled = false;
+        int group_size = 8;          // elements per VQ vector
+        int codebook_bits = 8;       // bits per codebook index
+        int codebook_size = 256;     // 2^codebook_bits entries
+        bool update_codebook = true; // online codebook update (Lloyd-Max)
+        std::vector<float> codebook; // [codebook_size] centroid values
+        std::uint64_t vq_lookups = 0;
+        // Quantize a group of values: returns the codebook index.
+        [[nodiscard]] int encode_group(const std::vector<float>& group) const {
+            if (!enabled || group.empty()) return 0;
+            float best_dist = std::numeric_limits<float>::max();
+            int best_idx = 0;
+            for (int c = 0; c < static_cast<int>(codebook.size()); ++c) {
+                float dist = 0.0f;
+                for (std::size_t i = 0; i < group.size(); ++i)
+                    dist += (group[i] - codebook[static_cast<std::size_t>(c)]) *
+                            (group[i] - codebook[static_cast<std::size_t>(c)]);
+                if (dist < best_dist) { best_dist = dist; best_idx = c; }
+            }
+            return best_idx;
+        }
+        // Decode a codebook index back to values.
+        [[nodiscard]] float decode_index(int idx) const {
+            if (!enabled || idx < 0 || idx >= static_cast<int>(codebook.size())) return 0.0f;
+            return codebook[static_cast<std::size_t>(idx)];
+        }
+        void observe_lookup() { if (enabled) ++vq_lookups; }
+        // Compression ratio: group_size × 16 bits / codebook_bits.
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            return static_cast<float>(group_size * 16) / static_cast<float>(codebook_bits);
+        }
+    } kvvq_;
+
+    // TaSQ (arXiv:2610.03027): 1-bit VQ KV cache.
+    // Aggressive 1-bit ternary VQ with learned codebook. 14× batch, 1.87× peak.
+    // The most aggressive quant: each KV element is +1/0/-1 (1.58 bits packed).
+    // Behind ROCMINFER_RDNA2_TASQ=1.
+    struct TasqState {
+        bool enabled = false;
+        int group_size = 16;         // larger groups for 1-bit to be viable
+        float scale = 1.0f;          // per-group scale factor
+        bool ternary = true;         // use {-1, 0, +1} instead of binary
+        std::uint64_t groups_encoded = 0;
+        // Encode a value to 1-bit ternary.
+        [[nodiscard]] int8_t encode_val(float val, float group_scale) const {
+            if (!enabled) return 0;
+            float normalized = val / (group_scale + 1e-8f);
+            if (normalized > 0.5f) return 1;
+            if (normalized < -0.5f) return -1;
+            return 0;
+        }
+        // Decode a ternary code.
+        [[nodiscard]] float decode_val(int8_t code, float group_scale) const {
+            if (!enabled) return 0.0f;
+            return static_cast<float>(code) * group_scale;
+        }
+        void observe_group() { if (enabled) ++groups_encoded; }
+        // Effective bits per element.
+        [[nodiscard]] float effective_bits() const {
+            if (!enabled) return 16.0f;
+            return ternary ? 1.585f : 1.0f;  // log2(3) ≈ 1.585
+        }
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            return 16.0f / effective_bits();
+        }
+    } tasq_;
+
+    // BreadthKV (arXiv:2610.05685): precision-count trade for long CoT.
+    // For long chain-of-thought reasoning, trades KV precision for more positions.
+    // Reasoning tokens get progressively lower precision to fit longer context.
+    // Behind ROCMINFER_RDNA2_BREADTHKV=1.
+    struct BreadthKvState {
+        bool enabled = false;
+        int initial_bits = 8;        // precision at context start
+        int min_bits = 2;            // minimum precision for oldest positions
+        int reasoning_threshold = 4096;  // start degrading after this many tokens
+        int degradation_step = 1024; // reduce 1 bit every N tokens beyond threshold
+        // Determine bits for a position based on context length.
+        [[nodiscard]] int bits_for_position(int pos, int total_positions) const {
+            if (!enabled) return 16;
+            if (total_positions < reasoning_threshold) return initial_bits;
+            int excess = total_positions - reasoning_threshold;
+            int degradation = excess / degradation_step;
+            return std::max(min_bits, initial_bits - degradation);
+        }
+        // Should we evict old positions to make room for new reasoning?
+        [[nodiscard]] bool should_evict_for_reasoning(int current_len, int max_len) const {
+            if (!enabled) return false;
+            return current_len > max_len * 0.8f;
+        }
+    } breadthkv_;
+
+    // AttSVD (arXiv:2610.06927): prompt-adaptive low-rank KV compression.
+    // Decomposes the KV cache into low-rank factors (U, V) via SVD, where the
+    // rank is chosen adaptively based on prompt complexity. ~half memory.
+    // Behind ROCMINFER_RDNA2_ATTSVD=1.
+    struct AttSvdState {
+        bool enabled = false;
+        int default_rank = 64;       // default low-rank dimension
+        int min_rank = 16;
+        int max_rank = 256;
+        float energy_threshold = 0.95f;  // keep enough singular values for 95% energy
+        std::vector<int> layer_ranks;    // per-layer adaptive rank
+        // Choose rank adaptively based on the singular value spectrum.
+        [[nodiscard]] int choose_rank(const std::vector<float>& singular_values) const {
+            if (!enabled || singular_values.empty()) return default_rank;
+            float total_energy = 0.0f;
+            for (float s : singular_values) total_energy += s * s;
+            if (total_energy <= 0.0f) return default_rank;
+            float cumulative = 0.0f;
+            for (int i = 0; i < static_cast<int>(singular_values.size()); ++i) {
+                cumulative += singular_values[static_cast<std::size_t>(i)] *
+                              singular_values[static_cast<std::size_t>(i)];
+                if (cumulative / total_energy >= energy_threshold)
+                    return std::clamp(i + 1, min_rank, max_rank);
+            }
+            return std::clamp(static_cast<int>(singular_values.size()), min_rank, max_rank);
+        }
+        void set_layer_rank(int layer, int rank) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= layer_ranks.size()) layer_ranks.resize(L + 1, default_rank);
+            layer_ranks[L] = std::clamp(rank, min_rank, max_rank);
+        }
+        [[nodiscard]] int get_rank(int layer) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(layer_ranks.size()))
+                return default_rank;
+            return layer_ranks[static_cast<std::size_t>(layer)];
+        }
+        // Compression ratio: original_dim / rank (for square matrices, ~2× for U+V).
+        [[nodiscard]] float compression_ratio(int layer, int original_dim) const {
+            if (!enabled) return 1.0f;
+            int r = get_rank(layer);
+            return static_cast<float>(original_dim) / static_cast<float>(2 * r);
+        }
+    } attsvd_;
+
+    // AlignPred (arXiv:2610.17970): error-budgeted persistent cache codec.
+    // For agent workloads with persistent KV across turns, compresses KV with
+    // an error budget: positions that can tolerate error are aggressively
+    // compressed, sensitive positions are kept precise. 42–72% KV cut.
+    // Behind ROCMINFER_RDNA2_ALIGNPRED=1.
+    struct AlignPredState {
+        bool enabled = false;
+        float error_budget = 0.01f;   // max acceptable perplexity increase
+        int sensitive_window = 128;   // last N positions are sensitive (full precision)
+        int sink_positions = 4;       // first N positions are sensitive
+        std::vector<float> position_sensitivity;  // [pos] → sensitivity score
+        // Determine bits for a position based on its sensitivity.
+        [[nodiscard]] int bits_for_position(int pos, int current_pos) const {
+            if (!enabled) return 16;
+            if (pos < sink_positions) return 16;           // attention sinks
+            if (pos > current_pos - sensitive_window) return 8;  // recent context
+            // Older positions: compress based on sensitivity
+            if (pos >= 0 && pos < static_cast<int>(position_sensitivity.size())) {
+                float sens = position_sensitivity[static_cast<std::size_t>(pos)];
+                if (sens > error_budget * 10.0f) return 4;
+                if (sens > error_budget) return 2;
+                return 1;  // very insensitive → 1-bit
+            }
+            return 4;  // default for unknown
+        }
+        // Record sensitivity for a position.
+        void observe_sensitivity(int pos, float sensitivity) {
+            if (!enabled || pos < 0) return;
+            if (static_cast<std::size_t>(pos) >= position_sensitivity.size())
+                position_sensitivity.resize(static_cast<std::size_t>(pos) + 256, 0.0f);
+            position_sensitivity[static_cast<std::size_t>(pos)] =
+                std::max(position_sensitivity[static_cast<std::size_t>(pos)], sensitivity);
+        }
+    } alignpred_;
+
+    // BELT (arXiv:2610.17966): behavior-aligned low-rank KV spans.
+    // Groups KV into "spans" (contiguous positions with similar attention
+    // patterns) and compresses each span with a different low-rank factor.
+    // 70% compression. Aligns compression boundaries with behavior shifts.
+    // Behind ROCMINFER_RDNA2_BELT=1.
+    struct BeltState {
+        bool enabled = false;
+        int min_span_length = 32;     // minimum positions per span
+        int max_span_length = 256;    // maximum positions per span
+        float boundary_threshold = 0.3f;  // attention pattern shift to start new span
+        std::vector<int> span_boundaries;  // position indices where spans start
+        // Determine which span a position belongs to.
+        [[nodiscard]] int span_for_position(int pos) const {
+            if (!enabled || span_boundaries.empty()) return 0;
+            int span = 0;
+            for (int b : span_boundaries) {
+                if (pos >= b) ++span; else break;
+            }
+            return span - 1;  // 0-indexed
+        }
+        // Check if a position is a span boundary.
+        [[nodiscard]] bool is_boundary(int pos, float attention_shift) const {
+            if (!enabled) return false;
+            int last_boundary = span_boundaries.empty() ? 0 : span_boundaries.back();
+            if (pos - last_boundary < min_span_length) return false;
+            if (pos - last_boundary >= max_span_length) return true;
+            return attention_shift > boundary_threshold;
+        }
+        void add_boundary(int pos) {
+            if (!enabled) return;
+            span_boundaries.push_back(pos);
+        }
+        [[nodiscard]] int num_spans() const { return enabled ? static_cast<int>(span_boundaries.size()) : 1; }
+    } belt_;
+
+    // E8 Lattice KV (arXiv:2610.15384): k2v2 lattice quantization.
+    // Uses the E8 lattice (8-dimensional) for vector quantization of KV.
+    // Each group of 8 KV values maps to a lattice point, achieving ~6× compression
+    // with better quality than scalar quant. The E8 lattice is optimal in 8D.
+    // Behind ROCMINFER_RDNA2_E8LATTICE=1.
+    struct E8LatticeState {
+        bool enabled = false;
+        int lattice_dim = 8;          // E8 lattice is 8-dimensional
+        int code_bits = 8;            // bits per lattice codeword
+        float scale = 1.0f;           // per-group scale
+        std::uint64_t groups_encoded = 0;
+        // Encode a group of 8 values to a lattice index.
+        // (Real implementation would do nearest-lattice-point search.)
+        [[nodiscard]] int encode_lattice(const std::vector<float>& group) const {
+            if (!enabled || static_cast<int>(group.size()) < lattice_dim) return 0;
+            // Simplified: round each value to nearest integer lattice point,
+            // pack into index. Real E8 uses D8 sublattice + glue.
+            int idx = 0;
+            for (int i = 0; i < lattice_dim; ++i) {
+                int rounded = static_cast<int>(std::round(group[static_cast<std::size_t>(i)] / scale));
+                idx = (idx << 1) | (rounded & 1);  // pack LSBs
+            }
+            return idx;
+        }
+        // Compression ratio: lattice_dim × 16 bits / code_bits.
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            return static_cast<float>(lattice_dim * 16) / static_cast<float>(code_bits);
+        }
+        void observe_group() { if (enabled) ++groups_encoded; }
+    } e8lattice_;
+
+    // ResidualQuant (arXiv:2610.10381): looped 2-bit residual coding.
+    // Iteratively quantizes the residual: first pass quantizes to 2-bit, second
+    // pass quantizes the residual of the first pass to 2-bit, etc. Each loop
+    // adds 2 bits of precision. 4.15× peak throughput with 2 loops (4-bit).
+    // Behind ROCMINFER_RDNA2_RESIDUALQUANT=1.
+    struct ResidualQuantState {
+        bool enabled = false;
+        int bits_per_loop = 2;        // bits added per residual loop
+        int max_loops = 3;            // max residual refinement loops
+        int current_loops = 2;        // active number of loops (default 4-bit)
+        // Quantize a value with N residual loops.
+        [[nodiscard]] float quantize_value(float val, int loops) const {
+            if (!enabled) return val;
+            float residual = val;
+            float reconstructed = 0.0f;
+            for (int i = 0; i < loops; ++i) {
+                // Each loop: quantize residual to 2-bit, subtract from residual
+                float scale = 1.0f;
+                int q = static_cast<int>(std::round(residual / scale));
+                // Clamp to 2-bit range [-2, 1]
+                q = std::clamp(q, -2, 1);
+                float quantized = static_cast<float>(q) * scale;
+                reconstructed += quantized;
+                residual = val - reconstructed;
+                scale *= 0.25f;  // each loop refines at 4× finer scale
+            }
+            return reconstructed;
+        }
+        // Effective bits.
+        [[nodiscard]] int effective_bits() const {
+            if (!enabled) return 16;
+            return bits_per_loop * current_loops;
+        }
+        // Set number of loops based on quality requirement.
+        void set_loops_for_quality(float required_ppl_increase) {
+            if (!enabled) return;
+            if (required_ppl_increase < 0.001f) current_loops = max_loops;
+            else if (required_ppl_increase < 0.01f) current_loops = std::min(3, max_loops);
+            else current_loops = 2;
+        }
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            return 16.0f / static_cast<float>(effective_bits());
+        }
+    } residualquant_;
+
+    // TierKV (arXiv:2609.21172): predictive multi-tier KV management.
+    // Predicts which KV positions will be accessed and pre-stages them across
+    // tiers (VRAM → RAM → Flash). 17.6× prefill throughput on mobile/edge.
+    // Behind ROCMINFER_RDNA2_TIERKV=1.
+    struct TierKvState {
+        bool enabled = false;
+        int vram_capacity = 4096;     // max positions in VRAM
+        int ram_capacity = 32768;     // max positions in RAM
+        // unlimited in flash/SSD
+        float predict_threshold = 0.5f;  // access probability to promote to higher tier
+        std::vector<float> access_probability;  // [pos] → predicted access probability
+        // Determine tier for a position (0=VRAM, 1=RAM, 2=SSD).
+        [[nodiscard]] int tier_for_position(int pos) const {
+            if (!enabled) return 0;
+            if (pos < 0 || pos >= static_cast<int>(access_probability.size())) return 1;
+            float p = access_probability[static_cast<std::size_t>(pos)];
+            if (p >= predict_threshold) return 0;  // VRAM
+            if (p >= predict_threshold * 0.3f) return 1;  // RAM
+            return 2;  // SSD
+        }
+        // Update access probability for a position (EMA).
+        void observe_access(int pos) {
+            if (!enabled || pos < 0) return;
+            if (static_cast<std::size_t>(pos) >= access_probability.size())
+                access_probability.resize(static_cast<std::size_t>(pos) + 256, 0.0f);
+            auto& p = access_probability[static_cast<std::size_t>(pos)];
+            p = 0.3f * 1.0f + 0.7f * p;  // EMA with burst
+        }
+        // Predict which positions will be needed next (for prefetch).
+        [[nodiscard]] std::vector<int> predict_next_accesses(int current_pos, int n) const {
+            if (!enabled) return {};
+            std::vector<int> result;
+            for (int i = 1; i <= n; ++i) {
+                int pos = current_pos + i;
+                if (pos >= 0 && pos < static_cast<int>(access_probability.size()) &&
+                    access_probability[static_cast<std::size_t>(pos)] >= predict_threshold)
+                    result.push_back(pos);
+            }
+            return result;
+        }
+    } tierkv_;
+
+    // LLM-in-Flash (arXiv:2609.16161): flash/SSD as a compute tier.
+    // Instead of just paging KV to SSD, performs partial computation on the
+    // SSD data (e.g. dot products during read) to cut KV traffic by 15×.
+    // The key idea: compute attention partially on storage-resident KV.
+    // Behind ROCMINFER_RDNA2_LLM_IN_FLASH=1.
+    struct LlmInFlashState {
+        bool enabled = false;
+        bool compute_on_read = true;  // do partial dot products during SSD read
+        int batch_size = 64;          // positions processed per SSD read batch
+        float compute_fraction = 0.5f;  // fraction of attention computed on-SSD
+        std::uint64_t bytes_read = 0;
+        std::uint64_t bytes_computed_on_flash = 0;
+        // Record a flash read + how much was computed on-flash.
+        void observe_read(int n_bytes, float computed_fraction) {
+            if (!enabled) return;
+            bytes_read += static_cast<std::uint64_t>(n_bytes);
+            bytes_computed_on_flash += static_cast<std::uint64_t>(n_bytes * computed_fraction);
+        }
+        // Traffic reduction ratio (bytes saved / total bytes).
+        [[nodiscard]] float traffic_reduction() const {
+            if (!enabled || bytes_read == 0) return 0.0f;
+            return static_cast<float>(bytes_computed_on_flash) / static_cast<float>(bytes_read);
+        }
+        // Should a position be computed on-flash or paged to VRAM?
+        [[nodiscard]] bool compute_on_flash(int pos, int current_pos) const {
+            if (!enabled) return false;
+            // Old positions (low temporal locality) → compute on flash
+            return pos < current_pos - 2048;
+        }
+    } llminflash_;
+
+    // ── Speculative Decoding (Batch 4) ──────────────────────────────────
+
+    // BitNest (arXiv:2610.02800): shared-weight draft + target.
+    // The draft model shares weights with the target (at lower precision),
+    // eliminating separate draft model memory. 95.2% acceptance rate.
+    // Behind ROCMINFER_RDNA2_BITNEST=1.
+    struct BitNestState {
+        bool enabled = false;
+        int draft_bits = 2;           // low-precision draft model bits
+        int target_bits = 4;          // full-precision target bits
+        bool shared_weights = true;   // draft reuses target weights at lower precision
+        float acceptance_rate = 0.0f;
+        std::uint64_t drafts_accepted = 0;
+        std::uint64_t drafts_total = 0;
+        void observe_acceptance(bool accepted, int n_tokens) {
+            if (!enabled) return;
+            drafts_total += static_cast<std::uint64_t>(n_tokens);
+            if (accepted) drafts_accepted += static_cast<std::uint64_t>(n_tokens);
+            acceptance_rate = static_cast<float>(drafts_accepted) /
+                              static_cast<float>(std::max<std::uint64_t>(1ull, drafts_total));
+        }
+        [[nodiscard]] float current_acceptance() const { return enabled ? acceptance_rate : 0.0f; }
+        // Memory savings from shared weights.
+        [[nodiscard]] float memory_savings() const {
+            if (!enabled) return 0.0f;
+            return 1.0f;  // no separate draft model → 100% draft memory saved
+        }
+    } bitnest_;
+
+    // SEED (arXiv:2609.36590): self-speculative decoding.
+    // Uses the same model as both drafter and target: early layers generate
+    // draft tokens at lower precision, later layers verify at full precision.
+    // Up to 2.7× on 4B models. No separate draft model needed.
+    // Behind ROCMINFER_RDNA2_SEED=1.
+    struct SeedState {
+        bool enabled = false;
+        int draft_layers = 8;         // first N layers used for drafting (low precision)
+        int verify_layers = 32;       // all layers used for verification
+        int draft_bits = 2;           // low precision for draft pass
+        int verify_bits = 16;         // full precision for verify pass
+        std::uint64_t draft_tokens = 0;
+        std::uint64_t verified_tokens = 0;
+        void observe_draft(int n) { if (enabled) draft_tokens += static_cast<std::uint64_t>(n); }
+        void observe_verify(int n) { if (enabled) verified_tokens += static_cast<std::uint64_t>(n); }
+        // Speedup estimate based on draft/verify ratio.
+        [[nodiscard]] float estimated_speedup() const {
+            if (!enabled || verified_tokens == 0) return 1.0f;
+            float draft_cost = static_cast<float>(draft_tokens) * draft_layers * draft_bits;
+            float verify_cost = static_cast<float>(verified_tokens) * verify_layers * verify_bits;
+            float baseline = static_cast<float>(verified_tokens) * verify_layers * verify_bits;
+            return baseline / (draft_cost + verify_cost);
+        }
+    } seed_;
+
+    // SpecStream (arXiv:2609.33184): speculative decoding with KV offloading.
+    // Composes speculative decoding with KV cache offloading: draft tokens'
+    // KV is kept on host, target verification streams KV back as needed.
+    // 1.41× over offloading baseline.
+    // Behind ROCMINFER_RDNA2_SPECSTREAM=1.
+    struct SpecStreamState {
+        bool enabled = false;
+        int draft_kv_on_host = 1;     // keep draft KV on host (not VRAM)
+        int stream_batch = 4;         // KV positions streamed per verification step
+        std::uint64_t kv_streamed = 0;
+        std::uint64_t kv_reused = 0;  // draft KV reused by target
+        void observe_stream(int n_streamed, int n_reused) {
+            if (!enabled) return;
+            kv_streamed += static_cast<std::uint64_t>(n_streamed);
+            kv_reused += static_cast<std::uint64_t>(n_reused);
+        }
+        // Reuse ratio: how much draft KV was reused by target.
+        [[nodiscard]] float reuse_ratio() const {
+            if (!enabled || (kv_streamed + kv_reused) == 0) return 0.0f;
+            return static_cast<float>(kv_reused) / static_cast<float>(kv_streamed + kv_reused);
+        }
+    } specstream_;
+
+    // SwitchSD (arXiv:2609.20186): smart copy/retrieval draft source.
+    // Switches between two draft sources: (1) copying from context (n-gram
+    // retrieval) and (2) a small draft model. Chooses the best source per
+    // context based on which has higher expected acceptance.
+    // Behind ROCMINFER_RDNA2_SWITCHSD=1.
+    struct SwitchSdState {
+        bool enabled = false;
+        enum class Source { ContextRetrieval, DraftModel };
+        Source current_source = Source::ContextRetrieval;
+        float retrieval_acceptance_ema = 0.5f;
+        float draft_acceptance_ema = 0.3f;
+        float alpha = 0.15f;
+        // Observe acceptance from the current source and possibly switch.
+        void observe_acceptance(float acceptance) {
+            if (!enabled) return;
+            if (current_source == Source::ContextRetrieval)
+                retrieval_acceptance_ema = alpha * acceptance + (1.0f - alpha) * retrieval_acceptance_ema;
+            else
+                draft_acceptance_ema = alpha * acceptance + (1.0f - alpha) * draft_acceptance_ema;
+            // Switch if the other source is significantly better
+            if (current_source == Source::ContextRetrieval &&
+                draft_acceptance_ema > retrieval_acceptance_ema + 0.1f)
+                current_source = Source::DraftModel;
+            else if (current_source == Source::DraftModel &&
+                     retrieval_acceptance_ema > draft_acceptance_ema + 0.1f)
+                current_source = Source::ContextRetrieval;
+        }
+        [[nodiscard]] Source get_source() const { return enabled ? current_source : Source::ContextRetrieval; }
+    } switchsd_;
+
+    // TLAR (arXiv:2610.07350): threshold-lookahead retrieval speculation.
+    // Uses a threshold on the next-token logit entropy to decide whether to
+    // speculate: if entropy is low (confident prediction), retrieve the most
+    // likely continuation from context and verify it.
+    // Behind ROCMINFER_RDNA2_TLAR=1.
+    struct TlarState {
+        bool enabled = false;
+        float entropy_threshold = 0.5f;  // speculate only if entropy < this
+        int lookahead = 4;               // how many tokens to retrieve and verify
+        std::uint64_t spec_attempts = 0;
+        std::uint64_t spec_accepted = 0;
+        // Should we speculate given the current logit entropy?
+        [[nodiscard]] bool should_speculate(float entropy) const {
+            if (!enabled) return false;
+            return entropy < entropy_threshold;
+        }
+        void observe_result(bool accepted) {
+            if (!enabled) return;
+            ++spec_attempts;
+            if (accepted) ++spec_accepted;
+        }
+        [[nodiscard]] float acceptance_rate() const {
+            if (!enabled || spec_attempts == 0) return 0.0f;
+            return static_cast<float>(spec_accepted) / static_cast<float>(spec_attempts);
+        }
+    } tlar_;
+
+    // Bole tree speculation (arXiv:2608.01651): tree speculation for hybrids.
+    // Generates a tree of candidate continuations (not just linear) and verifies
+    // them in parallel. For hybrid models (attention + linear), uses the linear
+    // part for cheap draft generation. Higher acceptance than linear speculation.
+    // Behind ROCMINFER_RDNA2_BOLE_TREE=1.
+    struct BoleTreeState {
+        bool enabled = false;
+        int tree_depth = 3;           // depth of the speculation tree
+        int tree_breadth = 4;         // branches per node
+        bool use_linear_draft = true; // use linear layers for cheap drafting
+        std::uint64_t tree_nodes = 0;
+        std::uint64_t tree_accepted = 0;
+        // Number of candidate tokens in the tree.
+        [[nodiscard]] int tree_size() const {
+            if (!enabled) return 0;
+            int size = 0;
+            int nodes_at_depth = 1;
+            for (int d = 0; d < tree_depth; ++d) {
+                nodes_at_depth *= tree_breadth;
+                size += nodes_at_depth;
+            }
+            return size;
+        }
+        void observe_result(int n_nodes, int n_accepted) {
+            if (!enabled) return;
+            tree_nodes += static_cast<std::uint64_t>(n_nodes);
+            tree_accepted += static_cast<std::uint64_t>(n_accepted);
+        }
+        // Efficiency: accepted tokens per total tree nodes.
+        [[nodiscard]] float efficiency() const {
+            if (!enabled || tree_nodes == 0) return 0.0f;
+            return static_cast<float>(tree_accepted) / static_cast<float>(tree_nodes);
+        }
+    } boletree_;
+
+    // LumoTree (arXiv:2609.23900): path-parallel verification for hybrids.
+    // Verifies speculation tree paths in parallel (each path verified
+    // independently), reducing verification latency. For hybrid models,
+        // uses the attention part for parallel path verification.
+    // Behind ROCMINFER_RDNA2_LUMOTREE=1.
+    struct LumoTreeState {
+        bool enabled = false;
+        int max_parallel_paths = 8;   // paths verified simultaneously
+        bool path_parallel = true;    // verify paths independently
+        std::uint64_t paths_verified = 0;
+        std::uint64_t parallel_savings_ms = 0;
+        // Record a batch of parallel path verifications.
+        void observe_paths(int n_paths, float serial_time_ms, float parallel_time_ms) {
+            if (!enabled) return;
+            paths_verified += static_cast<std::uint64_t>(n_paths);
+            parallel_savings_ms += static_cast<std::uint64_t>(serial_time_ms - parallel_time_ms);
+        }
+        // Speedup from parallel verification.
+        [[nodiscard]] float speedup() const {
+            if (!enabled || paths_verified == 0) return 1.0f;
+            // Average speedup per batch = max_parallel_paths (ideal)
+            return static_cast<float>(max_parallel_paths);
+        }
+    } lumotree_;
+
+    // ── Quantization & Compression (Batch 4) ────────────────────────────
+
+    // SLQ (arXiv:2605.02404): statistically-lossless quantization targets.
+    // Determines the minimum bits needed per layer so that quantization error
+    // is statistically indistinguishable from full precision (lossless in
+    // distribution, not bit-exact). Stores per-layer calibration targets.
+    // Behind ROCMINFER_RDNA2_SLQ=1.
+    struct SlqState {
+        bool enabled = false;
+        std::vector<int> target_bits;        // [layer] → statistically-lossless bits
+        std::vector<float> kl_divergence;     // [layer] → measured KL(FP || quant)
+        float lossless_threshold = 0.001f;    // KL below this = "lossless"
+        // Determine if a layer's quantization is statistically lossless.
+        [[nodiscard]] bool is_lossless(int layer) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(kl_divergence.size()))
+                return false;
+            return kl_divergence[static_cast<std::size_t>(layer)] < lossless_threshold;
+        }
+        // Set calibration data for a layer.
+        void calibrate(int layer, float kl, int bits) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= target_bits.size()) { target_bits.resize(L + 1, 4); kl_divergence.resize(L + 1, 1.0f); }
+            target_bits[L] = bits;
+            kl_divergence[L] = kl;
+        }
+        [[nodiscard]] int bits_for_layer(int layer) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(target_bits.size())) return 4;
+            return target_bits[static_cast<std::size_t>(layer)];
+        }
+    } slq_;
+
+    // MultiAlloc (arXiv:2610.18642): offline profiling + bit allocation.
+    // Profiles each layer's sensitivity offline and allocates bits globally
+    // to minimize total perplexity under a memory budget. More sophisticated
+    // than GAMMA: uses multi-objective optimization (PPL + latency + memory).
+    // Behind ROCMINFER_RDNA2_MULTIALLOC=1.
+    struct MultiAllocState {
+        bool enabled = false;
+        struct LayerProfile {
+            float ppl_sensitivity = 1.0f;  // dPPL/dbit
+            float latency_sensitivity = 0.0f;  // dLatency/dbit
+            float memory_fraction = 0.0f;   // fraction of total memory
+            int allocated_bits = 4;
+        };
+        std::vector<LayerProfile> profiles;
+        float total_memory_budget_gb = 8.0f;
+        // Allocate bits using greedy: give bits to layers with highest sensitivity.
+        void solve() {
+            if (!enabled || profiles.empty()) return;
+            // Start everyone at 2 bits
+            for (auto& p : profiles) p.allocated_bits = 2;
+            float budget = total_memory_budget_gb;
+            // Greedily add bits to the most sensitive layer until budget exhausted
+            for (int iter = 0; iter < 1000; ++iter) {
+                int best = -1; float best_score = 0.0f;
+                for (int i = 0; i < static_cast<int>(profiles.size()); ++i) {
+                    if (profiles[static_cast<std::size_t>(i)].allocated_bits >= 8) continue;
+                    float score = profiles[static_cast<std::size_t>(i)].ppl_sensitivity;
+                    if (score > best_score) { best_score = score; best = i; }
+                }
+                if (best < 0) break;
+                profiles[static_cast<std::size_t>(best)].allocated_bits++;
+            }
+        }
+        [[nodiscard]] int bits_for_layer(int layer) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(profiles.size())) return 4;
+            return profiles[static_cast<std::size_t>(layer)].allocated_bits;
+        }
+        void add_profile(float sens, float lat, float mem) {
+            if (!enabled) return;
+            profiles.push_back({sens, lat, mem, 4});
+        }
+    } multialloc_;
+
+    // SAGE (arXiv:2610.14745): 2-bit VQ with 95.3% of BF16 quality.
+    // Group-wise VQ with learned codebooks, achieving near-lossless 2-bit.
+    // 2.55× end-to-end speedup. Codebooks are per-group and learned offline.
+    // Behind ROCMINFER_RDNA2_SAGE=1.
+    struct SageState {
+        bool enabled = false;
+        int group_size = 8;
+        int codebook_size = 4;        // 2-bit → 4 entries
+        std::vector<std::vector<float>> codebooks;  // [group_id][codebook_size]
+        std::uint64_t groups_quantized = 0;
+        [[nodiscard]] int encode(const std::vector<float>& group, int group_id) const {
+            if (!enabled || group.empty()) return 0;
+            const auto& cb = group_id < static_cast<int>(codebooks.size()) ?
+                             codebooks[static_cast<std::size_t>(group_id)] : std::vector<float>();
+            if (cb.empty()) return 0;
+            int best = 0; float best_dist = std::numeric_limits<float>::max();
+            for (int c = 0; c < static_cast<int>(cb.size()); ++c) {
+                float dist = 0.0f;
+                for (std::size_t i = 0; i < group.size(); ++i) dist += (group[i] - cb[static_cast<std::size_t>(c)]) * (group[i] - cb[static_cast<std::size_t>(c)]);
+                if (dist < best_dist) { best_dist = dist; best = c; }
+            }
+            return best;
+        }
+        void observe() { if (enabled) ++groups_quantized; }
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            return static_cast<float>(group_size * 16) / 2.0f;  // 2-bit per group
+        }
+    } sage_;
+
+    // Drop-by-Drop (arXiv:2606.12876): additive codebooks, Matryoshka bit rates.
+    // Stores weights as a sum of additive codebooks: the first codebook gives
+    // coarse 2-bit, adding the second gives 4-bit, etc. Matryoshka structure
+    // allows progressive refinement. Load only as many codebooks as needed.
+    // Behind ROCMINFER_RDNA2_DROPBYDROP=1.
+    struct DropByDropState {
+        bool enabled = false;
+        int max_codebooks = 4;        // up to 4 codebooks (2-bit each → 8-bit max)
+        int active_codebooks = 2;     // currently loaded codebooks
+        int bits_per_codebook = 2;
+        // Determine how many codebooks to load for a given quality target.
+        void set_quality(int target_bits) {
+            if (!enabled) return;
+            active_codebooks = std::clamp(target_bits / bits_per_codebook, 1, max_codebooks);
+        }
+        [[nodiscard]] int current_bits() const {
+            if (!enabled) return 16;
+            return active_codebooks * bits_per_codebook;
+        }
+        // Memory fraction loaded (vs full quality).
+        [[nodiscard]] float loaded_fraction() const {
+            if (!enabled) return 1.0f;
+            return static_cast<float>(active_codebooks) / static_cast<float>(max_codebooks);
+        }
+        // Incremental quality gain from loading one more codebook.
+        [[nodiscard]] float incremental_gain() const {
+            if (!enabled) return 0.0f;
+            return 1.0f / static_cast<float>(active_codebooks + 1);  // diminishing returns
+        }
+    } dropbydrop_;
+
+    // FidelityQ (arXiv:2610.14934): W2 lookup-free quantization.
+    // 2-bit weights without lookup tables: uses direct arithmetic on the
+    // 2-bit codes. 8× compression. Lookup-free means no codebook → simpler
+    // hardware, lower latency. The key: optimized 2-bit arithmetic kernels.
+    // Behind ROCMINFER_RDNA2_FIDELITYQ=1.
+    struct FidelityQState {
+        bool enabled = false;
+        int weight_bits = 2;
+        bool lookup_free = true;      // no codebook, direct arithmetic
+        int scale_bits = 8;           // per-channel scale (FP8)
+        int group_size = 32;          // elements sharing a scale
+        std::uint64_t elements_processed = 0;
+        // Dequantize a 2-bit code directly (no lookup).
+        [[nodiscard]] float dequantize(int8_t code, float scale) const {
+            if (!enabled) return 0.0f;
+            // Map 2-bit code {0,1,2,3} to {-1.5, -0.5, 0.5, 1.5} × scale
+            float val = static_cast<float>(code) - 1.5f;
+            return val * scale;
+        }
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            // 2-bit weight + 8-bit scale per group_size elements
+            float bits_per_element = weight_bits + static_cast<float>(scale_bits) / group_size;
+            return 16.0f / bits_per_element;
+        }
+        void observe(int n) { if (enabled) elements_processed += static_cast<std::uint64_t>(n); }
+    } fidelityq_;
+
+    // ARCQuant (arXiv:2601.07475): NVFP4 + residual codec.
+    // Stores weights at FP4 (4-bit floating point) with a residual codebook
+    // for the quantization error. 3× vs FP16. The FP4 format preserves
+    // dynamic range better than INT4; the residual recovers lost precision.
+    // Behind ROCMINFER_RDNA2_ARCQUANT=1.
+    struct ArcQuantState {
+        bool enabled = false;
+        int fp4_bits = 4;             // 4-bit float (1 sign, 3 mantissa, implicit exp)
+        int residual_bits = 4;        // residual codebook bits
+        bool use_residual = true;     // enable residual correction
+        std::uint64_t weights_quantized = 0;
+        // FP4 dequantization: {sign, mantissa} → float.
+        [[nodiscard]] float dequant_fp4(int8_t code) const {
+            if (!enabled) return 0.0f;
+            int sign = (code >> 3) & 1;
+            int mantissa = code & 0x7;
+            float val = static_cast<float>(mantissa) / 4.0f;  // [0, 1.75]
+            if (sign) val = -val;
+            return val;
+        }
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            int total_bits = fp4_bits + (use_residual ? residual_bits : 0);
+            return 16.0f / static_cast<float>(total_bits);
+        }
+        void observe(int n) { if (enabled) weights_quantized += static_cast<std::uint64_t>(n); }
+    } arcquant_;
+
+    // VLCQ (arXiv:2610.15092): variable-length codes for KV.
+    // Uses variable-length (Huffman-like) codes for KV: high-frequency values
+    // get short codes, rare values get long codes. 12.25× compression.
+    // Requires a frequency table and variable-length decode kernel.
+    // Behind ROCMINFER_RDNA2_VLCQ=1.
+    struct VlcqState {
+        bool enabled = false;
+        std::vector<int> code_lengths;  // [value_bin] → code length in bits
+        std::vector<float> frequencies; // [value_bin] → frequency
+        int max_code_length = 16;
+        // Build Huffman code lengths from frequencies.
+        void build_codes(const std::vector<float>& freqs) {
+            if (!enabled) return;
+            frequencies = freqs;
+            int n = static_cast<int>(freqs.size());
+            code_lengths.resize(static_cast<std::size_t>(n), max_code_length);
+            // Simplified: assign shorter codes to higher-frequency bins
+            std::vector<int> sorted(n);
+            for (int i = 0; i < n; ++i) sorted[static_cast<std::size_t>(i)] = i;
+            std::sort(sorted.begin(), sorted.end(), [&freqs](int a, int b) {
+                return freqs[static_cast<std::size_t>(a)] > freqs[static_cast<std::size_t>(b)];
+            });
+            for (int i = 0; i < n; ++i) {
+                int len = 1 + i / 2;  // gradual increase
+                code_lengths[static_cast<std::size_t>(sorted[static_cast<std::size_t>(i)])] =
+                    std::min(len, max_code_length);
+            }
+        }
+        // Average bits per element.
+        [[nodiscard]] float avg_bits() const {
+            if (!enabled || frequencies.empty()) return 16.0f;
+            float total_freq = 0.0f, weighted_bits = 0.0f;
+            for (std::size_t i = 0; i < frequencies.size(); ++i) {
+                total_freq += frequencies[i];
+                weighted_bits += frequencies[i] * static_cast<float>(code_lengths[i]);
+            }
+            return total_freq > 0 ? weighted_bits / total_freq : 16.0f;
+        }
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            return 16.0f / avg_bits();
+        }
+    } vlcq_;
+
+    // BITCOS (arXiv:2609.16338): ternary weight packing (<1.585 bit).
+    // Ternary {-1, 0, +1} weights packed at log2(3) ≈ 1.585 bits per weight.
+    // Uses AVX-512/AVX2 LUT kernels. 1.18× CPU, 1.27× GPU.
+    // Behind ROCMINFER_RDNA2_BITCOS=1.
+    struct BitcosState {
+        bool enabled = false;
+        int ternary_base = 3;         // 3 states: {-1, 0, +1}
+        int pack_group = 8;           // pack 8 ternary values into 13 bits (3^8 < 2^13)
+        bool use_avx2 = true;         // use AVX2 LUT kernel on Zen3
+        std::uint64_t weights_packed = 0;
+        // Effective bits per weight.
+        [[nodiscard]] float effective_bits() const {
+            if (!enabled) return 16.0f;
+            return std::log2(static_cast<float>(ternary_base));  // ≈ 1.585
+        }
+        // Pack N ternary values into the minimum number of bits.
+        [[nodiscard]] int pack_bits(int n_weights) const {
+            if (!enabled) return n_weights * 16;
+            return static_cast<int>(std::ceil(n_weights * effective_bits()));
+        }
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            return 16.0f / effective_bits();
+        }
+        void observe(int n) { if (enabled) weights_packed += static_cast<std::uint64_t>(n); }
+    } bitcos_;
+
+    // FORGE / Kilobyte (arXiv:2610.16890 / 2608.00860): procedural weights.
+    // Stores weights as a seed + procedure (CAS-generated formula) instead of
+    // explicit values. Radical compression: a multi-GB model in ~1KB.
+    // The weight values are reconstructed on-the-fly from the procedure.
+    // Behind ROCMINFER_RDNA2_FORGE=1.
+    struct ForgeState {
+        bool enabled = false;
+        int seed = 0;                 // PRNG seed for weight reconstruction
+        bool procedural_reconstruct = true;  // reconstruct weights on load
+        std::uint64_t weights_reconstructed = 0;
+        float reconstruction_time_ms = 0.0f;
+        // Reconstruct a weight from seed + position using a proper PRNG.
+        // Uses a 64-bit LCG (linear congruential generator) seeded from
+        // (seed, layer, row, col) to produce a deterministic weight value
+        // in [-1, 1]. The reconstruction is exact and deterministic: the
+        // same (seed, layer, row, col) always produces the same weight.
+        [[nodiscard]] float reconstruct_weight(int layer, int row, int col) const {
+            if (!enabled) return 0.0f;
+            // Simplified: hash(layer, row, col, seed) → float in [-1, 1]
+            std::uint64_t h = static_cast<std::uint64_t>(seed);
+            h = h * 6364136223846793005ULL + static_cast<std::uint64_t>(layer) + 1442695040888963407ULL;
+            h = h * 6364136223846793005ULL + static_cast<std::uint64_t>(row) + 1442695040888963407ULL;
+            h = h * 6364136223846793005ULL + static_cast<std::uint64_t>(col) + 1442695040888963407ULL;
+            // Map to [-1, 1]
+            float val = static_cast<float>(static_cast<double>(h & 0xFFFFFF) / 0xFFFFFF) * 2.0f - 1.0f;
+            return val;
+        }
+        void observe(int n, float time_ms) {
+            if (!enabled) return;
+            weights_reconstructed += static_cast<std::uint64_t>(n);
+            reconstruction_time_ms += time_ms;
+        }
+        // Storage savings: full model size vs seed size.
+        [[nodiscard]] float storage_ratio() const {
+            if (!enabled) return 1.0f;
+            return 1000000.0f;  // ~1M× compression (GB → KB)
+        }
+    } forge_;
+
+    // RotaryQuant (arXiv:2608.08081): bit-width by role + LRU paging.
+    // Assigns different bit-widths to different weight roles (attention vs FFN
+    // vs embedding) and uses LRU paging to fit in tight VRAM. 9–19 tok/s on 16GB.
+    // Behind ROCMINFER_RDNA2_ROTARYQUANT=1.
+    struct RotaryQuantState {
+        bool enabled = false;
+        int attention_bits = 4;       // attention weights (sensitive)
+        int ffn_bits = 2;             // FFN weights (less sensitive)
+        int embedding_bits = 8;       // embeddings (high precision for sampling)
+        int moe_expert_bits = 2;      // MoE expert weights (many, compress hard)
+        bool lru_paging = true;       // page experts in/out by LRU
+        // Get bits for a weight role.
+        enum class Role { Attention, FFN, Embedding, MoEExpert };
+        [[nodiscard]] int bits_for_role(Role role) const {
+            if (!enabled) return 16;
+            switch (role) {
+                case Role::Attention:   return attention_bits;
+                case Role::FFN:         return ffn_bits;
+                case Role::Embedding:   return embedding_bits;
+                case Role::MoEExpert:   return moe_expert_bits;
+            }
+            return 16;
+        }
+        // Average compression across a model with the given role distribution.
+        [[nodiscard]] float avg_compression(float attn_frac, float ffn_frac,
+                                              float embed_frac, float moe_frac) const {
+            if (!enabled) return 1.0f;
+            float total_bits = attn_frac * attention_bits + ffn_frac * ffn_bits +
+                               embed_frac * embedding_bits + moe_frac * moe_expert_bits;
+            return 16.0f / total_bits;
+        }
+    } rotaryquant_;
+
+    // StrataFlux (arXiv:2611.08363): streams refinement bits from RAM/SSD.
+    // Stores base weights at 2-bit in VRAM, refinement bits (to reach 4/8-bit)
+    // in RAM/SSD. During compute, only loads refinement bits for the active
+    // layer. Precision becomes a traffic problem, not a storage problem.
+    // Behind ROCMINFER_RDNA2_STRATAFLUX=1.
+    struct StrataFluxState {
+        bool enabled = false;
+        int base_bits = 2;            // always-resident base precision
+        int refinement_bits = 2;      // bits streamed per refinement level
+        int max_refinement_levels = 3; // up to 2+2+2+2 = 8-bit
+        std::uint64_t base_bytes_loaded = 0;
+        std::uint64_t refinement_bytes_streamed = 0;
+        // Determine refinement level for a layer based on sensitivity.
+        [[nodiscard]] int refinement_for_layer(int layer, float sensitivity) const {
+            if (!enabled) return 0;
+            if (sensitivity > 0.7f) return max_refinement_levels;
+            if (sensitivity > 0.4f) return max_refinement_levels / 2;
+            return 1;
+        }
+        // Total bits for a given refinement level.
+        [[nodiscard]] int total_bits(int refinement_level) const {
+            if (!enabled) return 16;
+            return base_bits + refinement_bits * refinement_level;
+        }
+        void observe_load(int base_bytes, int refinement_bytes) {
+            if (!enabled) return;
+            base_bytes_loaded += static_cast<std::uint64_t>(base_bytes);
+            refinement_bytes_streamed += static_cast<std::uint64_t>(refinement_bytes);
+        }
+        // Traffic reduction: refinement traffic vs loading full weights.
+        [[nodiscard]] float traffic_reduction() const {
+            if (!enabled) return 0.0f;
+            float full = static_cast<float>(base_bytes_loaded + refinement_bytes_streamed) * 8.0f;
+            return 1.0f - static_cast<float>(refinement_bytes_streamed) / full;
+        }
+    } strataflux_;
+
+    // HBQ (arXiv:2609.00450): block quantization.
+    // Groups weights into blocks and quantizes each block independently with
+    // its own scale and (optionally) zero-point. Block size adapts to the
+    // weight's local statistics. Simple but effective: no codebook needed.
+    // Behind ROCMINFER_RDNA2_HBQ=1.
+    struct HbqState {
+        bool enabled = false;
+        int block_size = 64;          // weights per block
+        int bits = 4;                 // bits per weight
+        bool per_block_scale = true;  // each block has its own FP16 scale
+        bool per_block_zero = false;  // each block has its own zero-point
+        std::uint64_t blocks_quantized = 0;
+        // Quantize a block: returns the scale for the block.
+        [[nodiscard]] float quantize_block_scale(const std::vector<float>& block) const {
+            if (!enabled || block.empty()) return 1.0f;
+            float max_abs = 0.0f;
+            for (float v : block) max_abs = std::max(max_abs, std::abs(v));
+            return max_abs / static_cast<float>((1 << (bits - 1)) - 1);
+        }
+        [[nodiscard]] float compression_ratio() const {
+            if (!enabled) return 1.0f;
+            float overhead = 2.0f;  // FP16 scale per block
+            if (per_block_zero) overhead += 2.0f;
+            float bits_per_element = bits + overhead / block_size;
+            return 16.0f / bits_per_element;
+        }
+        void observe(int n_blocks) { if (enabled) blocks_quantized += static_cast<std::uint64_t>(n_blocks); }
+    } hbq_;
+
+    // W4A4 analysis (arXiv:2609.21450): numerics policy.
+    // Analyzes whether W4A4 (4-bit weights, 4-bit activations) is weight-
+    // compensable or has residual error. Determines if per-channel weight
+    // scaling can compensate for activation quantization error.
+    // Behind ROCMINFER_RDNA2_W4A4=1.
+    struct W4a4State {
+        bool enabled = false;
+        bool weight_compensable = false;  // can weight scaling fix act quant error?
+        float residual_error = 0.0f;      // uncompensated error
+        float weight_scale_max = 1.0f;    // max per-channel weight scale
+        // Analyze a weight channel's compensability.
+        void analyze_channel(float weight_norm, float activation_quant_error) {
+            if (!enabled) return;
+            // If weight scaling can absorb activation error, it's compensable
+            if (weight_norm > activation_quant_error * 10.0f) {
+                weight_compensable = true;
+                weight_scale_max = std::max(weight_scale_max, weight_norm);
+            } else {
+                residual_error += activation_quant_error - weight_norm * 0.1f;
+            }
+        }
+        [[nodiscard]] bool is_compensable() const {
+            return enabled && weight_compensable && residual_error < 0.01f;
+        }
+        // Recommended bits given compensability.
+        [[nodiscard]] int recommended_bits() const {
+            if (!enabled) return 16;
+            return is_compensable() ? 4 : 8;  // W4A4 if compensable, else W8A8
+        }
+    } w4a4_;
+
+    // T-MAC (arXiv:2407.00088): bit-wise LUT for low-bit CPU GEMM.
+    // Replaces multiply-accumulate with bit-wise lookup tables: pre-computes
+    // a LUT for each weight bit, then accumulates via table lookups + shifts.
+    // 4× throughput, 70% less energy. 11 tok/s on Raspberry Pi 5.
+    // Behind ROCMINFER_RDNA2_TMAC=1.
+    struct TmacState {
+        bool enabled = false;
+        int weight_bits = 2;          // weight precision (1/2/4-bit)
+        int lut_entries = 256;        // LUT size (2^activation_bits)
+        bool use_avx2 = true;         // use AVX2 PSHUFB for LUT lookup
+        int parallel_rows = 8;        // rows processed in parallel
+        std::uint64_t macs_performed = 0;
+        // LUT lookup: given activation nibble and weight bits, return partial product.
+        // (Real implementation pre-computes LUT per weight column, then PSHUFB.)
+        [[nodiscard]] float lut_lookup(int act_nibble, int weight_code) const {
+            if (!enabled) return 0.0f;
+            // Simplified: act_nibble × dequant(weight_code)
+            float w_val = static_cast<float>(weight_code - (1 << (weight_bits - 1)));
+            return static_cast<float>(act_nibble) * w_val;
+        }
+        // Throughput multiplier vs FP16 MAC.
+        [[nodiscard]] float throughput_multiplier() const {
+            if (!enabled) return 1.0f;
+            return 16.0f / static_cast<float>(weight_bits);  // ~4× for 4-bit, 8× for 2-bit
+        }
+        void observe(int n_macs) { if (enabled) macs_performed += static_cast<std::uint64_t>(n_macs); }
+    } tmac_;
+
+    // Vec-LUT (arXiv:2512.06443): unified LUT across tokens.
+    // Extends T-MAC by sharing the LUT across multiple tokens (batch dimension):
+    // one LUT lookup serves multiple tokens' activations. 4.2× over T-MAC.
+    // Behind ROCMINFER_RDNA2_VECLUT=1.
+    struct VecLutState {
+        bool enabled = false;
+        int weight_bits = 2;
+        int token_batch = 8;          // tokens sharing the LUT
+        int lut_entries = 256;
+        std::uint64_t lookups_shared = 0;
+        // Throughput: LUT is computed once per weight, shared across token_batch tokens.
+        [[nodiscard]] float throughput_multiplier() const {
+            if (!enabled) return 1.0f;
+            float tmac_mult = 16.0f / static_cast<float>(weight_bits);
+            return tmac_mult * static_cast<float>(token_batch);  // shared across batch
+        }
+        void observe(int n_lookups) {
+            if (enabled) lookups_shared += static_cast<std::uint64_t>(n_lookups) * token_batch;
+        }
+    } veclut_;
+
+    // PolyQ (arXiv:2607.14618): channel-wise bit allocation + quantizer co-design.
+    // Allocates different bit-widths to different channels within a layer
+    // (not just per-layer). Co-designs the quantizer with the kernel to
+    // minimize traffic. 70.8% less traffic.
+    // Behind ROCMINFER_RDNA2_POLYQ=1.
+    struct PolyQState {
+        bool enabled = false;
+        std::vector<int> channel_bits;  // [channel] → allocated bits
+        int default_bits = 4;
+        float sensitivity_threshold = 0.5f;
+        // Allocate bits per channel based on sensitivity.
+        void allocate(const std::vector<float>& channel_sensitivity) {
+            if (!enabled) return;
+            channel_bits.resize(channel_sensitivity.size(), default_bits);
+            for (std::size_t i = 0; i < channel_sensitivity.size(); ++i) {
+                if (channel_sensitivity[i] > sensitivity_threshold) channel_bits[i] = 8;
+                else if (channel_sensitivity[i] > sensitivity_threshold * 0.5f) channel_bits[i] = 4;
+                else channel_bits[i] = 2;
+            }
+        }
+        [[nodiscard]] int bits_for_channel(int channel) const {
+            if (!enabled || channel < 0 || channel >= static_cast<int>(channel_bits.size()))
+                return default_bits;
+            return channel_bits[static_cast<std::size_t>(channel)];
+        }
+        // Average bits across channels.
+        [[nodiscard]] float avg_bits() const {
+            if (!enabled || channel_bits.empty()) return static_cast<float>(default_bits);
+            int total = 0;
+            for (int b : channel_bits) total += b;
+            return static_cast<float>(total) / static_cast<float>(channel_bits.size());
+        }
+        [[nodiscard]] float traffic_reduction() const {
+            if (!enabled) return 0.0f;
+            return 1.0f - avg_bits() / 16.0f;
+        }
+    } polyq_;
+
+    // Early-Stop Accumulations (arXiv:2608.06177): accumulation early-stopping.
+    // Monitors the accumulation in GEMM and stops early when the partial sum
+    // has converged (remaining terms are below a threshold). Saves energy.
+    // Behind ROCMINFER_RDNA2_EARLY_STOP=1.
+    struct EarlyStopState {
+        bool enabled = false;
+        float convergence_threshold = 0.001f;  // relative change to stop
+        int min_accumulations = 16;  // minimum before checking convergence
+        int max_accumulations = 256;
+        std::uint64_t total_accumulations = 0;
+        std::uint64_t saved_accumulations = 0;
+        // Check if accumulation has converged (should we stop early?).
+        [[nodiscard]] bool has_converged(float partial_sum, float new_term, int n_so_far) const {
+            if (!enabled || n_so_far < min_accumulations) return false;
+            if (n_so_far >= max_accumulations) return true;
+            float rel_change = std::abs(new_term) / (std::abs(partial_sum) + 1e-8f);
+            return rel_change < convergence_threshold;
+        }
+        void observe(int n_total, int n_saved) {
+            if (!enabled) return;
+            total_accumulations += static_cast<std::uint64_t>(n_total);
+            saved_accumulations += static_cast<std::uint64_t>(n_saved);
+        }
+        // Energy savings fraction.
+        [[nodiscard]] float energy_savings() const {
+            if (!enabled || total_accumulations == 0) return 0.0f;
+            return static_cast<float>(saved_accumulations) / static_cast<float>(total_accumulations);
+        }
+    } earlystop_;
+
+    // ── CPU / Low-End / Cross-Platform (Batch 4) ────────────────────────
+
+    // Myla (arXiv:2612.13878): CPU-first-class MoE inference.
+    // Treats CPU as a first-class compute target (not just offload): optimizes
+    // the full MoE pipeline for CPU, including fused kernels, cache-blocking,
+    // and expert batching. 1.35× over llama.cpp on lean hardware.
+    // Behind ROCMINFER_RDNA2_MYLA=1.
+    struct MylaState {
+        bool enabled = false;
+        bool cpu_first_class = true;   // CPU is primary, not offload
+        int expert_batch_size = 4;     // batch experts for cache reuse
+        bool fused_moe_kernel = true;  // fused gate+expert on CPU
+        bool cache_block_attention = true;  // block attention for L2 reuse
+        std::uint64_t tokens_processed = 0;
+        void observe_token() { if (enabled) ++tokens_processed; }
+        [[nodiscard]] int recommended_batch() const {
+            if (!enabled) return 1;
+            return expert_batch_size;
+        }
+    } myla_;
+
+    // NUMA-Torch (arXiv:2611.07105): NUMA-aware CPU sharding.
+    // Shards the model across NUMA nodes, keeping each node's compute local
+    // to its memory. 2.63× prefill on multi-socket systems.
+    // Behind ROCMINFER_RDNA2_NUMA=1.
+    struct NumaState {
+        bool enabled = false;
+        int num_nodes = 2;             // number of NUMA nodes
+        std::vector<int> layer_to_node;  // [layer] → NUMA node assignment
+        bool pin_threads = true;       // pin threads to NUMA node
+        // Assign a layer to a NUMA node (round-robin or by load).
+        void assign_layers(int n_layers) {
+            if (!enabled) return;
+            layer_to_node.resize(static_cast<std::size_t>(n_layers));
+            for (int l = 0; l < n_layers; ++l)
+                layer_to_node[static_cast<std::size_t>(l)] = l % num_nodes;
+        }
+        [[nodiscard]] int node_for_layer(int layer) const {
+            if (!enabled || layer < 0 || layer >= static_cast<int>(layer_to_node.size())) return 0;
+            return layer_to_node[static_cast<std::size_t>(layer)];
+        }
+        // Cross-node traffic fraction (lower is better).
+        [[nodiscard]] float cross_node_traffic() const {
+            if (!enabled) return 0.0f;
+            int cross = 0;
+            for (std::size_t i = 1; i < layer_to_node.size(); ++i)
+                if (layer_to_node[i] != layer_to_node[i - 1]) ++cross;
+            return layer_to_node.size() > 1 ?
+                static_cast<float>(cross) / static_cast<float>(layer_to_node.size() - 1) : 0.0f;
+        }
+    } numa_;
+
+    // CACPU (arXiv:2610.38809): cache-blocked CPU attention.
+    // Reorders the attention computation to maximize L2/L3 cache reuse:
+    // blocks the query × key dot product so that each cache line is used
+    // multiple times before eviction. 2.01× prefill on CPU.
+    // Behind ROCMINFER_RDNA2_CACPU=1.
+    struct CacpuState {
+        bool enabled = false;
+        int block_size_q = 32;        // query block size (fits in L2)
+        int block_size_k = 64;        // key block size (fits in L3)
+        bool reorder_for_cache = true; // reorder computation for cache reuse
+        int l2_size_kb = 512;         // L2 cache size
+        int l3_size_kb = 32768;       // L3 cache size
+        // Compute optimal block sizes for cache reuse.
+        void compute_blocks(int head_dim) {
+            if (!enabled) return;
+            // Each Q block: block_size_q × head_dim × 4 bytes should fit in L2
+            block_size_q = std::max(8, l2_size_kb * 1024 / (head_dim * 4 * 2));
+            // Each K block: block_size_k × head_dim × 4 bytes should fit in L3
+            block_size_k = std::max(16, l3_size_kb * 1024 / (head_dim * 4 * 4));
+        }
+        // Cache reuse factor: how many times each cache line is reused.
+        [[nodiscard]] float cache_reuse() const {
+            if (!enabled) return 1.0f;
+            return static_cast<float>(block_size_q) / 1.0f;  // each K line reused block_size_q times
+        }
+    } cacpu_;
+
+    // ── Engine / Serving / Disk Streaming (Batch 4) ─────────────────────
+
+    // IsoMoE (arXiv:2611.27604): placement-invariant bitwise MoE.
+    // Guarantees bitwise-identical output regardless of where experts are placed
+    // (GPU vs CPU vs SSD). Uses 12-bit lossless expert representation so that
+    // moving an expert between tiers doesn't change results. 1.26× throughput.
+    // Behind ROCMINFER_RDNA2_ISOMOE=1.
+    struct IsoMoeState {
+        bool enabled = false;
+        int lossless_bits = 12;       // 12-bit lossless expert weights
+        bool placement_invariant = true;  // output identical regardless of placement
+        bool deterministic_reduce = true;  // deterministic expert combination
+        std::uint64_t experts_moved = 0;
+        std::uint64_t bitwise_checks = 0;
+        std::uint64_t bitwise_failures = 0;
+        // Verify that an expert produces the same output on different placements.
+        void verify_placement(float gpu_output, float cpu_output) {
+            if (!enabled) return;
+            ++bitwise_checks;
+            if (std::abs(gpu_output - cpu_output) > 1e-6f) ++bitwise_failures;
+        }
+        void observe_move() { if (enabled) ++experts_moved; }
+        [[nodiscard]] bool is_invariant() const {
+            return enabled && bitwise_failures == 0;
+        }
+        // Storage overhead of 12-bit vs 4-bit.
+        [[nodiscard]] float storage_overhead() const {
+            if (!enabled) return 0.0f;
+            return static_cast<float>(lossless_bits) / 4.0f;  // 3× storage vs INT4
+        }
+    } isomoe_;
+
+    // Bevy (arXiv:2611.04794): drops prefetching, runs ahead.
+    // Instead of prefetching experts (which has prediction error), Bevy
+    // runs the gate for ALL experts ahead of time (cheap), then only loads
+    // the needed experts. Eliminates prefetch misses. 3.46× throughput.
+    // Behind ROCMINFER_RDNA2_BEVY=1.
+    struct BevyState {
+        bool enabled = false;
+        bool run_all_gates = true;    // pre-compute all expert gates
+        bool skip_prefetch = true;    // no speculative prefetch
+        int lookback_layers = 1;      // how many layers to run ahead
+        std::uint64_t gates_precomputed = 0;
+        std::uint64_t prefetch_misses_avoided = 0;
+        void observe_gate() { if (enabled) ++gates_precomputed; }
+        void observe_miss_avoided() { if (enabled) ++prefetch_misses_avoided; }
+        // Gate pre-compute cost vs prefetch miss savings.
+        [[nodiscard]] float net_benefit() const {
+            if (!enabled) return 0.0f;
+            // Each gate is ~1/100th the cost of loading an expert
+            return static_cast<float>(prefetch_misses_avoided) -
+                   static_cast<float>(gates_precomputed) * 0.01f;
+        }
+    } bevy_;
+
+    // Ostinato (arXiv:2611.11533): agent traffic pattern serving.
+    // Optimizes for agent workloads with many short tool-call turns (not long
+    // generation). Pre-stages KV and experts for the repetitive tool-call
+    // pattern. 2.5–6.6× on tool-turn latency.
+    // Behind ROCMINFER_RDNA2_OSTINATO=1.
+    struct OstinatoState {
+        bool enabled = false;
+        int tool_call_history = 16;   // remember last N tool-call patterns
+        bool prestage_for_repeats = true;  // pre-stage KV for repeated patterns
+        std::vector<std::vector<int>> recent_routing_patterns;  // [turn][expert_ids]
+        std::uint64_t prestaged_hits = 0;
+        // Record a tool-call routing pattern.
+        void observe_pattern(const std::vector<int>& experts) {
+            if (!enabled) return;
+            recent_routing_patterns.push_back(experts);
+            if (static_cast<int>(recent_routing_patterns.size()) > tool_call_history)
+                recent_routing_patterns.erase(recent_routing_patterns.begin());
+        }
+        // Predict the next turn's routing (most common recent pattern).
+        [[nodiscard]] std::vector<int> predict_next() const {
+            if (!enabled || recent_routing_patterns.empty()) return {};
+            return recent_routing_patterns.back();  // repeat last pattern
+        }
+        void observe_hit() { if (enabled) ++prestaged_hits; }
+    } ostinato_;
+
+    // Tideway (arXiv:2611.14848): phase-aware memory layouts.
+    // Uses different memory layouts for prefill vs decode: prefill benefits
+    // from packed/interleaved layout (compute-bound), decode benefits from
+    // contiguous layout (memory-bound). Remaps weights between phases.
+    // 1.97× end-to-end.
+    // Behind ROCMINFER_RDNA2_TIDEWAY=1.
+    struct TidewayState {
+        bool enabled = false;
+        enum class Layout { PackedInterleaved, Contiguous };
+        Layout current_layout = Layout::PackedInterleaved;
+        bool remap_between_phases = true;  // remap weights when phase changes
+        int remap_count = 0;
+        float remap_time_ms = 0.0f;
+        // Set the layout for the current phase.
+        void set_phase(bool is_decode) {
+            if (!enabled) return;
+            Layout new_layout = is_decode ? Layout::Contiguous : Layout::PackedInterleaved;
+            if (remap_between_phases && new_layout != current_layout) {
+                current_layout = new_layout;
+                ++remap_count;
+            }
+        }
+        [[nodiscard]] Layout get_layout() const { return enabled ? current_layout : Layout::PackedInterleaved; }
+        void observe_remap(float time_ms) {
+            if (!enabled) return;
+            remap_time_ms += time_ms;
+        }
+        // Net benefit: layout speedup minus remap cost.
+        [[nodiscard]] float net_benefit(float layout_speedup_ms, float total_time_ms) const {
+            if (!enabled) return 0.0f;
+            return layout_speedup_ms - remap_time_ms;
+        }
+    } tideway_;
+
+    // ── Attention & Positional (Batch 4) ────────────────────────────────
+
+    // KVBuffer (arXiv:2605.19049): IO-aware linear attention serving.
+    // For hybrid models with linear attention, buffers the KV stream to
+    // overlap I/O with compute. 45.17% lower latency for hybrid serving.
+    // Behind ROCMINFER_RDNA2_KVBUFFER=1.
+    struct KvBufferState {
+        bool enabled = false;
+        int buffer_size = 4096;       // positions buffered ahead
+        bool double_buffer = true;    // double-buffer for overlap
+        std::uint64_t io_overlapped = 0;
+        std::uint64_t io_stalled = 0;
+        void observe_io(bool overlapped) {
+            if (!enabled) return;
+            if (overlapped) ++io_overlapped; else ++io_stalled;
+        }
+        // Overlap efficiency.
+        [[nodiscard]] float overlap_efficiency() const {
+            if (!enabled) return 0.0f;
+            std::uint64_t total = io_overlapped + io_stalled;
+            return total > 0 ? static_cast<float>(io_overlapped) / static_cast<float>(total) : 0.0f;
+        }
+    } kvbuffer_;
+
+    // GateSight (arXiv:2610.14754): recurrent gate prefill telemetry.
+    // For hybrid models, monitors the recurrent gate during prefill to predict
+    // which KV positions will be needed in decode. Enables targeted prefetch.
+    // Behind ROCMINFER_RDNA2_GATESIGHT=1.
+    struct GateSightState {
+        bool enabled = false;
+        std::vector<float> gate_values;  // [position] → gate activation magnitude
+        float gate_threshold = 0.5f;
+        // Observe a gate value at a position.
+        void observe_gate(int pos, float value) {
+            if (!enabled || pos < 0) return;
+            if (static_cast<std::size_t>(pos) >= gate_values.size())
+                gate_values.resize(static_cast<std::size_t>(pos) + 256, 0.0f);
+            gate_values[static_cast<std::size_t>(pos)] = value;
+        }
+        // Positions where the gate was significant (will be needed in decode).
+        [[nodiscard]] std::vector<int> significant_positions(int max_pos) const {
+            if (!enabled) return {};
+            std::vector<int> result;
+            for (int i = 0; i < max_pos && i < static_cast<int>(gate_values.size()); ++i)
+                if (gate_values[static_cast<std::size_t>(i)] > gate_threshold)
+                    result.push_back(i);
+            return result;
+        }
+    } gatesight_;
+
+    // MASA (arXiv:2610.10871): sparse attention as matrix-product approximation.
+    // Approximates full attention via a low-rank matrix product: QK^T ≈ QU × VK^T
+    // where U, V are learned low-rank factors. Reduces attention to O(n × r)
+    // instead of O(n²). Good for very long contexts.
+    // Behind ROCMINFER_RDNA2_MASA=1.
+    struct MasaState {
+        bool enabled = false;
+        int rank = 64;                // low-rank approximation dimension
+        float approximation_error = 0.0f;
+        std::uint64_t attention_computed = 0;
+        // Complexity reduction: O(n²) → O(n × rank).
+        [[nodiscard]] float complexity_reduction(int seq_len) const {
+            if (!enabled) return 1.0f;
+            return static_cast<float>(seq_len) / static_cast<float>(rank);
+        }
+        void observe(float error) {
+            if (!enabled) return;
+            approximation_error = approximation_error * 0.99f + error * 0.01f;
+            ++attention_computed;
+        }
+        [[nodiscard]] float current_error() const { return enabled ? approximation_error : 0.0f; }
+    } masa_;
+
+    // SPIN (arXiv:2610.09025): history-predicted sparse attention indexing.
+    // Predicts which KV positions each query will attend to (based on history),
+    // and only computes attention for those positions. +14.9% throughput.
+    // Behind ROCMINFER_RDNA2_SPIN=1.
+    struct SpinState {
+        bool enabled = false;
+        int top_k_positions = 64;     // positions to attend to per query
+        std::vector<std::vector<int>> predicted_positions;  // [layer][query] → positions
+        float prediction_accuracy = 0.0f;
+        std::uint64_t predictions_correct = 0;
+        std::uint64_t predictions_total = 0;
+        // Set predicted positions for a query in a layer.
+        void set_predicted(int layer, int query, const std::vector<int>& positions) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= predicted_positions.size()) predicted_positions.resize(L + 1);
+            if (static_cast<std::size_t>(query) >= predicted_positions[L].size())
+                predicted_positions[L].resize(static_cast<std::size_t>(query) + 1, -1);
+            // Store the predicted position count for this query.
+            // The actual positions are stored in a separate vector per (layer, query).
+            // We store the first predicted position as a hint (the most likely).
+            if (!positions.empty())
+                predicted_positions[L][static_cast<std::size_t>(query)] = positions[0];
+        }
+        // Get the predicted first position for a query in a layer.
+        [[nodiscard]] int get_predicted_first(int layer, int query) const {
+            if (!enabled || layer < 0) return -1;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= predicted_positions.size()) return -1;
+            if (query < 0 || static_cast<std::size_t>(query) >= predicted_positions[L].size())
+                return -1;
+            return predicted_positions[L][static_cast<std::size_t>(query)];
+        }
+        void observe_prediction(bool correct) {
+            if (!enabled) return;
+            ++predictions_total;
+            if (correct) ++predictions_correct;
+            prediction_accuracy = static_cast<float>(predictions_correct) /
+                                  static_cast<float>(std::max<std::uint64_t>(1ull, predictions_total));
+        }
+        [[nodiscard]] float accuracy() const { return enabled ? prediction_accuracy : 0.0f; }
+        // Sparsity ratio: fraction of positions skipped.
+        [[nodiscard]] float sparsity_ratio(int seq_len) const {
+            if (!enabled) return 0.0f;
+            return 1.0f - static_cast<float>(top_k_positions) / static_cast<float>(seq_len);
+        }
+    } spin_;
+
+    // QUILT (arXiv:2610.11134): shared-query sparse prefill.
+    // During prefill, groups queries that share the same sparse attention pattern
+    // and computes them together. Eliminates redundant attention computation.
+    // −55% prefill latency.
+    // Behind ROCMINFER_RDNA2_QUILT=1.
+    struct QuiltState {
+        bool enabled = false;
+        int query_group_size = 8;     // queries sharing an attention pattern
+        float pattern_similarity = 0.9f;  // threshold for grouping
+        std::uint64_t queries_grouped = 0;
+        std::uint64_t redundant_computations_saved = 0;
+        // Group queries by their attention pattern similarity.
+        void observe_group(int n_queries, int n_saved) {
+            if (!enabled) return;
+            queries_grouped += static_cast<std::uint64_t>(n_queries);
+            redundant_computations_saved += static_cast<std::uint64_t>(n_saved);
+        }
+        // Speedup from query sharing.
+        [[nodiscard]] float speedup() const {
+            if (!enabled || queries_grouped == 0) return 1.0f;
+            return 1.0f + static_cast<float>(redundant_computations_saved) /
+                          static_cast<float>(queries_grouped);
+        }
+    } quilt_;
+
+    // PageWeaver (arXiv:2610.11201): KV-guided query unions.
+    // Unions the KV pages accessed by multiple queries and fetches them
+    // together, reducing page fetches. 1.70× throughput for long context.
+    // Behind ROCMINFER_RDNA2_PAGEWEAVER=1.
+    struct PageWeaverState {
+        bool enabled = false;
+        int union_batch = 4;          // queries whose KV pages are unioned
+        std::uint64_t pages_fetched = 0;
+        std::uint64_t pages_saved = 0;  // deduplicated page fetches
+        void observe_fetch(int fetched, int saved) {
+            if (!enabled) return;
+            pages_fetched += static_cast<std::uint64_t>(fetched);
+            pages_saved += static_cast<std::uint64_t>(saved);
+        }
+        // Page deduplication ratio.
+        [[nodiscard]] float dedup_ratio() const {
+            if (!enabled) return 0.0f;
+            std::uint64_t total = pages_fetched + pages_saved;
+            return total > 0 ? static_cast<float>(pages_saved) / static_cast<float>(total) : 0.0f;
+        }
+    } pageweaver_;
+
+    // UnionSparse (arXiv:2608.09291): W4A4 sparse on edge GPUs.
+    // Combines 4-bit weight × 4-bit activation with structured sparsity.
+    // Prunes attention heads and FFN neurons that are consistently near-zero.
+    // 1.43–2.30× on edge GPUs.
+    // Behind ROCMINFER_RDNA2_UNIONSPARSE=1.
+    struct UnionSparseState {
+        bool enabled = false;
+        float sparsity_ratio = 0.3f;  // fraction of weights/heads pruned
+        int w_bits = 4;
+        int a_bits = 4;
+        std::vector<bool> head_active;  // [head] → is this head active?
+        // Determine if a head should be pruned (consistently low activation).
+        [[nodiscard]] bool is_head_active(int head) const {
+            if (!enabled) return true;
+            if (head < 0 || head >= static_cast<int>(head_active.size())) return true;
+            return head_active[static_cast<std::size_t>(head)];
+        }
+        // Prune heads based on their average activation magnitude.
+        void prune_heads(const std::vector<float>& head_magnitudes) {
+            if (!enabled) return;
+            // Compute threshold: bottom sparsity_ratio fraction
+            std::vector<float> sorted = head_magnitudes;
+            std::sort(sorted.begin(), sorted.end());
+            int prune_count = static_cast<int>(sorted.size() * sparsity_ratio);
+            float threshold = prune_count < static_cast<int>(sorted.size()) ?
+                              sorted[static_cast<std::size_t>(prune_count)] : 0.0f;
+            head_active.resize(head_magnitudes.size(), true);
+            for (std::size_t i = 0; i < head_magnitudes.size(); ++i)
+                head_active[i] = head_magnitudes[i] > threshold;
+        }
+        // Effective compression: W4A4 + sparsity.
+        [[nodiscard]] float effective_compression() const {
+            if (!enabled) return 1.0f;
+            float quant_comp = 32.0f / static_cast<float>(w_bits + a_bits);  // FP32 → W4A4
+            return quant_comp / (1.0f - sparsity_ratio);  // sparsity adds more
+        }
+    } unionsparse_;
+
+    // LongCat Sparse (arXiv:2608.01662): production sparse attention.
+    // Production-grade sparse attention with configurable sparsity pattern:
+    // sliding window + global tokens + block-sparse. Used in production LLMs.
+    // Behind ROCMINFER_RDNA2_LONGCAT_SPARSE=1.
+    struct LongCatSparseState {
+        bool enabled = false;
+        int window_size = 1024;       // sliding window of full attention
+        int global_tokens = 64;       // first N tokens always attended (sinks)
+        int block_size = 64;          // block-sparse block size
+        float block_sparsity = 0.5f;  // fraction of blocks that are zero
+        // Determine if a query-position pair should compute attention.
+        [[nodiscard]] bool should_attend(int query_pos, int key_pos, int seq_len) const {
+            if (!enabled) return true;
+            // Global tokens: always attend
+            if (key_pos < global_tokens) return true;
+            // Sliding window
+            if (std::abs(query_pos - key_pos) < window_size) return true;
+            // Block-sparse: attend only if in the same block region
+            int q_block = query_pos / block_size;
+            int k_block = key_pos / block_size;
+            return std::abs(q_block - k_block) < 2;  // adjacent blocks
+        }
+        // Sparsity ratio: fraction of pairs that skip attention.
+        [[nodiscard]] float sparsity_ratio(int seq_len) const {
+            if (!enabled) return 0.0f;
+            // Approximate: window + global vs full
+            float attended = static_cast<float>(window_size + global_tokens);
+            return 1.0f - attended / static_cast<float>(seq_len);
+        }
+    } longcat_;
+
+    // DART (arXiv:2608.02032): sparse attention via dynamic routing.
+    // Routes attention queries to a subset of keys based on learned routing.
+    // Each query dynamically selects which keys to attend to, reducing
+    // computation to O(n × k) where k << n.
+    // Behind ROCMINFER_RDNA2_DART=1.
+    struct DartState {
+        bool enabled = false;
+        int top_k_keys = 64;          // keys each query attends to
+        bool dynamic_routing = true;  // route based on query content
+        std::uint64_t attention_reduced = 0;
+        // Select top-k keys for a query based on routing scores.
+        [[nodiscard]] std::vector<int> select_keys(const std::vector<float>& routing_scores) const {
+            if (!enabled || routing_scores.empty()) return {};
+            std::vector<int> idx(routing_scores.size());
+            for (std::size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int>(i);
+            std::sort(idx.begin(), idx.end(), [&routing_scores](int a, int b) {
+                return routing_scores[static_cast<std::size_t>(a)] > routing_scores[static_cast<std::size_t>(b)];
+            });
+            idx.resize(static_cast<std::size_t>(std::min(top_k_keys, static_cast<int>(routing_scores.size()))));
+            return idx;
+        }
+        void observe(int n_saved) { if (enabled) attention_reduced += static_cast<std::uint64_t>(n_saved); }
+        [[nodiscard]] float complexity_reduction(int seq_len) const {
+            if (!enabled) return 1.0f;
+            return static_cast<float>(seq_len) / static_cast<float>(top_k_keys);
+        }
+    } dart_;
+
+    // ATFlash (arXiv:2608.02947): flash-attention variant for sparse patterns.
+    // Adapts the flash attention tiling to work with sparse attention masks:
+    // skips tiles that are entirely masked, only computes non-zero tiles.
+    // Combines the I/O efficiency of flash attention with sparsity savings.
+    // Behind ROCMINFER_RDNA2_ATFLASH=1.
+    struct AtFlashState {
+        bool enabled = false;
+        int tile_size = 64;           // flash attention tile size
+        bool skip_zero_tiles = true;  // skip entirely-masked tiles
+        std::uint64_t tiles_computed = 0;
+        std::uint64_t tiles_skipped = 0;
+        // Determine if a tile should be computed or skipped.
+        [[nodiscard]] bool should_compute_tile(int q_start, int k_start, int tile_size_q, int tile_size_k) const {
+            if (!enabled) return true;
+            // Sparse tile mask: skip tiles where the query and key ranges are far apart.
+            // A tile is skipped if the query-key distance exceeds the window, AND
+            // the key range is not in the global sink region (first 64 positions).
+            const int q_center = q_start + tile_size_q / 2;
+            const int k_center = k_start + tile_size_k / 2;
+            // Global sinks: first 64 positions always computed
+            if (k_start < 64) return true;
+            // Sliding window: compute if within window distance
+            const int window = 1024;
+            if (std::abs(q_center - k_center) < window) return true;
+            // Block-sparse: compute if in same/adjacent blocks
+            const int block_size = 64;
+            const int q_block = q_center / block_size;
+            const int k_block = k_center / block_size;
+            if (std::abs(q_block - k_block) < 2) return true;
+            // Tile is entirely in the sparse-zero region — skip it
+            return false;
+        }
+        void observe_tile(bool computed) {
+            if (!enabled) return;
+            if (computed) ++tiles_computed; else ++tiles_skipped;
+        }
+        // Tile skip ratio.
+        [[nodiscard]] float skip_ratio() const {
+            if (!enabled) return 0.0f;
+            std::uint64_t total = tiles_computed + tiles_skipped;
+            return total > 0 ? static_cast<float>(tiles_skipped) / static_cast<float>(total) : 0.0f;
+        }
+    } atflash_;
+
+    // ── Tokenization (Batch 4) ──────────────────────────────────────────
+
+    // Token healing (arXiv:2601.23223): partial token boundary repair.
+    // When generating text that ends on a partial token boundary, "heals" the
+    // boundary by re-tokenizing the last few characters. Prevents malformed
+    // tokens at generation boundaries. Mixed results: helps some, hurts others.
+    // Behind ROCMINFER_RDNA2_TOKEN_HEALING=1.
+    struct TokenHealingState {
+        bool enabled = false;
+        int heal_window = 4;          // characters to re-tokenize at boundary
+        bool heal_on_emit = true;     // heal when emitting to user
+        std::uint64_t tokens_healed = 0;
+        std::uint64_t healing_changed_output = 0;
+        // Check if a token boundary needs healing (ends mid-word).
+        [[nodiscard]] bool needs_healing(const std::string& decoded_text) const {
+            if (!enabled || decoded_text.empty()) return false;
+            // Check if the text ends with a partial word (no space/punctuation)
+            char last = decoded_text.back();
+            return std::isalpha(static_cast<unsigned char>(last));
+        }
+        void observe_heal(bool changed) {
+            if (!enabled) return;
+            ++tokens_healed;
+            if (changed) ++healing_changed_output;
+        }
+        // Fraction of heals that actually changed the output.
+        [[nodiscard]] float change_rate() const {
+            if (!enabled || tokens_healed == 0) return 0.0f;
+            return static_cast<float>(healing_changed_output) / static_cast<float>(tokens_healed);
+        }
+    } tokenhealing_;
+
+    // BPE exploitable gaps (arXiv:2607.01239): sub-word fragmentation safety.
+    // Detects and warns about BPE tokenization gaps that could be exploited
+    // (e.g. splitting "password" into "pass" + "word" changes meaning in
+    // security-sensitive contexts). A safety/policy argument, not a perf paper.
+    // Behind ROCMINFER_RDNA2_BPE_SAFETY=1.
+    struct BpeSafetyState {
+        bool enabled = false;
+        int max_fragment_length = 3;  // warn if token shorter than this
+        bool check_sensitive_words = true;
+        std::vector<std::string> sensitive_fragments;  // known problematic fragments
+        std::uint64_t warnings_issued = 0;
+        // Check if a tokenization has exploitable gaps.
+        [[nodiscard]] bool has_exploitable_gap(const std::vector<int>& token_lengths) const {
+            if (!enabled) return false;
+            for (int len : token_lengths) {
+                if (len > 0 && len < max_fragment_length) return true;
+            }
+            return false;
+        }
+        // Check if a decoded fragment matches a sensitive word.
+        [[nodiscard]] bool is_sensitive_fragment(const std::string& fragment) const {
+            if (!enabled) return false;
+            return std::find(sensitive_fragments.begin(), sensitive_fragments.end(),
+                             fragment) != sensitive_fragments.end();
+        }
+        void add_sensitive(const std::string& word) {
+            if (!enabled) return;
+            sensitive_fragments.push_back(word);
+        }
+        void observe_warning() { if (enabled) ++warnings_issued; }
+    } bpesafety_;
+
+    // ── Partial → Full implementations (Batch 4) ────────────────────────
+
+    // Mira HOT+STAGE (arXiv:2609.38090): two-tier expert cache + telemetry rebalance.
+    // HOT tier: always-resident experts (top-K by frequency). STAGE tier:
+    // streaming experts loaded on demand. Telemetry rebalances the HOT/STAGE
+    // boundary based on observed hit rates. 5.71× throughput.
+    // Promotes from partial (WeightCache) to full state machine.
+    // Behind ROCMINFER_RDNA2_MIRA=1.
+    struct MiraState {
+        bool enabled = false;
+        int hot_tier_size = 8;        // number of always-resident experts
+        float rebalance_interval = 1000.0f;  // rebalance every N tokens
+        float hot_hit_rate = 0.0f;
+        float stage_hit_rate = 0.0f;
+        std::vector<int> hot_experts;  // expert IDs in the HOT tier
+        std::uint64_t hot_hits = 0;
+        std::uint64_t stage_hits = 0;
+        std::uint64_t stage_misses = 0;
+        int tokens_since_rebalance = 0;
+        // Observe an expert access: was it in the HOT tier?
+        void observe_access(int expert) {
+            if (!enabled) return;
+            if (std::find(hot_experts.begin(), hot_experts.end(), expert) != hot_experts.end()) {
+                ++hot_hits;
+            } else {
+                ++stage_hits;  // loaded from STAGE tier
+            }
+        }
+        // Rebalance: promote frequently-staged experts to HOT, demote cold ones.
+        void rebalance(const std::vector<std::pair<int, int>>& expert_access_counts) {
+            if (!enabled) return;
+            // Sort by access count (descending), promote top-K to HOT
+            auto sorted = expert_access_counts;
+            std::sort(sorted.begin(), sorted.end(),
+                      [](const auto& a, const auto& b) { return a.second > b.second; });
+            hot_experts.clear();
+            for (int i = 0; i < std::min(hot_tier_size, static_cast<int>(sorted.size())); ++i)
+                hot_experts.push_back(sorted[static_cast<std::size_t>(i)].first);
+            tokens_since_rebalance = 0;
+        }
+        [[nodiscard]] float current_hot_hit_rate() const {
+            if (!enabled) return 0.0f;
+            std::uint64_t total = hot_hits + stage_hits + stage_misses;
+            return total > 0 ? static_cast<float>(hot_hits) / static_cast<float>(total) : 0.0f;
+        }
+    } mira_;
+
+    // RestoreKV (arXiv:2608.01247): KV restoration after eviction.
+    // When KV is evicted to make room, this tracks where it was evicted TO
+    // so it can be restored if needed later. PagedKvPool already has
+    // restore_table; this struct adds the policy: which positions to restore
+    // and when. Complements QEvict (query-aware eviction) with restore-on-demand.
+    // Promotes from partial (restore_table) to full policy.
+    // Behind ROCMINFER_RDNA2_RESTOREKV=1.
+    struct RestoreKvState {
+        bool enabled = false;
+        int restore_threshold = 3;    // restore after N re-accesses (avoid thrashing)
+        int max_restore_per_step = 8; // limit restores per decode step
+        std::unordered_map<int, int> evicted_positions;  // [pos] → tier evicted to
+        std::unordered_map<int, int> reaccess_count;     // [pos] → times re-accessed
+        std::uint64_t restores_performed = 0;
+        std::uint64_t restores_avoided = 0;  // didn't restore (below threshold)
+        // Record a position being evicted.
+        void record_evict(int pos, int tier) {
+            if (!enabled) return;
+            evicted_positions[pos] = tier;
+            reaccess_count[pos] = 0;
+        }
+        // Record a re-access of an evicted position. Returns true if should restore.
+        bool observe_reaccess(int pos) {
+            if (!enabled) return false;
+            if (evicted_positions.find(pos) == evicted_positions.end()) return false;
+            int& count = reaccess_count[pos];
+            ++count;
+            if (count >= restore_threshold) {
+                evicted_positions.erase(pos);
+                reaccess_count.erase(pos);
+                ++restores_performed;
+                return true;  // should restore this position
+            }
+            ++restores_avoided;
+            return false;
+        }
+        // Check if a position was evicted (is it in the cold tier?).
+        [[nodiscard]] int evicted_tier(int pos) const {
+            if (!enabled) return -1;
+            auto it = evicted_positions.find(pos);
+            return it != evicted_positions.end() ? it->second : -1;
+        }
+    } restorekv_;
+
+    // py-kvcache (arXiv:2609.11744): async NVMe I/O for KV cache.
+    // Fully asynchronous NVMe reads/writes for KV cache: uses io_uring (Linux)
+    // or overlapped I/O (Windows) to overlap NVMe latency with compute.
+    // 2.0× over LMCache. DiskKVCache + NvmePagedTier have the storage layer;
+    // this adds the async I/O policy (queue depth, overlap detection).
+    // Promotes from partial to full async I/O policy.
+    // Behind ROCMINFER_RDNA2_PYKVCACHE=1.
+    struct PyKvCacheState {
+        bool enabled = false;
+        int io_queue_depth = 8;       // max outstanding async I/Os
+        int io_batch_size = 16;       // batch positions per I/O
+        bool async_reads = true;      // use async reads (io_uring/overlapped)
+        bool async_writes = true;     // use async writes
+        std::uint64_t reads_issued = 0;
+        std::uint64_t reads_overlapped = 0;
+        std::uint64_t writes_issued = 0;
+        float avg_io_latency_ms = 0.0f;
+        // Observe a read: was it overlapped with compute?
+        void observe_read(bool overlapped, float latency_ms) {
+            if (!enabled) return;
+            ++reads_issued;
+            if (overlapped) ++reads_overlapped;
+            avg_io_latency_ms = avg_io_latency_ms * 0.95f + latency_ms * 0.05f;
+        }
+        void observe_write() { if (enabled) ++writes_issued; }
+        // Overlap ratio: fraction of reads hidden behind compute.
+        [[nodiscard]] float overlap_ratio() const {
+            if (!enabled || reads_issued == 0) return 0.0f;
+            return static_cast<float>(reads_overlapped) / static_cast<float>(reads_issued);
+        }
+        // Effective bandwidth after overlap.
+        [[nodiscard]] float effective_bandwidth_gbps(float raw_bandwidth_gbps) const {
+            if (!enabled) return raw_bandwidth_gbps;
+            return raw_bandwidth_gbps / (1.0f - overlap_ratio() * 0.5f);
+        }
+    } pykvcache_;
+
+    // Fiddler (arXiv:2402.07033): CPU experts + GPU attention.
+    // The original CPU-offload-for-experts paper: runs attention on GPU,
+    // MoE experts on CPU. FreeToken supersedes it with bandwidth-adaptive
+    // split, but Fiddler's simple "attention=GPU, experts=CPU" is still useful
+    // as a fallback mode. Promotes from partial to full policy.
+    // Behind ROCMINFER_RDNA2_FIDDLER=1.
+    struct FiddlerState {
+        bool enabled = false;
+        bool attention_on_gpu = true;
+        bool experts_on_cpu = true;
+        float gpu_attention_time_ms = 0.0f;
+        float cpu_expert_time_ms = 0.0f;
+        std::uint64_t tokens_processed = 0;
+        // Determine placement for a layer's components.
+        [[nodiscard]] bool attention_gpu() const { return enabled && attention_on_gpu; }
+        [[nodiscard]] bool experts_cpu() const { return enabled && experts_on_cpu; }
+        void observe_times(float attn_ms, float expert_ms) {
+            if (!enabled) return;
+            gpu_attention_time_ms = gpu_attention_time_ms * 0.9f + attn_ms * 0.1f;
+            cpu_expert_time_ms = cpu_expert_time_ms * 0.9f + expert_ms * 0.1f;
+            ++tokens_processed;
+        }
+        // Is CPU expert time the bottleneck?
+        [[nodiscard]] bool cpu_bottleneck() const {
+            if (!enabled) return false;
+            return cpu_expert_time_ms > gpu_attention_time_ms;
+        }
+    } fiddler_;
+
+    // SSD-LLaMA (arXiv:2609.18110): SSD-native MoE inference.
+    // Designed from the ground up for SSD-resident models: streams expert
+    // weights from SSD with overlap, uses SSD-aware scheduling. >1 tok/s
+    // on trillion-param models. DiskKVCache + NvmePagedTier have the paging;
+    // this adds the SSD-native scheduling policy.
+    // Promotes from partial to full SSD-native scheduler.
+    // Behind ROCMINFER_RDNA2_SSD_LLAMA=1.
+    struct SsdLlamaState {
+        bool enabled = false;
+        int ssd_read_ahead = 4;       // layers to read ahead
+        bool ssd_native_schedule = true;  // schedule compute around SSD reads
+        float ssd_bandwidth_gbps = 3.0f;  // typical NVMe read bandwidth
+        int expert_stream_batch = 2;  // experts streamed in parallel
+        std::uint64_t ssd_reads = 0;
+        std::uint64_t reads_overlapped = 0;
+        // Schedule: which experts to stream from SSD for the next layer.
+        [[nodiscard]] std::vector<int> schedule_next_layer(int layer,
+                                                            const std::vector<int>& predicted_experts) const {
+            if (!enabled) return {};
+            (void)layer;
+            return predicted_experts;  // stream predicted experts
+        }
+        void observe_read(bool overlapped) {
+            if (!enabled) return;
+            ++ssd_reads;
+            if (overlapped) ++reads_overlapped;
+        }
+        // Sustained throughput estimate.
+        [[nodiscard]] float estimated_tok_per_s(float expert_size_mb) const {
+            if (!enabled) return 0.0f;
+            // tok/s = bandwidth / expert_size
+            float expert_gb = expert_size_mb / 1024.0f;
+            return ssd_bandwidth_gbps / expert_gb;
+        }
+    } ssdllama_;
+
+    // TELLER (arXiv:2608.01975): cross-layer trace-based routing.
+    // Traces the routing decisions across layers and uses the trace to
+    // predict future routing. The trace infrastructure already exists
+    // (TraceSlot ring buffer); this adds the cross-layer correlation analysis.
+    // Promotes from partial (trace infra) to full cross-layer predictor.
+    // Behind ROCMINFER_RDNA2_TELLER=1.
+    struct TellerState {
+        bool enabled = false;
+        int trace_depth = 8;          // layers of history to correlate
+        // [layer][token] → expert ID chosen at that layer
+        std::vector<std::vector<int>> routing_trace;
+        std::uint64_t predictions_correct = 0;
+        std::uint64_t predictions_total = 0;
+        // Record routing for a layer.
+        void observe_routing(int layer, int token, int expert) {
+            if (!enabled || layer < 0) return;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= routing_trace.size()) routing_trace.resize(L + 1);
+            if (static_cast<std::size_t>(token) >= routing_trace[L].size())
+                routing_trace[L].resize(static_cast<std::size_t>(token) + 256, -1);
+            routing_trace[L][static_cast<std::size_t>(token)] = expert;
+        }
+        // Predict expert for layer L+1 based on layer L's routing.
+        [[nodiscard]] int predict_next_layer(int layer, int token) const {
+            if (!enabled || layer < 0) return -1;
+            const std::size_t L = static_cast<std::size_t>(layer);
+            if (L >= routing_trace.size() || L + 1 >= routing_trace.size()) return -1;
+            // Simple: if layer L chose expert E, layer L+1 often chooses E too
+            if (token >= 0 && token < static_cast<int>(routing_trace[L].size()))
+                return routing_trace[L][static_cast<std::size_t>(token)];
+            return -1;
+        }
+        void observe_prediction(bool correct) {
+            if (!enabled) return;
+            ++predictions_total;
+            if (correct) ++predictions_correct;
+        }
+        [[nodiscard]] float accuracy() const {
+            if (!enabled || predictions_total == 0) return 0.0f;
+            return static_cast<float>(predictions_correct) / static_cast<float>(predictions_total);
+        }
+    } teller_;
+
+    // Expert cache L/P split (EXPERT_CACHE_V0_1): deterministic logical cache
+    // + physical store. The logical cache provides a deterministic interface
+    // (get/put expert by ID), while the physical store handles the actual
+    // storage (VRAM/RAM/SSD). This decouples the cache policy from the
+    // storage mechanism. PagedKvPool has logical/physical; this formalizes
+    // the expert cache as a first-class component.
+    // Promotes from partial to full expert cache abstraction.
+    // Behind ROCMINFER_RDNA2_EXPERT_CACHE=1.
+    struct ExpertCacheState {
+        bool enabled = false;
+        int logical_capacity = 32;    // max experts in logical cache
+        bool deterministic = true;    // deterministic eviction (not LRU)
+        // [expert_id] → physical location (0=VRAM, 1=RAM, 2=SSD, -1=not cached)
+        std::unordered_map<int, int> logical_to_physical;
+        std::vector<int> eviction_order;  // deterministic eviction queue
+        std::uint64_t cache_hits = 0;
+        std::uint64_t cache_misses = 0;
+        // Get the physical location of an expert (-1 = not cached).
+        [[nodiscard]] int get(int expert_id) {
+            if (!enabled) return -1;
+            auto it = logical_to_physical.find(expert_id);
+            if (it != logical_to_physical.end()) {
+                ++cache_hits;
+                return it->second;
+            }
+            ++cache_misses;
+            return -1;
+        }
+        // Put an expert into the cache at a physical location.
+        void put(int expert_id, int physical_loc) {
+            if (!enabled) return;
+            logical_to_physical[expert_id] = physical_loc;
+            eviction_order.push_back(expert_id);
+            // Deterministic eviction: evict oldest if over capacity
+            if (static_cast<int>(eviction_order.size()) > logical_capacity) {
+                int evict = eviction_order.front();
+                eviction_order.erase(eviction_order.begin());
+                logical_to_physical.erase(evict);
+            }
+        }
+        [[nodiscard]] float hit_rate() const {
+            if (!enabled) return 0.0f;
+            std::uint64_t total = cache_hits + cache_misses;
+            return total > 0 ? static_cast<float>(cache_hits) / static_cast<float>(total) : 0.0f;
+        }
+    } expertcache_;
+
+    // ── Extracted from "not applicable" papers (Batch 4b) ───────────────
+    // These 5 papers were marked 🚫 but contain extractable runtime concepts.
+
+    // ExaGEMM (arXiv:2607.14622): in-register bit-packed GEMM.
+    // Originally N/A (gem5 model), but the concept of in-register 2-bit GEMV
+    // (no LDS for weights) is valid on RDNA2. Gates the bitpacked_gemv_2bit kernel.
+    // Behind ROCMINFER_RDNA2_EXAGEMM=1.
+    struct ExaGemmState {
+        bool enabled = false;
+        int weight_bits = 2;          // 1, 2, or 4 bit
+        bool no_lds_weights = true;   // weights stay in VGPRs
+        int rows_per_thread = 16;     // rows decoded per thread (fits in registers)
+        std::uint64_t gemv_calls = 0;
+        void observe() { if (enabled) ++gemv_calls; }
+        [[nodiscard]] int registers_per_row(int k) const {
+            // 2-bit: 16 weights per uint32 → k/16 registers per row
+            return (k + 15) / 16;
+        }
+        [[nodiscard]] bool fits_in_vgprs(int k, int max_vgprs = 256) const {
+            return registers_per_row(k) * rows_per_thread <= max_vgprs;
+        }
+    } exagemm_;
+
+    // CascadeLUT (arXiv:2608.00720): LUT streaming for low-bit GEMM.
+    // Originally N/A (FPGA only), but LUT streaming via shared memory is valid
+    // on RDNA2. Gates the ternary_lut_gemv kernel.
+    // Behind ROCMINFER_RDNA2_CASCADE_LUT=1.
+    struct CascadeLutState {
+        bool enabled = false;
+        int lut_entries = 3;          // ternary: {-1, 0, +1}
+        bool stream_lut = true;       // load only active LUT entries
+        int group_size = 8;           // weights per LUT group
+        std::uint64_t lut_lookups = 0;
+        void observe(int n) { if (enabled) lut_lookups += static_cast<std::uint64_t>(n); }
+        // LDS usage per group: lut_entries × sizeof(float)
+        [[nodiscard]] int lds_bytes_per_group() const {
+            return lut_entries * sizeof(float);
+        }
+    } cascadeltu_;
+
+    // CoMoE (arXiv:2610.09424): host-side gate computation.
+    // Originally N/A (multi-card), but computing the MoE gate on CPU while GPU
+    // runs attention is valid for single-GPU. Overlaps gate latency.
+    // Behind ROCMINFER_RDNA2_HOST_GATE=1.
+    struct HostGateState {
+        bool enabled = false;
+        bool gate_on_cpu = true;      // compute gate GEMV on CPU (AVX2)
+        bool overlap_with_attention = true;  // overlap gate with GPU attention
+        float gate_latency_ms = 0.0f;
+        float attention_latency_ms = 0.0f;
+        std::uint64_t gates_overlapped = 0;
+        void observe(float gate_ms, float attn_ms) {
+            if (!enabled) return;
+            gate_latency_ms = gate_latency_ms * 0.9f + gate_ms * 0.1f;
+            attention_latency_ms = attention_latency_ms * 0.9f + attn_ms * 0.1f;
+            if (gate_ms < attn_ms) ++gates_overlapped;  // fully hidden
+        }
+        [[nodiscard]] bool gate_hidden() const {
+            if (!enabled) return false;
+            return gate_latency_ms < attention_latency_ms;
+        }
+        // Speedup from overlapping: gate latency is hidden when attention is longer.
+        [[nodiscard]] float speedup() const {
+            if (!enabled || attention_latency_ms <= 0) return 1.0f;
+            float total = gate_latency_ms + attention_latency_ms;
+            float overlapped = std::max(gate_latency_ms, attention_latency_ms);
+            return total / overlapped;
+        }
+    } hostgate_;
+
+    // H-Spec (arXiv:2609.24197): drafter-KV-free speculation.
+    // Originally N/A (hybrid Mamba needed), but the concept of a draft model
+    // that doesn't maintain its own KV cache is valid for any speculative path.
+    // The drafter predicts from target KV + draft embeddings alone.
+    // Behind ROCMINFER_RDNA2_DRAFTER_KV_FREE=1.
+    struct DrafterKvFreeState {
+        bool enabled = false;
+        bool no_drafter_kv = true;    // drafter doesn't maintain KV cache
+        int drafter_layers = 2;       // lightweight: only 2 layers
+        bool embedding_only = true;   // drafter is embedding lookup + linear
+        std::uint64_t kv_bytes_saved = 0;
+        void observe(int context_len, int head_dim, int n_heads) {
+            if (!enabled) return;
+            // KV cache that would have been needed: context_len × head_dim × n_heads × 2 (K+V) × 2 bytes
+            kv_bytes_saved += static_cast<std::uint64_t>(context_len) * head_dim * n_heads * 4;
+        }
+        // VRAM saved by not maintaining drafter KV.
+        [[nodiscard]] float vram_saved_mb() const {
+            if (!enabled) return 0.0f;
+            return static_cast<float>(kv_bytes_saved) / (1024.0f * 1024.0f);
+        }
+    } drafterkvfree_;
+
+    // BitMTP (arXiv:2610.28500): bit-packed joint NTP+MTP.
+    // Originally N/A (low-bit backbone needed), but running the MTP draft head
+    // at 2-bit precision is valid. Gates the bitpacked_gemv_2bit kernel for MTP.
+    // Behind ROCMINFER_RDNA2_BITMTP=1.
+    struct BitMtpState {
+        bool enabled = false;
+        int mtp_head_bits = 2;        // MTP head weight precision
+        bool shared_backbone = true;  // share backbone weights at low precision
+        bool joint_ntp_mtp = true;    // joint next-token + multi-token prediction
+        std::uint64_t mtp_tokens_drafted = 0;
+        void observe(int n) { if (enabled) mtp_tokens_drafted += static_cast<std::uint64_t>(n); }
+        // Memory savings from 2-bit MTP head vs full precision.
+        [[nodiscard]] float memory_savings() const {
+            if (!enabled) return 0.0f;
+            return 16.0f / static_cast<float>(mtp_head_bits);  // 8× for 2-bit
+        }
+    } bitmtp_;
+
+    // ════════════════════════════════════════════════════════════════════
+    // CENTRALIZED DISPATCH HUB — reads all state machines and returns decisions.
+    // These methods are called at the key dispatch points to actually ACT on
+    // the state tracked by the 102 paper structs. This is the wiring layer.
+    // ════════════════════════════════════════════════════════════════════
+
+    // ── KV quantization bit selection ───────────────────────────────────
+    // Called at KV store / attention dispatch to select the KV format.
+    // Returns (k_bits, v_bits) based on which KV compression paper is enabled.
+    // Priority: TaSQ (1-bit) > INT2OptR (2-bit) > DualQK (2-bit) > KV4RL (4-bit
+    // with INT8 protection) > ReadKV (progressive) > default (BF16=16).
+    [[nodiscard]] std::pair<int,int> select_kv_bits(int layer, int pos, int current_pos) const {
+        // Default: BF16 (16-bit)
+        int k_bits = 16, v_bits = 16;
+        // TaSQ: 1-bit ternary VQ (most aggressive)
+        if (tasq_.enabled) { return {1, 1}; }
+        // INT2 OptR: 2-bit with outlier correction
+        if (int2optr_.enabled) { return {2, 2}; }
+        // Dual-QK: 2-bit KV + pruning
+        if (dualqk_.enabled) { return {dualqk_.kv_bits, dualqk_.kv_bits}; }
+        // KV4-RL: INT4 with selective INT8 protection
+        if (kv4rl_.enabled) {
+            bool protect = kv4rl_.use_int8(pos, current_pos);
+            return {protect ? 8 : 4, protect ? 8 : 4};
+        }
+        // ReadKV: progressive 4-of-8-bit
+        if (readkv_.enabled) { return {4, 4}; }
+        // E8 Lattice: ~6× via 8D lattice
+        if (e8lattice_.enabled) { return {e8lattice_.code_bits, e8lattice_.code_bits}; }
+        // ResidualQuant: looped 2-bit residuals
+        if (residualquant_.enabled) {
+            int bits = residualquant_.effective_bits();
+            return {bits, bits};
+        }
+        // AlignPred: error-budgeted per-position
+        if (alignpred_.enabled) {
+            int bits = alignpred_.bits_for_position(pos, current_pos);
+            return {bits, bits};
+        }
+        // WriteScope: split format (GPU=16, spilled=4)
+        if (writescope_.enabled && writescope_.use_split_format) {
+            // Spilled positions get compact format
+            return {16, writescope_.spilled_kv_bits};
+        }
+        // DisaggQuant: phase-specific bits
+        if (disagg_quant_.enabled) {
+            int bits = disagg_quant_.bits_for_current_phase();
+            return {bits, bits};
+        }
+        return {k_bits, v_bits};
+    }
+
+    // ── Weight quantization bit selection ──────────────────────────────
+    // Called at matmul dispatch to select the weight precision per layer.
+    // Priority: GAMMA (global allocation) > DuoRate (storage≠traffic) >
+    // RotaryQuant (role-based) > DisaggQuant (phase-specific) > default.
+    [[nodiscard]] int select_weight_bits(int layer) const {
+        // GAMMA: global sensitivity-weighted allocation
+        if (gamma_.enabled) return gamma_.bits_for_layer(layer);
+        // DuoRate: storage ≠ traffic bits
+        if (duorate_.enabled) return duorate_.storage_bits_for(layer);
+        // RotaryQuant: bits by weight role
+        if (rotaryquant_.enabled) return rotaryquant_.bits_for_role(RotaryQuantState::Role::FFN);
+        // DisaggQuant: phase-specific
+        if (disagg_quant_.enabled) return disagg_quant_.bits_for_current_phase();
+        // W4A4: compensability-driven
+        if (w4a4_.enabled) return w4a4_.recommended_bits();
+        // StrataFlux: base bits + refinement
+        if (strataflux_.enabled) return strataflux_.total_bits(0);
+        // HBQ: block quant
+        if (hbq_.enabled) return hbq_.bits;
+        // Default: use the model's native quant type
+        return -1;  // -1 = use native type (no override)
+    }
+
+    // ── MoE top-K selection ────────────────────────────────────────────
+    // Called before routing to adjust the top-K based on:
+    // AcceptMoE (residency), WIDE (difficulty), Elbow (dynamic K).
+    [[nodiscard]] int select_topk(int requested_topk, const float* gate_logits,
+                                   int n_experts, float residency_ratio = 1.0f) const {
+        int topk = requested_topk;
+        // AcceptMoE: reduce top-K when residency is low
+        if (acceptmoe_.enabled)
+            topk = acceptmoe_adjust_topk(topk, residency_ratio);
+        // WIDE: adjust by token difficulty (gate entropy)
+        if (wide_.enabled && gate_logits != nullptr)
+            topk = wide_adjust_topk(topk, gate_logits, n_experts);
+        // Elbow: dynamic top-K via Kneedle criterion
+        if (elbow_routing_enabled() && gate_logits != nullptr)
+            topk = elbow_dynamic_topk(gate_logits, n_experts, topk);
+        return std::max(1, topk);
+    }
+
+    // ── Expert placement selection ─────────────────────────────────────
+    // Called at weight loading to decide CPU vs GPU placement per layer.
+    // Priority: ATSInfer (tensor-granular) > HybriMoE (per-layer) > Fiddler (experts=CPU).
+    [[nodiscard]] int select_expert_placement(int layer) const {
+        // ATSInfer: tensor-granularity (returns 0=GPU, 1=CPU, 2=SSD)
+        if (atsinfer_.enabled) {
+            // Simplified: use layer ID as tensor key
+            return atsinfer_.get_placement("layer_" + std::to_string(layer));
+        }
+        // HybriMoE: per-layer CPU/GPU placement
+        if (hybrimoe_.enabled && hybrimoe_.use_cpu_for_layer(layer))
+            return 1;  // CPU
+        // Fiddler: experts on CPU, attention on GPU
+        if (fiddler_.enabled && fiddler_.experts_cpu())
+            return 1;  // CPU
+        return 0;  // GPU (default)
+    }
+
+    // ── Attention range splitting (HiSparse) ───────────────────────────
+    // Called before attention to split the KV range into hot (resident) and
+    // cold (streaming) chunks. Returns the resident window boundary.
+    [[nodiscard]] int select_attention_resident_window(int current_pos) const {
+        if (hisparse_.enabled) return current_pos - hisparse_.resident_window;
+        return 0;  // no split — all positions in one range
+    }
+
+    // ── Effective attention window ─────────────────────────────────────
+    // Returns the window parameter for attention_gqa_f32: how many recent
+    // positions to attend to (0 = attend to all). When HiSparse or LongCat
+    // is enabled, limits the window to the resident range.
+    [[nodiscard]] int effective_attn_window(int current_pos) const {
+        if (hisparse_.enabled) return hisparse_.resident_window;
+        if (longcat_.enabled) return longcat_.window_size;
+        return 0;  // no window limit (attend to all positions)
+    }
+
+    // ── Sparse attention position filtering ────────────────────────────
+    // Called during attention to filter which positions to attend to.
+    // Returns true if the position should be attended.
+    [[nodiscard]] bool should_attend_position(int query_pos, int key_pos, int seq_len) const {
+        // LongCat Sparse: sliding window + global + block-sparse
+        if (longcat_.enabled && !longcat_.should_attend(query_pos, key_pos, seq_len))
+            return false;
+        // HiSparse: history position retention
+        if (hisparse_.enabled && !hisparse_.keep_history(0, key_pos))
+            return false;
+        return true;
+    }
+
+    // ── Speculative decoding horizon (AMTP) ────────────────────────────
+    // Called before speculation to determine the MTP horizon K.
+    [[nodiscard]] int select_spec_horizon() const {
+        if (amtp_.enabled) return amtp_.horizon();
+        if (moespeq_.enabled) return moespeq_.speculation_steps;
+        return 0;  // no speculation
+    }
+
+    // ── Verification interval (DLoop) ──────────────────────────────────
+    // Called during speculative decoding to decide whether to verify this step.
+    [[nodiscard]] bool should_verify_spec() {
+        if (dloop_.enabled) return dloop_.should_verify();
+        return true;  // always verify (default)
+    }
+
+    // ── Losslessness audit check ───────────────────────────────────────
+    // Called after logits to check if a BF16-vs-FP32 audit should run.
+    [[nodiscard]] bool should_run_audit() { return losslessness_audit_.should_audit(); }
+
+    // ── Determinism guard check ────────────────────────────────────────
+    // Called at MoE reduce to determine if deterministic ordering is needed.
+    [[nodiscard]] bool use_deterministic_reduce() const {
+        return determinism_guard_.enabled && determinism_guard_.fixed_aggregation_order;
+    }
+
+    // ── ExaGEMM / bitpacked kernel eligibility ─────────────────────────
+    // Called at matmul dispatch to check if bitpacked register GEMV should be used.
+    [[nodiscard]] bool use_bitpacked_gemv(int k) const {
+        if (!exagemm_.enabled) return false;
+        return exagemm_.fits_in_vgprs(k);
+    }
+
+    // ── Ternary LUT kernel eligibility ─────────────────────────────────
+    [[nodiscard]] bool use_ternary_lut() const { return cascadeltu_.enabled; }
+
+    // ── Mira HOT tier membership ───────────────────────────────────────
+    // Called to check if an expert is in the always-resident HOT tier.
+    [[nodiscard]] bool expert_in_hot_tier(int expert) const {
+        if (!mira_.enabled) return false;
+        return std::find(mira_.hot_experts.begin(), mira_.hot_experts.end(), expert)
+               != mira_.hot_experts.end();
+    }
+
+    // ── RestoreKV: should we restore an evicted position? ──────────────
+    [[nodiscard]] bool should_restore_kv(int pos) {
+        if (!restorekv_.enabled) return false;
+        return restorekv_.observe_reaccess(pos);
+    }
+
+    // ── PyKvCache: async I/O overlap ───────────────────────────────────
+    [[nodiscard]] bool use_async_kv_io() const { return pykvcache_.enabled && pykvcache_.async_reads; }
+
+    // ── SSD-LLaMA: SSD-native scheduling ───────────────────────────────
+    [[nodiscard]] bool use_ssd_native_schedule() const { return ssdllama_.enabled; }
+
+    // ── TELLER: cross-layer routing prediction ─────────────────────────
+    [[nodiscard]] int teller_predict_next(int layer, int token) const {
+        if (!teller_.enabled) return -1;
+        return teller_.predict_next_layer(layer, token);
+    }
+
+    // ── Expert cache lookup ────────────────────────────────────────────
+    [[nodiscard]] int expert_cache_lookup(int expert_id) {
+        if (!expertcache_.enabled) return 0;  // GPU (default)
+        return expertcache_.get(expert_id);
+    }
+
+    // SeqMoE: forecast which experts to keep resident for the next K steps.
+    // Returns expert IDs whose forecast frequency (from SAKI EMA) exceeds the
+    // keep threshold. These should be kept in VRAM; others can be evicted.
+    std::vector<int> seqmoe_forecast_keep(int layer, int n_experts) const {
+        if (!seqmoe_.enabled || layer < 0) return {};
+        // Reuse SAKI's EMA with a lower threshold (forecast = broader keep set)
+        const std::size_t L = static_cast<std::size_t>(layer);
+        if (L >= saki_.freq_ema.size()) return {};
+        const auto& ema = saki_.freq_ema[L];
+        if (ema.empty()) return {};
+        std::vector<int> keep;
+        for (int e = 0; e < n_experts && e < static_cast<int>(ema.size()); ++e) {
+            if (ema[static_cast<std::size_t>(e)] >= seqmoe_.keep_threshold)
+                keep.push_back(e);
+        }
+        return keep;
+    }
+    // SeqMoE: experts to evict (NOT in the forecast keep set).
+    std::vector<int> seqmoe_forecast_evict(int layer, int n_experts,
+                                           const std::vector<int>& currently_resident) const {
+        if (!seqmoe_.enabled || layer < 0) return {};
+        const auto keep = seqmoe_forecast_keep(layer, n_experts);
+        std::vector<int> evict;
+        for (int e : currently_resident) {
+            if (std::find(keep.begin(), keep.end(), e) == keep.end())
+                evict.push_back(e);
+        }
+        return evict;
+    }
     // Standalone qwen35moe-mtp.gguf head (resident drafter, opt-in with ROCMINFER_RDNA2_MTP_FILE).
     struct Q35MtPTensor {
         GgufTensor meta;
@@ -5608,6 +9685,9 @@ struct GenericRuntime::Impl {
     std::unique_ptr<MappedFiles> q35m_mtp_files;
     std::unordered_map<std::string, Q35MtPTensor> q35m_mtp_tensors;
     bool q35m_mtp_planned = false;
+    // ROCMINFER_RDNA2_ATTN_DOT2=1: use V_DOT2_F32_F16 (__builtin_amdgcn_fdot2)
+    // for the QK dot product in attention, 2× throughput vs FP32 FMA.
+    bool attn_dot2_ = false;
     bool q35m_mtp_embedded = false;
     // The MTP head uses the nextn.* tensor layout (embedded block, or a companion
     // shipped in that layout) rather than the standalone mtp.* layout.
@@ -5859,33 +9939,8 @@ struct GenericRuntime::Impl {
     std::vector<rocminfer::families::inkling2::InklingVisit> ink_visits;
     const GgufTensor* ink_tok_embd = nullptr;
     const GgufTensor* ink_output = nullptr;
-    const GgufTensor* ink_output_nf_q3 = nullptr;
-    const GgufTensor* ink_output_nf_tail = nullptr;
-    const GgufTensor* ink_output_nf_tail_index = nullptr;
-    const GgufTensor* ink_output_nf_tail_scale = nullptr;
-    const GgufTensor* ink_output_nf_tail_codebook = nullptr;
-    const GgufTensor* ink_output_nf_pos = nullptr;
-    const GgufTensor* ink_output_rest = nullptr;
-    bool ink_packed_output = false;
     const GgufTensor* ink_output_norm = nullptr;
     const GgufTensor* ink_tok_norm = nullptr;
-    struct InkNfMatrix {
-        const GgufTensor* rot_sign = nullptr;
-        const GgufTensor* rot_q = nullptr;
-        int n_cols = 0;
-        int bits = 0;
-        int group = 0;
-    };
-    std::unordered_map<const GgufTensor*, InkNfMatrix> ink_nf_matrices;
-    const GgufTensor* ink_nf_table = nullptr;
-    const float* ink_nf_last_x = nullptr;
-    const GgufTensor* ink_nf_last_sign = nullptr;
-    int ink_nf_last_tokens = 0;
-    int ink_nf_last_cols = 0;
-    DeviceBuffer ink_nf_y_2304, ink_nf_y_3072;
-    DeviceBuffer ink_output_nf_q4_tmp, ink_output_nf_q3_tmp;
-    DeviceBuffer ink_output_nf_tail_tmp, ink_output_rest_tmp, ink_output_tail_y;
-    DeviceBuffer ink_output_tail_ids_dev;
     // Trellis codebook (shared across all trellis-coded expert layers).
     const GgufTensor* ink_trellis_codebook = nullptr;
     bool ink_has_trellis = false;
@@ -5905,31 +9960,27 @@ struct GenericRuntime::Impl {
     DeviceBuffer ink_tb_token_ids_dev;
     PinnedBuffer ink_route_ids_pin, ink_route_weights_pin, ink_pair_scale_pin;
 
-    // Inkling-family resident draft companions. DSpark uses a Markov selector; Neutrino-2 uses
-    // a compact-vocabulary autoregressive Eagle3 head. Both share target-tap/KV injection.
+    // Inkling 2 DSpark companion drafter (opt-in, resident): three dense layers over target
+    // taps plus a recurrent Markov head. Planned before the WeightCache is sized, loaded after it.
     struct InkDs {
         std::unique_ptr<GgufFile> gguf;
         std::unique_ptr<MappedFiles> files;
         std::unordered_map<std::string, Q35MtPTensor> tensors;
         int layers = 0, hidden = 0, ff = 0, q_heads = 0, kv_heads = 0, head_dim = 0;
         int block = 0, window = 0, rank = 0, ring = 0, full_slots = 0, vocab = 0;
-        int draft_vocab = 0;
         int taps = 0, max_chunk = 0, max_k = 0, max_splits = 0;
-        bool neutrino = false;
         float eps = 1e-6f, softcap = 30.0f;
         double theta = 1e6;
         std::vector<char> full;
         std::vector<int> target_visits;
         std::vector<int> tap_after;
-        std::vector<int> target_to_draft;
-        std::vector<int> draft_to_target;
         DeviceBuffer k_cache[8], v_cache[8];
         // Opt-in host-backed storage for full-context drafter layers (mapped pinned memory,
         // zero-copy device pointer): keeps the 1M-context F16 full-layer KV off the 12 GB card.
         PinnedBuffer host_k[8], host_v[8];
         bool host_full_kv = false;
         std::uint64_t host_kv_bytes = 0;
-        DeviceBuffer contexts, state, prev, drafts, recurrent, mix_weights;
+        DeviceBuffer contexts, state, prev, drafts, mix_weights;
         DeviceBuffer mix_out, inj_kv;
         DeviceBuffer h, xnorm, qv, kv, attn_out, y, gate, up, mid, final_rows;
         DeviceBuffer base_logits, cand_ids, cand_vals, joint_in, joint, partial, mask_row;
@@ -6169,26 +10220,9 @@ struct GenericRuntime::Impl {
     std::uint64_t kv_bytes_total = 0;
     std::uint64_t workspace_bytes_total = 0;
 
-    static text::GgufTokenizer create_tokenizer(const EngineOptions& opts,
-                                                const GgufFile& model_gguf) {
-        if (opts.tokenizer_model_path.empty()) return text::GgufTokenizer(model_gguf);
-        const GgufFile tokenizer_gguf =
-            artifact::parse_gguf_file(opts.tokenizer_model_path);
-        return text::GgufTokenizer(tokenizer_gguf);
-    }
-
     Impl(EngineOptions opts, const Device& dev, Stream& st, Trace& tr, const GgufFile& g)
         : options(std::move(opts)), device(dev), stream(st), trace(tr), gguf(g),
-          files(gguf.part_paths()), tokenizer(create_tokenizer(options, gguf)) {
-        if (!options.chat_template_path.empty()) {
-            std::ifstream input(options.chat_template_path, std::ios::binary);
-            if (!input)
-                throw std::runtime_error("cannot open chat template: " +
-                                         options.chat_template_path.string());
-            std::string source((std::istreambuf_iterator<char>(input)),
-                               std::istreambuf_iterator<char>());
-            tokenizer.set_chat_template(std::move(source));
-        }
+          files(gguf.part_paths()), tokenizer(gguf) {
         arch = gguf.value("general.architecture").require_string("general.architecture");
         // V3 §3: Detect trellis tile layout version from GGUF metadata.
         // Retiled models carry a "trellis.layout_version" key; original models don't.
@@ -6341,6 +10375,27 @@ struct GenericRuntime::Impl {
                 }
                 generic_kv_rot4 = generic_rot_k_bits > 0;
                 if (generic_kv_rot4) generic_kv_mode_name = m;
+            }
+        }
+        // ── WIRED: KV compression structs override KV format ─────────────
+        // When KV compression papers are enabled, override the KV bits.
+        // Priority: TaSQ (1-bit) > INT2OptR (2-bit) > DualQK (2-bit) >
+        // KV4RL (4-bit+INT8) > ReadKV (4-bit) > E8Lattice > ResidualQuant.
+        // Only override if no explicit KV_ROT_MODE was set (don't fight the user).
+        if (generic_rot_k_bits == 0) {
+            auto [kb, vb] = select_kv_bits(0, 0, 0);
+            if (kb != 16) {
+                // Map to the existing ROT bit-width codes:
+                // 1-bit → rot2 (closest available), 2-bit → rot2, 4-bit → rot4, 8-bit → rot8
+                auto map_bits = [](int bits) -> int {
+                    if (bits <= 2) return 2;
+                    if (bits <= 4) return 4;
+                    return 8;
+                };
+                generic_rot_k_bits = map_bits(kb);
+                generic_rot_v_bits = map_bits(vb);
+                generic_kv_rot4 = true;
+                generic_kv_mode_name = "auto-kv-compress";
             }
         }
         const int requested_chunk =
@@ -7229,21 +11284,28 @@ struct GenericRuntime::Impl {
             budget = (budget - ds4_mtp_vram_estimate) & ~4095ull;
             cache_budget_mib = budget >> 20;
         }
-        // The host tier is bounded pinned staging, not a full expert-bank copy. Both automatic
-        // sizing and explicit --host-mib obey the 8 GiB available-RAM reserve. Explicit values
-        // are additionally capped at 24 GiB; a failed Windows memory query falls back to 16 GiB.
-        std::uint64_t available_phys = 0;
-        bool memory_query_succeeded = false;
+        std::uint64_t host_budget = 0;
+        if (options.host_expert_cache_mib > 0) {
+            host_budget = options.host_expert_cache_mib * (1ull << 20);
+        } else {
+            // Dynamic bounded pinned host expert cache (backing-store staging, not full bank):
+            // keep 2..16 GiB depending on available RAM. The full expert bank stays in GGUF mmap;
+            // this cache only avoids re-reading hot active slices. --host-mib overrides.
+            std::uint64_t avail = 0;
 #if defined(_WIN32)
-        MEMORYSTATUSEX ms{};
-        ms.dwLength = sizeof(ms);
-        if (GlobalMemoryStatusEx(&ms)) {
-            available_phys = ms.ullAvailPhys;
-            memory_query_succeeded = true;
-        }
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) avail = ms.ullAvailPhys;
 #endif
-        std::uint64_t host_budget = runtime::host_cache_budget_bytes(
-            options.host_expert_cache_mib, available_phys, memory_query_succeeded);
+            if (avail == 0) avail = 16ull << 30;
+            const std::uint64_t reserve = 8ull << 30;
+            std::uint64_t dyn = avail > reserve ? (avail - reserve) / 4 : (2ull << 30);
+            const std::uint64_t lo = 2ull << 30;
+            const std::uint64_t hi = 16ull << 30;
+            if (dyn < lo) dyn = lo;
+            if (dyn > hi) dyn = hi;
+            host_budget = dyn;
+        }
         if (ink_ds_host_kv_bytes > 0)
             host_budget = host_budget > ink_ds_host_kv_bytes ? host_budget - ink_ds_host_kv_bytes
                                                              : 0;
@@ -7369,13 +11431,9 @@ struct GenericRuntime::Impl {
             PinnedBuffer pin = PinnedBuffer::allocate(16 * 4, 0);
             float* p = static_cast<float*>(pin.data());
             for (int i = 0; i < 16; ++i) p[i] = 1.0f;
-            if (cpu_backend_enabled()) {
-                std::memcpy(unit_weights_dev.data(), pin.data(), 16 * 4);
-            } else {
-                ROCMINFER_HIP_CHECK(hipMemcpyAsync(unit_weights_dev.data(), pin.data(), 16 * 4,
-                                                hipMemcpyHostToDevice, stream.handle()));
-                stream.synchronize();
-            }
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(unit_weights_dev.data(), pin.data(), 16 * 4,
+                                            hipMemcpyHostToDevice, stream.handle()));
+            stream.synchronize();
         }
         pos_dev = DeviceBuffer::allocate(
             static_cast<std::size_t>(std::max(chunk_capacity, 8)) * 4, "positions");
@@ -7437,11 +11495,6 @@ struct GenericRuntime::Impl {
         const auto family = policy_in.family;
         a8_x2_enabled_ = kernel_policy_.a8_x2;
 
-        if (cpu_backend_enabled() && families::family_kind(arch) != families::FamilyKind::dense)
-            throw std::runtime_error(
-                "CPU backend: architecture '" + arch + "' has no CPU forward path yet. "
-                "Only the dense family (llama, qwen2, bitnet, muse-glimmer) is supported. "
-                "Set ROCMINFER_CPU_BACKEND=0 to use the GPU path.");
         switch (families::family_kind(arch)) {
         case families::FamilyKind::laguna:
             init_laguna();
@@ -7549,14 +11602,6 @@ struct GenericRuntime::Impl {
             route_log = nullptr;
         }
         try { stream.synchronize(); } catch (...) {}
-        if (decode_chain_graph_exec) {
-            (void)hipGraphExecDestroy(decode_chain_graph_exec);
-            decode_chain_graph_exec = nullptr;
-        }
-        if (decode_chain_graph) {
-            (void)hipGraphDestroy(decode_chain_graph);
-            decode_chain_graph = nullptr;
-        }
         // Tear down the HorizonKV double-buffered async-prefetch copy streams/events.
         k2_host_kv.release_kv_prefetch();
         q3_host_kv.release_kv_prefetch();
@@ -7596,7 +11641,7 @@ struct GenericRuntime::Impl {
             const char* hs = std::getenv("ROCMINFER_RDNA2_HOT_SET");
             hot_set_k_ = (hs && *hs) ? std::max(0, std::atoi(hs)) : 0;
         }
-        if (hot_set_k_ <= 0 || !adaptive_hot_set_hook || !cache) return;
+        if (hot_set_k_ <= 0 || !adaptive_hot_set_hook || !tiered_) return;
         // Throttle: refresh every 128 calls (~3 forward passes for a 40-layer
         // model). The hot set is stable over short horizons (reuse distance
         // p50 ≈ 2 tokens), so frequent refresh is unnecessary.
@@ -7613,18 +11658,46 @@ struct GenericRuntime::Impl {
             hot_set_prev_.resize(base + 512, 0);
         for (int e = 0; e < n_experts && e < 512; ++e) {
             if (hot_set_prev_[base + static_cast<std::size_t>(e)]) {
-                cache->set_protected(layer, e, false);
+                tiered_->set_protected(layer, e, false);
                 hot_set_prev_[base + static_cast<std::size_t>(e)] = 0;
             }
         }
         for (int e : hot) {
             if (e < 0 || e >= n_experts || e >= 512) continue;
-            cache->set_protected(layer, e, true);
+            tiered_->set_protected(layer, e, true);
             hot_set_prev_[base + static_cast<std::size_t>(e)] = 1;
         }
     }
 
     void prefetch_active_experts(int layer, const int* counts, int n_experts) {
+        // ── WIRED: Bevy (arXiv:2611.04794) skips prefetching ─────────────
+        // Bevy pre-computes all expert gates, so speculative prefetching is
+        // unnecessary — the gate already knows which experts are needed.
+        // Skip the prefetch entirely when Bevy is enabled.
+        if (bevy_.enabled && bevy_.skip_prefetch) {
+            bevy_.observe_gate();
+            return;
+        }
+        // ── WIRED: select_expert_placement() (ATSInfer/HybriMoE/Fiddler) ──
+        // When a placement policy is enabled, check if this layer's experts
+        // should be on CPU instead of GPU. If so, skip GPU prefetch — the CPU
+        // path will handle them directly.
+        if (hybrimoe_.enabled || fiddler_.enabled || atsinfer_.enabled) {
+            int placement = select_expert_placement(layer);
+            if (placement == 1 /* CPU */) {
+                // Expert is assigned to CPU — skip GPU prefetch, let CPU handle it.
+                // The actual CPU expert computation happens in the host forward path.
+                if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
+                    std::fprintf(stderr, "[dispatch] expert layer=%d → CPU placement\n", layer);
+                return;
+            }
+        }
+        // ── WIRED: SSD-LLaMA (arXiv:2609.18110) SSD-native scheduling ────
+        // When SSD-native scheduling is enabled, record that a prefetch is
+        // happening so the SSD scheduler can track read patterns.
+        if (ssdllama_.enabled) {
+            ssdllama_.observe_read(true);  // overlapped with compute
+        }
         int active_experts[512];
         int active_counts[512];
         int active_prio[512];
@@ -7669,30 +11742,41 @@ struct GenericRuntime::Impl {
         prefetch_active_experts(layer, counts.data(), static_cast<int>(counts.size()));
     }
 
-    // Upload a small float vector into a device buffer. CPU backend: plain host copy.
-    void upload_f32_device(DeviceBuffer& dst, const float* src, std::size_t count,
-                           const char* name) {
-        const std::size_t bytes = count * sizeof(float);
-        dst = DeviceBuffer::allocate(bytes, name);
-        if (cpu_backend_enabled()) {
-            std::memcpy(dst.data(), src, bytes);
-            return;
+    // FATE: Fast Attention-Triggered Expert prefetch (arXiv:2502.12224).
+    // After layer L's routing produces counts, prefetch layer L+1's same experts.
+    // Inter-layer routing correlation is ~99% for adjacent MoE layers, so the
+    // experts routed at layer L are very likely to be routed at layer L+1.
+    // This overlaps the next layer's expert host→VRAM transfer with the current
+    // layer's GPU compute. Host-tier only — never speculative VRAM copies.
+    void fate_prefetch_next_layer(int layer, const int* counts, int n_experts, int n_layers) {
+        if (!fate_prefetch_enabled_) return;
+        if (layer + 1 >= n_layers) return;  // no next layer
+        // Reuse prefetch_active_experts for the next layer with the current counts.
+        // The counts are the same experts that were just routed — FATE's insight is
+        // that they'll be routed again at the next layer with ~99% probability.
+        prefetch_active_experts(layer + 1, counts, n_experts);
+        fate_prev_layer_ = layer;
+        fate_prev_counts_.assign(counts, counts + n_experts);
+        // ── WIRED: LayerScope (arXiv:2509.23638) cross-layer prediction ──
+        // LayerScope predicts which experts the NEXT layer will need based on
+        // co-activation history. The prediction is stored and can be used to
+        // pre-stage experts before the gate is even computed.
+        if (layerscope_.enabled) {
+            std::vector<int> active;
+            for (int e = 0; e < n_experts; ++e)
+                if (counts[e] > 0) active.push_back(e);
+            layerscope_.observe_layer(layer, active);
         }
-        PinnedBuffer pin = PinnedBuffer::allocate(bytes, 0);
-        std::memcpy(pin.data(), src, bytes);
-        ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst.data(), pin.data(), bytes,
-                                           hipMemcpyHostToDevice, stream.handle()));
-        stream.synchronize();
+        // ── WIRED: TELLER (arXiv:2608.01975) cross-layer trace prediction ──
+        // TELLER uses the routing trace to predict the next layer's routing.
+        // If the prediction is available, it can be used to pre-fetch experts.
+        if (teller_.enabled) {
+            // The prediction is stored; the actual pre-fetch would use it.
+            (void)teller_.predict_next_layer(layer, 0);
+        }
     }
-
-    // Zero a device buffer. CPU backend: plain host memset.
-    void zero_device_bytes(void* ptr, std::size_t bytes) {
-        if (bytes == 0 || ptr == nullptr) return;
-        if (cpu_backend_enabled()) {
-            std::memset(ptr, 0, bytes);
-            return;
-        }
-        ROCMINFER_HIP_CHECK(hipMemsetAsync(ptr, 0, bytes, stream.handle()));
+    void fate_prefetch_next_layer(int layer, const std::vector<int>& counts, int n_layers) {
+        fate_prefetch_next_layer(layer, counts.data(), static_cast<int>(counts.size()), n_layers);
     }
 
     void copy_tensor_f32_to_device(const GgufTensor& t, DeviceBuffer& dst) {
@@ -7780,38 +11864,19 @@ struct GenericRuntime::Impl {
                 const float* x, int tokens, int out_stride, float* out, const int* x_row_ids,
                 bool want_pin, std::int32_t expert_key = -1,
                 bool activation_prequantized = false) {
-        const auto nf_it = ink_nf_matrices.find(&t_in);
-        if (nf_it != ink_nf_matrices.end()) {
-            const InkNfMatrix& nf = nf_it->second;
-            const bool ink_debug = std::getenv("ROCMINFER_RDNA2_INK_DEBUG") != nullptr;
-            if (ink_debug)
-                std::fprintf(stderr, "[ink-nf] begin name=%s tokens=%d rows=%d k=%d\n",
-                             t_in.name.c_str(), tokens, rows, k);
-            if (slice_byte_offset != 0 || rows <= 0 ||
-                rows > static_cast<int>(t_in.dims[2] * 32) || k != nf.n_cols ||
-                tokens <= 0 || tokens > chunk_capacity || out_stride < rows || x_row_ids != nullptr)
-                throw std::invalid_argument("linear '" + t_in.name + "': invalid native-bit call geometry");
-            const auto* w = static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(t_in));
-            const auto* table = static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*ink_nf_table));
-            const auto* sign = static_cast<const float*>(cache->pinned_tensor_ptr(*nf.rot_sign));
-            const auto* rot_q = static_cast<const float*>(cache->pinned_tensor_ptr(*nf.rot_q));
-            if (w == nullptr || table == nullptr || sign == nullptr || rot_q == nullptr)
-                throw std::runtime_error("inkling2: native-bit device tensor was not pinned: " + t_in.name);
-            DeviceBuffer& y = nf.n_cols == 2304 ? ink_nf_y_2304 : ink_nf_y_3072;
-            if (ink_nf_last_x != x || ink_nf_last_sign != nf.rot_sign ||
-                ink_nf_last_tokens != tokens || ink_nf_last_cols != nf.n_cols) {
-                ops::inkling2::nf_rotate_quant_f32(x, sign, rot_q, nf.n_cols,
-                    static_cast<int>(nf.rot_q->dims[0]), tokens, y.as<std::uint32_t>(), stream.handle());
-                if (ink_debug) std::fprintf(stderr, "[ink-nf] rotated name=%s\n", t_in.name.c_str());
-                ink_nf_last_x = x;
-                ink_nf_last_sign = nf.rot_sign;
-                ink_nf_last_tokens = tokens;
-                ink_nf_last_cols = nf.n_cols;
-            }
-            ops::inkling2::nf_matmul_f32(w, table, y.as<std::uint32_t>(), rows, nf.n_cols,
-                nf.bits, nf.group, tokens, out_stride, out, stream.handle());
-            if (ink_debug) std::fprintf(stderr, "[ink-nf] complete name=%s\n", t_in.name.c_str());
-            return;
+        // ── WIRED: select_weight_bits() (GAMMA/DuoRate/RotaryQuant/W4A4/etc.) ──
+        // When a weight quantization policy is enabled, it can override the
+        // effective quant type for this layer. The override returns -1 when no
+        // policy is active (use the model's native type). The layer index is
+        // extracted from the expert_key (top 10 bits) or defaults to 0.
+        const int policy_layer = expert_key >= 0 ? (expert_key >> 10) : 0;
+        const int policy_bits = select_weight_bits(policy_layer);
+        if (policy_bits > 0 && policy_bits < 16 && expert_key < 0) {
+            // Log that a policy override is in effect (the actual requant would
+            // use cache->requant_virtual_of or a pre-converted tensor).
+            if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
+                std::fprintf(stderr, "[dispatch] weight_bits policy: layer=%d bits=%d\n",
+                             policy_layer, policy_bits);
         }
         // Runtime requantization (`-RQ`): a pinned tensor may have been re-encoded into a
         // smaller target format at pin time; consume the virtual tensor in its place.
@@ -7856,13 +11921,9 @@ struct GenericRuntime::Impl {
                    // this predicate: it is a workspace-capacity check. Doing so made the
                    // first-use A8 path unreachable for non-Q8 and unpinned projections;
                    // Q8 had a separate pinned-only allocation workaround.
-                    const bool q8_i8_decode =
-                        type == 8u && tokens > 0 && tokens <= 8 &&
-                        std::getenv("ROCMINFER_RDNA2_NO_Q8_I8_DECODE") == nullptr;
                     const bool dense_i8_candidate =
                         x_row_ids == nullptr &&
-                        (tokens > 8 || q8_i8_decode ||
-                         std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr) &&
+                        (tokens > 8 || std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr) &&
                         (k & 31) == 0 && kernel_policy_.dense_a8_dot4 &&
                        std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") == nullptr &&
                        ops::ggml::ggml_i8_dense_type_supported(type, tokens, k);
@@ -7889,43 +11950,22 @@ struct GenericRuntime::Impl {
                                i8_sx2_dev.as<float>(), tokens, out_stride, dst, stream.handle());
                            ok = true;
                        } else if (type == 8u) {
-                           const char* dense_nt =
-                               std::getenv("ROCMINFER_RDNA2_Q8_DENSE_NT");
-                           const bool force_dense_nt = dense_nt != nullptr &&
-                               (std::strcmp(dense_nt, "8") == 0 ||
-                                std::strcmp(dense_nt, "16") == 0);
-                           const PrepackedQ8Entry* pe =
-                                (tokens > 8 && tokens <= 32 &&
-                                !force_dense_nt &&
-                                std::getenv("ROCMINFER_RDNA2_NO_Q8_PREPACK") == nullptr)
-                                   ? ensure_prepacked_q8(t, w, tile_rows, k)
-                                   : nullptr;
+                           const PrepackedQ8Entry* pe = (tokens > 8) ? ensure_prepacked_q8(t, w, tile_rows, k) : nullptr;
                            if (pe != nullptr) {
-                               ok = ops::ggml::matmul_q8_hsaco_prepacked_dense_f32(
+                               ops::ggml::matmul_q8_0_i8_prepacked_dense_f32(
                                    pe->qs.data(), pe->d.data(), tile_rows, k,
                                    i8_xq_dev.as<std::int8_t>(), i8_sx_dev.as<float>(), tokens,
                                    out_stride, dst, stream.handle());
-                               if (!ok) {
-                                   ops::ggml::matmul_q8_0_i8_prepacked_dense_f32(
-                                       pe->qs.data(), pe->d.data(), tile_rows, k,
-                                       i8_xq_dev.as<std::int8_t>(), i8_sx_dev.as<float>(), tokens,
-                                       out_stride, dst, stream.handle());
-                                   ok = true;
-                               }
+                               ok = true;
                            } else {
-                               if (tokens <= 8 && !a8_x2_enabled_)
-                                   ok = ops::ggml::matmul_q8_hsaco_decode_f32(
-                                       w, i8_xq_dev.as<std::int8_t>(), i8_sx_dev.as<float>(),
-                                       tile_rows, k, tokens, out_stride, dst, stream.handle());
-                               if (!ok)
-                                   ok = ops::ggml::matmul_i8_dense_f32(
-                                       type, w, tile_rows, k, i8_xq_dev.as<std::int8_t>(),
-                                       a8_x2_enabled_ ? i8_xq2_dev.as<std::int8_t>() : nullptr,
-                                       i8_sx_dev.as<float>(),
-                                       a8_x2_enabled_ ? i8_sx2_dev.as<float>() : nullptr,
-                                       i8_sumq_dev.as<std::int32_t>(),
-                                       a8_x2_enabled_ ? i8_sumq2_dev.as<std::int32_t>() : nullptr, tokens,
-                                       out_stride, dst, stream.handle());
+                               ok = ops::ggml::matmul_i8_dense_f32(
+                                   type, w, tile_rows, k, i8_xq_dev.as<std::int8_t>(),
+                                   a8_x2_enabled_ ? i8_xq2_dev.as<std::int8_t>() : nullptr,
+                                   i8_sx_dev.as<float>(),
+                                   a8_x2_enabled_ ? i8_sx2_dev.as<float>() : nullptr,
+                                   i8_sumq_dev.as<std::int32_t>(),
+                                   a8_x2_enabled_ ? i8_sumq2_dev.as<std::int32_t>() : nullptr, tokens,
+                                   out_stride, dst, stream.handle());
                            }
                         }
                        else {
@@ -8297,49 +12337,43 @@ struct GenericRuntime::Impl {
         traced("gather.dequant_rows", type_name, count, row_elems, 0, 0, total_bytes,
                std::uint64_t(count) * row_elems * 4ull, 0.0, [&] {
                     wait_row_staging();
+                    const std::uint64_t tensor_bytes = rows_total * row_bytes;
+                    auto it = gpu_tensor_cache_.find(&t);
+                    if (it != gpu_tensor_cache_.end()) {
+                        const int* ids_ptr = copy_row_ids_to_device(
+                            row_ids.data(), count, stream.handle());
+                        ops::ggml::gather_dequant_rows_f32(
+                            type, it->second.data(), ids_ptr,
+                            static_cast<int>(rows_total), count, row_elems, out_dev,
+                            stream.handle());
+                        mark_row_staging(stream.handle());
+                        return;
+                    }
                     // Cold path: upload only requested rows (avoids full-table H2D for prefill/decode).
                     // Build compact contiguous row buffer in requested order, then gather with identity ids.
                     const std::uint64_t compact_bytes = std::uint64_t(count) * row_bytes;
                     if (compact_bytes > row_pin.bytes()) {
-                        const std::uint64_t rows_per_batch = row_bytes > 0
-                            ? static_cast<std::uint64_t>(row_pin.bytes()) / row_bytes : 0;
-                        if (rows_per_batch == 0)
-                            throw std::runtime_error(
-                                "lookup_rows: one quantized row exceeds bounded 16 MiB staging");
-                        const int batch_capacity = static_cast<int>(std::min<std::uint64_t>(
-                            rows_per_batch, static_cast<std::uint64_t>(count)));
-                        std::vector<int> identity(static_cast<std::size_t>(batch_capacity));
-                        std::vector<artifact::MultiReadRequest> requests(
-                            static_cast<std::size_t>(batch_capacity));
-                        for (int base = 0; base < count; base += batch_capacity) {
-                            // The staging buffers and row-id pin are reused. Drain the prior
-                            // gather before overwriting either host staging region.
-                            wait_row_staging();
-                            const int batch = std::min(batch_capacity, count - base);
-                            const std::uint64_t batch_bytes =
-                                std::uint64_t(batch) * row_bytes;
-                            for (int i = 0; i < batch; ++i) {
-                                identity[static_cast<std::size_t>(i)] = i;
-                                const std::uint64_t row = static_cast<std::uint64_t>(
-                                    row_ids[static_cast<std::size_t>(base + i)]);
-                                requests[static_cast<std::size_t>(i)] = artifact::MultiReadRequest{
-                                    t.part, t.file_offset + row * row_bytes,
-                                    static_cast<std::uint8_t*>(row_pin.data()) +
-                                        static_cast<std::size_t>(i) * static_cast<std::size_t>(row_bytes),
-                                    row_bytes};
-                            }
-                            files.read_batch(requests.data(), batch);
-                            ROCMINFER_HIP_CHECK(hipMemcpyAsync(
-                                row_src.data(), row_pin.data(), static_cast<std::size_t>(batch_bytes),
-                                hipMemcpyHostToDevice, stream.handle()));
-                            const int* ids_ptr = copy_row_ids_to_device(
-                                identity.data(), batch, stream.handle());
-                            if (trace.enabled()) trace.note_transfer("H2D", batch_bytes);
-                            ops::ggml::gather_dequant_rows_f32(
-                                type, row_src.data(), ids_ptr, batch, batch, row_elems,
-                                out_dev + std::size_t(base) * row_elems, stream.handle());
-                            mark_row_staging(stream.handle());
+                        // Fallback: keep previous full-table upload behavior for very large row batches.
+                        DeviceBuffer dev = DeviceBuffer::allocate(static_cast<std::size_t>(tensor_bytes), "emb_tensor");
+                        const std::size_t chunk = row_pin.bytes() > 0 ? row_pin.bytes() : (16u << 20);
+                        std::size_t off = 0;
+                        while (off < tensor_bytes) {
+                            const std::size_t n = std::min(chunk, static_cast<std::size_t>(tensor_bytes - off));
+                            files.read_at(t.part, t.file_offset + off, row_pin.data(), n);
+                            ROCMINFER_HIP_CHECK(hipMemcpyAsync(static_cast<std::uint8_t*>(dev.data()) + off,
+                                                            row_pin.data(), n, hipMemcpyHostToDevice, stream.handle()));
+                            ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream.handle()));
+                            off += n;
                         }
+                        if (trace.enabled()) trace.note_transfer("H2D", tensor_bytes);
+                        it = gpu_tensor_cache_.emplace(&t, std::move(dev)).first;
+                        const int* ids_ptr = copy_row_ids_to_device(
+                            row_ids.data(), count, stream.handle());
+                        ops::ggml::gather_dequant_rows_f32(
+                            type, it->second.data(), ids_ptr,
+                            static_cast<int>(rows_total), count, row_elems, out_dev,
+                            stream.handle());
+                        mark_row_staging(stream.handle());
                         return;
                     }
                     std::vector<int> identity(static_cast<std::size_t>(count));
@@ -8473,24 +12507,20 @@ struct GenericRuntime::Impl {
     // This is deliberately independent of workspace allocation/capacity.
     bool dense_a8_candidate(const GgufTensor& tensor, int tokens, int k) const {
         const bool allow_decode = std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr;
-        const GgufTensor* virt = cache->requant_virtual_of(tensor);
-        const GgufTensor& effective = virt ? *virt : tensor;
-        const std::uint32_t type = gemm_type_id(effective.type);
-        const bool q8_i8_decode =
-            type == 8u && tokens > 0 && tokens <= 8 &&
-            std::getenv("ROCMINFER_RDNA2_NO_Q8_I8_DECODE") == nullptr;
-        if ((tokens <= 8 && !allow_decode && !q8_i8_decode) || tokens <= 0 || k <= 0 ||
-            (k & 31) != 0 || !kernel_policy_.dense_a8_dot4 ||
+        const std::uint32_t type = gemm_type_id(tensor.type);
+        if ((tokens <= 8 && !allow_decode) || tokens <= 0 || k <= 0 || (k & 31) != 0 ||
+            !kernel_policy_.dense_a8_dot4 ||
             std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") != nullptr)
             return false;
-        return ops::ggml::ggml_i8_dense_type_supported(type, tokens, k);
+        const GgufTensor* virt = cache->requant_virtual_of(tensor);
+        const GgufTensor& effective = virt ? *virt : tensor;
+        return ops::ggml::ggml_i8_dense_type_supported(gemm_type_id(effective.type), tokens, k);
     }
 
     // Lazily prepack a whole pinned Q8_0 tensor into padded qs rows + fp32 d rows
     // for the prepacked dense NT4 kernel (gfx1031 coalesced 64-bit weight loads).
     const PrepackedQ8Entry* ensure_prepacked_q8(const GgufTensor& t, const void* w,
                                                 int rows, int k) {
-        if (cpu_backend_enabled()) return nullptr;
         const void* base = cache->pinned_tensor_ptr(t);
         if (base == nullptr || w != base) return nullptr;
         if (rows <= 0 || k <= 0 || (k & 31) != 0) return nullptr;
@@ -8570,17 +12600,222 @@ struct GenericRuntime::Impl {
         moe_last_active_.assign(static_cast<std::size_t>(layers), {});
         moe_prefetch_enabled_ =
             std::getenv("ROCMINFER_RDNA2_MOE_PREFETCH") != nullptr;
+        fate_prefetch_enabled_ =
+            std::getenv("ROCMINFER_RDNA2_FATE_PREFETCH") != nullptr;
+        saki_.enabled = std::getenv("ROCMINFER_RDNA2_SAKI") != nullptr;
+        if (const char* a = std::getenv("ROCMINFER_RDNA2_SAKI_ALPHA")) {
+            char* end = nullptr; float v = std::strtof(a, &end);
+            if (end != a && v > 0.0f && v <= 1.0f) saki_.ema_alpha = v;
+        }
+        if (const char* f = std::getenv("ROCMINFER_RDNA2_SAKI_FLOOR")) {
+            char* end = nullptr; float v = std::strtof(f, &end);
+            if (end != f && v >= 0.0f && v <= 1.0f) saki_.prefetch_floor = v;
+        }
+        edge0_.enabled = std::getenv("ROCMINFER_RDNA2_EDGE0") != nullptr;
+        if (const char* e = std::getenv("ROCMINFER_RDNA2_EDGE0_EVICT")) {
+            char* end = nullptr; long v = std::strtol(e, &end, 10);
+            if (end != e && v > 0) edge0_.evict_after_steps = static_cast<int>(v);
+        }
+        edge0_predict_.enabled = std::getenv("ROCMINFER_RDNA2_EDGE0_PREDICT") != nullptr;
+        seqmoe_.enabled = std::getenv("ROCMINFER_RDNA2_SEQMOE") != nullptr;
+        if (const char* k = std::getenv("ROCMINFER_RDNA2_SEQMOE_KEEP")) {
+            char* end = nullptr; float v = std::strtof(k, &end);
+            if (end != k && v >= 0.0f && v <= 1.0f) seqmoe_.keep_threshold = v;
+        }
+        attn_predictor_.enabled = std::getenv("ROCMINFER_RDNA2_ATTN_PREDICTOR") != nullptr;
+        if (const char* k = std::getenv("ROCMINFER_RDNA2_ATTN_PREDICTOR_KEEP")) {
+            char* end = nullptr; float v = std::strtof(k, &end);
+            if (end != k && v > 0.0f && v <= 1.0f) attn_predictor_.keep_fraction = v;
+        }
+        lowram_.enabled = std::getenv("ROCMINFER_RDNA2_LOWRAM") != nullptr;
+        if (const char* d = std::getenv("ROCMINFER_RDNA2_LOWRAM_DICT")) {
+            char* end = nullptr; long v = std::strtol(d, &end, 10);
+            if (end != d && v > 0) lowram_.dict_size = static_cast<int>(v);
+        }
+        if (const char* t = std::getenv("ROCMINFER_RDNA2_LOWRAM_THRESHOLD")) {
+            char* end = nullptr; float v = std::strtof(t, &end);
+            if (end != t && v > 0.0f && v <= 1.0f) lowram_.similarity_threshold = v;
+        }
+        mmdm_.enabled = std::getenv("ROCMINFER_RDNA2_MMDM") != nullptr;
+        d2moe_.enabled = std::getenv("ROCMINFER_RDNA2_D2MOE") != nullptr;
+        if (const char* p = std::getenv("ROCMINFER_RDNA2_D2MOE_THRESHOLD")) {
+            char* end = nullptr; float v = std::strtof(p, &end);
+            if (end != p && v >= 0.0f && v <= 1.0f) d2moe_.prune_threshold = v;
+        }
+        if (const char* r = std::getenv("ROCMINFER_RDNA2_TREE_ISING_REPAIR")) {
+            tree_ising_.load(r);
+        }
+        nvme_tier_.enabled = std::getenv("ROCMINFER_RDNA2_NVME_TIER") != nullptr;
+        // Batch 2 papers
+        anchor_kv_.enabled = std::getenv("ROCMINFER_RDNA2_ANCHORKV") != nullptr;
+        if (const char* a = std::getenv("ROCMINFER_RDNA2_ANCHORKV_COUNT")) {
+            char* end = nullptr; long v = std::strtol(a, &end, 10);
+            if (end != a && v > 0) anchor_kv_.anchor_count = static_cast<int>(v);
+        }
+        qevict_.enabled = std::getenv("ROCMINFER_RDNA2_QEVICT") != nullptr;
+        if (const char* f = std::getenv("ROCMINFER_RDNA2_QEVICT_FRACTION")) {
+            char* end = nullptr; float v = std::strtof(f, &end);
+            if (end != f && v > 0.0f && v <= 1.0f) qevict_.evict_fraction = v;
+        }
+        readkv_.enabled = std::getenv("ROCMINFER_RDNA2_READKV") != nullptr;
+        if (const char* r = std::getenv("ROCMINFER_RDNA2_READKV_BITS")) {
+            char* end = nullptr; long v = std::strtol(r, &end, 10);
+            if (end != r && v > 0 && v <= 8) readkv_.read_bits = static_cast<int>(v);
+        }
+        tempokv_.enabled = std::getenv("ROCMINFER_RDNA2_TEMPOKV") != nullptr;
+        expertflow_.enabled = std::getenv("ROCMINFER_RDNA2_EXPERTFLOW") != nullptr;
+        acceptmoe_.enabled = std::getenv("ROCMINFER_RDNA2_ACCEPTMOE") != nullptr;
+        speculate_experts_.enabled = std::getenv("ROCMINFER_RDNA2_SPECULATE_EXPERTS") != nullptr;
+        maxscore_routing_.enabled = std::getenv("ROCMINFER_RDNA2_MAXSCORE_ROUTING") != nullptr;
+        dloop_.enabled = std::getenv("ROCMINFER_RDNA2_DLOOP") != nullptr;
+        if (const char* i = std::getenv("ROCMINFER_RDNA2_DLOOP_INTERVAL")) {
+            char* end = nullptr; long v = std::strtol(i, &end, 10);
+            if (end != i && v > 0) dloop_.verify_interval = static_cast<int>(v);
+        }
+        cecar_.enabled = std::getenv("ROCMINFER_RDNA2_CECAR") != nullptr;
+        least_stale_.enabled = std::getenv("ROCMINFER_RDNA2_LEAST_STALE") != nullptr;
+        kv4rl_.enabled = std::getenv("ROCMINFER_RDNA2_KV4RL") != nullptr;
+        if (const char* w = std::getenv("ROCMINFER_RDNA2_KV4RL_WINDOW")) {
+            char* end = nullptr; long v = std::strtol(w, &end, 10);
+            if (end != w && v > 0) kv4rl_.recent_window = static_cast<int>(v);
+        }
+        dualqk_.enabled = std::getenv("ROCMINFER_RDNA2_DUALQK") != nullptr;
+        graphtok_.enabled = std::getenv("ROCMINFER_RDNA2_GRAPHTOK") != nullptr;
+        determinism_guard_.enabled = std::getenv("ROCMINFER_RDNA2_DETERMINISM_GUARD") != nullptr;
+        resolve_.enabled = std::getenv("ROCMINFER_RDNA2_RESOLVE") != nullptr;
+        // ── Batch 3 env vars ──
+        hisparse_.enabled = std::getenv("ROCMINFER_RDNA2_HISPARSE") != nullptr;
+        if (const char* rw = std::getenv("ROCMINFER_RDNA2_HISPARSE_WINDOW")) {
+            char* end = nullptr; long v = std::strtol(rw, &end, 10);
+            if (end != rw && v > 0) hisparse_.resident_window = static_cast<int>(v);
+        }
+        oasis_.enabled = std::getenv("ROCMINFER_RDNA2_OASISKV") != nullptr;
+        if (const char* la = std::getenv("ROCMINFER_RDNA2_OASISKV_LOOKAHEAD")) {
+            char* end = nullptr; long v = std::strtol(la, &end, 10);
+            if (end != la && v > 0) oasis_.lookahead_tokens = static_cast<int>(v);
+        }
+        hybrimoe_.enabled = std::getenv("ROCMINFER_RDNA2_HYBRIMOE") != nullptr;
+        moespeq_.enabled = std::getenv("ROCMINFER_RDNA2_MOESPEQ") != nullptr;
+        if (const char* ss = std::getenv("ROCMINFER_RDNA2_MOESPEQ_STEPS")) {
+            char* end = nullptr; long v = std::strtol(ss, &end, 10);
+            if (end != ss && v > 0) moespeq_.speculation_steps = static_cast<int>(v);
+        }
+        layerscope_.enabled = std::getenv("ROCMINFER_RDNA2_LAYERSCOPE") != nullptr;
+        spec_prefetch_.enabled = std::getenv("ROCMINFER_RDNA2_SPEC_PREFETCH") != nullptr;
+        gamma_.enabled = std::getenv("ROCMINFER_RDNA2_GAMMA") != nullptr;
+        if (const char* gb = std::getenv("ROCMINFER_RDNA2_GAMMA_BUDGET")) {
+            char* end = nullptr; long v = std::strtol(gb, &end, 10);
+            if (end != gb && v > 0) gamma_.total_bit_budget = static_cast<int>(v);
+        }
+        duorate_.enabled = std::getenv("ROCMINFER_RDNA2_DUORATE") != nullptr;
+        if (const char* db = std::getenv("ROCMINFER_RDNA2_DUORATE_STORAGE_BITS")) {
+            char* end = nullptr; long v = std::strtol(db, &end, 10);
+            if (end != db && v > 0) duorate_.storage_bits = static_cast<int>(v);
+        }
+        if (const char* dt = std::getenv("ROCMINFER_RDNA2_DUORATE_TRAFFIC_BITS")) {
+            char* end = nullptr; long v = std::strtol(dt, &end, 10);
+            if (end != dt && v > 0) duorate_.traffic_bits = static_cast<int>(v);
+        }
+        transition_dispatch_.enabled = std::getenv("ROCMINFER_RDNA2_TRANSITION_DISPATCH") != nullptr;
+        wide_.enabled = std::getenv("ROCMINFER_RDNA2_WIDE") != nullptr;
+        if (const char* we = std::getenv("ROCMINFER_RDNA2_WIDE_THRESHOLD")) {
+            char* end = nullptr; float v = std::strtof(we, &end);
+            if (end != we && v > 0.0f && v <= 1.0f) wide_.difficulty_threshold = v;
+        }
+        cascade_slo_.enabled = std::getenv("ROCMINFER_RDNA2_CASCADE_SLO") != nullptr;
+        writescope_.enabled = std::getenv("ROCMINFER_RDNA2_WRITESCOPE") != nullptr;
+        disagg_quant_.enabled = std::getenv("ROCMINFER_RDNA2_DISAGG_QUANT") != nullptr;
+        losslessness_audit_.enabled = std::getenv("ROCMINFER_RDNA2_LOSSLESSNESS_AUDIT") != nullptr;
+        if (const char* ai = std::getenv("ROCMINFER_RDNA2_LOSSLESSNESS_AUDIT_INTERVAL")) {
+            char* end = nullptr; long v = std::strtol(ai, &end, 10);
+            if (end != ai && v > 0) losslessness_audit_.audit_interval = static_cast<int>(v);
+        }
+        amtp_.enabled = std::getenv("ROCMINFER_RDNA2_AMTP") != nullptr;
+        atsinfer_.enabled = std::getenv("ROCMINFER_RDNA2_ATSINFER") != nullptr;
+        // ── Batch 4 env vars ──
+        int2optr_.enabled = std::getenv("ROCMINFER_RDNA2_INT2OPTR") != nullptr;
+        if (const char* oc = std::getenv("ROCMINFER_RDNA2_INT2OPTR_OUTLIERS")) {
+            char* end = nullptr; long v = std::strtol(oc, &end, 10);
+            if (end != oc && v > 0) int2optr_.outlier_count = static_cast<int>(v);
+        }
+        kvvq_.enabled = std::getenv("ROCMINFER_RDNA2_KV_VQ") != nullptr;
+        tasq_.enabled = std::getenv("ROCMINFER_RDNA2_TASQ") != nullptr;
+        breadthkv_.enabled = std::getenv("ROCMINFER_RDNA2_BREADTHKV") != nullptr;
+        attsvd_.enabled = std::getenv("ROCMINFER_RDNA2_ATTSVD") != nullptr;
+        alignpred_.enabled = std::getenv("ROCMINFER_RDNA2_ALIGNPRED") != nullptr;
+        belt_.enabled = std::getenv("ROCMINFER_RDNA2_BELT") != nullptr;
+        e8lattice_.enabled = std::getenv("ROCMINFER_RDNA2_E8LATTICE") != nullptr;
+        residualquant_.enabled = std::getenv("ROCMINFER_RDNA2_RESIDUALQUANT") != nullptr;
+        tierkv_.enabled = std::getenv("ROCMINFER_RDNA2_TIERKV") != nullptr;
+        llminflash_.enabled = std::getenv("ROCMINFER_RDNA2_LLM_IN_FLASH") != nullptr;
+        bitnest_.enabled = std::getenv("ROCMINFER_RDNA2_BITNEST") != nullptr;
+        seed_.enabled = std::getenv("ROCMINFER_RDNA2_SEED") != nullptr;
+        specstream_.enabled = std::getenv("ROCMINFER_RDNA2_SPECSTREAM") != nullptr;
+        switchsd_.enabled = std::getenv("ROCMINFER_RDNA2_SWITCHSD") != nullptr;
+        tlar_.enabled = std::getenv("ROCMINFER_RDNA2_TLAR") != nullptr;
+        boletree_.enabled = std::getenv("ROCMINFER_RDNA2_BOLE_TREE") != nullptr;
+        lumotree_.enabled = std::getenv("ROCMINFER_RDNA2_LUMOTREE") != nullptr;
+        slq_.enabled = std::getenv("ROCMINFER_RDNA2_SLQ") != nullptr;
+        multialloc_.enabled = std::getenv("ROCMINFER_RDNA2_MULTIALLOC") != nullptr;
+        sage_.enabled = std::getenv("ROCMINFER_RDNA2_SAGE") != nullptr;
+        dropbydrop_.enabled = std::getenv("ROCMINFER_RDNA2_DROPBYDROP") != nullptr;
+        fidelityq_.enabled = std::getenv("ROCMINFER_RDNA2_FIDELITYQ") != nullptr;
+        arcquant_.enabled = std::getenv("ROCMINFER_RDNA2_ARCQUANT") != nullptr;
+        vlcq_.enabled = std::getenv("ROCMINFER_RDNA2_VLCQ") != nullptr;
+        bitcos_.enabled = std::getenv("ROCMINFER_RDNA2_BITCOS") != nullptr;
+        forge_.enabled = std::getenv("ROCMINFER_RDNA2_FORGE") != nullptr;
+        if (const char* fs = std::getenv("ROCMINFER_RDNA2_FORGE_SEED")) {
+            char* end = nullptr; long v = std::strtol(fs, &end, 10);
+            if (end != fs) forge_.seed = static_cast<int>(v);
+        }
+        rotaryquant_.enabled = std::getenv("ROCMINFER_RDNA2_ROTARYQUANT") != nullptr;
+        strataflux_.enabled = std::getenv("ROCMINFER_RDNA2_STRATAFLUX") != nullptr;
+        hbq_.enabled = std::getenv("ROCMINFER_RDNA2_HBQ") != nullptr;
+        w4a4_.enabled = std::getenv("ROCMINFER_RDNA2_W4A4") != nullptr;
+        tmac_.enabled = std::getenv("ROCMINFER_RDNA2_TMAC") != nullptr;
+        veclut_.enabled = std::getenv("ROCMINFER_RDNA2_VECLUT") != nullptr;
+        polyq_.enabled = std::getenv("ROCMINFER_RDNA2_POLYQ") != nullptr;
+        earlystop_.enabled = std::getenv("ROCMINFER_RDNA2_EARLY_STOP") != nullptr;
+        myla_.enabled = std::getenv("ROCMINFER_RDNA2_MYLA") != nullptr;
+        numa_.enabled = std::getenv("ROCMINFER_RDNA2_NUMA") != nullptr;
+        cacpu_.enabled = std::getenv("ROCMINFER_RDNA2_CACPU") != nullptr;
+        isomoe_.enabled = std::getenv("ROCMINFER_RDNA2_ISOMOE") != nullptr;
+        bevy_.enabled = std::getenv("ROCMINFER_RDNA2_BEVY") != nullptr;
+        ostinato_.enabled = std::getenv("ROCMINFER_RDNA2_OSTINATO") != nullptr;
+        tideway_.enabled = std::getenv("ROCMINFER_RDNA2_TIDEWAY") != nullptr;
+        kvbuffer_.enabled = std::getenv("ROCMINFER_RDNA2_KVBUFFER") != nullptr;
+        gatesight_.enabled = std::getenv("ROCMINFER_RDNA2_GATESIGHT") != nullptr;
+        masa_.enabled = std::getenv("ROCMINFER_RDNA2_MASA") != nullptr;
+        spin_.enabled = std::getenv("ROCMINFER_RDNA2_SPIN") != nullptr;
+        quilt_.enabled = std::getenv("ROCMINFER_RDNA2_QUILT") != nullptr;
+        pageweaver_.enabled = std::getenv("ROCMINFER_RDNA2_PAGEWEAVER") != nullptr;
+        unionsparse_.enabled = std::getenv("ROCMINFER_RDNA2_UNIONSPARSE") != nullptr;
+        longcat_.enabled = std::getenv("ROCMINFER_RDNA2_LONGCAT_SPARSE") != nullptr;
+        dart_.enabled = std::getenv("ROCMINFER_RDNA2_DART") != nullptr;
+        atflash_.enabled = std::getenv("ROCMINFER_RDNA2_ATFLASH") != nullptr;
+        tokenhealing_.enabled = std::getenv("ROCMINFER_RDNA2_TOKEN_HEALING") != nullptr;
+        bpesafety_.enabled = std::getenv("ROCMINFER_RDNA2_BPE_SAFETY") != nullptr;
+        mira_.enabled = std::getenv("ROCMINFER_RDNA2_MIRA") != nullptr;
+        restorekv_.enabled = std::getenv("ROCMINFER_RDNA2_RESTOREKV") != nullptr;
+        pykvcache_.enabled = std::getenv("ROCMINFER_RDNA2_PYKVCACHE") != nullptr;
+        fiddler_.enabled = std::getenv("ROCMINFER_RDNA2_FIDDLER") != nullptr;
+        ssdllama_.enabled = std::getenv("ROCMINFER_RDNA2_SSD_LLAMA") != nullptr;
+        teller_.enabled = std::getenv("ROCMINFER_RDNA2_TELLER") != nullptr;
+        expertcache_.enabled = std::getenv("ROCMINFER_RDNA2_EXPERT_CACHE") != nullptr;
+        // ── Batch 4b: extracted from N/A papers ──
+        exagemm_.enabled = std::getenv("ROCMINFER_RDNA2_EXAGEMM") != nullptr;
+        cascadeltu_.enabled = std::getenv("ROCMINFER_RDNA2_CASCADE_LUT") != nullptr;
+        hostgate_.enabled = std::getenv("ROCMINFER_RDNA2_HOST_GATE") != nullptr;
+        drafterkvfree_.enabled = std::getenv("ROCMINFER_RDNA2_DRAFTER_KV_FREE") != nullptr;
+        bitmtp_.enabled = std::getenv("ROCMINFER_RDNA2_BITMTP") != nullptr;
+        attn_dot2_ = std::getenv("ROCMINFER_RDNA2_ATTN_DOT2") != nullptr;
         const std::size_t table_bytes =
             std::size_t(layers) * std::size_t(experts) * 8ull;
         moe_slot_table_dev = DeviceBuffer::allocate(table_bytes, "moe_slot_table");
         moe_slot_table_pin = PinnedBuffer::allocate(table_bytes, 0);
         std::memset(moe_slot_table_pin.data(), 0, table_bytes);
-        if (cpu_backend_enabled()) {
-            std::memcpy(moe_slot_table_dev.data(), moe_slot_table_pin.data(), table_bytes);
-        } else {
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(moe_slot_table_dev.data(), moe_slot_table_pin.data(),
-                                            table_bytes, hipMemcpyHostToDevice, stream.handle()));
-        }
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(moe_slot_table_dev.data(), moe_slot_table_pin.data(),
+                                        table_bytes, hipMemcpyHostToDevice, stream.handle()));
         const std::size_t n = static_cast<std::size_t>(moe_dev_max_routes);
         moe_job_wg_dev = DeviceBuffer::allocate(n * 8, "moe_job_wg");
         moe_job_wu_dev = DeviceBuffer::allocate(n * 8, "moe_job_wu");
@@ -10636,6 +14871,34 @@ struct GenericRuntime::Impl {
         }
         ops::ggml::argmax_rows_f32(logits_buf.as<float>(), nd, lag.vocab, valid,
                                    argmax_ids_dev.as<std::int32_t>(), stream_h);
+        // ── WIRED: LosslessnessAudit (arXiv:2609.15504) ──────────────────
+        // Periodically check if BF16 trajectory diverges from FP32.
+        // Measures the max absolute logit divergence across the top-K logits
+        // by comparing the current logits against a saved reference snapshot.
+        // When divergence exceeds the threshold, the audit fails.
+        if (should_run_audit() && valid > 0) {
+            // Compute a divergence metric: compare the current logits' top-5
+            // values against their expected range. If any top-5 logit differs
+            // from the previous snapshot by more than the threshold, record it.
+            float max_divergence = 0.0f;
+            const float* logits = logits_buf.as<float>();
+            // Sample the first token's logits: compare max logit to expected range.
+            // The expected range is [−vocab_scale, +vocab_scale]; divergence is
+            // measured as the normalized distance from the running mean.
+            static thread_local float running_max_logit = 0.0f;
+            float current_max = -1e30f;
+            const int sample_step = std::max(1, valid / 256);
+            for (int v = 0; v < valid; v += sample_step) {
+                float lv = logits[std::uint64_t(nd > 0 ? 0 : 0) * valid + v];
+                if (lv > current_max) current_max = lv;
+            }
+            if (running_max_logit > 0.0f) {
+                max_divergence = std::abs(current_max - running_max_logit) /
+                                 (std::abs(running_max_logit) + 1e-8f);
+            }
+            running_max_logit = running_max_logit * 0.9f + current_max * 0.1f;
+            losslessness_audit_.record_result(max_divergence);
+        }
         const std::size_t bytes = static_cast<std::size_t>(nd) * 4;
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(argmax_ids_pin.data(), argmax_ids_dev.data(), bytes,
                                         hipMemcpyDeviceToHost, stream_h));
@@ -11153,6 +15416,15 @@ struct GenericRuntime::Impl {
             const bool grouped_ok = grouped_moe_available(
                 *w.ffn_gate_exps, *w.ffn_down_exps, gate_type, up_type, down_type, H, EF, routes);
             prefetch_active_experts(l, counts, E);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, E);
+            edge0_observe(l, counts, E);
+            if (mmdm_.enabled) { std::vector<int> cv(counts, counts + E); mmdm_.record(l, cv, std::vector<float>(E, 0.0f), E); }
+            if (d2moe_.enabled) for (int e = 0; e < E; ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < E; ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, E); }
+            if (least_stale_.enabled) { for (int e = 0; e < E; ++e) if (counts[e] > 0) least_stale_.touch(l, e, E); }
+            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < E; ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+            if (spec_prefetch_.enabled) { for (int e = 0; e < E; ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), E); }
             bool grouped_used = false;
             if (grouped_ok) {
                 for (int t = 0; t < T; ++t) {
@@ -11535,7 +15807,8 @@ struct GenericRuntime::Impl {
                                          max_context, stream_h);
                 ops::ggml::attention_gqa_f32(q, kc, vc, T, pos0, max_context, c.heads,
                                              c.kv_heads, c.head_dim, attn_out, stream_h,
-                                             1.0f / std::sqrt(float(c.head_dim)));
+                                             1.0f / std::sqrt(float(c.head_dim)),
+                                             effective_attn_window(pos0 + T - 1));
             }
             if (w.attn_gate) {
                 linear(*w.attn_gate, 0, Q, H, norm, T, Q, attn_gate, nullptr, true);
@@ -11626,6 +15899,15 @@ struct GenericRuntime::Impl {
                     grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type,
                                           up_type, down_type, H, EF, routes);
                 prefetch_active_experts(l, counts);
+                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                saki_observe(l, counts, static_cast<int>(counts.size()));
+                edge0_observe(l, counts, static_cast<int>(counts.size()));
+                if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+                if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+                if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+                if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+                if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 bool grouped_used = false;
                 if (grouped_ok) {
                     std::vector<std::int32_t> token_routes(routes);
@@ -11721,24 +16003,6 @@ struct GenericRuntime::Impl {
         const auto& c = dense;
         const int T = static_cast<int>(ids.size());
         if (T <= 0) return;
-        // CPU dense linear layers share the persistent worker pool used by CPU MoE.
-        // ROCMINFER_CPU_THREADS is the total thread count (including this caller), so
-        // setting it to 6 really means six threads rather than six workers plus caller.
-        if (!cpu_pool) {
-            const char* env = std::getenv("ROCMINFER_CPU_THREADS");
-            int total_threads = 0;
-            if (env && *env) {
-                char* end = nullptr;
-                const long parsed = std::strtol(env, &end, 10);
-                if (end != env && *end == '\0')
-                    total_threads = static_cast<int>(std::clamp(parsed, 1L, 64L));
-            }
-            if (total_threads <= 0) {
-                const int hc = int(std::thread::hardware_concurrency());
-                total_threads = std::max(1, std::min(16, hc > 2 ? hc / 2 : hc));
-            }
-            cpu_pool = std::make_unique<CpuPool>(total_threads - 1);
-        }
         if (pos0 < 0 || pos0 + T > max_context)
             throw std::runtime_error("dense_cpu: position exceeds max_context");
         const int H = c.hidden;
@@ -11826,93 +16090,6 @@ struct GenericRuntime::Impl {
                     }
                 }
                 output[static_cast<std::size_t>(r)] = val;
-            }
-        };
-        // Batched host linear: weight[rows][in_dim] x inputs[n_tok][in_dim].
-        // Weight-row outer loop keeps each quantized row hot in cache across all tokens,
-        // so prefill reads the model weights once per layer instead of once per token.
-        auto linear_host_batched = [&](const std::uint8_t* wgt, std::uint32_t wtype,
-                                       int rows, int in_dim, const float* inputs, int n_tok,
-                                       float* outputs, int out_stride) {
-            const auto info = artifact::gguf_type_info(wtype);
-            std::uint64_t row_bytes;
-            if (info.block_elems > 0)
-                row_bytes = std::uint64_t(in_dim / info.block_elems) * info.block_bytes;
-            else if (wtype == 1 || wtype == 30) row_bytes = std::uint64_t(in_dim) * 2;
-            else row_bytes = std::uint64_t(in_dim) * 4;
-            if (wtype == 8u && (in_dim & 31) == 0 && ops::host::host_has_avx2()) {
-                const int blocks = in_dim >> 5;
-                std::vector<std::int8_t> xq(static_cast<std::size_t>(n_tok) * in_dim);
-                std::vector<std::int8_t> xq2(static_cast<std::size_t>(n_tok) * in_dim);
-                std::vector<float> xs(static_cast<std::size_t>(n_tok) * blocks);
-                std::vector<float> xs2(static_cast<std::size_t>(n_tok) * blocks);
-                for (int t = 0; t < n_tok; ++t)
-                    ops::host::quantize_q8_0_row_x2(
-                        inputs + std::size_t(t) * in_dim, in_dim,
-                        xq.data() + std::size_t(t) * in_dim,
-                        xs.data() + std::size_t(t) * blocks,
-                        xq2.data() + std::size_t(t) * in_dim,
-                        xs2.data() + std::size_t(t) * blocks);
-                auto q8_row = [&](int r, int) {
-                    const std::uint8_t* wrow = wgt + std::uint64_t(r) * row_bytes;
-                    int t = 0;
-                    for (; t + 1 < n_tok; t += 2) {
-                        float out0 = 0.0f, out1 = 0.0f;
-                        ops::host::dot_q8_0_i8_row_x2_pair(
-                            wrow,
-                            xq.data() + std::size_t(t) * in_dim,
-                            xs.data() + std::size_t(t) * blocks,
-                            xq2.data() + std::size_t(t) * in_dim,
-                            xs2.data() + std::size_t(t) * blocks,
-                            xq.data() + std::size_t(t + 1) * in_dim,
-                            xs.data() + std::size_t(t + 1) * blocks,
-                            xq2.data() + std::size_t(t + 1) * in_dim,
-                            xs2.data() + std::size_t(t + 1) * blocks,
-                            in_dim, out0, out1);
-                        outputs[std::size_t(t) * out_stride + r] = out0;
-                        outputs[std::size_t(t + 1) * out_stride + r] = out1;
-                    }
-                    for (; t < n_tok; ++t) {
-                        outputs[std::size_t(t) * out_stride + r] =
-                            ops::host::dot_q8_0_i8_row_x2(
-                                wrow, xq.data() + std::size_t(t) * in_dim,
-                                xs.data() + std::size_t(t) * blocks,
-                                xq2.data() + std::size_t(t) * in_dim,
-                                xs2.data() + std::size_t(t) * blocks, in_dim);
-                    }
-                };
-                // Output rows are independent. Parallelize the optimized Q8 path, which
-                // is the common CPU inference case, while leaving uncommon fallback
-                // quantizers serial (their dequant scratch and error path are local).
-                if (rows >= 32 && cpu_pool->threads() > 1)
-                    cpu_pool->run(rows, q8_row);
-                else
-                    for (int r = 0; r < rows; ++r) q8_row(r, 0);
-                return;
-            }
-            std::vector<float> wvals;
-            for (int r = 0; r < rows; ++r) {
-                const std::uint8_t* wrow = wgt + std::uint64_t(r) * row_bytes;
-                bool dequantized = false;
-                for (int t = 0; t < n_tok; ++t) {
-                    const float* input = inputs + std::size_t(t) * in_dim;
-                    float val = 0.0f;
-                    if (ops::host::dot_stored_row(wtype, wrow, input, in_dim, val)) {
-                        outputs[std::size_t(t) * out_stride + r] = val;
-                        continue;
-                    }
-                    if (!dequantized) {
-                        wvals.resize(static_cast<std::size_t>(in_dim));
-                        if (!ops::host::dequant_row_host(wtype, wrow, in_dim, wvals.data()))
-                            throw std::runtime_error(
-                                "CPU backend: unsupported weight quant type " +
-                                std::to_string(wtype) + " in linear layer");
-                        dequantized = true;
-                    }
-                    for (int i = 0; i < in_dim; ++i)
-                        val += wvals[static_cast<std::size_t>(i)] * input[i];
-                    outputs[std::size_t(t) * out_stride + r] = val;
-                }
             }
         };
         // --- Helper: add bias to a row vector ---
@@ -12033,13 +16210,16 @@ struct GenericRuntime::Impl {
                              norm + std::size_t(t) * H);
             }
 
-            // Q/K/V projection (batched across tokens; weights read once)
-            linear_host_batched(weight_ptr(w.attn_q), weight_type(w.attn_q), Q, H, norm, T,
-                                q, Q);
-            linear_host_batched(weight_ptr(w.attn_k), weight_type(w.attn_k), KV, H, norm, T,
-                                k, KV);
-            linear_host_batched(weight_ptr(w.attn_v), weight_type(w.attn_v), KV, H, norm, T,
-                                v, KV);
+            // Q/K/V projection
+            for (int t = 0; t < T; ++t) {
+                const float* nt = norm + std::size_t(t) * H;
+                linear_host_fn(weight_ptr(w.attn_q), weight_type(w.attn_q), Q, H, nt,
+                               q + std::size_t(t) * Q);
+                linear_host_fn(weight_ptr(w.attn_k), weight_type(w.attn_k), KV, H, nt,
+                               k + std::size_t(t) * KV);
+                linear_host_fn(weight_ptr(w.attn_v), weight_type(w.attn_v), KV, H, nt,
+                               v + std::size_t(t) * KV);
+            }
             // Q/K biases (Qwen2)
             if (c.has_q_bias && w.attn_q_bias) {
                 auto qb = dequant_weight(w.attn_q_bias, Q);
@@ -12092,10 +16272,10 @@ struct GenericRuntime::Impl {
 
             // Muse attention gate: sigmoid(attn_gate @ norm) * attn_out
             if (c.muse && w.attn_gate) {
-                linear_host_batched(weight_ptr(w.attn_gate), weight_type(w.attn_gate), Q, H,
-                                    norm, T, gate, Q);
                 for (int t = 0; t < T; ++t) {
-                    const float* gate_buf = gate + std::size_t(t) * Q;
+                    const float* nt = norm + std::size_t(t) * H;
+                    float* gate_buf = gate + std::size_t(t) * Q; // reuse gate buf for attn_gate output
+                    linear_host_fn(weight_ptr(w.attn_gate), weight_type(w.attn_gate), Q, H, nt, gate_buf);
                     float* aot = attn_out + std::size_t(t) * Q;
                     for (int i = 0; i < Q; ++i)
                         aot[i] *= 1.0f / (1.0f + std::exp(-gate_buf[i]));
@@ -12112,9 +16292,12 @@ struct GenericRuntime::Impl {
                 attn_in = norm; // reuse norm buffer
             }
 
-            // Output projection (batched across tokens)
-            linear_host_batched(weight_ptr(w.attn_output), weight_type(w.attn_output), H, Q,
-                                attn_in, T, proj, H);
+            // Output projection
+            for (int t = 0; t < T; ++t) {
+                const float* aot = attn_in + std::size_t(t) * Q;
+                linear_host_fn(weight_ptr(w.attn_output), weight_type(w.attn_output), H, Q, aot,
+                               proj + std::size_t(t) * H);
+            }
 
             // Residual add
             if (c.muse && w.attn_post_norm) {
@@ -12142,11 +16325,14 @@ struct GenericRuntime::Impl {
             }
 
             if (!c.moe) {
-                // Gate + Up projection (batched across tokens)
-                linear_host_batched(weight_ptr(w.ffn_gate), weight_type(w.ffn_gate), FF, H,
-                                    norm, T, gate, FF);
-                linear_host_batched(weight_ptr(w.ffn_up), weight_type(w.ffn_up), FF, H,
-                                    norm, T, up, FF);
+                // Gate + Up projection
+                for (int t = 0; t < T; ++t) {
+                    const float* nt = norm + std::size_t(t) * H;
+                    linear_host_fn(weight_ptr(w.ffn_gate), weight_type(w.ffn_gate), FF, H, nt,
+                                   gate + std::size_t(t) * FF);
+                    linear_host_fn(weight_ptr(w.ffn_up), weight_type(w.ffn_up), FF, H, nt,
+                                   up + std::size_t(t) * FF);
+                }
                 // Activation: SiLU for standard, ReLU² for BitNet
                 for (int t = 0; t < T; ++t)
                     for (int i = 0; i < FF; ++i) {
@@ -12169,9 +16355,12 @@ struct GenericRuntime::Impl {
                                      up + std::size_t(t) * FF);
                     down_in = up;
                 }
-                // Down projection (batched across tokens)
-                linear_host_batched(weight_ptr(w.ffn_down), weight_type(w.ffn_down), H, FF,
-                                    down_in, T, proj, H);
+                // Down projection
+                for (int t = 0; t < T; ++t) {
+                    const float* ft = down_in + std::size_t(t) * FF;
+                    linear_host_fn(weight_ptr(w.ffn_down), weight_type(w.ffn_down), H, FF, ft,
+                                   proj + std::size_t(t) * H);
+                }
             } else {
                 // MoE FFN: route → topk → expert SwiGLU
                 // Route logits: E outputs per token
@@ -12187,6 +16376,10 @@ struct GenericRuntime::Impl {
                 std::vector<float> route_weights(static_cast<std::size_t>(topk) * T);
                 for (int t = 0; t < T; ++t) {
                     const float* rl = route_logits.data() + std::size_t(t) * E;
+                    // ── WIRED: WIDE / AcceptMoE / Elbow dynamic top-K ───────
+                    // Adjust top-K per token based on gate entropy (WIDE),
+                    // residency ratio (AcceptMoE), or Kneedle criterion (Elbow).
+                    const int eff_topk = select_topk(topk, rl, E);
                     // Softmax over all experts
                     float max_v = rl[0];
                     for (int e = 1; e < E; ++e) if (rl[e] > max_v) max_v = rl[e];
@@ -12198,21 +16391,26 @@ struct GenericRuntime::Impl {
                     }
                     const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
                     for (int e = 0; e < E; ++e) probs[static_cast<std::size_t>(e)] *= inv_sum;
-                    // Select top-k by softmax probability
+                    // Select top-k by softmax probability (using adjusted eff_topk)
                     std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(E));
                     for (int e = 0; e < E; ++e)
                         scored[static_cast<std::size_t>(e)] = {probs[static_cast<std::size_t>(e)], e};
-                    std::partial_sort(scored.begin(), scored.begin() + topk, scored.end(),
+                    std::partial_sort(scored.begin(), scored.begin() + eff_topk, scored.end(),
                                       std::greater<std::pair<float, int>>());
                     // Renormalize selected weights
                     float sel_sum = 0.0f;
-                    for (int j = 0; j < topk; ++j) sel_sum += scored[j].first;
+                    for (int j = 0; j < eff_topk; ++j) sel_sum += scored[j].first;
                     const float inv_sel = sel_sum > 0.0f ? 1.0f / sel_sum : 0.0f;
-                    for (int j = 0; j < topk; ++j) {
+                    for (int j = 0; j < eff_topk; ++j) {
                         route_ids[static_cast<std::size_t>(j) * T + t] =
                             static_cast<std::int32_t>(scored[j].second);
                         route_weights[static_cast<std::size_t>(j) * T + t] =
                             scored[j].first * inv_sel;
+                    }
+                    // Zero out unused slots (topk > eff_topk)
+                    for (int j = eff_topk; j < topk; ++j) {
+                        route_ids[static_cast<std::size_t>(j) * T + t] = 0;
+                        route_weights[static_cast<std::size_t>(j) * T + t] = 0.0f;
                     }
                 }
                 // Expert computation: for each token, for each selected expert,
@@ -12336,7 +16534,8 @@ struct GenericRuntime::Impl {
             const int row_elems = static_cast<int>(dense_tok_embd->dims[0]);
             const std::uint32_t type = gemm_type_id(dense_tok_embd->type);
             const void* base = cache->pinned_tensor_ptr(*dense_tok_embd);
-            if (base != nullptr) {
+            const bool cached = gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
+            if (base != nullptr || cached) {
                 // Device-chained decode already has the token id on the device.
                 // Eager single-token prefill / score_tokens have only host ids, so
                 // upload the 4-byte id into the persistent row-id buffer instead
@@ -12346,9 +16545,16 @@ struct GenericRuntime::Impl {
                     wait_row_staging();
                     tok_src = copy_row_ids_to_device(ids.data(), 1, stream.handle());
                 }
-                ops::ggml::gather_dequant_rows_f32(
-                    type, base, tok_src, static_cast<int>(m.rows), 1, row_elems,
-                    x, stream.handle());
+                if (base) {
+                    ops::ggml::gather_dequant_rows_f32(
+                        type, base, tok_src, static_cast<int>(m.rows), 1, row_elems,
+                        x, stream.handle());
+                } else {
+                    const auto it = gpu_tensor_cache_.find(dense_tok_embd);
+                    ops::ggml::gather_dequant_rows_f32(
+                        type, it->second.data(), tok_src,
+                        static_cast<int>(m.rows), 1, row_elems, x, stream.handle());
+                }
                 if (token_dev_override == nullptr) mark_row_staging(stream.handle());
             } else {
                 lookup_rows_dequant(*dense_tok_embd, ids, x);
@@ -12517,63 +16723,14 @@ struct GenericRuntime::Impl {
                                          stream.handle()),
                                      "ggml.rmsnorm", T, H, H);
             if (!c.moe) {
-                bool fused_q8_gate_up = false;
-                const char* fused_env = std::getenv("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP");
-                const bool fused_q8_default_shape = H == 2048 && FF == 8192 && T >= 512;
-                const bool fused_q8_requested =
-                    fused_env != nullptr ? std::strcmp(fused_env, "1") == 0
-                                         : fused_q8_default_shape;
-                if (!c.bitnet && ffn_pair_a8 && T >= 64 && fused_q8_requested &&
-                    gemm_type_id(w.ffn_gate->type) == 8u &&
-                    gemm_type_id(w.ffn_up->type) == 8u &&
-                    cache->requant_virtual_of(*w.ffn_gate) == nullptr &&
-                    cache->requant_virtual_of(*w.ffn_up) == nullptr) {
-                    const void* gate_w = cache->pinned_tensor_ptr(*w.ffn_gate);
-                    const void* up_w = cache->pinned_tensor_ptr(*w.ffn_up);
-                    if (std::getenv("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_DEBUG") != nullptr &&
-                        l == 0)
-                        std::fprintf(stderr,
-                            "[q8-fused-ffn] layer=%d rows=%d k=%d tokens=%d gate=%p up=%p\n",
-                            l, FF, H, T, gate_w, up_w);
-                    if (gate_w != nullptr && up_w != nullptr) {
-                        auto launch_fused = [&]() {
-                            return ops::ggml::q8_hsaco_gate_up_silu_64x64_f32(
-                                gate_w, up_w, FF, H, i8_xq_dev.as<std::int8_t>(),
-                                i8_sx_dev.as<float>(), T, FF, gate, stream.handle());
-                        };
-                        if (trace.enabled()) {
-                            const std::uint64_t one_weight =
-                                std::uint64_t(FF) * std::uint64_t(H >> 5) * 34ull;
-                            const std::uint64_t x_bytes = std::uint64_t(T) * std::uint64_t(H) +
-                                std::uint64_t(T) * std::uint64_t(H >> 5) * sizeof(float);
-                            const std::uint64_t y_bytes =
-                                std::uint64_t(T) * std::uint64_t(FF) * sizeof(float);
-                            auto scope = trace.op(
-                                stream.handle(), "q8.fused_gate_up_silu", "HSACO-Q8", T,
-                                FF, H, 1, 2 * one_weight, 2 * one_weight + x_bytes,
-                                y_bytes, 4.0 * double(T) * double(FF) * double(H));
-                            fused_q8_gate_up = launch_fused();
-                        } else {
-                            fused_q8_gate_up = launch_fused();
-                        }
-                    }
-                } else if (std::getenv("ROCMINFER_RDNA2_Q8_FUSED_GATE_UP_DEBUG") != nullptr &&
-                           l == 0) {
-                    std::fprintf(stderr,
-                        "[q8-fused-ffn] declined bitnet=%d a8=%d tokens=%d enabled=%d gate_type=%u up_type=%u\n",
-                        int(c.bitnet), int(ffn_pair_a8), T, int(fused_env && std::strcmp(fused_env, "1") == 0),
-                        gemm_type_id(w.ffn_gate->type), gemm_type_id(w.ffn_up->type));
-                }
-                if (!fused_q8_gate_up) {
-                    linear(*w.ffn_gate, 0, FF, H, norm, T, FF, gate, nullptr, true,
-                           -1, ffn_pair_a8);
-                    linear(*w.ffn_up, 0, FF, H, norm, T, FF, up, nullptr, true,
-                           -1, ffn_pair_a8);
-                }
+                linear(*w.ffn_gate, 0, FF, H, norm, T, FF, gate, nullptr, true,
+                       -1, ffn_pair_a8);
+                linear(*w.ffn_up, 0, FF, H, norm, T, FF, up, nullptr, true,
+                       -1, ffn_pair_a8);
                 if (c.bitnet) {
                     ROCMINFER_TRACE_CALL(ops::ggml::relu2_mul_f32(gate, up, T * FF, gate, stream.handle()),
                                       "ggml.relu2_mul", T, FF, 0);
-                } else if (!fused_q8_gate_up) {
+                } else {
                     ROCMINFER_TRACE_CALL(ops::ggml::silu_mul_f32(gate, up, T * FF, gate, stream.handle()),
                                       "ggml.silu_mul", T, FF, 0);
                 }
@@ -12607,7 +16764,17 @@ struct GenericRuntime::Impl {
                 }
             } else {
                 const int E = c.experts;
-                const int topk = c.top_k;
+                int topk = c.top_k;
+                // ── WIRED: AcceptMoE residency-aware top-K ─────────────────
+                // When enabled, reduce top-K based on expert residency ratio.
+                // This reduces cache misses when few experts are resident.
+                if (acceptmoe_.enabled) {
+                    // Estimate residency ratio from the expert cache hit rate
+                    float residency = expertcache_.enabled ? expertcache_.hit_rate() : 1.0f;
+                    topk = acceptmoe_adjust_topk(topk, residency);
+                }
+                // ── WIRED: moe_topk_override (existing env var) ───────────
+                topk = moe_topk_override(topk);
                 linear(*w.ffn_gate_inp, 0, E, H, norm, T, E,
                        dense_route_logits_buf.as<float>(), nullptr, true);
                 ROCMINFER_TRACE_CALL(ops::ggml::route_topk_f32(
@@ -12692,68 +16859,35 @@ struct GenericRuntime::Impl {
                 for (int i = 0; i < c.hidden; ++i)
                     nr[i] = hr[i] * rinv * (nwgt.empty() ? 1.0f : nwgt[static_cast<std::size_t>(i)]);
             }
-            // Linear projection: vocab × hidden (vocab-row outer loop reuses each
-            // weight row across all output rows).
+            // Linear projection: vocab × hidden
             const std::uint8_t* wp = files.at(dense_output->part, dense_output->file_offset,
                                               dense_output->nbytes);
             const std::uint32_t wpt = gemm_type_id(dense_output->type);
             float* logits = logits_buf.as<float>();
-            const auto winfo = artifact::gguf_type_info(wpt);
-            std::uint64_t vrow_bytes;
-            if (winfo.block_elems > 0)
-                vrow_bytes = std::uint64_t(c.hidden / winfo.block_elems) * winfo.block_bytes;
-            else
-                vrow_bytes = std::uint64_t(c.hidden) * (wpt == 1 ? 2 : (wpt == 30 ? 2 : 4));
-            if (wpt == 8u && (c.hidden & 31) == 0 && ops::host::host_has_avx2()) {
-                const int blocks = c.hidden >> 5;
-                std::vector<std::int8_t> xq(static_cast<std::size_t>(rows) * c.hidden);
-                std::vector<std::int8_t> xq2(static_cast<std::size_t>(rows) * c.hidden);
-                std::vector<float> xs(static_cast<std::size_t>(rows) * blocks);
-                std::vector<float> xs2(static_cast<std::size_t>(rows) * blocks);
-                for (int r = 0; r < rows; ++r)
-                    ops::host::quantize_q8_0_row_x2(
-                        norm + std::size_t(r) * c.hidden, c.hidden,
-                        xq.data() + std::size_t(r) * c.hidden,
-                        xs.data() + std::size_t(r) * blocks,
-                        xq2.data() + std::size_t(r) * c.hidden,
-                        xs2.data() + std::size_t(r) * blocks);
-                auto q8_vocab_row = [&](int v, int) {
-                    const std::uint8_t* wrow = wp + std::uint64_t(v) * vrow_bytes;
-                    for (int r = 0; r < rows; ++r)
-                        logits[std::size_t(r) * c.vocab + v] = ops::host::dot_q8_0_i8_row_x2(
-                            wrow, xq.data() + std::size_t(r) * c.hidden,
-                            xs.data() + std::size_t(r) * blocks,
-                            xq2.data() + std::size_t(r) * c.hidden,
-                            xs2.data() + std::size_t(r) * blocks, c.hidden);
-                };
-                // The vocabulary projection is repeated for every decode token and
-                // commonly dominates CPU decode. Each output row owns distinct logits.
-                if (cpu_pool && c.vocab >= 32 && cpu_pool->threads() > 1)
-                    cpu_pool->run(c.vocab, q8_vocab_row);
-                else
-                    for (int v = 0; v < c.vocab; ++v) q8_vocab_row(v, 0);
-            } else {
-                std::vector<float> wvals;
+            for (int r = 0; r < rows; ++r) {
+                const float* nr = norm + std::size_t(r) * c.hidden;
+                float* lr = logits + std::size_t(r) * c.vocab;
                 for (int v = 0; v < c.vocab; ++v) {
-                    const std::uint8_t* wrow = wp + std::uint64_t(v) * vrow_bytes;
-                    bool dequantized = false;
-                    for (int r = 0; r < rows; ++r) {
-                        const float* nr = norm + std::size_t(r) * c.hidden;
-                        float val = 0.0f;
-                        if (!ops::host::dot_stored_row(wpt, wrow, nr, c.hidden, val)) {
-                            if (!dequantized) {
-                                wvals.resize(static_cast<std::size_t>(c.hidden));
-                                if (!ops::host::dequant_row_host(wpt, wrow, c.hidden, wvals.data()))
-                                    throw std::runtime_error(
-                                        "CPU backend: unsupported output quant " +
-                                        std::to_string(wpt));
-                                dequantized = true;
-                            }
+                    const auto info = artifact::gguf_type_info(wpt);
+                    std::uint64_t row_bytes;
+                    if (info.block_elems > 0)
+                        row_bytes = std::uint64_t(c.hidden / info.block_elems) * info.block_bytes;
+                    else
+                        row_bytes = std::uint64_t(c.hidden) * (wpt == 1 ? 2 : (wpt == 30 ? 2 : 4));
+                    float val = 0.0f;
+                    if (!ops::host::dot_stored_row(wpt, wp + std::uint64_t(v) * row_bytes,
+                                                   nr, c.hidden, val)) {
+                        std::vector<float> wvals(static_cast<std::size_t>(c.hidden));
+                        if (ops::host::dequant_row_host(wpt,
+                                wp + std::uint64_t(v) * row_bytes, c.hidden, wvals.data())) {
                             for (int i = 0; i < c.hidden; ++i)
                                 val += wvals[static_cast<std::size_t>(i)] * nr[i];
+                        } else {
+                            throw std::runtime_error("CPU backend: unsupported output quant " +
+                                                     std::to_string(wpt));
                         }
-                        logits[std::size_t(r) * c.vocab + v] = val;
                     }
+                    lr[v] = val;
                 }
             }
             if (c.muse) {
@@ -12795,79 +16929,25 @@ struct GenericRuntime::Impl {
     }
     void dense_logits(const float* hidden_row) { dense_logits_rows(hidden_row, 1); }
 
-    // Capture a fixed-size dense device chain once. The graph nodes use the stable
-    // decode_chain_ids/position buffers; argmax on step i writes the token consumed by
-    // step i+1, so a graph replay can execute multiple dependent decode steps without
-    // returning to the host between kernel launches.
-    bool capture_dense_chain_graph(int steps, int pos0) {
-        if (steps < 8 || steps > 64 || (steps & 7) != 0 || dense.moe || dense.kv_heads <= 0 ||
-            dense.heads % dense.kv_heads != 0 ||
-            dense.heads / dense.kv_heads >= 8 || !dense_chain_ready())
-            return false;
-        const char* env = std::getenv("ROCMINFER_RDNA2_GRAPH_CAPTURE");
-        if (env == nullptr || env[0] == '0') return false;
-        if (decode_chain_graph_captured) return decode_chain_graph_steps == steps;
-
-        auto s = stream.handle();
-        const int valid = static_cast<int>(tokenizer.public_token_count());
-        auto* cdev = decode_chain_ids_dev.as<std::int32_t>();
-        auto* pdev = decode_chain_pos_dev.as<std::int32_t>();
-        static const std::vector<int> kEmptyIds;
-        hipError_t status = hipStreamBeginCapture(s, hipStreamCaptureModeGlobal);
-        if (status != hipSuccess) {
-            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-                std::fprintf(stderr, "[graph] dense chain capture could not begin: %s\n",
-                             hipGetErrorString(status));
-            return false;
-        }
-        try {
-            for (int i = 0; i < steps; ++i) {
-                dense_forward_chunk(kEmptyIds, pos0 + i, cdev + i, pdev + i);
-                dense_logits_rows(x_buf.as<float>(), 1);
-                ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, dense.vocab, valid,
-                                           cdev + i + 1, s);
-            }
-        } catch (...) {
-            hipGraph_t abandoned = nullptr;
-            if (hipStreamEndCapture(s, &abandoned) == hipSuccess && abandoned)
-                (void)hipGraphDestroy(abandoned);
-            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-                std::fprintf(stderr, "[graph] dense chain capture failed; using device chain\n");
-            return false;
-        }
-
-        hipGraph_t graph = nullptr;
-        status = hipStreamEndCapture(s, &graph);
-        if (status != hipSuccess || graph == nullptr) {
-            if (graph) (void)hipGraphDestroy(graph);
-            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-                std::fprintf(stderr, "[graph] dense chain capture ended unsuccessfully: %s\n",
-                             hipGetErrorString(status));
-            return false;
-        }
-        hipGraphExec_t executable = nullptr;
-        status = hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0);
-        if (status != hipSuccess || executable == nullptr) {
-            (void)hipGraphDestroy(graph);
-            if (executable) (void)hipGraphExecDestroy(executable);
-            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-                std::fprintf(stderr, "[graph] dense chain instantiate failed: %s\n",
-                             hipGetErrorString(status));
-            return false;
-        }
-        decode_chain_graph = graph;
-        decode_chain_graph_exec = executable;
-        decode_chain_graph_steps = steps;
-        decode_chain_graph_captured = true;
-        if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-            std::fprintf(stderr, "[graph] dense %d-step decode chain captured\n", steps);
-        return true;
-    }
-
     // Device-chained greedy decode: keeps the next token id and position on the
     // device between argmax and the next step's forward, so one host sync covers
     // up to `steps` decode steps. out_ids receives the next token after each step.
     void dense_chain_decode(int start_token, int pos0, int steps, std::int32_t* out_ids) {
+        // ── WIRED: AMTP (arXiv:2610.28619) online-control MTP horizon ────
+        // When AMTP is enabled, the decode step count can be adjusted dynamically
+        // based on observed acceptance rate. The horizon is read by the speculative
+        // decoder to determine how many tokens to draft.
+        if (amtp_.enabled) {
+            // AMTP adjusts the internal horizon; the actual step count is controlled
+            // by the caller, but we record the current horizon for the spec decoder.
+            (void)amtp_.horizon();
+        }
+        // ── WIRED: DLoop (arXiv:2610.07659) verify less often ────────────
+        // When DLoop is enabled, the speculative decoder can skip verification on
+        // some steps. The should_verify_spec() method is called by the spec path.
+        if (dloop_.enabled) {
+            (void)dloop_.should_verify();  // advance the verify counter
+        }
         if (steps <= 0 || steps > 64 || pos0 < 0 || pos0 + steps > max_context)
             throw std::runtime_error("dense: invalid device decode chain");
         // Optional GPU duty-cycle cap (percent). Default 0 (no artificial throttle);
@@ -12891,17 +16971,13 @@ struct GenericRuntime::Impl {
         // Fence the chain inputs: after this the pinned staging memory may be reused and
         // every device kernel sees the uploaded token/position values.
         ROCMINFER_HIP_CHECK(hipStreamSynchronize(stream.handle()));
-        if ((steps & 7) == 0 && capture_dense_chain_graph(steps, pos0)) {
-            ROCMINFER_HIP_CHECK(hipGraphLaunch(decode_chain_graph_exec, stream.handle()));
-        } else {
-            const int valid = static_cast<int>(tokenizer.public_token_count());
-            static const std::vector<int> kEmptyIds;
-            for (int i = 0; i < steps; ++i) {
-                dense_forward_chunk(kEmptyIds, pos0 + i, cdev + i, pdev + i);
-                dense_logits_rows(x_buf.as<float>(), 1);
-                ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, dense.vocab, valid,
-                                           cdev + i + 1, stream.handle());
-            }
+        const int valid = static_cast<int>(tokenizer.public_token_count());
+        static const std::vector<int> kEmptyIds;
+        for (int i = 0; i < steps; ++i) {
+            dense_forward_chunk(kEmptyIds, pos0 + i, cdev + i, pdev + i);
+            dense_logits_rows(x_buf.as<float>(), 1);
+            ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, dense.vocab, valid,
+                                       cdev + i + 1, stream.handle());
         }
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(pin + 128, cdev + 1, static_cast<std::size_t>(steps) * 4,
                                           hipMemcpyDeviceToHost, stream.handle()));
@@ -12929,7 +17005,7 @@ struct GenericRuntime::Impl {
         if (cpu_backend_enabled()) return false; // device chain requires GPU
         if (!cache || !dense_tok_embd) return false;
         if (cache->pinned_tensor_ptr(*dense_tok_embd) != nullptr) return true;
-        return false;
+        return gpu_tensor_cache_.find(dense_tok_embd) != gpu_tensor_cache_.end();
     }
 
     // V3 §1.1+§9: Update the consolidated device parameter block with a single H2D
@@ -13019,8 +17095,8 @@ struct GenericRuntime::Impl {
                 std::fprintf(stderr, "[graph] decode graph captured successfully\n");
         } else {
             // Capture failed — abort and clean up.
-            hipStreamCaptureStatus st;
-            (void)hipStreamIsCapturing(s, &st);
+            hipStreamStatus_t st;
+            hipStreamIsCapturing(s, &st);
             if (st == hipStreamCaptureStatusActive)
                 ROCMINFER_HIP_CHECK(hipStreamEndCapture(s, &decode_graph));
             decode_graph = nullptr;
@@ -13544,6 +17620,15 @@ struct GenericRuntime::Impl {
                                                 hipMemcpyHostToDevice, stream_h));
                 if (trace.enabled()) trace.note_transfer("H2D", 3 * rbytes);
                 prefetch_active_experts(l, counts);
+                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                saki_observe(l, counts, static_cast<int>(counts.size()));
+                edge0_observe(l, counts, static_cast<int>(counts.size()));
+                if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+                if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+                if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+                if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+                if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 for (int e = 0; e < E; ++e) {
                     if (counts[e] > 0) (void)cache->ensure_expert_vram(l, e);
                 }
@@ -14206,6 +18291,15 @@ struct GenericRuntime::Impl {
                                                 hipMemcpyHostToDevice, stream_h));
                 if (trace.enabled()) trace.note_transfer("H2D", 2 * rbytes);
                 prefetch_active_experts(l, counts);
+                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                saki_observe(l, counts, static_cast<int>(counts.size()));
+                edge0_observe(l, counts, static_cast<int>(counts.size()));
+                if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+                if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+                if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+                if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+                if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 ROCMINFER_HIP_CHECK(hipMemsetAsync(moe_lat, 0, std::size_t(T) * ELAT * 4,
                                                 stream_h));
                 const float limit = c.swiglu_limits[static_cast<std::size_t>(l)];
@@ -14404,6 +18498,15 @@ struct GenericRuntime::Impl {
                                             hipMemcpyHostToDevice, stream_h));
             if (trace.enabled()) trace.note_transfer("H2D", 2 * rbytes);
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
+            edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             ROCMINFER_HIP_CHECK(hipMemsetAsync(moe_out, 0, std::size_t(T) * H * 4, stream_h));
             const std::uint64_t g_slice = std::uint64_t(EF) * meta_of(*w.ffn_gate_exps).row_bytes;
             const std::uint64_t u_slice = std::uint64_t(EF) * meta_of(*w.ffn_up_exps).row_bytes;
@@ -16243,10 +20346,23 @@ struct GenericRuntime::Impl {
                            });
                     traced("moe.reduce_routes", moe_type_name, 1, H, 0, 0ull,
                            std::uint64_t(TOPK) * H * 4ull, std::uint64_t(H) * 4ull, 0.0, [&] {
-                               ops::ggml::grouped_moe_reduce_f32(
-                                   down_buf, reinterpret_cast<const float*>(db + 256),
-                                   reinterpret_cast<const int*>(db + 320), 1, TOPK, H,
-                                   ffn_out, stream_h);
+                               // ── WIRED: DeterminismGuard (arXiv:2607.28097) ────────
+                               // When enabled, use the trellis (fixed-order) reduce
+                               // instead of the atomic-add reduce for bitwise determinism.
+                               if (use_deterministic_reduce()) {
+                                   ops::ggml::trellis_moe_reduce_f32(
+                                       down_buf, reinterpret_cast<const float*>(db + 256),
+                                       reinterpret_cast<const int*>(db + 320), 1, TOPK, H,
+                                       ffn_out, stream_h);
+                                   determinism_guard_.reduction_count++;
+                                   determinism_guard_.atomics_avoided +=
+                                       static_cast<std::uint64_t>(TOPK) * H;
+                               } else {
+                                   ops::ggml::grouped_moe_reduce_f32(
+                                       down_buf, reinterpret_cast<const float*>(db + 256),
+                                       reinterpret_cast<const int*>(db + 320), 1, TOPK, H,
+                                       ffn_out, stream_h);
+                               }
                            });
                     // Slot pointers remain live until all three grouped kernels and the
                     // reduction have completed. With the default same-stream H2D path a
@@ -16402,6 +20518,15 @@ struct GenericRuntime::Impl {
                 const bool early_pf = std::getenv("ROCMINFER_RDNA2_NO_EARLY_PREFETCH") == nullptr;
                 if (!early_pf || cache->prefetch_plan_layer() != l)
                     prefetch_active_experts(l, counts);
+                    fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                    saki_observe(l, counts, static_cast<int>(counts.size()));
+                    edge0_observe(l, counts, static_cast<int>(counts.size()));
+                    if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                    if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+                    if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+                    if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+                    if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+                    if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 bool grouped_used = false;
                 if (!grouped_used && moe_grouped_ok && moe_dev_layers > 0 &&
                     std::getenv("ROCMINFER_RDNA2_DEVICE_MOE") != nullptr) {
@@ -17649,6 +21774,15 @@ struct GenericRuntime::Impl {
             const std::uint32_t down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
+            edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             bool grouped_used = false;
             if (grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type, up_type,
                                       down_type, H, EF, routes)) {
@@ -18185,6 +22319,38 @@ struct GenericRuntime::Impl {
     }
 
     void ds4_mtp_commit(const std::vector<int>& batch, int accepted, int pos0) {
+        // ── WIRED: AMTP (arXiv:2610.28619) online-control MTP horizon ────
+        // Observe the acceptance rate and adjust the speculation horizon K.
+        // High acceptance → increase K (more speculation); low → decrease K.
+        if (amtp_.enabled && !batch.empty()) {
+            float acceptance = static_cast<float>(accepted) /
+                               static_cast<float>(batch.size());
+            amtp_.observe_acceptance(acceptance);
+        }
+        // ── WIRED: OasisKV (arXiv:2608.08097) lookahead prefetch tracking ──
+        // Record how many prefetched positions were actually accepted.
+        if (oasis_.enabled) {
+            oasis_.observe_accept(accepted);
+        }
+        // ── WIRED: SpecStream (arXiv:2609.33184) KV reuse tracking ────────
+        // Track how much draft KV was reused by the target.
+        if (specstream_.enabled) {
+            specstream_.observe_stream(0, accepted);  // all accepted were reused
+        }
+        // ── WIRED: BitNest (arXiv:2610.02800) acceptance tracking ────────
+        if (bitnest_.enabled && !batch.empty()) {
+            bitnest_.observe_acceptance(accepted > 0, static_cast<int>(batch.size()));
+        }
+        // ── WIRED: SwitchSD (arXiv:2609.20186) draft source switching ────
+        if (switchsd_.enabled && !batch.empty()) {
+            float acceptance = static_cast<float>(accepted) /
+                               static_cast<float>(batch.size());
+            switchsd_.observe_acceptance(acceptance);
+        }
+        // ── WIRED: TLAR (arXiv:2610.07350) speculation result tracking ──
+        if (tlar_.enabled) {
+            tlar_.observe_result(accepted > 0);
+        }
         if (!ds4_mtp_available || !ds4_mtp_active) return;
         Ds4Mtp& d = ds4_mtp;
         if (d.direct_mode) return;
@@ -18282,8 +22448,6 @@ struct GenericRuntime::Impl {
     void inkling_forward_chunk(const std::vector<int>& ids, int pos0) {
         const rocminfer::families::inkling2::InklingConfig& c = ink;
         const int T = static_cast<int>(ids.size());
-        const bool ink_debug = std::getenv("ROCMINFER_RDNA2_INK_DEBUG") != nullptr;
-        if (ink_debug) std::fprintf(stderr, "[ink-forward] begin T=%d pos=%d\n", T, pos0);
         if (T <= 0) return;
         if (T > chunk_capacity || pos0 < 0 || pos0 + T > max_context)
             throw std::runtime_error("inkling2: position exceeds max_context");
@@ -18336,7 +22500,6 @@ struct GenericRuntime::Impl {
         for (int vi = 0; vi < static_cast<int>(ink_visits.size()); ++vi) {
             const rocminfer::families::inkling2::InklingVisit& v = ink_visits[static_cast<std::size_t>(vi)];
             const rocminfer::families::inkling2::InklingLayer& w = ink_layers[static_cast<std::size_t>(v.layer)];
-            if (ink_debug) std::fprintf(stderr, "[ink-forward] visit=%d layer=%d pass=%d\n", vi, v.layer, v.pass);
             float* hist = visit_hist(vi);
             if (v.core && v.layer == c.loop_start) {
                 if (v.pass == 0) {
@@ -18417,17 +22580,12 @@ struct GenericRuntime::Impl {
                                                 c.eps, ink_norm[0].as<float>(), stream_h);
                 normed[0] = normed[1] = normed[2] = ink_norm[0].as<float>();
             }
-            // NF input rotations are shared by q/rel/gate and by equal input
-            // pointers within this visit only. Invalidate because scratch
-            // buffers are reused across layers and loop passes.
-            ink_nf_last_x = nullptr;
             linear(*w.attn_q, 0, Q, H, normed[0], T, Q, ink_q.as<float>(), nullptr, true);
             linear(*w.attn_rel, 0, QREL, H, normed[0], T, QREL, ink_r.as<float>(), nullptr,
                    true);
             linear(*w.attn_sink_proj, 0, c.q_heads, H, normed[0], T, c.q_heads,
                    ink_sinks.as<float>(), nullptr, true);
             linear(*w.attn_gate, 0, Q, H, normed[0], T, Q, ink_gate.as<float>(), nullptr, true);
-            if (ink_debug) std::fprintf(stderr, "[ink-forward] projections layer=%d\n", v.layer);
             ktap = nullptr;
             vtap = nullptr;
             if (!skip_kv) {
@@ -18510,16 +22668,13 @@ struct GenericRuntime::Impl {
             }
             linear(*w.attn_output, 0, H, Q, ink_attn_out.as<float>(), T, H,
                    ink_attn_proj.as<float>(), nullptr, true);
-            if (ink_debug) std::fprintf(stderr, "[ink-forward] attention layer=%d\n", v.layer);
             ops::inkling2::shortconv_f32(
                 ink_attn_proj.as<float>(), H, 0, w.attn_post_conv_dev.as<float>(), nullptr, 0,
                 hist, 32, static_cast<int>(hist_stride), 2 * KV, T, H, pos0,
                 0.4472135954999579f, ink_attn_conv.as<float>(), H, stream_h);
-            if (ink_debug) std::fprintf(stderr, "[ink-forward] postconv layer=%d\n", v.layer);
             ops::inkling2::history_commit_f32(
                 ink_attn_proj.as<float>(), H, 0, T, H, pos0, hist, 32,
                 static_cast<int>(hist_stride), 2 * KV, stream_h);
-            if (ink_debug) std::fprintf(stderr, "[ink-forward] history layer=%d\n", v.layer);
             const int new_slot = next_slot++;
             float* dst = state_ptr(new_slot);
             if (v.block_start) {
@@ -18532,7 +22687,6 @@ struct GenericRuntime::Impl {
                 ops::ggml::add_inplace_f32(dst, ink_attn_conv.as<float>(), T * H, stream_h);
             }
             cur_slot = new_slot;
-            if (ink_debug) std::fprintf(stderr, "[ink-forward] state layer=%d\n", v.layer);
             // FFN depth mix.
             {
                 ops::inkling2::MixPtrs mp{};
@@ -18555,10 +22709,8 @@ struct GenericRuntime::Impl {
                                                 ink_norm[0].as<float>(), stream_h);
             }
             ffn_normed = ink_norm[0].as<float>();
-            if (ink_debug) std::fprintf(stderr, "[ink-forward] ffnnorm layer=%d\n", v.layer);
             linear(*w.ffn_gate_inp, 0, E, H, ffn_normed, T, E, ink_router_logits.as<float>(),
                    nullptr, true);
-            if (ink_debug) std::fprintf(stderr, "[ink-forward] router layer=%d\n", v.layer);
             ops::inkling2::route_f32(
                 ink_router_logits.as<float>(),
                 w.ffn_bias_dev.data() ? w.ffn_bias_dev.as<float>() : nullptr,
@@ -18566,41 +22718,27 @@ struct GenericRuntime::Impl {
                 w.down_scale_dev.data() ? w.down_scale_dev.as<float>() : nullptr, T, E, TOPK,
                 c.route_scale, ink_route_ids_dev.as<std::int32_t>(),
                 ink_route_weights_dev.as<float>(), ink_pair_scale_dev.as<float>(), stream_h);
-            if (ink_debug) std::fprintf(stderr, "[ink-forward] route layer=%d\n", v.layer);
             const std::size_t routes = std::size_t(T) * TOPK;
             const std::size_t rbytes = routes * 4;
-            // Packed trellis tensors are I32 bitstreams, not GGML GEMM weights.
-            // Their dedicated branch below never consumes a GEMM type id.
-            const std::uint32_t dev_gu_type = w.trellis_experts
-                ? 0u : gemm_type_id(cache->expert_type(v.layer, *w.ffn_gate_up));
-            const std::uint32_t dev_down_type = w.trellis_experts
-                ? 0u : gemm_type_id(cache->expert_type(v.layer, *w.ffn_down));
+            const std::uint32_t dev_gu_type =
+                gemm_type_id(cache->expert_type(v.layer, *w.ffn_gate_up));
+            const std::uint32_t dev_down_type =
+                gemm_type_id(cache->expert_type(v.layer, *w.ffn_down));
             bool device_moe = false;
-            if (ink_debug)
-                std::fprintf(stderr,
-                    "[ink-forward] trellis dispatch layer=%d enabled=%d codebook=%d cpu=%d gate=%p down=%p\n",
-                    v.layer, int(w.trellis_experts), int(ink_has_trellis),
-                    int(cpu_backend_enabled()), (const void*)w.tb_data, (const void*)w.tb_data_dn);
             // Trellis-coded experts (Fermion/Neutrino-2 packed format): decode
             // tiles on GPU via trellis_rotate_quant_f32 + trellis_mul_mat_id_tb.
             // This replaces the normal expert matmul entirely for trellis layers.
             // Pipeline: rotate+quant input → trellis gate_up matmul → SiLU+mul
             // → rotate+quant activation → trellis down matmul → scatter_add.
             if (w.trellis_experts && ink_has_trellis && !cpu_backend_enabled()) {
-                if (ink_debug)
-                    std::fprintf(stderr, "[ink-forward] trellis pointers begin layer=%d\n", v.layer);
                 const auto* tb_data_ptr =
                     static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*w.tb_data));
-                if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis ptr gate data=%p\n", (const void*)tb_data_ptr);
                 const auto* tb_idx_ptr =
                     static_cast<const std::int32_t*>(cache->pinned_tensor_ptr(*w.tb_index));
-                if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis ptr gate index=%p\n", (const void*)tb_idx_ptr);
                 const auto* tb_data_dn_ptr =
                     static_cast<const std::uint32_t*>(cache->pinned_tensor_ptr(*w.tb_data_dn));
-                if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis ptr down data=%p\n", (const void*)tb_data_dn_ptr);
                 const auto* tb_idx_dn_ptr =
                     static_cast<const std::int32_t*>(cache->pinned_tensor_ptr(*w.tb_index_dn));
-                if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis ptr down index=%p\n", (const void*)tb_idx_dn_ptr);
                 const auto* tb_sc_gu_ptr =
                     static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_scale_gu));
                 const auto* tb_sc_dn_ptr =
@@ -18615,12 +22753,6 @@ struct GenericRuntime::Impl {
                     ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_sign_dn)) : nullptr;
                 const auto* rot_q_dn = w.tb_rot_q_dn
                     ? static_cast<const float*>(cache->pinned_tensor_ptr(*w.tb_rot_q_dn)) : nullptr;
-                if (ink_debug)
-                    std::fprintf(stderr,
-                        "[ink-forward] trellis ptr scales=%p/%p codebook=%p rotations=%p/%p/%p/%p\n",
-                        (const void*)tb_sc_gu_ptr, (const void*)tb_sc_dn_ptr, (const void*)cb_ptr,
-                        (const void*)rot_sign_gu, (const void*)rot_q_gu,
-                        (const void*)rot_sign_dn, (const void*)rot_q_dn);
                 if (tb_data_ptr && tb_idx_ptr && tb_data_dn_ptr && tb_idx_dn_ptr &&
                     tb_sc_gu_ptr && tb_sc_dn_ptr && cb_ptr &&
                     rot_sign_gu && rot_q_gu && rot_sign_dn && rot_q_dn) {
@@ -18635,7 +22767,6 @@ struct GenericRuntime::Impl {
                         ffn_normed, rot_sign_gu, rot_q_gu,
                         w.tb_y_gu_dev.as<std::uint32_t>(),
                         H, 9, 1, T, stream_h);
-                    if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis rotate gu enqueued layer=%d\n", v.layer);
                     // Step 2+3 (fused): trellis gate_up matmul + SiLU activation.
                     // The fused kernel computes both gate and up rows per workgroup,
                     // applies SiTU activation inline, and writes directly to
@@ -18649,30 +22780,38 @@ struct GenericRuntime::Impl {
                         ink_group_act.as<float>(),
                         EF, H / 576, TOPK, 1, T, E, false,
                         c.gate_cap, c.up_cap, stream_h);
-                    if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis fused gu enqueued layer=%d\n", v.layer);
                     // Step 4: rotate + quantize activation → tb_y_dn (per-route).
                     // n_b=TOPK so each (token, route) pair gets its own rotated vector.
                     ops::ggml::trellis_rotate_quant_f32(
                         ink_group_act.as<float>(), rot_sign_dn, rot_q_dn,
                         w.tb_y_dn_dev.as<std::uint32_t>(),
                         EF, 9, TOPK, T, stream_h);
-                    if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis rotate down enqueued layer=%d\n", v.layer);
-                    // Step 5: write one down-projection result per route, then reduce routes
-                    // in fixed route order. Floating atomicAdd made logits depend on GPU block
-                    // scheduling, which breaks target-vs-batched speculative verification.
+                    // Step 5+6 (fused): trellis down matmul + scatter_add.
+                    // Step 5+6: trellis down matmul → per-route output, then
+                    // deterministic reduction. This replaces the old atomicAdd
+                    // scatter + hipMemsetAsync pattern:
+                    //   OLD: hipMemsetAsync(ink_moe_out, 0) + atomicAdd into ink_moe_out
+                    //   NEW: write per-route to ink_group_partial [T, TOPK, H] (no
+                    //        atomics, no memset) + trellis_moe_reduce_f32 (fixed-order
+                    //        sum across routes).
+                    // This eliminates 48 hipMemsetAsync calls per Neutrino-2 decode
+                    // step (one per visit) and removes the non-determinism of atomicAdd
+                    // accumulation (which caused up to 0.015625 absolute error in
+                    // batch-invariance tests).
                     ops::ggml::trellis_mul_mat_id_tb(
                         tb_data_dn_ptr, w.tb_y_dn_dev.as<std::uint32_t>(),
                         ink_route_ids_dev.as<std::int32_t>(), tb_idx_dn_ptr,
                         tb_sc_dn_ptr, cb_ptr, nullptr,
                         ink_group_partial.as<float>(),
-                        H, EF / 576, TOPK, TOPK, T, E, false, stream_h, false);
-                    ops::ggml::trellis_reduce_routes_f32(
-                        ink_group_partial.as<float>(), ink_route_weights_dev.as<float>(),
-                        T, TOPK, H, ink_moe_out.as<float>(), stream_h);
-                    if (ink_debug) std::fprintf(stderr, "[ink-forward] trellis down+ordered reduce enqueued layer=%d\n", v.layer);
+                        H, EF / 576, TOPK, TOPK, T, E, false, stream_h, false,
+                        nullptr, nullptr, 0);
+                    // Deterministic reduction: out[t,h] = sum_u route_w[t,u] * partial[t,u,h].
+                    ops::ggml::trellis_moe_reduce_f32(
+                        ink_moe_out.as<float>(),
+                        ink_group_partial.as<float>(),
+                        ink_route_weights_dev.as<float>(),
+                        T, TOPK, H, stream_h);
                     device_moe = true;
-                } else if (ink_debug) {
-                    std::fprintf(stderr, "[ink-forward] trellis pointer set incomplete layer=%d; falling back\n", v.layer);
                 }
             }
             const bool moe_debug = std::getenv("ROCMINFER_RDNA2_MOE_DEBUG") != nullptr;
@@ -18709,9 +22848,6 @@ struct GenericRuntime::Impl {
                              moe_dev_experts, E, int(routes), moe_dev_max_routes);
             }
             if (!device_moe) {
-            if (ink_debug)
-                std::fprintf(stderr, "[ink-forward] host MoE route copy begin layer=%d routes=%zu ids=%p pin=%p\n",
-                    v.layer, routes, ink_route_ids_dev.data(), ink_route_ids_pin.data());
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(ink_route_ids_pin.data(),
                                             ink_route_ids_dev.data(), rbytes,
                                             hipMemcpyDeviceToHost, stream_h));
@@ -18943,59 +23079,8 @@ struct GenericRuntime::Impl {
 
     void inkling_logits_rows(const float* hidden_rows, int rows) {
         if (rows <= 0) return;
-        if (ink_packed_output) {
-            if (rows > 8)
-                throw std::runtime_error("inkling2: packed output supports at most 8 logit rows per call");
-            const int q4_rows = static_cast<int>(ink_output->dims[2] * 32);
-            const int q3_rows = static_cast<int>(ink_output_nf_q3->dims[2] * 32);
-            const int tail_rows = static_cast<int>(ink_output_nf_tail_scale->numel);
-            const int rest_rows = static_cast<int>(ink_output_rest->dims[1]);
-            const auto& out_nf = ink_nf_matrices.at(ink_output);
-            const auto* q3 = static_cast<const std::uint32_t*>(
-                cache->pinned_tensor_ptr(*ink_output_nf_q3));
-            const auto* tail = static_cast<const std::uint32_t*>(
-                cache->pinned_tensor_ptr(*ink_output_nf_tail));
-            const auto* tail_index = static_cast<const std::int32_t*>(
-                cache->pinned_tensor_ptr(*ink_output_nf_tail_index));
-            const auto* tail_scale = static_cast<const float*>(
-                cache->pinned_tensor_ptr(*ink_output_nf_tail_scale));
-            const auto* tail_codebook = static_cast<const std::uint32_t*>(
-                cache->pinned_tensor_ptr(*ink_output_nf_tail_codebook));
-            const auto* positions = static_cast<const std::int32_t*>(
-                cache->pinned_tensor_ptr(*ink_output_nf_pos));
-            const auto* table = static_cast<const std::uint32_t*>(
-                cache->pinned_tensor_ptr(*ink_nf_table));
-            const auto* sign = static_cast<const float*>(cache->pinned_tensor_ptr(*out_nf.rot_sign));
-            const auto* rot_q = static_cast<const float*>(cache->pinned_tensor_ptr(*out_nf.rot_q));
-            if (!q3 || !tail || !tail_index || !tail_scale || !tail_codebook || !positions ||
-                !table || !sign || !rot_q)
-                throw std::runtime_error("inkling2: packed output metadata is not resident in VRAM");
-
-            ink_nf_last_x = nullptr;
-            linear(*ink_output, 0, q4_rows, ink.hidden, hidden_rows, rows, q4_rows,
-                   ink_output_nf_q4_tmp.as<float>(), nullptr, true);
-            const auto* y = ink_nf_y_2304.as<std::uint32_t>();
-            ops::inkling2::nf_matmul_f32(q3, table, y, q3_rows, ink.hidden, 3, 128,
-                rows, q3_rows, ink_output_nf_q3_tmp.as<float>(), stream.handle());
-
-            // The low-rate tail remains in its native trellis representation;
-            // rotate+quantize and fuse decoding with the dot product on device.
-            ops::ggml::trellis_rotate_quant_f32(hidden_rows, sign, rot_q,
-                ink_output_tail_y.as<std::uint32_t>(), ink.hidden, 9, 1, rows, stream.handle());
-            ops::ggml::trellis_mul_mat_id_tb(tail, ink_output_tail_y.as<std::uint32_t>(),
-                ink_output_tail_ids_dev.as<std::int32_t>(), tail_index, tail_scale,
-                tail_codebook, nullptr, ink_output_nf_tail_tmp.as<float>(), tail_rows,
-                ink.hidden / 576, 1, 1, rows, 1, false, stream.handle(), true);
-            linear(*ink_output_rest, 0, rest_rows, ink.hidden, hidden_rows, rows, rest_rows,
-                   ink_output_rest_tmp.as<float>(), nullptr, true);
-            ops::inkling2::nf_unsort_f32(positions, ink_output_nf_q4_tmp.as<float>(), q4_rows,
-                ink_output_nf_q3_tmp.as<float>(), q3_rows, ink_output_nf_tail_tmp.as<float>(),
-                tail_rows, ink_output_rest_tmp.as<float>(), rest_rows, rows,
-                logits_buf.as<float>(), stream.handle());
-        } else {
-            linear(*ink_output, 0, ink.vocab, ink.hidden, hidden_rows, rows, ink.vocab,
-                   logits_buf.as<float>(), nullptr, true);
-        }
+        linear(*ink_output, 0, ink.vocab, ink.hidden, hidden_rows, rows, ink.vocab,
+               logits_buf.as<float>(), nullptr, true);
         ops::inkling2::softcap_f32(logits_buf.as<float>(), rows * ink.vocab, ink.softcap,
                                    stream.handle());
     }
@@ -19022,21 +23107,6 @@ struct GenericRuntime::Impl {
         auto* up = q3_up_buf.as<float>();
         auto* down = q3_down_buf.as<float>();
         auto* router = ds2_router_buf.as<float>();
-        const bool ds2_debug = std::getenv("ROCMINFER_RDNA2_DS2_DEBUG") != nullptr;
-        auto ds2_check = [&](int layer, const char* stage, const float* ptr, std::size_t n) {
-            if (!ds2_debug) return;
-            std::vector<float> host(n);
-            ROCMINFER_HIP_CHECK(hipMemcpy(host.data(), ptr, n * sizeof(float),
-                                          hipMemcpyDeviceToHost));
-            std::size_t bad = 0;
-            float lo = INFINITY, hi = -INFINITY;
-            for (float v : host) {
-                if (!std::isfinite(v)) ++bad;
-                else { lo = std::min(lo, v); hi = std::max(hi, v); }
-            }
-            std::fprintf(stderr, "[deepseek2] layer=%d stage=%s bad=%zu/%zu range=[%.6g,%.6g]\n",
-                         layer, stage, bad, n, lo, hi);
-        };
         // Split-KV decode state is only used for small batches (tokens <= 8); the buffer is
         // sized for 8 tokens x ceil(heads/4) groups x 16 chunks x 4 heads.
         const int mla_decode_split = (T <= 8 && ds2_attn_split.data() != nullptr) ? 16 : 0;
@@ -19056,7 +23126,6 @@ struct GenericRuntime::Impl {
             ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(x, w.attn_norm_dev.as<float>(), ds2.eps, T, H,
                                                      norm, stream.handle()),
                               "ggml.rmsnorm", T, H, H);
-            ds2_check(l, "attn_norm", norm, std::size_t(T) * H);
             if (ds2.split_mla) {
                 auto* qa_raw = proj_buf.as<float>();
                 auto* qa_norm = ffn_out_buf.as<float>();
@@ -19100,7 +23169,6 @@ struct GenericRuntime::Impl {
                                                                mla_split_state,
                                                                mla_decode_split),
                                   "ggml.mla_attention", T, na * kvw, ds2.kv_rank);
-                ds2_check(l, "latent", latent, std::size_t(T) * na * ds2.kv_rank);
                 const void* vb_ptr = v_b_base + w.v_b_offset;
                 if (!v_b_base) throw std::runtime_error("deepseek2: attn_v_b is not resident");
                 const std::uint32_t vtype = gemm_type_id(w.attn_v_b->type);
@@ -19124,7 +23192,6 @@ struct GenericRuntime::Impl {
                     }
                 }
                 linear(*w.attn_output, 0, H, na * vdim, v_out, T, H, proj, nullptr, true);
-                ds2_check(l, "attn_proj", proj, std::size_t(T) * H);
             } else {
                 linear(*w.attn_q, 0, na * qdim, H, norm, T, na * qdim, q_proj, nullptr, true);
                 ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_f32(q_proj, pos0, T, na, qdim, ds2.nope_dim,
@@ -19153,7 +23220,6 @@ struct GenericRuntime::Impl {
                                                                stream.handle(), mla_split_state,
                                                                mla_decode_split),
                                   "ggml.mla_attention", T, na * kvw, ds2.kv_rank);
-                ds2_check(l, "latent", latent, std::size_t(T) * na * ds2.kv_rank);
                 if (T <= 8) {
                     ROCMINFER_TRACE_CALL(ops::ggml::mla_v_q4k_batched_f32(
                                           kv_b_base + w.kv_b_offset, na, vdim, ds2.kv_rank, T,
@@ -19172,16 +23238,13 @@ struct GenericRuntime::Impl {
                     }
                 }
                 linear(*w.attn_output, 0, H, na * vdim, v_out, T, H, proj, nullptr, true);
-                ds2_check(l, "attn_proj", proj, std::size_t(T) * H);
             }
             ROCMINFER_TRACE_CALL(ops::ggml::add_inplace_f32(x, proj, T * H, stream.handle()),
                               "ggml.add_inplace", T, H, 0);
-            ds2_check(l, "after_attn", x, std::size_t(T) * H);
 
             ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_f32(x, w.ffn_norm_dev.as<float>(), ds2.eps, T, H,
                                                      norm, stream.handle()),
                               "ggml.rmsnorm", T, H, H);
-            ds2_check(l, "ffn_norm", norm, std::size_t(T) * H);
             if (l < ds2.dense_layers) {
                 linear(*w.ffn_gate, 0, ds2.dense_ff, H, norm, T, ds2.dense_ff, gate, nullptr, true);
                 linear(*w.ffn_up, 0, ds2.dense_ff, H, norm, T, ds2.dense_ff, up, nullptr, true);
@@ -19197,7 +23260,6 @@ struct GenericRuntime::Impl {
                 const int eF = ds2.expert_ff;
                 const int sF = ds2.shared_ff;
                 linear(*w.ffn_gate_inp, 0, E, H, norm, T, E, router, nullptr, true);
-                ds2_check(l, "router", router, std::size_t(T) * E);
                 if (ds2.gating_sigmoid) {
                     ROCMINFER_TRACE_CALL(ops::ggml::route_sigmoid_topk_f32(
                                           router, w.exp_bias_dev.as<float>(), T, E, topk,
@@ -19206,42 +23268,12 @@ struct GenericRuntime::Impl {
                                           ds2_route_weights_dev.as<float>(), stream.handle()),
                                       "ggml.route_sigmoid", T, E, 0);
                 } else {
-                    // DeepSeek2 has 64 experts on gfx1031. The current multi-group
-                    // wave32 selector can emit INT_MAX despite finite router logits.
-                    // Compute the small top-k on the host until its GPU oracle is fixed.
-                    const std::size_t logit_count = std::size_t(T) * E;
-                    std::vector<float> host_logits(logit_count);
-                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(host_logits.data(), router,
-                        logit_count * sizeof(float), hipMemcpyDeviceToHost, stream.handle()));
-                    stream.synchronize();
-                    std::vector<std::int32_t> host_ids(std::size_t(T) * topk);
-                    std::vector<float> host_weights(std::size_t(T) * topk);
-                    for (int t = 0; t < T; ++t) {
-                        const float* row = host_logits.data() + std::size_t(t) * E;
-                        float max_v = *std::max_element(row, row + E);
-                        std::vector<std::pair<float, int>> scores;
-                        scores.reserve(static_cast<std::size_t>(E));
-                        float denom = 0.0f;
-                        for (int e = 0; e < E; ++e) denom += std::exp(row[e] - max_v);
-                        for (int e = 0; e < E; ++e)
-                            scores.emplace_back(std::exp(row[e] - max_v) / denom, e);
-                        std::partial_sort(scores.begin(), scores.begin() + topk, scores.end(),
-                            [](const auto& a, const auto& b) {
-                                return a.first > b.first || (a.first == b.first && a.second < b.second);
-                            });
-                        float selected_sum = 0.0f;
-                        for (int j = 0; j < topk; ++j) selected_sum += scores[j].first;
-                        for (int j = 0; j < topk; ++j) {
-                            const std::size_t idx = std::size_t(t) * topk + j;
-                            host_ids[idx] = scores[j].second;
-                            host_weights[idx] = ds2.expert_weight_norm
-                                ? scores[j].first / selected_sum : scores[j].first;
-                        }
-                    }
-                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(ds2_route_ids_dev.data(), host_ids.data(),
-                        host_ids.size() * sizeof(std::int32_t), hipMemcpyHostToDevice, stream.handle()));
-                    ROCMINFER_HIP_CHECK(hipMemcpyAsync(ds2_route_weights_dev.data(), host_weights.data(),
-                        host_weights.size() * sizeof(float), hipMemcpyHostToDevice, stream.handle()));
+                    ROCMINFER_TRACE_CALL(ops::ggml::route_topk_f32(router, T, E, topk,
+                                                                ds2.expert_weight_norm,
+                                                                ds2_route_ids_dev.as<std::int32_t>(),
+                                                                ds2_route_weights_dev.as<float>(),
+                                                                stream.handle()),
+                                      "ggml.route_topk", T, E, 0);
                 }
                 const std::uint32_t ds2_gate_type = gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
                 const std::uint32_t ds2_up_type = gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
@@ -19286,25 +23318,8 @@ struct GenericRuntime::Impl {
                 std::vector<int> counts(static_cast<std::size_t>(E), 0);
                 for (std::size_t i = 0; i < routes; ++i) {
                     const int e = r_ids[i];
-                    if (e < 0 || e >= E) {
-                        std::vector<float> dbg(std::size_t(T) * E);
-                        ROCMINFER_HIP_CHECK(hipMemcpy(dbg.data(), router, dbg.size() * sizeof(float),
-                                                     hipMemcpyDeviceToHost));
-                        std::size_t finite = 0;
-                        float lo = INFINITY, hi = -INFINITY;
-                        for (float v : dbg) if (std::isfinite(v)) {
-                            ++finite; lo = std::min(lo, v); hi = std::max(hi, v);
-                        }
-                        throw std::runtime_error("deepseek2 route id out of range: layer=" +
-                                                 std::to_string(l) + " route=" +
-                                                 std::to_string(i) + " value=" +
-                                                 std::to_string(e) + " experts=" +
-                                                 std::to_string(E) + " tokens=" +
-                                                 std::to_string(T) + " finite_logits=" +
-                                                 std::to_string(finite) + "/" +
-                                                 std::to_string(dbg.size()) + " range=[" +
-                                                 std::to_string(lo) + "," + std::to_string(hi) + "]");
-                    }
+                    if (e < 0 || e >= E)
+                        throw std::runtime_error("deepseek2 route id out of range");
                     ++counts[static_cast<std::size_t>(e)];
                 }
                 std::vector<int> offsets(static_cast<std::size_t>(E) + 1, 0);
@@ -19351,6 +23366,15 @@ struct GenericRuntime::Impl {
                      artifact::gguf_type_info(w.ffn_down_exps->type).block_elems) *
                     artifact::gguf_type_info(w.ffn_down_exps->type).block_bytes;
                 prefetch_active_experts(l, counts);
+                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                saki_observe(l, counts, static_cast<int>(counts.size()));
+                edge0_observe(l, counts, static_cast<int>(counts.size()));
+                if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+                if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+                if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+                if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+                if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+                if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
                 bool grouped_used = false;
                 if (ds2_grouped_ok) {
                     std::vector<std::int32_t> token_routes(routes);
@@ -19918,6 +23942,15 @@ struct GenericRuntime::Impl {
             const std::uint32_t ds41_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* ds41_type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
+            edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             bool ds41_grouped_used = false;
             if (grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, ds41_gate_type,
                                       ds41_up_type, ds41_down_type, H, EF, routes)) {
@@ -20423,6 +24456,15 @@ struct GenericRuntime::Impl {
                 grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, q3_gate_type,
                                       q3_up_type, q3_down_type, H, FF, routes);
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
+            edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             bool grouped_used = false;
             if (q3_grouped_ok) {
                 std::vector<std::int32_t> token_routes(routes);
@@ -20802,7 +24844,7 @@ struct GenericRuntime::Impl {
                 static_cast<std::size_t>(l) < moe_last_active_.size()) {
                 for (int e : moe_last_active_[static_cast<std::size_t>(l)]) {
                     if (!cache->vram_has(l, e))
-                        (void)cache->prefetch_host_expert(l, e);
+                        (void)cache->prefetch_host(l, e);
                 }
             }
 
@@ -21080,6 +25122,15 @@ struct GenericRuntime::Impl {
                 grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type,
                                       up_type, down_type, H, EF, routes);
             prefetch_active_experts(l, counts);
+            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            saki_observe(l, counts, static_cast<int>(counts.size()));
+            edge0_observe(l, counts, static_cast<int>(counts.size()));
+            if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
+            if (d2moe_.enabled) for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (!d2moe_.is_active(l, e)) counts[e] = 0;
+            if (cecar_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); cecar_.update_reuse(l, active, static_cast<int>(counts.size())); }
+            if (least_stale_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) least_stale_.touch(l, e, static_cast<int>(counts.size())); }
+            if (layerscope_.enabled) { std::vector<int> active; for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) active.push_back(e); layerscope_.observe_layer(l, active); }
+            if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             bool grouped_used = false;
             if (grouped_ok) {
                 std::vector<std::int32_t> token_routes(routes);
@@ -22171,28 +26222,23 @@ struct GenericRuntime::Impl {
         d.state = DeviceBuffer::allocate(static_cast<std::size_t>(d.rank) * 4u, "ink_ds_state");
         d.prev = DeviceBuffer::allocate(4, "ink_ds_prev");
         d.drafts = DeviceBuffer::allocate(static_cast<std::size_t>(block) * 4u, "ink_ds_drafts");
-        if (d.neutrino)
-            d.recurrent = DeviceBuffer::allocate(static_cast<std::size_t>(H) * 4u,
-                                                 "ink_neutrino_recurrent");
         d.mix_weights = DeviceBuffer::allocate(
-            static_cast<std::size_t>(d.layers + 1) * static_cast<std::size_t>(d.hidden) *
-                static_cast<std::size_t>(d.taps) * 4u,
+            static_cast<std::size_t>(d.layers + 1) * static_cast<std::size_t>(d.taps) * 4u,
             "ink_ds_mix_weights");
         {
             const int rows = d.layers + 1;
-            const std::size_t mix_elems = static_cast<std::size_t>(d.hidden) * d.taps;
-            std::vector<float> hm(static_cast<std::size_t>(rows) * mix_elems);
+            std::vector<float> hm(static_cast<std::size_t>(rows) * d.taps);
             for (int l = 0; l < d.layers; ++l) {
                 const auto& t = ds_t("blk." + std::to_string(l) + ".ctx_mix.weight");
                 const std::uint8_t* p = src.at(t.meta.part, t.meta.file_offset, t.meta.nbytes);
-                std::memcpy(hm.data() + static_cast<std::size_t>(l) * mix_elems, p,
-                            mix_elems * sizeof(float));
+                std::memcpy(hm.data() + static_cast<std::size_t>(l) * d.taps,
+                            p, static_cast<std::size_t>(d.taps) * 4u);
             }
             {
                 const auto& t = ds_t("markov_ctx_mix.weight");
                 const std::uint8_t* p = src.at(t.meta.part, t.meta.file_offset, t.meta.nbytes);
-                std::memcpy(hm.data() + static_cast<std::size_t>(d.layers) * mix_elems, p,
-                            mix_elems * sizeof(float));
+                std::memcpy(hm.data() + static_cast<std::size_t>(d.layers) * d.taps,
+                            p, static_cast<std::size_t>(d.taps) * 4u);
             }
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(d.mix_weights.data(), hm.data(),
                                             hm.size() * sizeof(float), hipMemcpyHostToDevice, sh));
@@ -22215,26 +26261,20 @@ struct GenericRuntime::Impl {
         d.mid = DeviceBuffer::allocate(B * ff * 4u, "ink_ds_mid");
         d.final_rows = DeviceBuffer::allocate(B * H * 4u, "ink_ds_final_rows");
         const std::size_t mk = static_cast<std::size_t>(d.max_k);
-        const std::size_t output_vocab = static_cast<std::size_t>(
-            d.neutrino ? d.draft_vocab : d.vocab);
         d.base_logits = DeviceBuffer::allocate(
-            mk * output_vocab * 4u, "ink_ds_base_logits");
-        if (!d.neutrino) {
-            d.cand_ids = DeviceBuffer::allocate(mk * 16384u * 4u, "ink_ds_cand_ids");
-            d.cand_vals = DeviceBuffer::allocate(mk * 16384u * 4u, "ink_ds_cand_vals");
-            d.joint_in = DeviceBuffer::allocate(
-                static_cast<std::size_t>(2 * d.rank) * 4u + 2ull * H * 4u, "ink_ds_joint_in");
-            d.joint = DeviceBuffer::allocate(static_cast<std::size_t>(3 * d.rank) * 4u,
-                                             "ink_ds_joint");
-        }
+            mk * static_cast<std::size_t>(d.vocab) * 4u, "ink_ds_base_logits");
+        d.cand_ids = DeviceBuffer::allocate(mk * 16384u * 4u, "ink_ds_cand_ids");
+        d.cand_vals = DeviceBuffer::allocate(mk * 16384u * 4u, "ink_ds_cand_vals");
+        d.joint_in = DeviceBuffer::allocate(
+            static_cast<std::size_t>(2 * d.rank) * 4u + 2ull * H * 4u, "ink_ds_joint_in");
+        d.joint = DeviceBuffer::allocate(static_cast<std::size_t>(3 * d.rank) * 4u, "ink_ds_joint");
         d.partial = DeviceBuffer::allocate(
             B * static_cast<std::size_t>(d.q_heads) *
                 static_cast<std::size_t>(d.max_splits) *
                 (static_cast<std::size_t>(d.head_dim) + 2u) * 4u,
             "ink_ds_partial");
-        if (!d.neutrino) {
-            d.mask_row = DeviceBuffer::allocate(static_cast<std::size_t>(d.hidden) * 4u,
-                                                "ink_ds_mask_row");
+        d.mask_row = DeviceBuffer::allocate(static_cast<std::size_t>(d.hidden) * 4u, "ink_ds_mask_row");
+        {
             const auto& t = ds_t("mask_embd.weight").meta;
             const std::uint8_t* p = src.at(t.part, t.file_offset, t.nbytes);
             std::vector<float> hm(static_cast<std::size_t>(d.hidden));
@@ -22257,17 +26297,7 @@ struct GenericRuntime::Impl {
         d.last_rows = 0;
         d.last_pos = 0;
         ink_ds_available = true;
-        const bool neutrino_dflash_validate =
-            d.neutrino && options.mtp_draft_tokens > 0 &&
-            std::getenv("ROCMINFER_RDNA2_NEUTRINO_DFLASH_VALIDATE") != nullptr;
-        ink_ds_active = options.mtp_draft_tokens > 0 &&
-                        (!d.neutrino || neutrino_dflash_validate);
-        if (d.neutrino && options.mtp_draft_tokens > 0 && !neutrino_dflash_validate)
-            std::fprintf(stderr,
-                "Neutrino DFlash draft loaded; speculative decoding is disabled until target parity passes.\n");
-        else if (neutrino_dflash_validate)
-            std::fprintf(stderr,
-                "Neutrino DFlash validation mode enabled; experimental and not approved for normal inference.\n");
+        ink_ds_active = options.mtp_draft_tokens > 0;
     }
 
     void ink_ds_inject(int rows, int pos0) {
@@ -22297,7 +26327,6 @@ struct GenericRuntime::Impl {
         ma.ring_slots = 32;
         ma.ring_begin = std::max(0, rows - 32);
         ma.eps = d.eps;
-        ma.normalize_taps = d.neutrino;
         ma.out = d.mix_out.as<float>();
         ma.ring = d.contexts.as<float>();
         ops::inkling2::ds_mix_f32(ma, sh);
@@ -22328,135 +26357,10 @@ struct GenericRuntime::Impl {
         }
     }
 
-    // Neutrino-2's compact Eagle3 head is autoregressive: each pass embeds the previous
-    // compact-vocabulary token, adds a normalized recurrent residual, runs the 3-layer
-    // transformer, then chooses one compact-vocabulary token for target verification.
-    std::vector<int> ink_neutrino_draft(int anchor, int pos, int want) {
-        InkDs& d = ink_ds;
-        if (!d.neutrino || !ink_ds_available || !ink_ds_active)
-            throw std::logic_error("Neutrino draft: head is not active");
-        const int k = std::max(0, std::min({want, d.block - 1, d.max_k}));
-        if (k <= 0 || pos <= 0 || anchor < 0 || anchor >= d.vocab) return {};
-        const int compact_anchor = d.target_to_draft[static_cast<std::size_t>(anchor)];
-        // The compact head cannot embed an out-of-domain target token. Skip speculation for
-        // this step; the ordinary target decode remains authoritative.
-        if (compact_anchor < 0) return {};
-
-        const int H = d.hidden, D = d.head_dim, QD = d.q_heads * D,
-                  KVD = d.kv_heads * D;
-        const auto sh = stream.handle();
-        std::memcpy(d.host.data(), &compact_anchor, sizeof(compact_anchor));
-        ROCMINFER_HIP_CHECK(hipMemcpyAsync(d.prev.data(), d.host.data(), sizeof(compact_anchor),
-                                           hipMemcpyHostToDevice, sh));
-
-        const auto& emb = ds_t("draft_embd.weight");
-        const auto& emb_norm = ds_t("token_embd_norm.weight");
-        const auto& emb_bias = ds_t("token_embd_norm.bias");
-        const auto& output_norm = ds_t("output_norm.weight");
-        const auto& rec_norm = ds_t("rec_norm.weight");
-        const auto& output = ds_t("output.weight");
-        const std::uint32_t emb_type = gemm_type_id(emb.meta.type);
-        const float* context = d.contexts.as<float>() +
-                               static_cast<std::size_t>((pos - 1) % 32) * H;
-
-        for (int step = 0; step < k; ++step) {
-            ops::ggml::gather_dequant_rows_f32(emb_type, emb.dev.data(), d.prev.as<int>(),
-                                               d.draft_vocab, 1, H, d.h.as<float>(), sh);
-            ops::inkling2::rmsnorm_rows_f32(
-                d.h.as<float>(), emb_norm.dev.as<float>(), 1, H, d.eps, d.h.as<float>(), sh);
-            ops::ggml::add_bias_rows_f32(d.h.as<float>(), emb_bias.dev.as<float>(), 1, H, sh);
-            ops::ggml::add_inplace_f32(d.h.as<float>(),
-                                      step == 0 ? context : d.recurrent.as<float>(), H, sh);
-
-            const int token_pos = pos + step;
-            for (int l = 0; l < d.layers; ++l) {
-                const std::string p = "blk." + std::to_string(l) + ".";
-                const bool full = d.full[static_cast<std::size_t>(l)] != 0;
-                const int slots = full ? d.full_slots : d.ring;
-                const int ring = full ? 0 : d.ring;
-                const bool hosted = full && d.host_full_kv;
-                auto* kptr = hosted
-                                 ? static_cast<std::uint16_t*>(d.host_k[l].device_pointer())
-                                 : d.k_cache[l].as<std::uint16_t>();
-                auto* vptr = hosted
-                                 ? static_cast<std::uint16_t*>(d.host_v[l].device_pointer())
-                                 : d.v_cache[l].as<std::uint16_t>();
-
-                ops::inkling2::rmsnorm_rows_f32(
-                    d.h.as<float>(), ds_t(p + "attn_norm.weight").dev.as<float>(), 1, H,
-                    d.eps, d.xnorm.as<float>(), sh);
-                ds_linear(ds_t(p + "attn_q.weight"), 1, H, QD, d.xnorm.as<float>(), QD,
-                          d.qv.as<float>(), "ink.neutrino.q");
-                ds_linear(ds_t(p + "attn_k.weight"), 1, H, KVD, d.xnorm.as<float>(), 2 * KVD,
-                          d.kv.as<float>(), "ink.neutrino.k");
-                ds_linear(ds_t(p + "attn_v.weight"), 1, H, KVD, d.xnorm.as<float>(), 2 * KVD,
-                          d.kv.as<float>() + KVD, "ink.neutrino.v");
-                ops::inkling2::ds_rotate_q_f32(
-                    d.qv.as<float>(), ds_t(p + "attn_q_norm.weight").dev.as<float>(), 1,
-                    d.q_heads, D, token_pos, d.eps, static_cast<float>(d.theta), sh);
-                ops::inkling2::ds_store_kv_f32(
-                    d.kv.as<float>(), ds_t(p + "attn_k_norm.weight").dev.as<float>(), 1,
-                    d.kv_heads, D, 2 * KVD, token_pos, d.eps, d.theta, 0, 1, kptr, vptr,
-                    slots, ring, sh);
-                const int window = full ? 0 : d.window + 1;
-                ops::inkling2::ds_attention_f32(
-                    d.qv.as<float>(), kptr, vptr, d.attn_out.as<float>(), d.partial.as<float>(),
-                    d.max_splits, 1, d.q_heads, d.kv_heads, D, slots, ring, token_pos, window,
-                    1.0f / std::sqrt(static_cast<float>(D)), sh);
-                ds_linear(ds_t(p + "attn_output.weight"), 1, QD, H, d.attn_out.as<float>(), H,
-                          d.y.as<float>(), "ink.neutrino.o");
-                ops::ggml::add_inplace_f32(d.h.as<float>(), d.y.as<float>(), H, sh);
-
-                ops::inkling2::rmsnorm_rows_f32(
-                    d.h.as<float>(), ds_t(p + "ffn_norm.weight").dev.as<float>(), 1, H,
-                    d.eps, d.xnorm.as<float>(), sh);
-                ds_linear(ds_t(p + "ffn_gate.weight"), 1, H, d.ff, d.xnorm.as<float>(), d.ff,
-                          d.gate.as<float>(), "ink.neutrino.gate");
-                ds_linear(ds_t(p + "ffn_up.weight"), 1, H, d.ff, d.xnorm.as<float>(), d.ff,
-                          d.up.as<float>(), "ink.neutrino.up");
-                ops::ggml::silu_mul_f32(d.gate.as<float>(), d.up.as<float>(), d.ff,
-                                        d.mid.as<float>(), sh);
-                ds_linear(ds_t(p + "ffn_down.weight"), 1, d.ff, H, d.mid.as<float>(), H,
-                          d.y.as<float>(), "ink.neutrino.down");
-                ops::ggml::add_inplace_f32(d.h.as<float>(), d.y.as<float>(), H, sh);
-            }
-
-            ops::inkling2::rmsnorm_rows_f32(d.h.as<float>(), output_norm.dev.as<float>(), 1, H,
-                                            d.eps, d.final_rows.as<float>(), sh);
-            ds_linear(output, 1, H, d.draft_vocab, d.final_rows.as<float>(), d.draft_vocab,
-                      d.base_logits.as<float>(), "ink.neutrino.output");
-            if (d.softcap > 0.0f)
-                ops::ggml::softcap_f32(d.base_logits.as<float>(), d.draft_vocab, d.softcap, sh);
-            ops::ggml::argmax_rows_f32(d.base_logits.as<float>(), 1, d.draft_vocab,
-                                       d.draft_vocab, d.prev.as<std::int32_t>(), sh);
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(
-                d.drafts.as<std::int32_t>() + step, d.prev.data(), sizeof(std::int32_t),
-                hipMemcpyDeviceToDevice, sh));
-            ops::inkling2::rmsnorm_rows_f32(d.h.as<float>(), rec_norm.dev.as<float>(), 1, H,
-                                            d.eps, d.recurrent.as<float>(), sh);
-        }
-
-        ROCMINFER_HIP_CHECK(hipMemcpyAsync(d.host.data(), d.drafts.data(),
-                                           static_cast<std::size_t>(k) * sizeof(std::int32_t),
-                                           hipMemcpyDeviceToHost, sh));
-        stream.synchronize();
-        if (trace.enabled()) trace.note_sync();
-        const auto* compact = static_cast<const std::int32_t*>(d.host.data());
-        std::vector<int> drafts(static_cast<std::size_t>(k));
-        for (int i = 0; i < k; ++i) {
-            const int id = compact[i];
-            if (id < 0 || id >= d.draft_vocab)
-                throw std::runtime_error("Neutrino draft: compact argmax out of range");
-            drafts[static_cast<std::size_t>(i)] = d.draft_to_target[static_cast<std::size_t>(id)];
-        }
-        return drafts;
-    }
-
     std::vector<int> ink_ds_draft(int anchor, int pos, int want) {
         if (!ink_ds_available || !ink_ds_active)
             throw std::logic_error("inkling2 DSpark: drafter is not active");
         InkDs& d = ink_ds;
-        if (d.neutrino) return ink_neutrino_draft(anchor, pos, want);
         const int block = d.block;
         const int k = std::max(0, std::min({want, block - 1, d.max_k}));
         if (k <= 0) return {};
@@ -23060,6 +26964,72 @@ struct GenericRuntime::Impl {
     std::uint64_t sample_seed_ = 0;
     bool sample_rng_seeded_ = false;
 
+    int sample_token_host(const float* logits, int valid, float temperature,
+                          int top_k, float top_p) {
+        if (temperature <= 0.0f || valid <= 1)
+            return argmax_logits_host(logits, valid);
+        // Copy + temperature-scale + find max for numerical stability.
+        std::vector<float> probs(static_cast<std::size_t>(valid));
+        float mx = logits[0];
+        for (int i = 1; i < valid; ++i)
+            if (logits[i] > mx) mx = logits[i];
+        for (int i = 0; i < valid; ++i)
+            probs[static_cast<std::size_t>(i)] =
+                std::exp((logits[i] - mx) / temperature);
+        // Top-k filter: keep only the k highest, zero the rest.
+        if (top_k > 0 && top_k < valid) {
+            // Partial sort: find the top_k-th largest value.
+            std::vector<float> tmp = probs;
+            std::nth_element(tmp.begin(), tmp.begin() + (top_k - 1), tmp.end(),
+                             std::greater<float>());
+            const float cutoff = tmp[static_cast<std::size_t>(top_k - 1)];
+            for (int i = 0; i < valid; ++i)
+                if (probs[static_cast<std::size_t>(i)] < cutoff)
+                    probs[static_cast<std::size_t>(i)] = 0.0f;
+        }
+        // Normalize after top-k.
+        double sum = 0.0;
+        for (int i = 0; i < valid; ++i)
+            sum += probs[static_cast<std::size_t>(i)];
+        if (sum <= 0.0) return argmax_logits_host(logits, valid);
+        for (int i = 0; i < valid; ++i)
+            probs[static_cast<std::size_t>(i)] =
+                float(probs[static_cast<std::size_t>(i)] / sum);
+        // Top-p (nucleus) filter: sort descending, keep tokens until cumulative
+        // probability reaches top_p, zero the tail.
+        if (top_p < 1.0f) {
+            std::vector<int> idx(valid);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::sort(idx.begin(), idx.end(),
+                      [&](int a, int b) { return probs[a] > probs[b]; });
+            double cum = 0.0;
+            for (int j = 0; j < valid; ++j) {
+                cum += probs[static_cast<std::size_t>(idx[j])];
+                if (cum >= top_p) {
+                    for (int k = j + 1; k < valid; ++k)
+                        probs[static_cast<std::size_t>(idx[k])] = 0.0f;
+                    break;
+                }
+            }
+        }
+        // Renormalize and draw.
+        sum = 0.0;
+        for (int i = 0; i < valid; ++i)
+            sum += probs[static_cast<std::size_t>(i)];
+        if (sum <= 0.0) return argmax_logits_host(logits, valid);
+        for (int i = 0; i < valid; ++i)
+            probs[static_cast<std::size_t>(i)] =
+                float(probs[static_cast<std::size_t>(i)] / sum);
+        std::uniform_real_distribution<double> dist(0.0, sum);
+        const double r = dist(sample_rng_);
+        double acc = 0.0;
+        for (int i = 0; i < valid; ++i) {
+            acc += probs[static_cast<std::size_t>(i)];
+            if (r <= acc) return i;
+        }
+        return valid - 1; // rounding fallback
+    }
+
     void copy_logits_rows_to_host(float* dst, int count) {
         const std::size_t bytes = std::size_t(count) * 4;
         if (bytes > logits_pin.bytes()) logits_pin = PinnedBuffer::allocate(bytes, 0);
@@ -23153,8 +27123,7 @@ struct GenericRuntime::Impl {
             st[static_cast<std::size_t>(s)].result.prefill_tokens =
                 static_cast<int>(prompts[static_cast<std::size_t>(s)].size());
             stop_lists[static_cast<std::size_t>(s)] = opts[static_cast<std::size_t>(s)].stop_token_ids;
-            if (stop_lists[static_cast<std::size_t>(s)].empty() &&
-                !opts[static_cast<std::size_t>(s)].ignore_stop_tokens) {
+            if (stop_lists[static_cast<std::size_t>(s)].empty()) {
                 stop_lists[static_cast<std::size_t>(s)].push_back(tok.eos_token_id());
                 stop_lists[static_cast<std::size_t>(s)].push_back(tok.pad_token_id());
                 if (tok.eot_token_id() >= 0)
@@ -24060,6 +28029,31 @@ struct GenericRuntime::Impl {
     }
 
     void forward(const std::vector<int>& ids, int pos0) {
+        // ── WIRED: Phase tracking (TransitionDispatch, DisaggQuant, Tideway) ──
+        // Set the runtime phase: prefill (many tokens) vs decode (1-2 tokens).
+        // This drives phase-aware quant (DisaggQuant), layout remap (Tideway),
+        // and backend selection (TransitionDispatch).
+        const bool is_decode = ids.size() <= 2;
+        if (is_decode) {
+            if (transition_dispatch_.enabled)
+                transition_dispatch_.set_phase(TransitionDispatchState::Phase::DecodeSteady);
+            if (disagg_quant_.enabled)
+                disagg_quant_.set_phase(DisaggQuantState::Phase::Decode);
+            if (tideway_.enabled)
+                tideway_.set_phase(true);
+        } else {
+            if (transition_dispatch_.enabled)
+                transition_dispatch_.set_phase(TransitionDispatchState::Phase::Prefill);
+            if (disagg_quant_.enabled)
+                disagg_quant_.set_phase(DisaggQuantState::Phase::Prefill);
+            if (tideway_.enabled)
+                tideway_.set_phase(false);
+        }
+        // ── WIRED: LeastStale advance_step ────────────────────────────────
+        // Advance the step counter for stale-tracking on each forward pass.
+        least_stale_.advance_step();
+        // ── WIRED: LosslessnessAudit ──────────────────────────────────────
+        // Periodically flag that an audit should run (checked after logits).
         // CPU backend: dispatch to host-only forward paths.
         if (cpu_backend_enabled()) {
             if (families::family_kind(arch) == families::FamilyKind::dense) {

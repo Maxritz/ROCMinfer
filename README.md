@@ -8,50 +8,6 @@ source of truth; the engine does not require CUDA, dequantized weight sidecars,
 or lossy routing changes. Every optimization is measured before/after on the
 same workload and verified with identical greedy IDs before merging.
 
-For a consolidated review map, CPU-only test guidance, and the ready-to-paste
-Arena.ai audit prompt, see [`docs/CPU_ONLY_AGENT_PACKET.md`](docs/CPU_ONLY_AGENT_PACKET.md).
-Benchmark logs and JSONL traces are organized under [`artifacts/`](artifacts/README.md).
-
-## Current status and scores
-
-The repo is active, but the requested performance goal is **not yet met in a
-matched comparison**. The best supplied same-command Llama 1B Q8_0 `llama-bench`
-OFF-route result is 7,082.61 tok/s prefill and 108.58 tok/s decode. It is ahead
-of the user-provided 6,369 tok/s prefill reference by 11.2%, but decode is
-essentially flat versus the 108.75 tok/s reference (-0.2%). The targets are
-7,642.8 tok/s prefill (+20%) and 163.13 tok/s decode (+50%).
-
-| Llama 3.2 1B Instruct Q8_0 | Prefill | Decode | Meaning |
-|---|---:|---:|---|
-| User-provided llama.cpp reference | 6,369 | 108.75 | Reference; original command/environment not independently reproduced here |
-| Fast reference binary `06a0bf671` | 6,851.34 | 109.40 | User-reported matched `llama-bench` command |
-| ROCmInfer OFF route | **7,082.61** | **108.58** | User-reported same command; +3.4% / -0.7% vs fast reference |
-| Requested threshold vs llama.cpp reference | **7,642.8** | **163.13** | +20% prefill / +50% decode; neither met by the matched OFF result |
-
-The full readable **45-model results list** (42 successful screens, 3
-pre-inference failures), including per-model rates and caveats, is in
-[`artifacts/benchmarks/RESULTS_2026-12-29.md`](artifacts/benchmarks/RESULTS_2026-12-29.md).
-
-The `llama-bench` figures above were pasted into the project conversation; that
-exact output is not a standalone file under `artifacts/`. Separate ROCmInfer
-runner logs record 5,742.2 tok/s prefill and 221.19 tok/s decode for five-run
-tests, but those use different timing paths and prompt/context conditions and
-must not be presented as a matched `llama-bench` win. The recalled 224–225
-tok/s decode peak has not been reproduced in the latest comparable run. See
-[`docs/research/GFX1031_VALIDATION_STATUS.md`](docs/research/GFX1031_VALIDATION_STATUS.md)
-and the [benchmark artifacts](artifacts/benchmarks/) for scope and raw logs.
-
-**Implementation/validation snapshot:** the standalone gfx1031 HSACO currently
-covers the Q8 kernel family; it is not a complete precompiled replacement for
-all HIP kernels, which remain in the runtime DLL. CPU cache-budget, CPU pool,
-sampler, host-Q8, trellis decoder, GGUF/mapped-file, and tokenizer/template
-tests passed in the latest CPU-safe run (12/12). The full registered CTest set
-contains GPU-dependent tests and was not rerun as part of that CPU-only check.
-MoE/SSD streaming, Rot4 long-context operation, Neutrino GPU execution, and
-other model families have logs and some successful smoke runs, but do not yet
-have a complete, controlled, all-model validation matrix. Treat their existing
-one-run results as diagnostic evidence, not settled performance scores.
-
 ---
 
 ## Platform
@@ -72,27 +28,14 @@ Requires [ROCm](https://rocm.docs.amd.com/) (default `C:/Rocm10`), CMake >= 3.24
 and Ninja, all on Windows.
 
 ```powershell
-cmake -S . -B build -G Ninja -DROCM_PATH=C:/Rocm10 `
-  -DCMAKE_BUILD_TYPE=Release -DROCMINFER_GPU_ARCHS=gfx1031 `
-  -DROCMINFER_BUILD_TESTS=OFF
-cmake --build build --parallel 6
+cmake -S . -B build -G Ninja -DROCM_PATH=C:/Rocm10 -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 8
 ```
-
-Device offload LTO is deliberately **hard-disabled**. It has caused the large
-`ggml_ops.hip` translation unit to invoke a roughly 1.7 GB `ld.lld` optimization
-step on gfx1031. CMake now forces it off even when an existing build directory
-contains a stale `ROCMINFER_HIP_OFFLOAD_LTO=ON` cache entry. The standalone Q8 HSACO
-is compiled directly for `gfx1031` and loaded through the installed HIP module
-ABI; it does not require rebuilding ROCm DLLs or enabling LTO. Tests and
-benchmarks are excluded from the normal build so they do not trigger dozens of
-extra executables and links.
 
 If ROCm is installed elsewhere, point to it:
 
 ```powershell
-cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm `
-  -DCMAKE_BUILD_TYPE=Release -DROCMINFER_GPU_ARCHS=gfx1031 `
-  -DROCMINFER_BUILD_TESTS=OFF
+cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm -DCMAKE_BUILD_TYPE=Release
 ```
 
 The build produces four executables in `build\`:
@@ -106,17 +49,11 @@ The build produces four executables in `build\`:
 
 ## Test
 
-Tests are opt-in. Configure them explicitly, then build the one needed target
-instead of rebuilding every test and benchmark executable:
-
 ```powershell
-cmake -S . -B build -G Ninja -DROCMINFER_BUILD_TESTS=ON `
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target rocminfer_test_q8_i8_matmul --parallel 6
-ctest --test-dir build -R '^ops_q8_i8_matmul$' --output-on-failure
+ctest --test-dir build --output-on-failure
 ```
 
-The suite currently registers 33 CTest targets, including quant dispatch coverage, matmul and
+The suite (25 CTest targets) includes quant dispatch coverage, matmul and
 attention oracles, grouped-MoE oracles, trace schema checks, the gfx1031 SDOT4
 GEMV probe, the WGP-local SCMU diagnostic, kernel-policy tests, MoE streaming
 tests, the tiered weight cache test, trellis decode correctness, tokenizer
@@ -179,8 +116,7 @@ fast-path exactness, and the pure-ROCm source check.
 | `--context M` | 4096 | Maximum context window |
 | `--chunk C` | auto | Prefill chunk size (0 = per-family auto) |
 | `--vram-mib N` | auto | VRAM weight cache budget in MiB |
-| `--host-mib N` | auto | Requested host expert-cache budget in MiB; capped at 40 GiB and available RAM minus an 8 GiB reserve |
-| `--seed-repeat IDS COUNT` | none | Repeat a comma-separated token-ID pattern to build a deterministic long prompt |
+| `--host-mib N` | auto | Host RAM expert cache budget in MiB |
 | `--warmup N` | 0 | Number of warmup runs (not measured) |
 | `--bench-runs N` | 1 | Number of measured benchmark runs |
 | `--requests N` | 1 | Number of sequential requests |
@@ -296,7 +232,6 @@ Key variables:
 |---|---|---|
 | `ROCMINFER_RDNA2_KV_HOST` | 0 | Offload KV cache to host RAM (bounded GPU staging) |
 | `ROCMINFER_RDNA2_GRAPH_CAPTURE` | 0 | HIP graph capture for single-token decode |
-| `ROCMINFER_RDNA2_GRAPH_CAPTURE_STEPS` | 8 | Dense device-chain graph group size (opt-in values: 16, 32, 64) |
 | `ROCMINFER_RDNA2_FREE_TOKEN` | 0 | Bandwidth-adaptive CPU/GPU MoE split + async overlap |
 | `ROCMINFER_RDNA2_MOE_PREFETCH` | 0 | N-gram expert prefetch into host tier |
 | `ROCMINFER_RDNA2_INNER_LOOP` | 0 | Training-free inner loop (R re-applications) |
@@ -323,11 +258,7 @@ Key variables:
 - **VRAM envelope.** `--vram-mib` is the process's whole VRAM budget (weights +
   KV + scratch). For 12 GB cards, `--vram-mib 8000` is a safe default leaving
   room for the OS/desktop. `--host-mib` controls how much host RAM is used for
-  the expert cache tier. It is a ceiling request, not an unconditional pinning
-  amount: the runtime clamps it to 40 GiB and to currently available physical
-  RAM minus an 8 GiB reserve (or 16 GiB if the Windows memory query fails).
-  Host expert slabs remain lazy, so the configured ceiling is not allocated up
-  front.
+  the expert cache tier.
 - **GDS is disabled on WDDM.** GPU Dispatch System (device-side global
   synchronization) is not available on Windows. The SCMU diagnostic is
   workgroup-local only. A future Linux/KFD backend would enable GDS.
@@ -374,7 +305,7 @@ src/families   one directory per model family
 src/text       tokenizer (BPE/SPM), chat templates, decode_single
 src/adaptive   11-subsystem adaptive engine (MIP, AIRS, URIM, KIAE, ...)
 tools          CLI (run), server (serve), retile, tokenize
-tests          correctness oracles (33 registered CTest targets; some require HIP/GPU)
+tests          oracles and benchmarks (26 files, 25 CTest targets)
 docs           architecture, design notes, research analysis
 ```
 
@@ -388,8 +319,7 @@ docs           architecture, design notes, research analysis
 | `ROCMINFER_USE_HIPBLASLT` | OFF | link hipBLASLt for dense GEMM |
 | `ROCMINFER_USE_HIPCUB` | OFF | hipCUB device reductions |
 | `ROCMINFER_USE_ROCRAND` | OFF | rocRAND sampling |
-| `ROCMINFER_BUILD_TESTS` | OFF | opt in to test/benchmark executables |
-| `ROCMINFER_HIP_OPT_LEVEL` | 3 | HIP optimization level (1, 2, or 3) |
+| `ROCMINFER_BUILD_TESTS` | ON | build test executables |
 
 ---
 
@@ -470,10 +400,8 @@ default behavior unchanged.
 - **Fused scatter**: `atomicAdd` in down matmul kernel, pipeline 6→5.
 - **Offline retiling** (`tools/retile.cpp`): lossless word→lane-major transpose.
 - **Device param block** (`src/core/decode_params.h`): 32-byte consolidated.
-- **HIP graph capture** (`ROCMINFER_RDNA2_GRAPH_CAPTURE=1`): captures decode kernel
-  sequences into HIP graphs. The dense device-chain group defaults to 8 steps;
-  `ROCMINFER_RDNA2_GRAPH_CAPTURE_STEPS=16`, `32`, or `64` opts into larger groups.
-  Unsupported geometries or graph-capture failures retain the device-chain fallback.
+- **HIP graph capture** (`ROCMINFER_RDNA2_GRAPH_CAPTURE=1`): single-token decode
+  kernel sequence captured into a HIP graph.
 - **Trace instrumentation**: `trace_begin_kernel`/`trace_end_kernel` on trellis.
 - **Correctness test**: `tests/ops/test_trellis_decode.cpp`.
 - P1 fixes: separate `tb_data_dn`/`tb_index_dn`, int8 scaling `sc→sc/127`.
@@ -505,37 +433,28 @@ gate_up+SiLU → rotate_quant(activation) → fused down+scatter.
 ## RDNA2 status
 
 The primary target is an AMD Radeon RX 6700 XT (`gfx1031`) using pure HIP/ROCm.
-Current score and validation scope are summarized at the top of this README
-and in [`docs/research/GFX1031_VALIDATION_STATUS.md`](docs/research/GFX1031_VALIDATION_STATUS.md).
-The latest matched Llama OFF-route result is +11.2% prefill and -0.2% decode
-against the supplied llama.cpp reference, so the requested +20%/+50% goal is
-still open. The remembered 224–225 tok/s decode peak is not reproduced by the
-latest matched command. A separate ROCmInfer runner test logged 221.19 tok/s;
-its conditions differ and it must not be treated as the same llama-bench case.
+The current verified baseline is **25/25 CTest tests passing**.
 
-The local model-matrix logs are broad one-run smoke/performance screens, not a
-controlled leaderboard: prompt-conditioned decode, OS cache state, and some
-model-specific token counts differ. They show wide variation across families
-and highlight that Qwen, DeepSeek, Neutrino, and large streamed MoE paths still
-need per-family diagnosis. Historical high-throughput scores remain in the
-dated worklog/validation report with their original test conditions.
+Benchmark results on this RX 6700 XT (one GPU process at a time, 15-second
+spacing):
 
-Qwen MoE needs a dedicated expert-placement and cache sweep rather than one
-global “best” setting; see the externally sourced caveats and ROCmInfer test
-plan in [`docs/research/QWEN_8GB_PLACEMENT_NOTES.md`](docs/research/QWEN_8GB_PLACEMENT_NOTES.md).
+| Model | Prefill tok/s | Decode tok/s |
+|---|---:|---:|
+| Llama-3.2-1B Q8_0 | 2424.3 | 227.96 |
+| Qwen3.5-9B Q4_K_M | 312.1 | 48.51 |
+| Qwen3.5-35B-A3B Q4_K_XL (device-routed) | 47.73 | 47.12 |
+| DeepSeek-Coder-V2-Lite Q4_K_M | 150.5 | 41.81 |
+| Muse-Glimmer-1.5-30B Ora 2.5bpw | 41.4 | 18.81 |
 
-The standalone gfx1031 HSACO covers the Q8 kernel family only; it does not
-package every project kernel. Other HIP kernels remain in the runtime DLL. For
-the latest documentation work, 12 CPU-safe CTests passed; GPU-dependent tests
-were not rerun. Existing GPU traces and model smoke logs are preserved under
-[`artifacts/`](artifacts/README.md), but their presence does not establish that
-every feature works or is fast.
+Per-kernel trace evidence: dense Q8_0 prefill reaches 379.5 GB/s, dense
+Q6_K/Q5_K decode 155–335 GB/s, MXFP4 grouped gate/up 63–74 GB/s (prefill) /
+116–118 GB/s (decode). The machine-readable dispatch matrix tool is
+`build/rocminfer_bench_matmul_dispatch`.
 
 Full measurement tables, before/after comparisons, and per-kernel trace
 analysis are in [`docs/RDNA2_OPTIMIZATION_WORKLOG.md`](docs/RDNA2_OPTIMIZATION_WORKLOG.md).
-The detailed 2026-12-27 audit is preserved as a historical snapshot at
-[`docs/archive/FULL_CODE_REVIEW_2026-12-27.md`](docs/archive/FULL_CODE_REVIEW_2026-12-27.md);
-it is not the current implementation status or backlog.
+The complete module/function audit and open-defect list are in
+[`FULL_CODE_REVIEW.MD`](FULL_CODE_REVIEW.MD).
 
 ### SCMU and synchronization policy
 
@@ -556,11 +475,6 @@ work-distribution experiment with an explicit fallback.
 | Document | Contents |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layer boundaries and ownership |
-| [`docs/CPU_ONLY_AGENT_PACKET.md`](docs/CPU_ONLY_AGENT_PACKET.md) | CPU test guidance, current doc map, Arena.ai review prompt |
-| [`docs/research/GFX1031_VALIDATION_STATUS.md`](docs/research/GFX1031_VALIDATION_STATUS.md) | Current evidence and GPU validation boundaries |
-| [`docs/research/REMAINING_IMPLEMENTATIONS.md`](docs/research/REMAINING_IMPLEMENTATIONS.md) | Research backlog; verify every item against source |
-| [`docs/research/QWEN_8GB_PLACEMENT_NOTES.md`](docs/research/QWEN_8GB_PLACEMENT_NOTES.md) | External Qwen MoE placement context and ROCmInfer test plan |
-| [`artifacts/benchmarks/RESULTS_2026-12-29.md`](artifacts/benchmarks/RESULTS_2026-12-29.md) | Readable 45-model screen, conditions, and caveats |
 | [`docs/research/IMPLEMENTATION_INDEX.md`](docs/research/IMPLEMENTATION_INDEX.md) | Full paper/project index — what was taken from each |
 | [`docs/RDNA2_OPTIMIZATION_WORKLOG.md`](docs/RDNA2_OPTIMIZATION_WORKLOG.md) | §43–44: per-kernel trace tables and measurements |
 | [`docs/MOE_STREAMING_REDESIGN.md`](docs/MOE_STREAMING_REDESIGN.md) | §8: shared MoE tier redesign |
@@ -570,4 +484,4 @@ work-distribution experiment with an explicit fallback.
 | [`docs/research/ADAPTIVE_ENGINE_EVALUATION.md`](docs/research/ADAPTIVE_ENGINE_EVALUATION.md) | 11-subsystem adaptive engine |
 | [`docs/research/CPU_BACKEND_DESIGN.md`](docs/research/CPU_BACKEND_DESIGN.md) | CPU fallback design |
 | [`docs/research/LLM_COMPONENT_MAP.md`](docs/research/LLM_COMPONENT_MAP.md) | 702-paper component survey |
-| [`docs/archive/FULL_CODE_REVIEW_2026-12-27.md`](docs/archive/FULL_CODE_REVIEW_2026-12-27.md) | Historical module/function audit; superseded |
+| [`FULL_CODE_REVIEW.MD`](FULL_CODE_REVIEW.MD) | Full module/function audit |

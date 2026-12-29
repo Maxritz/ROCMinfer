@@ -181,27 +181,21 @@ GgufQwen35Model::GgufQwen35Model(const rocminfer::artifact::GgufFile& gguf, cons
         throw GgufError("GGUF payload size differs from the registered model");
     device_payload_ = DeviceBuffer::allocate(host_payload_.size(), "dense_gguf_payload");
     constexpr std::size_t kStageBytes = 16ULL << 20;
-        if (cpu_backend_enabled()) {
-            std::memcpy(device_payload_.data(), host_payload_.data(), host_payload_.size());
-            signs_device_ = DeviceBuffer::allocate(signs_host_.size() * sizeof(float), "rotation_signs");
-            std::memcpy(signs_device_.data(), signs_host_.data(), signs_host_.size() * sizeof(float));
-        } else {
-            PinnedBuffer staging = PinnedBuffer::allocate(kStageBytes, 0);
-            for (std::size_t off = 0; off < host_payload_.size(); off += kStageBytes) {
-                const std::size_t chunk = std::min(kStageBytes, host_payload_.size() - off);
-                std::memcpy(staging.data(), host_payload_.data() + off, chunk);
-                ROCMINFER_HIP_CHECK(hipMemcpyAsync(static_cast<std::uint8_t*>(device_payload_.data()) + off,
-                                                staging.data(), chunk, hipMemcpyHostToDevice,
-                                                stream.handle()));
-                stream.synchronize();
-            }
-            signs_device_ = DeviceBuffer::allocate(signs_host_.size() * sizeof(float), "rotation_signs");
-            std::memcpy(staging.data(), signs_host_.data(), signs_host_.size() * sizeof(float));
-            ROCMINFER_HIP_CHECK(hipMemcpyAsync(signs_device_.data(), staging.data(),
-                                            signs_host_.size() * sizeof(float), hipMemcpyHostToDevice,
-                                            stream.handle()));
-            stream.synchronize();
-        }
+    PinnedBuffer staging = PinnedBuffer::allocate(kStageBytes, 0);
+    for (std::size_t off = 0; off < host_payload_.size(); off += kStageBytes) {
+        const std::size_t chunk = std::min(kStageBytes, host_payload_.size() - off);
+        std::memcpy(staging.data(), host_payload_.data() + off, chunk);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(static_cast<std::uint8_t*>(device_payload_.data()) + off,
+                                        staging.data(), chunk, hipMemcpyHostToDevice,
+                                        stream.handle()));
+        stream.synchronize();
+    }
+    signs_device_ = DeviceBuffer::allocate(signs_host_.size() * sizeof(float), "rotation_signs");
+    std::memcpy(staging.data(), signs_host_.data(), signs_host_.size() * sizeof(float));
+    ROCMINFER_HIP_CHECK(hipMemcpyAsync(signs_device_.data(), staging.data(),
+                                    signs_host_.size() * sizeof(float), hipMemcpyHostToDevice,
+                                    stream.handle()));
+    stream.synchronize();
 
     // Validate ssm_a now that host payload is available.
     for (int l = 0; l < ModelConfig::kLayers; ++l) {
@@ -369,7 +363,12 @@ void GenericRuntime::Impl::init_qwen35d() {
                     throw std::runtime_error("qwen35 dense: sign values must be +-1");
                 host_signs[i] = static_cast<float>(v);
             }
-            upload_f32_device(q35d_sign_dev, host_signs.data(), host_signs.size(), "q35d_signs");
+            q35d_sign_dev = DeviceBuffer::allocate(sign_total * 4, "q35d_signs");
+            PinnedBuffer pin = PinnedBuffer::allocate(sign_total * 4, 0);
+            std::memcpy(pin.data(), host_signs.data(), sign_total * 4);
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(q35d_sign_dev.data(), pin.data(), sign_total * 4,
+                                            hipMemcpyHostToDevice, stream.handle()));
+            stream.synchronize();
             }
         }
 

@@ -23,13 +23,6 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#endif
 
 namespace rocminfer {
 namespace {
@@ -1070,25 +1063,14 @@ struct Rdna2Engine::Impl {
         // vars across runtime + ops) is observable at startup. Env-gated:
         // ROCMINFER_RDNA2_POLICY_DUMP=1.
         if (std::getenv("ROCMINFER_RDNA2_POLICY_DUMP") != nullptr) {
-            o << "  active policy env vars:\n";
-            const auto dump_entry = [&](const char* entry) {
-                if (entry == nullptr) return;
-                const std::string text(entry);
-                if (text.rfind("ROCMINFER_RDNA2_", 0) == 0 ||
-                    text.rfind("ROCMINFER_ADAPTIVE_", 0) == 0)
-                    o << "    " << text << "\n";
-            };
-#ifdef _WIN32
-            char* env_block = GetEnvironmentStringsA();
-            if (env_block) {
-                for (const char* ep = env_block; *ep; ep += std::strlen(ep) + 1)
-                    dump_entry(ep);
-                FreeEnvironmentStringsA(env_block);
-            }
-#else
             extern char** environ;
-            for (char** ep = environ; ep && *ep; ++ep) dump_entry(*ep);
-#endif
+            o << "  active policy env vars:\n";
+            for (char** ep = environ; ep && *ep; ++ep) {
+                std::string entry(*ep);
+                if (entry.rfind("ROCMINFER_RDNA2_", 0) == 0 ||
+                    entry.rfind("ROCMINFER_ADAPTIVE_", 0) == 0)
+                    o << "    " << entry << "\n";
+            }
         }
         return o.str();
     }
@@ -1229,7 +1211,7 @@ struct Rdna2Engine::Impl {
         result.prefill_seconds = std::chrono::duration<double>(prefill_end - prefill_start).count();
 
         std::vector<int> stop_ids = go.stop_token_ids;
-        if (stop_ids.empty() && !go.ignore_stop_tokens) {
+        if (stop_ids.empty()) {
             stop_ids.push_back(tok.eos_token_id());
             stop_ids.push_back(tok.pad_token_id());
         }

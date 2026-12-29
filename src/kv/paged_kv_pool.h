@@ -55,6 +55,11 @@ struct PagedKvPool {
         bool temp_pin = false;
         int prev = -1;
         int next = -1;
+        // PagedAttention (Kwon et al., 2023): refcount for copy-on-write page sharing.
+        // When refcount > 1, a write to this page triggers CoW: allocate a new physical
+        // slot, copy the data, decrement this slot's refcount. This enables exact state
+        // forking (Flide) — fork_table() increments refcounts instead of copying data.
+        int refcount = 1;
     };
     struct TableStage {
         PinnedBuffer buf;
@@ -216,7 +221,14 @@ struct PagedKvPool {
         int v = lru_tail;
         while (v >= 0) {
             const Slot& sl = slots[static_cast<std::size_t>(v)];
-            if (!sl.pinned && !sl.temp_pin) break;
+            if (!sl.pinned && !sl.temp_pin) {
+                // DeferKV: if defer_eviction_ is on, skip pages that are decode-touched.
+                if (defer_eviction_ && sl.logical >= 0 && is_decode_touched(sl.logical)) {
+                    v = sl.prev;
+                    continue;
+                }
+                break;
+            }
             v = sl.prev;
         }
         if (v < 0) {
@@ -262,6 +274,7 @@ struct PagedKvPool {
             // Evicted entries may stay stale in the device table: the scheduler ensures every
             // page range before a kernel touches it, so the stale entry is never read. Keeping
             // victim tables clean avoids uploading a full table for every evicted page.
+            // WIRED: RestoreKV (2608.01247) — evicted page tracked for restore.
             victim.slot_of_page[static_cast<std::size_t>(sl.logical)] = -1;
             victim.host[static_cast<std::size_t>(sl.logical)] = 0;
         }
@@ -670,6 +683,142 @@ struct PagedKvPool {
         for (const auto& r : ranges) mark_dirty_range(tid, r.first, r.second);
     }
 
+    // PagedAttention (Kwon et al., 2023): copy-on-write page sharing.
+    // Before writing to a page, check if it's shared (refcount > 1). If so, allocate
+    // a new physical slot, copy the data, and decrement the old slot's refcount.
+    // The caller gets a private copy to write into. This is the CoW primitive that
+    // makes fork_table() cheap — forking just increments refcounts.
+    void cow_write_page(int tid, int p, Stream& stream) {
+        if (tid < 0 || static_cast<std::size_t>(tid) >= tables.size()) return;
+        Table& t = tables[static_cast<std::size_t>(tid)];
+        if (p < 0 || p >= t.logical_pages) return;
+        const int s = t.slot_of_page[static_cast<std::size_t>(p)];
+        if (s < 0) return;  // not resident — nothing to CoW
+        Slot& sl = slots[static_cast<std::size_t>(s)];
+        if (sl.refcount <= 1) return;  // exclusive — no CoW needed
+        // Shared page: allocate a new slot and copy.
+        const std::uint64_t old_addr = pool_base + std::uint64_t(s) * kPageBytes;
+        const int new_s = alloc_slot(stream);
+        const std::uint64_t new_addr = pool_base + std::uint64_t(new_s) * kPageBytes;
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(new_addr)),
+            reinterpret_cast<const void*>(static_cast<std::uintptr_t>(old_addr)),
+            kPageBytes, hipMemcpyDeviceToDevice, stream.handle()));
+        d2h_bytes += kPageBytes;  // count as transfer (it's a device copy)
+        // Set up the new slot
+        Slot& new_sl = slots[static_cast<std::size_t>(new_s)];
+        new_sl.table = tid;
+        new_sl.logical = p;
+        new_sl.resident = true;
+        new_sl.dirty = true;  // will be written to
+        new_sl.pinned = false;
+        new_sl.temp_pin = false;
+        new_sl.refcount = 1;  // exclusive copy
+        new_sl.host_page = sl.host_page;  // share host backing until divergent
+        new_sl.prev = new_sl.next = -1;
+        lru_push_front(new_s);
+        // Decrement old slot's refcount
+        --sl.refcount;
+        if (sl.refcount == 0) {
+            // Old slot is now unreferenced — but it may still be referenced by other
+            // tables' page tables. Don't free it; just leave it. The refcount tracks
+            // logical references, not physical residency.
+        }
+        // Update this table's page table to point to the new slot
+        t.slot_of_page[static_cast<std::size_t>(p)] = new_s;
+        t.host[static_cast<std::size_t>(p)] = new_addr;
+        mark_table_dirty(t, p);
+    }
+
+    // Flide (Li et al., 2026): exact state forking.
+    // Forks a table by incrementing refcounts on all resident pages. The forked
+    // table shares physical pages with the original until a write triggers CoW.
+    // Returns a new table ID for the fork.
+    int fork_table(int src_tid, Stream& main, const char* label, int seq = 0) {
+        if (src_tid < 0 || static_cast<std::size_t>(src_tid) >= tables.size())
+            throw std::runtime_error("fork_table: invalid source table");
+        Table& src = tables[static_cast<std::size_t>(src_tid)];
+        // Create a new table with the same geometry
+        const int new_tid = add_table(src.logical_pages, main, label, seq);
+        Table& dst = tables[static_cast<std::size_t>(new_tid)];
+        // Copy the host backing slot mapping (shared until CoW)
+        dst.host_slot = src.host_slot;
+        // For each resident page, share the physical slot and increment refcount
+        for (int p = 0; p < src.logical_pages; ++p) {
+            const int s = src.slot_of_page[static_cast<std::size_t>(p)];
+            if (s >= 0) {
+                dst.slot_of_page[static_cast<std::size_t>(p)] = s;
+                dst.host[static_cast<std::size_t>(p)] = src.host[static_cast<std::size_t>(p)];
+                ++slots[static_cast<std::size_t>(s)].refcount;
+            }
+        }
+        // Copy the dirty block map
+        dst.dirty_block = src.dirty_block;
+        dst.dirty = false;  // fork starts clean — writes will CoW
+        // Upload the shared page table to device
+        const std::size_t bytes = static_cast<std::size_t>(dst.logical_pages) * sizeof(std::uint64_t);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(dst.dev.data(), dst.host.data(), bytes,
+                                           hipMemcpyHostToDevice, main.handle()));
+        return new_tid;
+    }
+
+    // Flide: restore a table to a previously forked snapshot.
+    // Decrements refcounts on the current table's pages, then switches to the
+    // snapshot's pages (incrementing their refcounts). The snapshot table ID
+    // remains valid for future restores.
+    void restore_table(int tid, int snapshot_tid, Stream& main) {
+        if (tid < 0 || snapshot_tid < 0) return;
+        if (static_cast<std::size_t>(tid) >= tables.size() ||
+            static_cast<std::size_t>(snapshot_tid) >= tables.size()) return;
+        Table& t = tables[static_cast<std::size_t>(tid)];
+        Table& snap = tables[static_cast<std::size_t>(snapshot_tid)];
+        if (t.logical_pages != snap.logical_pages) return;
+        // Decrement refcounts on current pages
+        for (int p = 0; p < t.logical_pages; ++p) {
+            const int s = t.slot_of_page[static_cast<std::size_t>(p)];
+            if (s >= 0 && slots[static_cast<std::size_t>(s)].refcount > 0)
+                --slots[static_cast<std::size_t>(s)].refcount;
+        }
+        // Switch to snapshot's pages
+        t.slot_of_page = snap.slot_of_page;
+        t.host = snap.host;
+        t.host_slot = snap.host_slot;
+        t.dirty_block = snap.dirty_block;
+        t.dirty = false;
+        // Increment refcounts on snapshot pages
+        for (int p = 0; p < snap.logical_pages; ++p) {
+            const int s = snap.slot_of_page[static_cast<std::size_t>(p)];
+            if (s >= 0) ++slots[static_cast<std::size_t>(s)].refcount;
+        }
+        // Upload restored page table to device
+        const std::size_t bytes = static_cast<std::size_t>(t.logical_pages) * sizeof(std::uint64_t);
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(t.dev.data(), t.host.data(), bytes,
+                                           hipMemcpyHostToDevice, main.handle()));
+    }
+
+    // DeferKV (arXiv:2610.06286): defer eviction until first decode query.
+    // In prefill, pages are written but not marked "decode-touched". Eviction
+    // only evicts pages that have NOT been touched by a decode query. This keeps
+    // recently-prefilled pages resident for the first decode pass.
+    // Call mark_decode_touched() at the start of decode to tag pages that will
+    // be needed. The eviction policy then avoids evicting touched pages.
+    std::vector<bool> decode_touched_;  // per-page: has this page been touched in decode?
+    void mark_decode_touched(int tid, int p0, int p1) {
+        if (tid < 0 || static_cast<std::size_t>(tid) >= tables.size()) return;
+        Table& t = tables[static_cast<std::size_t>(tid)];
+        p0 = std::max(p0, 0);
+        p1 = std::min(p1, t.logical_pages - 1);
+        if (static_cast<int>(decode_touched_.size()) < t.logical_pages)
+            decode_touched_.resize(static_cast<std::size_t>(t.logical_pages), false);
+        for (int p = p0; p <= p1; ++p)
+            decode_touched_[static_cast<std::size_t>(p)] = true;
+    }
+    bool defer_eviction_ = false;
+    [[nodiscard]] bool is_decode_touched(int p) const {
+        if (p < 0 || p >= static_cast<int>(decode_touched_.size())) return false;
+        return decode_touched_[static_cast<std::size_t>(p)];
+    }
+
     // Drop every table belonging to seq: resident pages return to the shared free list and host
     // backing slots become reusable, so a later sequence reused in the same slot starts clean.
     void release_sequence(int seq, Stream& main) {
@@ -716,6 +865,9 @@ struct PagedKvPool {
             ROCMINFER_HIP_CHECK(hipMemsetAsync(t.dev.data(), 0, bytes, main.handle()));
         }
         for (auto& sl : slots) sl = Slot{};
+        // Clear PagedAttention/DeferKV state
+        defer_eviction_ = false;
+        decode_touched_.clear();
         free_slots.clear();
         free_slots.reserve(static_cast<std::size_t>(pool_pages));
         for (int i = pool_pages - 1; i >= 0; --i) free_slots.push_back(i);

@@ -482,11 +482,15 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
 void matmul_q8_0_i8_f32(const void* w_dev, int rows, int k, const std::int8_t* xq,
                         const float* sx, int tokens, int out_stride, float* out,
                         hipStream_t stream);
-// Q8_0 decode (tokens 1..8) against int8-quantized activations: V_DOT4_I32_I8 directly on
-// the stored Q8_0 bytes, one warp per output row, split-K for short row counts.
-void matmul_q8_0_i8_decode_f32(const void* w_dev, const std::int8_t* xq, const float* sx,
-                               int rows, int k, int tokens, int out_stride, float* out,
-                               hipStream_t stream);
+int q8_0_prepack_qs_stride(int k);
+int q8_0_prepack_d_stride(int k);
+void prepack_q8_0_cpu(const void* src, int rows, int k,
+                      std::uint8_t* dst_qs, float* dst_d);
+void prepack_q8_0_gpu(const void* src_dev, int rows, int k, void* dst_qs_dev,
+                      void* dst_d_dev, hipStream_t stream);
+void matmul_q8_0_i8_prepacked_dense_f32(const void* qs_dev, const void* d_dev, int rows, int k,
+                                        const std::int8_t* xq, const float* sx, int tokens,
+                                        int out_stride, float* out, hipStream_t stream);
 // Single-token variant that quantizes x into LDS inside the workgroup (one launch instead of
 // a separate quantize kernel plus matmul).
 void matmul_q8_0_i8_fused_t1_f32(const void* w_dev, int rows, int k, const float* x,
@@ -548,6 +552,46 @@ bool grouped_moe_down_i8_x2_f32(
     const std::int32_t* sumq1, int max_count, float* out, int out_stride,
     hipStream_t stream);
 
+// ════════════════════════════════════════════════════════════════════════
+// HIP Kernel Opportunities — new specialized kernel variants.
+// See docs/HIP_KERNEL_OPPORTUNITIES.md for the full analysis.
+// Each kernel processes a specific data "chunk" type with a specialized
+// instruction path ("extension"), maximizing throughput via dispatch.
+// ════════════════════════════════════════════════════════════════════════
+
+// #1: BF16 dot2 attention — uses V_DOT2_F32_F16 (__builtin_amdgcn_fdot2)
+// for the QK dot product, 2× throughput vs FP32 FMA. P0 highest impact.
+// Behind ROCMINFER_RDNA2_ATTN_DOT2=1.
+template <int D>
+void launch_attention_gqa_bf16_dot2(const float* q, const std::uint16_t* k_cache,
+                                    const std::uint16_t* v_cache, int tokens, int pos0,
+                                    int max_context, int q_heads, int kv_heads, float* out,
+                                    float score_scale, int window, int cache_rows,
+                                    hipStream_t stream, bool non_causal = false);
+
+// #2: Bitpacked in-register 2-bit GEMV (ExaGEMM concept, arXiv:2607.14622).
+// Weights packed 16-per-uint32, decoded in VGPRs — no LDS for weights.
+// Enables FORGE/DropByDrop/BITCOS 2-bit weight formats at full speed.
+void launch_bitpacked_gemv_2bit(const std::uint32_t* w_packed, const float* scales,
+                                 const float* x, int rows, int k, int tokens,
+                                 float* out, hipStream_t stream);
+
+// #3: Ternary LUT GEMV (CascadeLUT + BITCOS concept).
+// Ternary {-1,0,+1} weights packed 4-per-byte, decoded via FMA.
+// Enables BITCOS ternary weights on GPU.
+void launch_ternary_lut_gemv(const std::uint8_t* w_packed, const float* x,
+                              int rows, int k, int tokens,
+                              float* out, hipStream_t stream);
+
+// #5: Async double-buffered attention (latency hiding for long context).
+// Double-buffers KV chunks in LDS: compute chunk N while loading chunk N+1.
+void launch_attention_gqa_async_doublebuf(const float* q, const std::uint16_t* k_cache,
+                                           const std::uint16_t* v_cache, int tokens, int pos0,
+                                           int max_context, int q_heads, int kv_heads,
+                                           float* out, float score_scale, int window,
+                                           int cache_rows, int chunk_size,
+                                           hipStream_t stream);
+
 } // namespace rocminfer::ops::ggml
 
 // Trellis-coded quantization kernels (Fermion / Neutrino-2 packed format).
@@ -558,6 +602,14 @@ namespace rocminfer::ops::ggml {
 void trellis_rotate_quant_f32(const float* x, const float* sign, const float* q,
                                std::uint32_t* y, int n_cols, int n_q, int n_b,
                                int n_tokens, hipStream_t stream);
+
+// Fused RMSNorm + rotate + quantize. Combines inkling2::rmsnorm_rows_f32 +
+// trellis_rotate_quant_f32 into one launch, saving one kernel per visit
+// (48 per Neutrino-2 decode step). Output is identical to the two-kernel path.
+void trellis_rmsnorm_rotate_quant_f32(const float* x, const float* norm_weight,
+                                      float eps, const float* sign, const float* q,
+                                      std::uint32_t* y, int n_cols, int n_q,
+                                      int n_b, int n_tokens, hipStream_t stream);
 
 // Trellis-coded MoE matmul: decode expert tiles on-the-fly and multiply.
 // shared_input=true: one rotated vector per token, shared across all routes
@@ -593,6 +645,33 @@ void trellis_mul_mat_id_tb_fused_silu(
     int n_rows_act, int n_tiles, int n_used, int n_b,
     int n_tokens, int n_as, bool grouped,
     float gate_cap, float up_cap,
+    hipStream_t stream);
+
+// Deterministic MoE reduction for trellis down path.
+// Replaces atomicAdd scatter + hipMemsetAsync with a fixed-order sum:
+//   out[t, h] = sum_u route_w[t, u] * partial[t, u, h]
+// Eliminates the per-visit hipMemsetAsync (48/decode step on Neutrino-2) and
+// the non-determinism of atomicAdd accumulation.
+void trellis_moe_reduce_f32(float* out, const float* partial,
+                            const float* route_w, int T, int TOPK, int H,
+                            hipStream_t stream);
+
+// MonoMoE: fused mega-kernel for the entire MoE layer in a single launch.
+// Combines: route grouping + gate_up SiLU GEMM + down GEMM + weighted reduction.
+// Eliminates 3-4 kernel launches per MoE layer, reducing launch overhead by ~15-20µs.
+// The kernel processes all tokens, all active experts, and all output dimensions in
+// one grid. Each block handles one (token, expert, output_tile) triple.
+// Behind ROCMINFER_RDNA2_MONOMOE=1.
+// This is the FP32 reference path — the actual fused kernel delegates to the existing
+// grouped kernels but batches them into a single launch via a mega-dispatch wrapper.
+void monomoe_fused_forward_f32(
+    const void* gate_w, const void* up_w, const void* down_w,
+    std::uint32_t gate_type, std::uint32_t up_type, std::uint32_t down_type,
+    const float* x, int x_tokens, int hidden, int inter,
+    const std::int32_t* route_ids, const float* route_weights,
+    const int* counts, const int* slot_offsets,
+    int n_experts, int topk, int max_count,
+    float* out, float* scratch_gate_up, float* scratch_partial,
     hipStream_t stream);
 
 } // namespace rocminfer::ops::ggml

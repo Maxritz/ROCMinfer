@@ -5,28 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#ifdef _WIN32
-#include <malloc.h>
-#endif
 
 namespace rocminfer {
 namespace {
-void* aligned_alloc_64(std::size_t bytes) {
-    const std::size_t rounded = (bytes + 63) & ~std::size_t(63);
-#ifdef _WIN32
-    return _aligned_malloc(rounded, 64);
-#else
-    return std::aligned_alloc(64, rounded);
-#endif
-}
-void aligned_free_64(void* ptr) {
-#ifdef _WIN32
-    _aligned_free(ptr);
-#else
-    std::free(ptr);
-#endif
-}
-
 std::atomic<std::uint64_t> g_alloc_calls{0};
 std::atomic<std::uint64_t> g_alloc_bytes{0};
 std::atomic<std::uint64_t> g_alloc_live{0};
@@ -209,7 +190,7 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
     if (bytes) {
         if (cpu_backend_enabled()) {
             // CPU backend: aligned host allocation (64-byte for AVX2 alignment).
-            b.ptr_ = aligned_alloc_64(bytes);
+            b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
             if (!b.ptr_) throw std::runtime_error("CPU backend: allocation failed");
         } else {
             ROCMINFER_HIP_CHECK(hipMalloc(&b.ptr_, bytes));
@@ -224,7 +205,7 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
 void DeviceBuffer::release() {
     if (ptr_) {
         if (cpu_backend_enabled()) {
-            aligned_free_64(ptr_);
+            std::free(ptr_);
         } else {
             (void)hipFree(ptr_);
         }
@@ -272,7 +253,7 @@ PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
 PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
     PinnedBuffer b;
     if (cpu_backend_enabled()) {
-        b.ptr_ = aligned_alloc_64(bytes);
+        b.ptr_ = std::aligned_alloc(64, ((bytes + 63) & ~std::size_t(63)));
         if (!b.ptr_) throw std::runtime_error("CPU backend: pinned allocation failed");
         b.device_ptr_ = b.ptr_; // same pointer — no device/host split
         b.bytes_ = bytes;
@@ -290,7 +271,7 @@ PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
 void PinnedBuffer::release() {
     if (ptr_) {
         if (cpu_backend_enabled()) {
-            aligned_free_64(ptr_);
+            std::free(ptr_);
         } else {
             (void)hipHostFree(ptr_);
         }

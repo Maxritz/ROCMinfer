@@ -45,8 +45,6 @@ public:
     [[nodiscard]] int bos_token_id() const noexcept { return bos_id_; }
     [[nodiscard]] bool add_bos_token() const noexcept { return add_bos_; }
     [[nodiscard]] const std::string& chat_template() const noexcept { return chat_template_; }
-    // Replace the GGUF-provided template with a validated external Jinja template.
-    void set_chat_template(std::string source);
     [[nodiscard]] const std::string& tokenizer_json() const noexcept { return tokenizer_json_; }
     [[nodiscard]] const std::string& tokenizer_config_json() const noexcept {
         return tokenizer_config_json_;
