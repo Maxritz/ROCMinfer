@@ -195,7 +195,7 @@ bool test_type(std::uint32_t type, const char* name, const Shape* shapes, int n_
         // Simplified: compare T=1 row 0 against T=4 row 0.
         // Re-run T=1 with w3 (same weights + x as the T=4 run).
         run_matmul(w3, wd, xd, outd, 1, stream_h);
-        std::vector<float> single1_out(std::size_t(rows));
+        std::vector<float> single1_out(static_cast<std::size_t>(rows));
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(single1_out.data(), outd.data(),
                                            std::size_t(rows) * 4,
                                            hipMemcpyDeviceToHost, stream_h));

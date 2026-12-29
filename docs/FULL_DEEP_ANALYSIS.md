@@ -77,13 +77,17 @@ These remain open in `FULL_CODE_REVIEW.MD`:
   fixed but never exercised at scale).
 - **O-04**: DeepSeek4 per-layer clamp **synthetic GGUF fixture test** still missing (the fix is
   in, but only smoke-IDs verify it; a fixture with differing clamps across layers is not run).
-- **O-24** (P1, newly confirmed): `ggml_i8_type_supported` returns true for **~36 types**, but
-  the A8 tiled64 kernel only implements **Q4_K/Q5_K/Q6_K/Q8_0**; IQ types use a 4-token path;
-  **MXFP4/NVFP4/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K/Q4_K_NATIVE and all ROCmFPX types have no A8
-  tiled implementation.** An activation gets quantized to int8, then the dispatch silently
-  falls back to A16 — **wasted quantization work + misleading "A8 supported" claim.** This is
-  exactly the review's "dispatcher is not selecting a consistently good path" complaint, and it
-  means A8 policy decisions can be based on a predicate that lies.
+- **O-24** (P1) — **RESOLVED (code) 2026-12-29**: dispatch now gates on the shape-aware
+  predicates `ggml_i8_dense_type_supported(type, tokens, k)` /
+  `ggml_i8_grouped_type_supported` (see `ggml_ops.hip`; the legacy union
+  `ggml_i8_type_supported` is retained for classification/reporting only and its doc
+  cites O-24). Verified at host level by the 2026-12-29 stub audit
+  (`docs/STUB_DEBATE_2026-12-29.md`); the historical finding for reference:
+  `ggml_i8_type_supported` returned true for **~36 types** while the A8 tiled64 kernel
+  only implemented **Q4_K/Q5_K/Q6_K/Q8_0** (IQ types via the 4-token path; MXFP4/NVFP4/
+  Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K/Q4_K_NATIVE and ROCmFPX types had no A8 tiled path), so
+  activations were quantized to int8 and then silently fell back to A16. Remaining:
+  GPU-side A/B of the gated paths (see artifacts/benchmarks).
 
 ### 1.3 Dispatch holes (the uneven path selection)
 
@@ -301,7 +305,7 @@ WDDM caveat (concurrent copy/compute streams do not overlap on this stack, measu
 
 | Phase | Target | Design § | Research | Gate | Fixes |
 | --- | --- | --- | --- | --- | --- |
-| **0** | **Test integrity + remaining correctness fixtures** | — | review Phase 0 | O-01 DF2 >64-tok test; O-04 clamp fixture; O-24 make `ggml_i8_type_supported` reflect actual kernels or split predicate; ctest green with checks executing | unblocks trustworthy A/B for all later phases |
+| **0** | **Test integrity + remaining correctness fixtures** | — | review Phase 0 | O-01 DF2 >64-tok test; O-04 clamp fixture; ~~O-24~~ resolved 2026-12-29 (shape-aware A8 predicates); ctest green with checks executing | unblocks trustworthy A/B for all later phases |
 | **1** | **Trustworthy per-op trace** (finish review Phase 1) | 8.10 | review Phase 1; DeepInferServing shape histogram | host submit / storage read / CPU convert / pinned alloc / queue wait / dispatch-branch separated; per-forward shape histogram | attribution for P1–P3 before/after |
 | **2** | **§8.6 active-only device-routed grouped executor** (P1) | 8.6 | Strata slab table; llama.cpp slot-map; design §9 | device counts/offsets via hipCUB; delete per-layer D2H+sync; trace `host_syncs`→~0; IDs identical | decode 60% stall (all MoE families) |
 | **3** | **MXFP4 half2 E2M1 LUT + `V_DOT2`** (P2) | 8.6 fused; ISA doc | Veltra weight-stationary; ISA `V_DOT2` | grouped+matmul oracle PASS; IDs identical; per-kernel ms in trace | prefill 68% / decode kernel 52% (all MXFP4 families) |

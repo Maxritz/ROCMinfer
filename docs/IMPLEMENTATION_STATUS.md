@@ -75,19 +75,25 @@ decode wall time), not kernel speed.
 | **DeferKV** | ✅ Implemented | commit `951cbe1` | `ROCMINFER_RDNA2_DEFERKV=1` |
 | **PagedAttention** | ✅ Implemented | commit `951cbe1` | PagedKvPool CoW (automatic) |
 | **Flide** | ✅ Implemented | commit `951cbe1` | PagedKvPool fork_table/restore_table |
-| **Edge0** | ✅ Implemented | commit `951cbe1` | `ROCMINFER_RDNA2_EDGE0=1` |
-| **Pre-attention predictor** | ✅ Implemented (heuristic) | commit `951cbe1` | `ROCMINFER_RDNA2_ATTN_PREDICTOR=1` |
-| **SeqMoE** | ✅ Implemented | commit `951cbe1` | `ROCMINFER_RDNA2_SEQMOE=1` |
-| **LowRAM** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_LOWRAM=1` |
+| **Edge0** | ✅ Implemented (prediction consumed as speculative prefetch hint, 2026-12-29 stub audit) | commit `951cbe1` | `ROCMINFER_RDNA2_EDGE0=1` (+ `_PREDICT=1` enriches the set with SAKI top-k) |
+| **SeqMoE** | ✅ Implemented (forecast keep-set consumed via residency protection, 2026-12-29 stub audit) | commit `951cbe1` | `ROCMINFER_RDNA2_SEQMOE=1` |
+| **AMTP** | ✅ Implemented (horizon clamps the dense draft chain length, 2026-12-29 stub audit) | commit `05ce2c6` | `ROCMINFER_RDNA2_AMTP=1` |
 | **MMDM** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_MMDM=1` |
-| **Tree-Ising** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_TREE_ISING_REPAIR=<path>` |
-| **Edge0 prediction-as-routing** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_EDGE0_PREDICT=1` |
-| **MonoMoE** | ✅ Implemented | commit `05ce2c6` | (ops API) |
 | **D²MoE** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_D2MOE=1` |
-| **HorizonKV NVMe tier** | ✅ Implemented | commit `05ce2c6` | `ROCMINFER_RDNA2_NVME_TIER=1` |
+| **MonoMoE** | ✅ Implemented | commit `05ce2c6` | (ops API) |
 | **HorizonKV WHT-3 KV quant** | ✅ Implemented | commit `05ce2c6` | (k_bits/v_bits=133) |
+| **Pre-attention predictor** | ❌ Removed 2026-12-29 — parsed env, never wired to any attention path | was commit `951cbe1` | `ROCMINFER_RDNA2_ATTN_PREDICTOR` (deleted) |
+| **LowRAM** | ❌ Removed 2026-12-29 — parsed env, never wired to any KV path | was commit `05ce2c6` | `ROCMINFER_RDNA2_LOWRAM` (deleted) |
+| **Tree-Ising** | ❌ Removed 2026-12-29 — loaded a sidecar file nobody consumed | was commit `05ce2c6` | `ROCMINFER_RDNA2_TREE_ISING_REPAIR` (deleted) |
+| **HorizonKV NVMe tier** | ❌ Removed 2026-12-29 — self-contained class with zero call sites | was commit `05ce2c6` | `ROCMINFER_RDNA2_NVME_TIER` (deleted) |
 | **Continuous batching** | ⏳ Not started | — | Multi-slot serving |
 | **Fused mega-kernel MoE** | ⏳ Not started | — | MonoMoE-style |
+
+> Removed-by-stub-audit features (TELLER, LayerScope, CECAR, LeastStale, Tideway,
+> TransitionDispatch, OasisKV, Mira, CascadeLtu policy, RestoreKV, PyKvCache async,
+> ExaGEMM, MoESpEq, DLoop, SSD-LLaMA, SpecStream, BitNest, SwitchSD, TLAR, FORGE,
+> MaxScore routing, GraphTok, RESOLVE, and the ~49 other env-only no-ops) were deleted
+> rather than wired: see [`docs/STUB_DEBATE_2026-12-29.md`](STUB_DEBATE_2026-12-29.md).
 
 ---
 
