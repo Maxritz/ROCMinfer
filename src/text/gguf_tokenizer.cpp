@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <limits>
 #include <queue>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -740,7 +741,8 @@ void GgufTokenizer::decode_single(int id, bool skip_special, std::string& out) c
     // BPE / HuggingFace tokenizer path: delegate to the underlying tokenizer.
     rocminfer::text::DecodeOptions opt;
     opt.skip_special_tokens = skip_special;
-    out += tokenizer_->decode({id}, opt);
+    const int one_id = id;
+    out += tokenizer_->decode(std::span<const int>(&one_id, 1), opt);
 }
 
 std::string GgufTokenizer::render_chat(std::string_view user_text, std::string_view system_text,

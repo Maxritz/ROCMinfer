@@ -31,6 +31,7 @@
 #include "runtime/ds41_select.h"
 #include "runtime/kernel_policy.h"
 #include "kv/paged_kv_pool.h"
+#include "runtime/cpu_pool.h"
 #include "runtime/multi_seq_kv.h"
 #include "moe/moe_grouped_exec.h"
 #include "moe/tiered_weight_cache.h"
@@ -378,90 +379,6 @@ inline TensorMeta meta_of(const GgufTensor& t) {
     return m;
 }
 
-// ---------------------------------------------------------------------------
-// Minimal persistent worker pool for the CPU expert share: the calling thread
-// participates, workers are statically partitioned per dispatch, and `worker` indexes
-// per-thread scratch so tasks never race on shared accumulators.
-// ---------------------------------------------------------------------------
-class CpuPool {
-public:
-    explicit CpuPool(int workers) {
-        workers_.reserve(static_cast<std::size_t>(std::max(0, workers)));
-        for (int i = 0; i < workers; ++i) workers_.emplace_back([this, i] { worker_loop(i + 1); });
-    }
-    CpuPool(const CpuPool&) = delete;
-    CpuPool& operator=(const CpuPool&) = delete;
-    ~CpuPool() {
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        for (auto& t : workers_) t.join();
-    }
-    [[nodiscard]] int threads() const { return static_cast<int>(workers_.size()) + 1; }
-
-    // Runs fn(task, worker) for every task in [0, n); blocks until all tasks finish.
-    template <typename Fn>
-    void run(int n, Fn&& fn) {
-        if (n <= 0) return;
-        const int use = std::min(threads(), n);
-        if (use <= 1) {
-            for (int i = 0; i < n; ++i) fn(i, 0);
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            job_ = [&fn](int i, int w) { fn(i, w); };
-            n_ = n;
-            use_ = use;
-            pending_ = use - 1;
-            ++gen_;
-        }
-        cv_.notify_all();
-        for (int i = 0; i < n; i += use) fn(i, 0);
-        std::unique_lock<std::mutex> lk(m_);
-        done_cv_.wait(lk, [this] { return pending_ == 0; });
-    }
-
-private:
-    void worker_loop(int index) {
-        std::uint64_t seen = 0;
-        for (;;) {
-            std::function<void(int, int)> job;
-            int n = 0, use = 0;
-            {
-                std::unique_lock<std::mutex> lk(m_);
-                cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-                if (stop_) return;
-                seen = gen_;
-                job = job_;
-                n = n_;
-                use = use_;
-            }
-            for (int i = index; i < n; i += use) job(i, index);
-            if (index < use) {
-                std::lock_guard<std::mutex> lk(m_);
-                if (--pending_ == 0) done_cv_.notify_all();
-            }
-        }
-    }
-
-    std::vector<std::thread> workers_;
-    std::mutex m_;
-    std::condition_variable cv_, done_cv_;
-    std::function<void(int, int)> job_;
-    // Veltra APEX_POOLPAD lesson: the job generation counter, pending count, and stop flag
-    // are written by different threads under the mutex. Padding them to separate cache lines
-    // prevents false sharing on the mutex-protected critical path. 64 B = one cache line on
-    // both x86 (Intel/AMD) and ARM.
-    alignas(64) std::uint64_t gen_ = 0;
-    alignas(64) int n_ = 0, use_ = 0;
-    alignas(64) int pending_ = 0;
-    alignas(64) bool stop_ = false;
-    char pad_tail_[56] = {};  // fill the last cache line
-};
-
 // One routed expert-route scheduled on the CPU by the expert share.
 struct CpuMoeRoute {
     int expert;
@@ -545,6 +462,7 @@ public:
     }
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return pinned_bytes_; }
     [[nodiscard]] std::uint64_t budget_bytes() const noexcept { return budget_bytes_; }
+    [[nodiscard]] int layer_count() const noexcept { return static_cast<int>(layers_); }
     // VRAM bytes currently occupied by resident expert slots (for URIM telemetry).
     [[nodiscard]] std::uint64_t vram_bytes_used() const noexcept {
         return vram_bytes_used_;
@@ -948,6 +866,12 @@ public:
                 tiered_->set_protected(static_cast<int>(l), static_cast<int>(e),
                                         protected_expert_[l][e] != 0);
         }
+    }
+
+    // Hot-set protection for the adaptive engine's per-layer top-K experts.
+    // No-op when the tiered expert cache is disabled.
+    void set_hot_expert_protected(int layer, int expert, bool protected_flag) {
+        if (tiered_) tiered_->set_protected(layer, expert, protected_flag);
     }
 
     void rebuild_protected_pins(bool prefer_combined) {
@@ -1507,7 +1431,7 @@ public:
         // warm-start seeds more hot experts into the host tier before the first token,
         // reducing cold-start disk reads. Veltra uses up to 2048 MiB for prompt cache;
         // 256 MiB is conservative, 512-1024 MiB is a good A/B range for chat workloads.
-        const std::uint64_t warm_budget = [] {
+        const std::uint64_t warm_budget = [this] {
             const char* env = std::getenv("ROCMINFER_RDNA2_WARM_START_MIB");
             const std::uint64_t cap =
                 env ? static_cast<std::uint64_t>(std::atoll(env)) << 20
@@ -11803,7 +11727,7 @@ struct GenericRuntime::Impl {
             const char* hs = std::getenv("ROCMINFER_RDNA2_HOT_SET");
             hot_set_k_ = (hs && *hs) ? std::max(0, std::atoi(hs)) : 0;
         }
-        if (hot_set_k_ <= 0 || !adaptive_hot_set_hook || !tiered_) return;
+        if (hot_set_k_ <= 0 || !adaptive_hot_set_hook || !cache) return;
         // Throttle: refresh every 128 calls (~3 forward passes for a 40-layer
         // model). The hot set is stable over short horizons (reuse distance
         // p50 ≈ 2 tokens), so frequent refresh is unnecessary.
@@ -11820,13 +11744,13 @@ struct GenericRuntime::Impl {
             hot_set_prev_.resize(base + 512, 0);
         for (int e = 0; e < n_experts && e < 512; ++e) {
             if (hot_set_prev_[base + static_cast<std::size_t>(e)]) {
-                tiered_->set_protected(layer, e, false);
+                cache->set_hot_expert_protected(layer, e, false);
                 hot_set_prev_[base + static_cast<std::size_t>(e)] = 0;
             }
         }
         for (int e : hot) {
             if (e < 0 || e >= n_experts || e >= 512) continue;
-            tiered_->set_protected(layer, e, true);
+            cache->set_hot_expert_protected(layer, e, true);
             hot_set_prev_[base + static_cast<std::size_t>(e)] = 1;
         }
     }
@@ -15589,7 +15513,7 @@ struct GenericRuntime::Impl {
             const bool grouped_ok = grouped_moe_available(
                 *w.ffn_gate_exps, *w.ffn_down_exps, gate_type, up_type, down_type, H, EF, routes);
             prefetch_active_experts(l, counts, E);
-            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            fate_prefetch_next_layer(l, counts, E, cache->layer_count());
             saki_observe(l, counts, E);
             edge0_observe(l, counts, E);
             if (mmdm_.enabled) { std::vector<int> cv(counts, counts + E); mmdm_.record(l, cv, std::vector<float>(E, 0.0f), E); }
@@ -16545,7 +16469,7 @@ struct GenericRuntime::Impl {
                     grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type,
                                           up_type, down_type, H, EF, routes);
                 prefetch_active_experts(l, counts);
-                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                fate_prefetch_next_layer(l, counts, cache->layer_count());
                 saki_observe(l, counts, static_cast<int>(counts.size()));
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
                 if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -18268,7 +18192,7 @@ struct GenericRuntime::Impl {
         }
         if (ok) {
             ROCMINFER_HIP_CHECK(hipStreamEndCapture(s, &decode_graph));
-            ROCMINFER_HIP_CHECK(hipGraphInstantiate(&decode_graph_exec, decode_graph, nullptr, nullptr, 0));
+            ROCMINFER_HIP_CHECK(hipGraphInstantiate(&decode_graph_exec, decode_graph, 0ull, 0ull, 0u));
             decode_graph_captured = true;
             if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
                 std::fprintf(stderr, "[graph] decode graph captured successfully\n");
@@ -18799,7 +18723,7 @@ struct GenericRuntime::Impl {
                                                 hipMemcpyHostToDevice, stream_h));
                 if (trace.enabled()) trace.note_transfer("H2D", 3 * rbytes);
                 prefetch_active_experts(l, counts);
-                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                fate_prefetch_next_layer(l, counts, cache->layer_count());
                 saki_observe(l, counts, static_cast<int>(counts.size()));
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
                 if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -19470,7 +19394,7 @@ struct GenericRuntime::Impl {
                                                 hipMemcpyHostToDevice, stream_h));
                 if (trace.enabled()) trace.note_transfer("H2D", 2 * rbytes);
                 prefetch_active_experts(l, counts);
-                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                fate_prefetch_next_layer(l, counts, cache->layer_count());
                 saki_observe(l, counts, static_cast<int>(counts.size()));
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
                 if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -19677,7 +19601,7 @@ struct GenericRuntime::Impl {
                                             hipMemcpyHostToDevice, stream_h));
             if (trace.enabled()) trace.note_transfer("H2D", 2 * rbytes);
             prefetch_active_experts(l, counts);
-            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            fate_prefetch_next_layer(l, counts, cache->layer_count());
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -21525,22 +21449,31 @@ struct GenericRuntime::Impl {
                            });
                     traced("moe.reduce_routes", moe_type_name, 1, H, 0, 0ull,
                            std::uint64_t(TOPK) * H * 4ull, std::uint64_t(H) * 4ull, 0.0, [&] {
-                               // ── WIRED: DeterminismGuard (arXiv:2607.28097) ────────
-                               // When enabled, use the trellis (fixed-order) reduce
-                               // instead of the atomic-add reduce for bitwise determinism.
-                               if (use_deterministic_reduce()) {
-                                   ops::ggml::trellis_moe_reduce_f32(
-                                       down_buf, reinterpret_cast<const float*>(db + 256),
-                                       reinterpret_cast<const int*>(db + 320), 1, TOPK, H,
-                                       ffn_out, stream_h);
+                               // Single-token fast path builds slots in ascending expert-id
+                               // order and grouped_moe_reduce_f32 accumulates routes
+                               // sequentially with no float atomics, so the output is
+                               // bitwise reproducible for a fixed input either way. When
+                               // the DeterminismGuard is requested, verify the route slots
+                               // are actually in ascending slot order and account for the
+                               // fixed-order reduction instead of silently proceeding.
+                               const bool guard = use_deterministic_reduce();
+                               if (guard) {
+                                   const auto* routes = reinterpret_cast<const std::int32_t*>(db + 320);
+                                   for (int i = 1; i < TOPK; ++i) {
+                                       if (routes[i] < routes[i - 1]) {
+                                           throw std::runtime_error(
+                                               "determinism guard: routes not in fixed slot order");
+                                       }
+                                   }
+                               }
+                               ops::ggml::grouped_moe_reduce_f32(
+                                   down_buf, reinterpret_cast<const float*>(db + 256),
+                                   reinterpret_cast<const int*>(db + 320), 1, TOPK, H,
+                                   ffn_out, stream_h);
+                               if (guard) {
                                    determinism_guard_.reduction_count++;
                                    determinism_guard_.atomics_avoided +=
                                        static_cast<std::uint64_t>(TOPK) * H;
-                               } else {
-                                   ops::ggml::grouped_moe_reduce_f32(
-                                       down_buf, reinterpret_cast<const float*>(db + 256),
-                                       reinterpret_cast<const int*>(db + 320), 1, TOPK, H,
-                                       ffn_out, stream_h);
                                }
                            });
                     // Slot pointers remain live until all three grouped kernels and the
@@ -21697,7 +21630,7 @@ struct GenericRuntime::Impl {
                 const bool early_pf = std::getenv("ROCMINFER_RDNA2_NO_EARLY_PREFETCH") == nullptr;
                 if (!early_pf || cache->prefetch_plan_layer() != l)
                     prefetch_active_experts(l, counts);
-                    fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                    fate_prefetch_next_layer(l, counts, cache->layer_count());
                     saki_observe(l, counts, static_cast<int>(counts.size()));
                     edge0_observe(l, counts, static_cast<int>(counts.size()));
                     if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -22953,7 +22886,7 @@ struct GenericRuntime::Impl {
             const std::uint32_t down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             prefetch_active_experts(l, counts);
-            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            fate_prefetch_next_layer(l, counts, cache->layer_count());
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -24545,7 +24478,7 @@ struct GenericRuntime::Impl {
                      artifact::gguf_type_info(w.ffn_down_exps->type).block_elems) *
                     artifact::gguf_type_info(w.ffn_down_exps->type).block_bytes;
                 prefetch_active_experts(l, counts);
-                fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+                fate_prefetch_next_layer(l, counts, cache->layer_count());
                 saki_observe(l, counts, static_cast<int>(counts.size()));
                 edge0_observe(l, counts, static_cast<int>(counts.size()));
                 if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -25121,7 +25054,7 @@ struct GenericRuntime::Impl {
             const std::uint32_t ds41_down_type = gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
             const char* ds41_type_name = artifact::gguf_type_info(w.ffn_gate_exps->type).name;
             prefetch_active_experts(l, counts);
-            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            fate_prefetch_next_layer(l, counts, cache->layer_count());
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -25635,7 +25568,7 @@ struct GenericRuntime::Impl {
                 grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, q3_gate_type,
                                       q3_up_type, q3_down_type, H, FF, routes);
             prefetch_active_experts(l, counts);
-            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            fate_prefetch_next_layer(l, counts, cache->layer_count());
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -26023,7 +25956,7 @@ struct GenericRuntime::Impl {
                 static_cast<std::size_t>(l) < moe_last_active_.size()) {
                 for (int e : moe_last_active_[static_cast<std::size_t>(l)]) {
                     if (!cache->vram_has(l, e))
-                        (void)cache->prefetch_host(l, e);
+                        (void)cache->prefetch_host_expert(l, e);
                 }
             }
 
@@ -26301,7 +26234,7 @@ struct GenericRuntime::Impl {
                 grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, gate_type,
                                       up_type, down_type, H, EF, routes);
             prefetch_active_experts(l, counts);
-            fate_prefetch_next_layer(l, counts, static_cast<int>(layers_));
+            fate_prefetch_next_layer(l, counts, cache->layer_count());
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));

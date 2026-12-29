@@ -19,15 +19,16 @@ inline std::uint64_t host_cache_budget_bytes(std::uint64_t requested_mib,
 
     if (requested_mib == 0) {
         if (!memory_query_succeeded || available_bytes <= kReserveBytes) return 0;
-        return std::min((available_bytes - kReserveBytes) / 4, 16ull * kGiB);
+        return std::min<std::uint64_t>((available_bytes - kReserveBytes) / 4, 16ull * kGiB);
     }
 
-    const std::uint64_t requested = std::min(requested_mib, 40ull * 1024ull) * kMiB;
-    if (!memory_query_succeeded) return std::min(requested, kFallbackBytes);
+    const std::uint64_t requested =
+        std::min<std::uint64_t>(requested_mib, 40ull * 1024ull) * kMiB;
+    if (!memory_query_succeeded) return std::min<std::uint64_t>(requested, kFallbackBytes);
     const std::uint64_t usable = available_bytes > kReserveBytes
                                      ? available_bytes - kReserveBytes
                                      : 0;
-    return std::min(requested, std::min(usable, kMaxBytes));
+    return std::min<std::uint64_t>(requested, std::min<std::uint64_t>(usable, kMaxBytes));
 }
 
 } // namespace rocminfer::runtime

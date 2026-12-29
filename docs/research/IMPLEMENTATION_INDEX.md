@@ -74,7 +74,7 @@ User-attached diagnostic frameworks were used as **reference methodologies**
 
 | Paper | arXiv/Source | What we took | Status |
 |---|---|---|---|
-| **SieveTok** | 2612.28884 | ">90% of regex-split pieces are single vocab tokens" → whole-token lookup before BPE merge loop; GPU parallel vocab lookup kernel | ✅ PR #5 (`whole_token_fast_path_`, `gpu_vocab_lookup_kernel`) |
+| **SieveTok** | 2612.28884 | ">90% of regex-split pieces are single vocab tokens" → whole-token lookup before BPE merge loop, verified bit-exact against the merge loop (per-id verdict cache; see `src/text/tokenizer.cpp`) | ✅ Implemented (`whole_token_fast_path_`); the unwired GPU lookup kernel was removed (dead code) |
 | **BlockBPE** | 2507.11941 | ❌ **Rejected**: drops regex pre-tokenization → not bit-exact → breaks prefix-cache hashing | ❌ Refuse |
 | **vLLM async tokenize/detokenize** | vLLM #8295 | ROCmInfer already does this (tokenize before prefill, detokenize after decode) | ✅ Already existed |
 

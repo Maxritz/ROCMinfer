@@ -160,8 +160,6 @@ Device::Device(int device_id) : id_(device_id) {
 
 Device::~Device() = default;
 
-hipStream_t Device::raw_stream() const { return nullptr; }
-
 std::unique_ptr<Stream> Device::create_stream() const {
     return std::make_unique<Stream>(*this);
 }
