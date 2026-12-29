@@ -1,27 +1,22 @@
-# RocmInfer architecture
+# RocmInfer Architecture
 
-RocmInfer is an AMD-native LLM inference engine for ROCm/HIP on RDNA2-class GPUs
-(developed on the RX 6700 XT, gfx1031). It is organized around explicit
-implementations, measured defaults and per-family mechanisms that live in one
-ordered place. This document is the authority for the layer boundaries; every
-directory in the tree maps to exactly one layer below.
+> **Consolidated reference** — engine architecture, codebase structure, model family
+> flowcharts, MoE streaming design, and dataflow graph. Deep-dive source docs are in
+> `docs/archive/`.
 
 ## 1. Principles
 
-- **Explicit over generic.** No model graphs, no family base classes, no plugin
-  discovery, no string-driven execution. A family's mathematics is written out.
-- **Flexibility at the seams, rigidity inside.** Backends (rocBLAS/hipBLASLt vs
-  custom kernels), drafters and memory tiers are interchangeable interfaces;
-  the arithmetic inside a kernel or a family is fixed and testable.
-- **Every default is measured.** A change that can affect speed, memory or
-  correctness lands with its instrumentation and a before/after comparison on
-  the same workload.
-- **The envelope is the contract.** `--vram-mib` is the process's whole VRAM
-  envelope: weights, KV, recurrent/indexer state and scratch are all planned
-  inside it. Allocation outside the envelope is a bug, not a tuning choice.
-- **Per-sequence by construction.** Anything that carries state (KV, GDN,
-  QSA indexer, drafter history) is indexed by sequence from the first line of
-  code. A "single-sequence only" shortcut is a defect that must be visible.
+- **Explicit over generic.** No model graphs, no family base classes, no plugin discovery.
+  A family's mathematics is written out in full.
+- **Flexibility at the seams, rigidity inside.** Backends (rocBLAS/hipBLASLt vs custom
+  kernels), drafters and memory tiers are interchangeable interfaces; the arithmetic inside
+  a kernel or family is fixed and testable.
+- **Every default is measured.** A change that affects speed, memory or correctness lands
+  with instrumentation and a before/after comparison.
+- **The envelope is the contract.** `--vram-mib` is the process's whole VRAM envelope:
+  weights, KV, recurrent/indexer state and scratch are all planned inside it.
+- **Per-sequence by construction.** Anything carrying state (KV, GDN, QSA indexer, drafter
+  history) is indexed by sequence from the first line of code.
 
 ## 2. Layers and ownership
 
@@ -36,77 +31,103 @@ directory in the tree maps to exactly one layer below.
 | Frontend | `src/text` | tokenizer, chat templates, tool-call dialects | touch the GPU |
 | Product | `apps` | CLI and server, request handling | implement model math |
 
-## 3. ROCm library map
+## 3. Codebase flowchart
 
-Everything below is installed under `C:/Rocm10`; each is either used with a
-stated role or deliberately unused.
+```
+apps/cli (rocminfer_cli)
+  └─ runtime/engine.cpp: generate_tokens()
+       ├─ runtime/gguf_runtime_impl.h: forward_chunk()
+       │    ├─ family dispatch (15 families, switch on arch string)
+       │    │    ├─ dense_forward_chunk      (llama, qwen2, bitnet, muse)
+       │    │    ├─ qwen35d_forward_chunk    (qwen3.5 dense)
+       │    │    ├─ qwen35moe_forward_chunk  (qwen3.5-35B MoE + GDN)
+       │    │    ├─ qwen3moe_forward_chunk   (qwen3 MoE)
+       │    │    ├─ qwen4_forward_chunk      (qwen4 expert, MLA+QSA)
+       │    │    ├─ gemma4_forward_chunk     (gemma4 MoE, SWA+global)
+       │    │    ├─ flint_forward_chunk      (flint MoE+shared)
+       │    │    ├─ inkling_forward_chunk    (inkling2 MoE+v-route)
+       │    │    ├─ deepseek2_forward_chunk  (DS v2 MLA+MoE)
+       │    │    ├─ deepseek4_forward_chunk  (DS v4 MLA+MoE)
+       │    │    ├─ deepseek41_forward_chunk (DS v4.1 MLA+MoE)
+       │    │    ├─ laguna_forward_chunk     (laguna sigmoid MoE)
+       │    │    ├─ k2_forward_chunk         (k2 horizon RotHostKv+MoE)
+       │    │    └─ hy4_forward_chunk        (hy4 flash, 4-stream+MLA+MoE)
+       │    │
+       │    ├─ per-layer: RMSNorm → attention → PLE → MoE → residual
+       │    │    ├─ ops/ggml_ops.hip: 150+ HIP kernels
+       │    │    │    ├─ matmul_q8_mmq_kernel    (Q8_0 tiled GEMM, prefill)
+       │    │    │    ├─ matmul_decode_kernel    (decode GEMV, T=1)
+       │    │    │    ├─ rmsnorm_f32             (RMSNorm)
+       │    │    │    ├─ attention kernels       (GQA, MLA, SWA, absorbed)
+       │    │    │    ├─ route_sigmoid_topk_kernel (MoE routing)
+       │    │    │    ├─ grouped_gate_up_r2_kernel (grouped MoE gate/up)
+       │    │    │    ├─ grouped_down_r2_kernel   (grouped MoE down)
+       │    │    │    ├─ silu_mul_f32            (SwiGLU activation)
+       │    │    │    ├─ trellis_rotate_quant_kernel (Neutrino-2 decode)
+       │    │    │    └─ trellis_moe_reduce_kernel (deterministic MoE reduction)
+       │    │    │
+       │    │    └─ ops/ggml_host.h: CPU kernels (AVX2)
+       │    │         ├─ dot_stored_row()        (quantized dot, all formats)
+       │    │         ├─ moe_swiglu_host()       (CPU MoE FFN)
+       │    │         ├─ dequant_row_host()      (fallback dequant)
+       │    │         └─ linear_host()           (CPU linear layer)
+       │    │
+       │    └─ trace infrastructure:
+       │         ├─ trace_begin_kernel / trace_end_kernel (131072-slot ring buffer)
+       │         ├─ section timers: sec_attn_ms, sec_moe_ms, sec_ple_ms, sec_hc_ms
+       │         └─ ROCMINFER_RDNA2_SECTION_TIMER=1, ROCMINFER_RDNA2_TRACE=1
+       │
+       └─ text/frontend: tokenizer (SieveTok fast path), chat templates (llama-jinja)
+```
 
-| library | role in RocmInfer |
-|---|---|
-| HIP runtime (`amdhip64`) | execution: streams, events, memory, the only runtime dependency of Core |
-| clang / lld from ROCm LLVM | the toolchain for C++ and HIP (`-x hip`), no CUDA anywhere |
-| rocBLAS | dense GEMM backend for prefill-shaped matmuls (`ROCMINFER_USE_ROCBLAS`) |
-| hipBLASLt | alternate dense GEMM backend, selected per shape when faster (`ROCMINFER_USE_HIPBLASLT`) |
-| hipCUB / rocPRIM | device reductions, scans, radix selects: router top-k, sampling, norm reductions (`ROCMINFER_USE_HIPCUB`) |
-| rocRAND | sampling (temperature/top-p draws) (`ROCMINFER_USE_ROCRAND`) |
-| comgr / hipRTC | optional JIT specialization of kernels by shape at startup, cached on disk |
-| rocWMMA | not used: RDNA2 has no matrix cores, so a WMMA fragment path cannot beat the packed-integer dot kernels |
-| MIOpen / hipDNN | not used: no convolutions beyond the tiny causal short-convs, which are direct kernels |
-| rocFFT / rocSPARSE / rocSOLVER / hipTensor | not used: no FFT, sparse or tensor-contraction workloads in this engine |
-| rocProfiler / amd-dbgapi | development only: external profiling and debugging; the engine's own trace is the in-product instrumentation |
-| rocDecode | not used: media decoding belongs to the frontend, not the engine |
-| hipCCL | reserved for multi-GPU tensor parallelism; single-GPU runs do not link it |
-| Tensile / CK | weight-layout references for rocBLAS/hipBLASLt; no direct dependency |
-
-## 4. Families in one ordered place
+## 4. Model family registry
 
 Every family is a directory under `src/families`, registered in one table
-(`families/registry.cpp`) mapping the artifact's `general.architecture` string to
-its config parser and executor. Nothing else in the tree may branch on an
-architecture string.
+(`families/registry.cpp`) mapping the artifact's `general.architecture` string to its config
+parser and executor.
 
-The Qwen order is fixed by generation:
-
-| family | arch strings | shape | mechanisms |
+| family | arch strings | shape | key mechanisms |
 |---|---|---|---|
-| Qwen3 MoE | `qwen3moe` | MoE, no GDN | MoE |
-| Qwen3.5/3.6 dense | `qwen35` | dense + GDN hybrid | GDN, Prism rotation (optional), dense MLP |
-| Qwen3.5/3.6 MoE | `qwen35moe` | MoE + GDN hybrid | GDN, MoE, MTP (embedded/companion), DFlash2, CPU expert share |
-| Qwen3.8/4 | `qwen4exp` | HC streams, GDN + sparse QSA, MoE, PLE/ngram | GDN, QSA, MoE, PLE, MTP, DFlash2, multi-sequence, TP, pipeline |
+| **dense** | llama, qwen2, bitnet, muse-glimmer | dense | Q8 GEMM, SWA (muse), QK norm (muse) |
+| **qwen35** | qwen35 | dense + GDN | GDN, Prism rotation, dense MLP |
+| **qwen35moe** | qwen35moe | MoE + GDN | GDN, MoE (64E/8k), MTP, DFlash2, CPU expert share |
+| **qwen3moe** | qwen3moe | MoE | MoE, no GDN |
+| **qwen4exp** | qwen4exp | HC streams + QSA + MoE | GDN, QSA, MoE, PLE, MTP, DFlash2, TP |
+| **gemma4** | gemma4 | MoE | SWA+global hybrid, per-layer embedding |
+| **flint** | flint | MoE | shared expert, dense blocks |
+| **inkling2** | inkling2 | MoE | v-route (separate value routing) |
+| **deepseek2** | deepseek2 | MLA + MoE | MLA absorption, shared expert |
+| **deepseek4** | deepseek4 | MLA + MoE | DS v4, shared expert |
+| **deepseek41** | deepseek41 | MLA + MoE | DS v4.1, index heads |
+| **laguna** | laguna | MoE | sigmoid-biased routing |
+| **k2** | k2 | RotHostKv + MoE | host-backed flat ROT KV |
+| **hy4** | hy4 | 4-stream + MLA + MoE | hyper-connections, absorbed MLA, Engram |
 
-A family's directory contains `config.*` (metadata interpretation), `layers.*`
-(parameter binding), `forward.*` (execution composition) and `capabilities.h`
-(what the family supports, as compile-time constants - not runtime discovery).
-Non-Qwen families (Gemma, Flint, Inkling, DeepSeek, Laguna, ...) follow the same
-layout in the same table.
+A family's directory contains `config.*` (metadata), `layers.*` (parameter binding),
+`forward.*` (execution composition) and `capabilities.h` (compile-time capabilities).
 
-## 5. Drafting: one per-sequence protocol
+## 5. MoE streaming design
 
-All speculative decoding is one protocol with interchangeable drafters:
+The MoE execution path has two implementations — a legacy inline path (live) and a
+scaffolded streaming tier (not yet wired):
 
-```
-drafter.prepare(seq, context)        -> draft tokens for sequence seq
-verify(batch rows across seqs)      -> one main-model forward for all rows
-commit(seq, accepted_rows)          -> restore every stateful component of seq
-```
+**Legacy path (live):** `WeightCache` + `run_grouped_moe_layer`/`run_grouped_moe_device`
+(11 call sites in `gguf_runtime_impl.h`). Per-layer: D2H route readback → sync → host
+grouping → H2D staging → grouped GEMM. This is 60% of decode wall time.
 
-The drafter interface has one implementation per mechanism - `mtp`, `dflash2`,
-`dspark`, `dspine`, `lookup` - and the commit step is owned by the runtime, not
-the drafter. Commit iterates the sequence's stateful components in a fixed order
-(GDN conv, GDN recurrent, PLE conv, QSA indexer tail, drafter KV/history) and
-each component exposes `snapshot(row)/restore(row, accepted)`. Because the
-protocol takes a sequence id at every entry point, a drafter cannot be
-single-sequence by accident; the old "MTP is wired only into the single-sequence
-loop" limitation is structurally impossible here.
+**Streaming tier (scaffolded in `src/moe/`):** active-only, layer-major, non-blocking MoE
+execution. Components: `moe_grouped_exec`, `moe_prefill_driver`, `tiered_weight_cache`.
+Compiled but zero production call sites — referenced only by `tests/moe/test_moe_streaming.cpp`.
 
-MTP's economics are measured, not assumed: on this card MTP is neutral to
-slower on Qwen3.8/Qwen4 and +57% on Qwen3.6-35B-A3B, so drafting stays opt-in
-and per-artifact.
+**Bridge features now live:**
+- `ROCMINFER_RDNA2_DEVICE_MOE=1` — device-side routing bypasses host grouping
+- `ROCMINFER_RDNA2_FATE_PREFETCH=1` — inter-layer expert prefetch (arXiv:2502.12224)
+- `ROCMINFER_RDNA2_SAKI=1` — adaptive routing calibration (EMA frequency prediction)
 
-## 6. Memory and the envelope
+## 6. Memory tiers and the envelope
 
-Three tiers: VRAM (`DeviceBuffer`), pinned host (`PinnedBuffer`) and the
-artifact's mapped files (OS page cache). The planner computes, at startup:
+Three tiers: VRAM (`DeviceBuffer`), pinned host (`PinnedBuffer`), and artifact mapped files
+(OS page cache). A fourth tier (disk, `DiskKVCache`) is available for KV overflow.
 
 ```
 envelope = --vram-mib (or free VRAM - reserve)
@@ -114,32 +135,73 @@ weights_resident + kv(max_context, max_sequences) + recurrent_state(max_sequence
   + indexer_state(max_sequences, max_context) + drafter_state(max_sequences) + scratch
 ```
 
-Every term is reserved for the configured maximum, never allocated lazily
-outside the envelope - lazy allocation is how multi-sequence state previously
-ended up outside VRAM and ran 14x slow. The runtime asserts the sum against the
-envelope at startup and reports each term.
+Every term is reserved for the configured maximum, never allocated lazily outside the
+envelope. The runtime asserts the sum against the envelope at startup.
 
-## 7. Measurement
+**KV cache tiers:**
+1. VRAM — hot layers, device-resident
+2. Host RAM — `RotHostKv` / `KV_HOST` (full-capacity host-backed KV)
+3. Disk — `DiskKVCache` (KVFetch cold tier, `ROCMINFER_RDNA2_KVFETCH=1`, Linux only)
 
-The in-product instrumentation is the authority: every kernel records launch
-count, grid/block, bytes read/written, and the op table reports device, idle and
-host time separately (`ROCMINFER_TRACE=<file>`). Claims in the register require
-warm runs, interleaved A/B where the delta is under the measured noise band, and
-the same workload for before/after.
+## 7. Drafting protocol
 
-## 8. Migration from the verified RDNA2 engine
+All speculative decoding is one protocol with interchangeable drafters:
 
-The engine in `infer-latest` is the source of truth for verified behavior (314
-format oracles, measured model results). Migration is staged, each stage
-verified before the next:
+```
+drafter.prepare(seq, context)   → draft tokens for sequence seq
+verify(batch rows across seqs)  → one main-model forward for all rows
+commit(seq, accepted_rows)      → restore every stateful component of seq
+```
 
-1. Core (this commit): device, stream, buffers, the first kernel - `rocminfer_test_device` passes.
-2. Artifact + text frontend: GGUF reader and tokenizer, verified against the same GGUFs.
-3. Ops: quant formats and dot kernels, verified by the format oracle suite.
-4. KV: codecs and paged pools, verified by the codec oracles.
-5. Families: qwen4exp first (largest surface), then qwen35moe, qwen35, qwen3moe.
-6. Drafting: the per-sequence protocol with MTP, then DFlash2/DSpark/DSpine.
-7. Product: CLI and server.
+Drafter implementations: `mtp`, `dflash2`, `dspark`, `dspine`, `lookup`. Commit iterates
+stateful components in fixed order (GDN conv, GDN recurrent, PLE conv, QSA indexer tail,
+drafter KV/history).
 
-No stage is merged with a failing oracle, and no "temporary" single-sequence
-shortcut is allowed in any stage.
+MTP economics (measured): neutral-to-slower on Qwen4, +57% on Qwen3.6-35B-A3B. Drafting
+stays opt-in and per-artifact.
+
+## 8. ROCm library map
+
+Installed under `C:\Rocm10` on Windows. Each is used with a stated role or deliberately unused.
+
+| library | role |
+|---|---|
+| HIP runtime (`amdhip64`) | execution: streams, events, memory — the only runtime dependency of Core |
+| clang/lld from ROCm LLVM | toolchain for C++ and HIP (`-x hip`), no CUDA |
+| rocBLAS | dense GEMM backend for prefill (`ROCMINFER_USE_ROCBLAS`) |
+| hipBLASLt | alternate dense GEMM backend (`ROCMINFER_USE_HIPBLASLT`) |
+| hipCUB/rocPRIM | device reductions, radix selects (`ROCMINFER_USE_HIPCUB`) |
+| rocRAND | sampling (`ROCMINFER_USE_ROCRAND`) |
+| comgr/hipRTC | optional JIT kernel specialization |
+| rocWMMA | **not used** — RDNA2 has no matrix cores |
+| MIOpen/hipDNN | **not used** — no convolutions beyond tiny causal short-convs |
+| rocFFT/rocSPARSE/rocSOLVER/hipTensor | **not used** |
+| rocProfiler/amd-dbgapi | development only |
+
+## 9. Key source files
+
+| file | purpose | size |
+|---|---|---|
+| `src/runtime/gguf_runtime_impl.h` | Runtime: family dispatch, forward_chunk, WeightCache, MoE paths | ~25000 lines |
+| `src/ops/ggml_ops.hip` | HIP kernels: 150+ kernels (matmul, attention, MoE, routing, trellis) | ~20700 lines |
+| `src/ops/ggml_kernels.h` | Kernel declarations | ~620 lines |
+| `src/ops/ggml_host.h` | CPU kernels: dot_stored_row, moe_swiglu_host, AVX2 dispatch | ~1150 lines |
+| `src/runtime/engine.cpp` | Engine: generate_tokens, forward_chunk, graph capture, prefill chunking | — |
+| `src/core/device.h` | Device/Stream/Event/DeviceBuffer/PinnedBuffer classes | ~172 lines |
+| `src/core/trace.h/.cpp` | TraceSlot ring buffer, section timers | — |
+| `tools/bench_kernel.cpp` | Kernel test harness (10 kernel benchmarks, HIP+CPU) | ~524 lines |
+
+## 10. Migration status
+
+The engine migrated from the verified RDNA2 engine (`infer-latest`) in stages:
+1. Core — device, stream, buffers ✓
+2. Artifact + text frontend — GGUF reader, tokenizer ✓
+3. Ops — quant formats, dot kernels ✓
+4. KV — codecs, paged pools ✓
+5. Families — all 15 families ported ✓
+6. Drafting — per-sequence protocol with MTP, DFlash2/DSpark/DSpine ✓
+7. Product — CLI and server ✓
+
+> **See also:** `docs/archive/MOE_STREAMING_REDESIGN.md` for the full streaming tier design,
+> `docs/archive/CODEBASE_FLOWCHART_AND_HIP_TRACE.md` for the detailed HIP trace flowchart,
+> `docs/archive/LLM_COMPONENT_MAP.md` for the component dependency map.
