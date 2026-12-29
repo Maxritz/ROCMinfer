@@ -1,0 +1,98 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer WBuf { uint wdata[]; };
+layout(std430, binding = 1) readonly buffer QBuf { uint qdata[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float ydata[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+// Byte-exact little-endian loads from the weight buffer. wbase is the tensor's
+// byte offset inside the bound storage buffer (the allocator aligns it to 256).
+uint loadB8(uint base, uint i) {
+    uint word = wdata[(base + i) >> 2];
+    return (word >> (((base + i) & 3u) * 8u)) & 0xFFu;
+}
+uint loadB16(uint base, uint i) {
+    return loadB8(base, i) | (loadB8(base, i + 1u) << 8);
+}
+uint loadB32(uint base, uint i) {
+    return loadB8(base, i) | (loadB8(base, i + 1u) << 8) | (loadB8(base, i + 2u) << 16) |
+           (loadB8(base, i + 3u) << 24);
+}
+// IEEE half → float (matches host fp16_to_f32 incl. subnormals).
+float half2f(uint h) { return unpackHalf2x16(h).x; }
+
+shared int sq[256];
+shared float sa[8];
+shared float sred[64];
+
+int decode_i8(uint wb, uint j) {
+    const uint b = loadB8(wb, 2u + (j & 15u));
+    const uint nib = (j < 16u) ? (b & 15u) : (b >> 4u);
+    return int(nib) - 8;
+}
+
+// DP4A GEMV: one workgroup (64 lanes) computes one output row for all
+// tokens, looping over 256-element K chunks (grid.x strides over rows).
+// Each lane owns 4 consecutive elements per chunk; the four weight codes
+// and four activation codes go through ONE dotEXT (the V_DOT4_I32_I8 /
+// dp4a instruction), scaled by the weight block scale and the activation
+// block scale in float. No float atomics: chunk partials reduce in shared
+// memory (the workgroup owns the whole row). Requires in_dim % 256 == 0
+// (host-checked) and VK_KHR_integer_dot_product / shaderIntegerDotProduct.
+//   p0.x = weight base, p0.y = in_dim, p0.z = rows, p0.w = tokens,
+//   p1.y = block bytes, p1.z = row stride, p1.w = block elems,
+//   p3.x = log2(block elems), p2.x = y row stride in floats (0 = rows).
+void main() {
+    const uint rows = p0.z;
+    const uint tokens = p0.w;
+    const uint in_dim = p0.y;
+    const uint bb = p1.y;
+    const uint stride = p1.z;
+    const uint be = p1.w;
+    const uint shift = p3.x;
+    const uint ystride = (p2.x != 0u) ? p2.x : rows;
+    const uint nq = in_dim / 32u;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint e0 = 4u * lid;
+    for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+        const uint wb_row = p0.x + row * stride;
+        for (uint t = 0u; t < tokens; ++t) {
+            float acc = 0.0;
+            for (uint k0 = 0u; k0 < in_dim; k0 += 256u) {
+                for (uint i = lid; i < 256u; i += 64u) {
+                    const uint e = k0 + i;
+                    const uint word = qdata[(t * nq + (e >> 5u)) * 5u + 1u + ((e & 31u) >> 3u)];
+                    const uint byte = (word >> ((e & 7u) * 8u)) & 0xFFu;
+                    sq[i] = int(byte) - ((byte >= 128u) ? 256 : 0);
+                }
+                if (lid < 8u)
+                    sa[lid] = uintBitsToFloat(qdata[(t * nq + (k0 >> 5u) + lid) * 5u]);
+                barrier();
+                const uint wb0 = wb_row + ((k0 >> shift) * bb);
+                ivec4 wv; ivec4 av;
+                for (uint s = 0u; s < 4u; ++s) {
+                    const uint ej = e0 + s;
+                    wv[s] = decode_i8(wb0 + ((ej >> shift) * bb), ej & (be - 1u));
+                    av[s] = sq[ej];
+                }
+                const float ws = half2f(loadB16(wb0 + ((e0 >> shift) * bb), 0u));
+                acc += float(dotEXT(wv, av)) * ws * sa[e0 >> 5u];
+                barrier(); // sq/sa reuse on the next chunk
+            }
+            sred[lid] = acc;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (lid < s) sred[lid] += sred[lid + s];
+                barrier();
+            }
+            if (lid == 0u) ydata[t * ystride + row] = sred[0];
+            barrier(); // sred reuse on the next row
+        }
+    }
+}

@@ -74,6 +74,7 @@ enum GgmlType : std::uint32_t {
     kTQ2_0 = 35,
     kMXFP4 = 39,
     kNVFP4 = 40,
+    kQ1_0 = 41,
     kQ2_0 = 42,
     kQ4_0_ROCMFP4 = 100,
     kQ4_0_ROCMFP4_FAST = 101,
@@ -86,6 +87,8 @@ enum GgmlType : std::uint32_t {
     kIQ2_XS_128 = 117,
     kPQ2_0 = 142,
     kPTQ1_0 = 143,
+    kPQ1_0 = 144,
+    kPQ2_0M = 145,
     // Engine-internal native layouts (never stored in artifacts).
     kQ4_K_NATIVE = 150,
 };
@@ -106,11 +109,12 @@ template <std::uint32_t Type> struct IsBlock32 {
         Type == kQ2_0_ROCMFPX || Type == kQ4_0_ROCMI4;
 };
 template <std::uint32_t Type> struct IsBlock64 {
-    static constexpr bool value = Type == kQ2_0;
+    static constexpr bool value = Type == kQ2_0 || Type == kPQ1_0;
 };
 template <std::uint32_t Type> struct IsBlock128 {
     static constexpr bool value =
-        Type == kIQ2_XXS_128 || Type == kIQ2_XS_128 || Type == kPQ2_0 || Type == kPTQ1_0;
+        Type == kIQ2_XXS_128 || Type == kIQ2_XS_128 || Type == kPQ2_0 || Type == kPTQ1_0 ||
+        Type == kQ1_0 || Type == kPQ2_0M;
 };
 template <std::uint32_t Type> struct IsNvfp4 {
     static constexpr bool value = Type == kNVFP4;
@@ -141,6 +145,9 @@ template <> struct BlockBytes<kIQ2_S> { static constexpr int value = 82; };
 template <> struct BlockBytes<kIQ4_XS> { static constexpr int value = 136; };
 template <> struct BlockBytes<kTQ1_0> { static constexpr int value = 54; };
 template <> struct BlockBytes<kTQ2_0> { static constexpr int value = 66; };
+template <> struct BlockBytes<kQ1_0> { static constexpr int value = 18; };
+template <> struct BlockBytes<kPQ1_0> { static constexpr int value = 10; };
+template <> struct BlockBytes<kPQ2_0M> { static constexpr int value = 36; };
 template <> struct BlockBytes<kQ2_0> { static constexpr int value = 18; };
 template <> struct BlockBytes<kIQ2_XXS_128> { static constexpr int value = 34; };
 template <> struct BlockBytes<kIQ2_XS_128> { static constexpr int value = 38; };
@@ -690,6 +697,14 @@ __device__ __forceinline__ float decode_value_small(const std::uint8_t* blk, int
         return float(code - 1) * d;
     } else if constexpr (Type == kPTQ1_0) {
         return decode_ptq1_0_value(blk, j);
+    } else if constexpr (Type == kQ1_0 || Type == kPQ1_0) {
+        const float d = detail::half_at(blk);
+        return ((blk[2 + (j >> 3)] >> (j & 7)) & 1u) ? d : -d;
+    } else if constexpr (Type == kPQ2_0M) {
+        const float d = detail::half_at(blk);
+        const float m = detail::half_at(blk + 2);
+        const int code = (int(blk[4 + (j >> 2)]) >> (2 * (j & 3))) & 3;
+        return m + float(code) * d;
     } else if constexpr (Type == kIQ2_XXS_128) {
         const float df = detail::half_at(blk) * 0.25f;
         const int ib = j >> 5;

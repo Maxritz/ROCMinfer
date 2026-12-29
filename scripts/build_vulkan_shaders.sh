@@ -26,7 +26,12 @@ fi
 mkdir -p src/core/vulkan/spirv
 for src in src/core/vulkan/shaders/*.comp; do
     name="$(basename "$src" .comp)"
-    "$VALIDATOR" -V "$src" -o "src/core/vulkan/spirv/$name.spv"
+    case "$name" in
+        # Integer-dot shaders need SPIR-V 1.4 / Vulkan 1.3 for the
+        # SPV_KHR_integer_dot_product capability.
+        gemv_sdot_*) "$VALIDATOR" -V --target-env vulkan1.3 "$src" -o "src/core/vulkan/spirv/$name.spv" ;;
+        *) "$VALIDATOR" -V "$src" -o "src/core/vulkan/spirv/$name.spv" ;;
+    esac
 done
 
 python3 scripts/gen_spirv_header.py

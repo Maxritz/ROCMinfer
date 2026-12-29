@@ -23,7 +23,10 @@ void main() {
     const uint half_dim = rope_dim / 2u;
     const uint per_tok = heads * half_dim;
     const uint total = p0.x * per_tok;
-    for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += gl_NumWorkGroups.x) {
+    // Stride is NumWorkGroups * local_size: v1 used NumWorkGroups alone,
+    // so lanes revisited (and re-rotated) the same elements many times.
+    for (uint idx = gl_GlobalInvocationID.x; idx < total;
+         idx += gl_NumWorkGroups.x * 64u) {
         const uint t = idx / per_tok;
         const uint rem = idx % per_tok;
         const uint h = rem / half_dim;

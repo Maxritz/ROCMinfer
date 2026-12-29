@@ -1,5 +1,6 @@
 #include "core/vulkan/vk_stream.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -17,6 +18,9 @@ void check(VkResult r, const char* what) {
 } // namespace
 
 CommandStream::CommandStream(Device& dev, VkPipelineLayout layout) : dev_(dev), layout_(layout) {
+    const char* env = std::getenv("ROCMINFER_VK_BATCH");
+    batch_enabled_ =
+        !(env && *env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0));
     auto& f = dev.f();
     VkCommandPoolCreateInfo pci{};
     pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -38,6 +42,9 @@ CommandStream::CommandStream(Device& dev, VkPipelineLayout layout) : dev_(dev), 
 }
 
 CommandStream::~CommandStream() {
+    if (recording_) {
+        try { flush(); } catch (...) {}
+    }
     auto& f = dev_.f();
     if (fence_) f.DestroyFence(dev_.device(), fence_, nullptr);
     if (pool_) f.DestroyCommandPool(dev_.device(), pool_, nullptr);
@@ -52,9 +59,23 @@ void CommandStream::begin() {
     bgi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.BeginCommandBuffer(cmd_, &bgi), "vkBeginCommandBuffer");
     recording_ = true;
+    batched_ = false;
+    batch_has_dispatch_ = false;
+}
+
+void CommandStream::begin_batch() {
+    if (recording_ || !batch_enabled_) return;
+    begin();
+    batched_ = true;
+}
+
+void CommandStream::flush() {
+    if (!recording_) return;
+    end_submit_wait();
 }
 
 void CommandStream::copy_now(const MemView& dst, const MemView& src) {
+    flush(); // a bulk transfer never interleaves with a recorded batch
     begin();
     VkBufferCopy region{};
     region.srcOffset = src.offset;
@@ -68,6 +89,9 @@ void CommandStream::dispatch(VkPipeline pipeline, std::uint32_t gx, std::uint32_
                              std::uint32_t gz, const void* push, std::uint32_t push_bytes,
                              const Binding* bindings, std::uint32_t binding_count) {
     if (!recording_) die("dispatch outside begin/end");
+    // Inside a batch there is no submit/wait between ops, so fence the
+    // previous dispatch's writes before this one reads them.
+    if (batched_ && batch_has_dispatch_) barrier();
     auto& f = dev_.f();
     f.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     if (push_bytes) f.CmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes,
@@ -90,6 +114,7 @@ void CommandStream::dispatch(VkPipeline pipeline, std::uint32_t gx, std::uint32_
     }
     f.CmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, n, writes);
     f.CmdDispatch(cmd_, gx, gy, gz);
+    if (batched_) batch_has_dispatch_ = true;
 }
 
 void CommandStream::barrier() {
@@ -116,6 +141,8 @@ void CommandStream::end_submit_wait() {
     auto& f = dev_.f();
     check(f.EndCommandBuffer(cmd_), "vkEndCommandBuffer");
     recording_ = false;
+    batched_ = false;
+    batch_has_dispatch_ = false;
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;

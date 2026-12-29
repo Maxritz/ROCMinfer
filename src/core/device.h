@@ -118,6 +118,11 @@ public:
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 
     static DeviceBuffer allocate(std::size_t bytes, const char* label);
+    // Vulkan discrete GPUs (RX 9070 XT class): device-local allocation that
+    // is NOT host-mapped (data() may be nullptr). Used for the weight pool,
+    // which is uploaded once through staging and only ever read by shaders.
+    // On UMA Vulkan devices and in CPU/HIP modes this is allocate().
+    static DeviceBuffer allocate_local(std::size_t bytes, const char* label);
     void release();
     void zero(const Stream& stream) const;
     [[nodiscard]] void* data() const noexcept { return ptr_; }
@@ -125,8 +130,10 @@ public:
     [[nodiscard]] const std::string& label() const noexcept { return label_; }
     template <class T> [[nodiscard]] T* as() const noexcept { return static_cast<T*>(ptr_); }
     // Vulkan backend: the backing Vulkan buffer when this allocation is
-    // Vulkan-resident (always in Vulkan mode), nullptr otherwise. In Vulkan
-    // mode data() is the buffer's persistently mapped host pointer.
+    // Vulkan-resident (always in Vulkan mode), nullptr otherwise. Ordinary
+    // allocations are host-mapped (UMA or discrete BAR) so data() is a
+    // usable host pointer; allocate_local() on a discrete GPU is the one
+    // exception (data() == nullptr, shaders only).
     [[nodiscard]] const vk::Buffer* vk_buffer() const noexcept { return vk_buf_.get(); }
     [[nodiscard]] bool is_vulkan() const noexcept { return vk_buf_ != nullptr; }
 private:

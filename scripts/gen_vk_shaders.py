@@ -324,37 +324,156 @@ TYPES = {
     "f16": dict(bb=2, be=32),   # treated as 32-element tiles, stride 64 B
     "bf16": dict(bb=2, be=32),
     "f32": dict(bb=4, be=32),
+    # Bonsai / ternary family (PrismML): layouts verified against
+    # gguf-py quantizers + fork ggml_vec_dot_*_generic (see BONSAI.md).
+    "q1_0": dict(bb=18, be=128),
+    "pq1_0": dict(bb=10, be=64),
+    "q2_0": dict(bb=18, be=64),
+    "pq2_0": dict(bb=34, be=128),
+    "pq2_0m": dict(bb=36, be=128),
+    "ptq1_0": dict(bb=28, be=128),
+    "tq1_0": dict(bb=54, be=256),
+    "tq2_0": dict(bb=66, be=256),
 }
 
 GEMV_MAIN = """
-// GEMV: y[t][r] = dot(weight_row_r, x[t]).
+// GEMV v2 (decode): y[t][r] = dot(weight_row_r, x[t]), element-parallel.
+//   One workgroup (64 lanes) per output row, strided over the grid. Lanes
+//   stride over K elements consecutively, so a warp touches ~2 weight
+//   cache lines instead of the v1 block-per-lane layout's 32 block-strided
+//   lines, and never re-reads a weight byte per token row it does not own.
+//   Activations are staged in shared memory once per K tile (1024 floats);
+//   each lane accumulates its strided elements via dequant_elem (the same
+//   per-element decode the dequant shaders use, so GEMV/GEMM/dequant agree
+//   bit-for-bit per element). Per-element block scale loads are uniform
+//   within a block, so they broadcast/L1-hit instead of costing a reload
+//   of the whole block per lane as in v1's block_dot.
 //   p0.x = weight base byte offset, p0.y = in_dim, p0.z = out rows,
 //   p1.x = blocks per row, p1.y = block bytes, p1.z = row stride bytes,
-//   p1.w = elements per block (32 for 32-elem types/F16/BF16/F32 tiles, 256 for K-quants),
-//   grid.x = ceil(rows / workgroups), grid.y = tokens.
+//   p1.w = elements per block (32 or 256; both powers of two),
+//   p3.x = log2(elements per block), p2.x = y row stride in floats
+//   (0 = compact rows; nonzero writes y[t*ystride + r] for fused
+//   qkvz-style multi-projection buffers).
+//   grid.x = min(ceil(rows/64), 1024) workgroups striding over rows,
+//   grid.y = tokens.
+shared float sx[1024];
+
 void main() {
     const uint rows = p0.z;
-    const uint nblocks = p1.x;
     const uint bb = p1.y;
     const uint stride = p1.z;
     const uint be = p1.w;
+    const uint shift = p3.x;
+    const uint ystride = (p2.x != 0u) ? p2.x : rows;
     const uint in_dim = p0.y;
     const uint t = gl_GlobalInvocationID.y;
+    const uint lid = gl_LocalInvocationID.x;
     for (uint r = gl_WorkGroupID.x; r < rows; r += gl_NumWorkGroups.x) {
         float acc = 0.0;
-        for (uint b = gl_LocalInvocationID.x; b < nblocks; b += 64u) {
-            acc += block_dot(p0.x + r * stride + b * bb, t * in_dim + b * be);
+        for (uint k0 = 0u; k0 < in_dim; k0 += 1024u) {
+            const uint tile = min(1024u, in_dim - k0);
+            for (uint i = lid; i < tile; i += 64u)
+                sx[i] = xdata[t * in_dim + k0 + i];
+            barrier();
+            for (uint i = lid; i < tile; i += 64u) {
+                const uint k = k0 + i;
+                const uint wb = p0.x + r * stride + ((k >> shift) * bb);
+                acc += dequant_elem(wb, k & (be - 1u)) * sx[i];
+            }
+            barrier(); // sx reuse on the next K tile
         }
-        sred[gl_LocalInvocationID.x] = acc;
+        sred[lid] = acc;
         barrier();
         for (uint s = 32u; s > 0u; s >>= 1u) {
-            if (gl_LocalInvocationID.x < s)
-                sred[gl_LocalInvocationID.x] += sred[gl_LocalInvocationID.x + s];
+            if (lid < s) sred[lid] += sred[lid + s];
             barrier();
         }
-        if (gl_LocalInvocationID.x == 0u)
-            ydata[t * rows + r] = sred[0];
+        if (lid == 0u) ydata[t * ystride + r] = sred[0];
         barrier(); // reuse sred on the next strided row
+    }
+}
+"""
+
+GEMM_PROLOGUE = """#version 460
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer WBuf { uint wdata[]; };
+layout(std430, binding = 1) readonly buffer XBuf { float xdata[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float ydata[]; };
+""" + PUSH + HELPERS + """
+shared float sA[32 * 32];
+shared float sW[32 * 33];
+"""
+
+GEMM_MAIN = """
+// GEMM (prefill), the cooperative-matrix-free path: y[t][r] = dot(W[r], x[t])
+// for a block of 32 tokens x 32 weight rows. Weights are dequantized into
+// a shared tile ONCE per (row-block, K-block) and reused by all 32 tokens
+// in the block (the v1 GEMV re-read every weight from VRAM for every
+// token: prefill weight traffic = tokens * weights). Activations are
+// likewise staged once per K block. Each lane owns 1 token row x 8 weight
+// rows in registers (acc[8]) and FMAs over the K tile. No optional
+// extension is required: this is the fallback that runs when
+// VK_KHR_cooperative_matrix is absent, has no usable shape, or is
+// distrusted (AMD Windows driver on the RX 9070 XT).
+//   p0.x = weight base, p0.y = in_dim, p0.z = rows, p0.w = tokens,
+//   p1.x = blocks per row, p1.y = block bytes, p1.z = row stride,
+//   p1.w = elements per block, p3.x = log2(elements per block),
+//   p2.x = y row stride in floats (0 = compact rows).
+//   grid = (ceil(rows/32), ceil(tokens/32)). Edge tiles are zero-filled
+//   and epilogue stores are bounds-checked, so any rows/tokens/in_dim
+//   (in_dim a multiple of the block size, checked host-side) works.
+void main() {
+    const uint rows = p0.z;
+    const uint tokens = p0.w;
+    const uint in_dim = p0.y;
+    const uint bb = p1.y;
+    const uint stride = p1.z;
+    const uint be = p1.w;
+    const uint shift = p3.x;
+    const uint ystride = (p2.x != 0u) ? p2.x : rows;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint t0 = gl_WorkGroupID.y * 32u;
+    const uint r0 = gl_WorkGroupID.x * 32u;
+    const uint m = lane >> 2u;         // token row in tile (0..31)
+    const uint nbase = (lane & 3u) * 8u; // weight rows in tile (8 per lane)
+    float acc[8];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = 0.0;
+
+    for (uint k0 = 0u; k0 < in_dim; k0 += 32u) {
+        for (uint idx = lane; idx < 1024u; idx += 128u) {
+            const uint mm = idx >> 5u;
+            const uint kk = idx & 31u;
+            const uint tt = t0 + mm;
+            const uint kc = k0 + kk;
+            sA[idx] = (tt < tokens && kc < in_dim) ? xdata[tt * in_dim + kc] : 0.0;
+        }
+        for (uint idx = lane; idx < 1024u; idx += 128u) {
+            const uint nn = idx >> 5u;
+            const uint kk = idx & 31u;
+            const uint rr = r0 + nn;
+            const uint kc = k0 + kk;
+            float v = 0.0;
+            if (rr < rows && kc < in_dim) {
+                const uint wb = p0.x + rr * stride + ((kc >> shift) * bb);
+                v = dequant_elem(wb, kc & (be - 1u));
+            }
+            sW[nn * 33u + kk] = v;
+        }
+        barrier();
+        for (uint kk = 0u; kk < 32u; ++kk) {
+            const float a = sA[m * 32u + kk];
+            for (uint nn = 0u; nn < 8u; ++nn)
+                acc[nn] += a * sW[(nbase + nn) * 33u + kk];
+        }
+        barrier(); // tile reuse on the next K block
+    }
+
+    const uint tt = t0 + m;
+    if (tt < tokens) {
+        for (uint nn = 0u; nn < 8u; ++nn) {
+            const uint rr = r0 + nbase + nn;
+            if (rr < rows) ydata[tt * ystride + rr] = acc[nn];
+        }
     }
 }
 """
@@ -414,6 +533,81 @@ float dequant_elem(uint wb, uint j) {
     const float d = half2f(loadB16(wb, 0u));
     const uint b = loadB8(wb, 2u + j);
     return d * float(int(b) - ((b >= 128u) ? 256 : 0));
+}
+""",
+    "q1_0": """
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 0u));
+    const uint bit = (loadB8(wb, 2u + (j >> 3u)) >> (j & 7u)) & 1u;
+    return (bit != 0u) ? d : -d;
+}
+""",
+    "pq1_0": """
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 0u));
+    const uint bit = (loadB8(wb, 2u + (j >> 3u)) >> (j & 7u)) & 1u;
+    return (bit != 0u) ? d : -d;
+}
+""",
+    "q2_0": """
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 0u));
+    const uint code = (loadB8(wb, 2u + (j >> 2u)) >> (2u * (j & 3u))) & 3u;
+    return float(int(code) - 1) * d;
+}
+""",
+    "pq2_0": """
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 0u));
+    const uint code = (loadB8(wb, 2u + (j >> 2u)) >> (2u * (j & 3u))) & 3u;
+    return float(int(code) - 1) * d;
+}
+""",
+    "pq2_0m": """
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 0u));
+    const float m = half2f(loadB16(wb, 2u));
+    const uint code = (loadB8(wb, 4u + (j >> 2u)) >> (2u * (j & 3u))) & 3u;
+    return m + float(code) * d;
+}
+""",
+    "ptq1_0": """
+uint trit_digit(uint byte_val, uint pos) {
+    uint p3 = 1u;
+    for (uint i = 0u; i < pos; ++i) p3 *= 3u;
+    return (((byte_val * p3) & 0xFFu) * 3u) >> 8u;
+}
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 26u));
+    uint byte_val; uint pos;
+    if (j < 80u) { pos = j / 16u; byte_val = loadB8(wb, j % 16u); }
+    else if (j < 120u) { uint jj = j - 80u; pos = jj / 8u; byte_val = loadB8(wb, 16u + (jj % 8u)); }
+    else { uint jj = j - 120u; pos = jj / 2u; byte_val = loadB8(wb, 24u + (jj % 2u)); }
+    return float(int(trit_digit(byte_val, pos)) - 1) * d;
+}
+""",
+    "tq1_0": """
+uint trit_digit(uint byte_val, uint pos) {
+    uint p3 = 1u;
+    for (uint i = 0u; i < pos; ++i) p3 *= 3u;
+    return (((byte_val * p3) & 0xFFu) * 3u) >> 8u;
+}
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 52u));
+    uint byte_val; uint pos;
+    if (j < 160u) { pos = j / 32u; byte_val = loadB8(wb, j % 32u); }
+    else if (j < 240u) { uint jj = j - 160u; pos = jj / 16u; byte_val = loadB8(wb, 32u + (jj % 16u)); }
+    else { uint jj = j - 240u; pos = jj / 4u; byte_val = loadB8(wb, 48u + (jj % 4u)); }
+    return float(int(trit_digit(byte_val, pos)) - 1) * d;
+}
+""",
+    "tq2_0": """
+float dequant_elem(uint wb, uint j) {
+    const float d = half2f(loadB16(wb, 64u));
+    const uint chunk = j >> 7u;
+    const uint rem = j & 127u;
+    const uint code = (loadB8(wb, chunk * 32u + (rem & 31u)) >> (2u * (rem >> 5u))) & 3u;
+    return float(int(code) - 1) * d;
 }
 """,
     "q3_k": """
@@ -521,7 +715,203 @@ float dequant_elem(uint wb, uint j) { return uintBitsToFloat(loadB32(wb, 4u * j)
 # The f32 tile stride differs: bb/be per tile.
 TILE_BB = {k: v["bb"] for k, v in TYPES.items()}
 
+# ---------------------------------------------------------------------------
+# Integer-dot (DP4A / sdot4) GEMV — the cooperative-matrix-free decode fast
+# path. Weights expand to int8 codes in-register (decode_i8) and dot against
+# int8-quantized activations (act_q8_0 blocks: one float scale per 32
+# elements + packed signed codes, 5 words per block) with one sdot per
+# 4 elements — the V_DOT4_I32_I8 (dp4a) instruction on RDNA4. Requires
+# GL_EXT_integer_dot_product; the build script compiles these with
+# --target-env vulkan1.3. The tuple is (scale byte offset, decode_i8 src).
+# ---------------------------------------------------------------------------
+SDOT_DECODE = {
+    "q8_0": (0, """
+int decode_i8(uint wb, uint j) {
+    const uint b = loadB8(wb, 2u + j);
+    return int(b) - ((b >= 128u) ? 256 : 0);
+}
+"""),
+    "q4_0": (0, """
+int decode_i8(uint wb, uint j) {
+    const uint b = loadB8(wb, 2u + (j & 15u));
+    const uint nib = (j < 16u) ? (b & 15u) : (b >> 4u);
+    return int(nib) - 8;
+}
+"""),
+    "q1_0": (0, """
+int decode_i8(uint wb, uint j) {
+    const uint bit = (loadB8(wb, 2u + (j >> 3u)) >> (j & 7u)) & 1u;
+    return (bit != 0u) ? 1 : -1;
+}
+"""),
+    "pq1_0": (0, """
+int decode_i8(uint wb, uint j) {
+    const uint bit = (loadB8(wb, 2u + (j >> 3u)) >> (j & 7u)) & 1u;
+    return (bit != 0u) ? 1 : -1;
+}
+"""),
+    "q2_0": (0, """
+int decode_i8(uint wb, uint j) {
+    const uint code = (loadB8(wb, 2u + (j >> 2u)) >> (2u * (j & 3u))) & 3u;
+    return int(code) - 1;
+}
+"""),
+    "pq2_0": (0, """
+int decode_i8(uint wb, uint j) {
+    const uint code = (loadB8(wb, 2u + (j >> 2u)) >> (2u * (j & 3u))) & 3u;
+    return int(code) - 1;
+}
+"""),
+    "tq2_0": (64, """
+int decode_i8(uint wb, uint j) {
+    const uint chunk = j >> 7u;
+    const uint rem = j & 127u;
+    const uint code = (loadB8(wb, chunk * 32u + (rem & 31u)) >> (2u * (rem >> 5u))) & 3u;
+    return int(code) - 1;
+}
+"""),
+    "ptq1_0": (26, """
+int decode_i8(uint wb, uint j) {
+    uint byte_val; uint pos;
+    if (j < 80u) { pos = j / 16u; byte_val = loadB8(wb, j % 16u); }
+    else if (j < 120u) { uint jj = j - 80u; pos = jj / 8u; byte_val = loadB8(wb, 16u + (jj % 8u)); }
+    else { uint jj = j - 120u; pos = jj / 2u; byte_val = loadB8(wb, 24u + (jj % 2u)); }
+    uint p3 = 1u;
+    for (uint i = 0u; i < pos; ++i) p3 *= 3u;
+    return int((((byte_val * p3) & 0xFFu) * 3u) >> 8u) - 1;
+}
+"""),
+    "tq1_0": (52, """
+int decode_i8(uint wb, uint j) {
+    uint byte_val; uint pos;
+    if (j < 160u) { pos = j / 32u; byte_val = loadB8(wb, j % 32u); }
+    else if (j < 240u) { uint jj = j - 160u; pos = jj / 16u; byte_val = loadB8(wb, 32u + (jj % 16u)); }
+    else { uint jj = j - 240u; pos = jj / 4u; byte_val = loadB8(wb, 48u + (jj % 4u)); }
+    uint p3 = 1u;
+    for (uint i = 0u; i < pos; ++i) p3 *= 3u;
+    return int((((byte_val * p3) & 0xFFu) * 3u) >> 8u) - 1;
+}
+"""),
+}
+
+SDOT_PROLOGUE = """#version 460
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer WBuf { uint wdata[]; };
+layout(std430, binding = 1) readonly buffer QBuf { uint qdata[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float ydata[]; };
+""" + PUSH + HELPERS + """
+shared int sq[256];
+shared float sa[8];
+shared float sred[64];
+"""
+
+SDOT_MAIN = """
+// DP4A GEMV: one workgroup (64 lanes) computes one output row for all
+// tokens, looping over 256-element K chunks (grid.x strides over rows).
+// Each lane owns 4 consecutive elements per chunk; the four weight codes
+// and four activation codes go through ONE dotEXT (the V_DOT4_I32_I8 /
+// dp4a instruction), scaled by the weight block scale and the activation
+// block scale in float. No float atomics: chunk partials reduce in shared
+// memory (the workgroup owns the whole row). Requires in_dim % 256 == 0
+// (host-checked) and VK_KHR_integer_dot_product / shaderIntegerDotProduct.
+//   p0.x = weight base, p0.y = in_dim, p0.z = rows, p0.w = tokens,
+//   p1.y = block bytes, p1.z = row stride, p1.w = block elems,
+//   p3.x = log2(block elems), p2.x = y row stride in floats (0 = rows).
+void main() {
+    const uint rows = p0.z;
+    const uint tokens = p0.w;
+    const uint in_dim = p0.y;
+    const uint bb = p1.y;
+    const uint stride = p1.z;
+    const uint be = p1.w;
+    const uint shift = p3.x;
+    const uint ystride = (p2.x != 0u) ? p2.x : rows;
+    const uint nq = in_dim / 32u;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint e0 = 4u * lid;
+    for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+        const uint wb_row = p0.x + row * stride;
+        for (uint t = 0u; t < tokens; ++t) {
+            float acc = 0.0;
+            for (uint k0 = 0u; k0 < in_dim; k0 += 256u) {
+                for (uint i = lid; i < 256u; i += 64u) {
+                    const uint e = k0 + i;
+                    const uint word = qdata[(t * nq + (e >> 5u)) * 5u + 1u + ((e & 31u) >> 3u)];
+                    const uint byte = (word >> ((e & 7u) * 8u)) & 0xFFu;
+                    sq[i] = int(byte) - ((byte >= 128u) ? 256 : 0);
+                }
+                if (lid < 8u)
+                    sa[lid] = uintBitsToFloat(qdata[(t * nq + (k0 >> 5u) + lid) * 5u]);
+                barrier();
+                const uint wb0 = wb_row + ((k0 >> shift) * bb);
+                ivec4 wv; ivec4 av;
+                for (uint s = 0u; s < 4u; ++s) {
+                    const uint ej = e0 + s;
+                    wv[s] = decode_i8(wb0 + ((ej >> shift) * bb), ej & (be - 1u));
+                    av[s] = sq[ej];
+                }
+                const float ws = half2f(loadB16(wb0 + ((e0 >> shift) * bb), SCALE_OFF_PLACEHOLDER));
+                acc += float(dotEXT(wv, av)) * ws * sa[e0 >> 5u];
+                barrier(); // sq/sa reuse on the next chunk
+            }
+            sred[lid] = acc;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (lid < s) sred[lid] += sred[lid + s];
+                barrier();
+            }
+            if (lid == 0u) ydata[t * ystride + row] = sred[0];
+            barrier(); // sred reuse on the next row
+        }
+    }
+}
+"""
+
 HAND_OPS = {
+    "act_q8_0": """#version 460
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer XBuf { float xdata[]; };
+layout(std430, binding = 1) writeonly buffer QBuf { uint qdata[]; };
+""" + PUSH + """
+shared float sred[32];
+shared uint scode[32];
+
+// Quantize activations to per-32-element int8 blocks (scale = max|.|/127;
+// a zero block gets scale 1 and zero codes): qdata[(t*nb+b)*5] holds the
+// float scale bits, +1..+4 the signed codes packed LSB-first per byte
+// (codes 8k..8k+7 in word k). p0.y = in_dim, p0.z = blocks per token.
+// grid.x = tokens * blocks, one 32-thread workgroup per block.
+void main() {
+    const uint in_dim = p0.y;
+    const uint nb = p0.z;
+    const uint id = gl_WorkGroupID.x;
+    const uint t = id / nb;
+    const uint b = id % nb;
+    const uint lid = gl_LocalInvocationID.x;
+    const float v = xdata[t * in_dim + b * 32u + lid];
+    sred[lid] = abs(v);
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lid < s) sred[lid] = max(sred[lid], sred[lid + s]);
+        barrier();
+    }
+    const float amax = sred[0];
+    const float scale = (amax > 0.0) ? amax / 127.0 : 1.0;
+    int code = (amax > 0.0) ? int(round(v / scale)) : 0;
+    code = clamp(code, -127, 127);
+    scode[lid] = uint(code) & 0xFFu;
+    barrier();
+    const uint base = (t * nb + b) * 5u;
+    if (lid == 0u) qdata[base] = floatBitsToUint(scale);
+    if (lid < 4u) {
+        uint w = 0u;
+        for (uint k = 0u; k < 8u; ++k) w |= scode[lid * 8u + k] << (k * 8u);
+        qdata[base + 1u + lid] = w;
+    }
+}
+""",
+
     "rmsnorm": """#version 460
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer XBuf { float xdata[]; };
@@ -609,7 +999,10 @@ void main() {
     const uint half_dim = rope_dim / 2u;
     const uint per_tok = heads * half_dim;
     const uint total = p0.x * per_tok;
-    for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += gl_NumWorkGroups.x) {
+    // Stride is NumWorkGroups * local_size: v1 used NumWorkGroups alone,
+    // so lanes revisited (and re-rotated) the same elements many times.
+    for (uint idx = gl_GlobalInvocationID.x; idx < total;
+         idx += gl_NumWorkGroups.x * 64u) {
         const uint t = idx / per_tok;
         const uint rem = idx % per_tok;
         const uint h = rem / half_dim;
@@ -641,11 +1034,25 @@ layout(std430, binding = 2) readonly buffer VBuf { float vdata[]; };
 layout(std430, binding = 3) writeonly buffer OBuf { float odata[]; };
 """ + PUSH + """
 shared float sred[64];
+shared float sq[128];
 shared float sacc[128];
+shared float skv[32 * 129];
 
-// Causal GQA attention (decode + prefill, one token per workgroup row):
-// online softmax over the position range, F32 KV cache laid out
-// [pos][kv_heads][head_dim] (same as the CPU backend).
+// Causal GQA attention v2 (decode + prefill, 32-position tiles).
+//
+// Fixes vs v1 (both were correctness/throughput bugs, not tuning):
+//  1. V accumulation: v1 gave each lane one position p=lane and added
+//     w_p * V[p][d] into sacc[d] for its own d subset only, so sacc[d]
+//     collected a single position's contribution per tile instead of
+//     sum_p w_p*V[p][d]. Here the tile weights live in sred[0..31] and
+//     every lane sums over all tile positions for its d subset.
+//  2. Q was re-read from global memory for every key position by every
+//     lane. Q now sits in shared sq[] (loaded once per head).
+//  3. K/V loads were strided by cache-row per lane (64 separate lines).
+//     Tiles are now staged coalesced into skv[] (padded stride 129 to
+//     avoid shared bank conflicts), K first for scores, then the same
+//     storage reused for V after the weights are fixed.
+// Online softmax math is unchanged: running max/sum rescaling per tile.
 //   p0.x = tokens, p0.y = heads, p0.z = kv_heads, p0.w = pos0,
 //   p1.x = head_dim (<= 128), p1.y = sliding window (0 = none),
 //   p1.z = kv cache row stride (kv_heads * head_dim),
@@ -661,6 +1068,7 @@ void main() {
     const float inv_scale = uintBitsToFloat(p2.x);
     const uint kv_group = heads / kv_heads;
     const uint total = p0.x * heads;
+    const uint lane = gl_LocalInvocationID.x;
 
     for (uint idx = gl_WorkGroupID.x; idx < total; idx += gl_NumWorkGroups.x) {
         const uint t = idx / heads;
@@ -670,56 +1078,72 @@ void main() {
         const uint min_pos = (window > 0u && max_pos + 1u > window) ? (max_pos + 1u - window) : 0u;
         const uint q_base = idx * head_dim;
 
-        float m_run = -1e30;
-        float s_run = 0.0;
-        for (uint d = gl_LocalInvocationID.x; d < head_dim; d += 64u) sacc[d] = 0.0;
+        for (uint d = lane; d < head_dim; d += 64u) {
+            sq[d] = qdata[q_base + d];
+            sacc[d] = 0.0;
+        }
         barrier();
 
-        // Position tiles of 64: scores → online softmax → V accumulation.
-        for (uint tile = min_pos; tile <= max_pos; tile += 64u) {
-            const uint p = tile + gl_LocalInvocationID.x;
+        float m_run = -1e30;
+        float s_run = 0.0;
+        for (uint tile = min_pos; tile <= max_pos; tile += 32u) {
+            // Stage K tile (32 positions x head_dim), coalesced.
+            for (uint i = lane; i < 32u * head_dim; i += 64u) {
+                const uint pp = i / head_dim;
+                const uint d = i - pp * head_dim;
+                const uint pos = tile + pp;
+                skv[pp * 129u + d] =
+                    (pos <= max_pos) ? kdata[pos * kv_stride + kv_h * head_dim + d] : 0.0;
+            }
+            barrier();
             float score = -1e30;
-            if (p <= max_pos) {
-                const uint k_base = p * kv_stride + kv_h * head_dim;
+            if (lane < 32u && tile + lane <= max_pos) {
                 float s = 0.0;
-                for (uint d = 0u; d < head_dim; ++d) s += qdata[q_base + d] * kdata[k_base + d];
+                for (uint d = 0u; d < head_dim; ++d) s += sq[d] * skv[lane * 129u + d];
                 score = s * inv_scale;
             }
-            sred[gl_LocalInvocationID.x] = score;
+            sred[lane] = score;
             barrier();
-            float m_tile = -1e30;
             for (uint s = 32u; s > 0u; s >>= 1u) {
-                if (gl_LocalInvocationID.x < s)
-                    sred[gl_LocalInvocationID.x] = max(sred[gl_LocalInvocationID.x],
-                                                       sred[gl_LocalInvocationID.x + s]);
+                if (lane < s)
+                    sred[lane] = max(sred[lane], sred[lane + s]);
                 barrier();
             }
-            m_tile = sred[0];
-            const float m_new = max(m_run, m_tile);
+            const float m_new = max(m_run, sred[0]);
             const float rescale = exp(m_run - m_new);
-            const float w = (p <= max_pos) ? exp(score - m_new) : 0.0;
-            barrier(); // all threads have read sred[0]; now reuse for the weights
-            sred[gl_LocalInvocationID.x] = w;
+            if (lane < 32u)
+                sred[lane] = (tile + lane <= max_pos) ? exp(score - m_new) : 0.0;
+            barrier(); // weights published; K reads of skv are done
+            // Stage V tile into the same shared storage.
+            for (uint i = lane; i < 32u * head_dim; i += 64u) {
+                const uint pp = i / head_dim;
+                const uint d = i - pp * head_dim;
+                const uint pos = tile + pp;
+                skv[pp * 129u + d] =
+                    (pos <= max_pos) ? vdata[pos * kv_stride + kv_h * head_dim + d] : 0.0;
+            }
+            barrier();
+            // sacc[d] = sacc[d]*rescale + sum_p w_p * V[p][d] (correct reduction).
+            for (uint d = lane; d < head_dim; d += 64u) {
+                float a = sacc[d] * rescale;
+                for (uint pp = 0u; pp < 32u; ++pp) a += sred[pp] * skv[pp * 129u + d];
+                sacc[d] = a;
+            }
+            barrier(); // sred/post reads done before reuse below
+            sred[lane] = (lane < 32u) ? sred[lane] : 0.0;
             barrier();
             for (uint s = 32u; s > 0u; s >>= 1u) {
-                if (gl_LocalInvocationID.x < s)
-                    sred[gl_LocalInvocationID.x] += sred[gl_LocalInvocationID.x + s];
+                if (lane < s) sred[lane] += sred[lane + s];
                 barrier();
             }
-            const float s_tile = sred[0];
-            for (uint d = gl_LocalInvocationID.x; d < head_dim; d += 64u) {
-                sacc[d] *= rescale;
-                if (p <= max_pos)
-                    sacc[d] += w * vdata[p * kv_stride + kv_h * head_dim + d];
-            }
-            s_run = s_run * rescale + s_tile;
+            s_run = s_run * rescale + sred[0];
             m_run = m_new;
-            barrier();
+            barrier(); // skv reuse on the next tile
         }
         const float inv_sum = s_run > 0.0 ? 1.0 / s_run : 0.0;
-        for (uint d = gl_LocalInvocationID.x; d < head_dim; d += 64u)
+        for (uint d = lane; d < head_dim; d += 64u)
             odata[q_base + d] = sacc[d] * inv_sum;
-        barrier(); // reuse sred/sacc on the next strided head
+        barrier(); // sq/sacc reuse on the next strided head
     }
 }
 """,
@@ -830,20 +1254,59 @@ void main() {
 }
 
 
+def _attention256(src):
+    """256-wide variant of `attention` for Qwen3.5-style head_dim=256:
+    sq/sacc grow to 256 and the K/V tile shrinks to 16 positions so the
+    shared footprint stays ~18.7 KiB (64 + 256 + 256 + 16*257 floats),
+    under the 32 KiB limit the AMD Windows driver reports on the
+    RX 9070 XT. Algorithm identical to v2 (online softmax, correct
+    V reduction); only tile/width constants change."""
+    out = src
+    out = out.replace("shared float sq[128];", "shared float sq[256];")
+    out = out.replace("shared float sacc[128];", "shared float sacc[256];")
+    out = out.replace("shared float skv[32 * 129];", "shared float skv[16 * 257];")
+    out = out.replace("tile += 32u", "tile += 16u")
+    out = out.replace("i < 32u * head_dim", "i < 16u * head_dim")
+    out = out.replace("pp * 129u", "pp * 257u")
+    out = out.replace("lane * 129u", "lane * 257u")
+    out = out.replace("lane < 32u", "lane < 16u")
+    out = out.replace("pp < 32u", "pp < 16u")
+    out = out.replace("p1.x = head_dim (<= 128)", "p1.x = head_dim (<= 256)")
+    out = out.replace("Causal GQA attention v2 (decode + prefill, 32-position tiles).",
+                      "Causal GQA attention 256-wide variant (decode + prefill, 16-position tiles).")
+    out = out.replace("32 positions x head_dim", "16 positions x head_dim")
+    return out
+
+
+HAND_OPS["attention256"] = _attention256(HAND_OPS["attention"])
+
+
 def main():
     os.makedirs(SHADERS, exist_ok=True)
     count = 0
     for tname, meta in TYPES.items():
-        # GEMV per type.
-        src = GEMV_PROLOGUE + DECODE[tname] + GEMV_MAIN
-        # f32 rows: element-aligned loads; block_dot handles 32 elements.
+        # GEMV per type (v2 element-parallel; uses the per-element decode).
+        src = GEMV_PROLOGUE + DEQUANT_PERELEM[tname] + GEMV_MAIN
         path = os.path.join(SHADERS, f"gemv_{tname}.comp")
+        with open(path, "w") as f:
+            f.write(src)
+        count += 1
+        # GEMM per type (prefill; cooperative-matrix-free tiled FMA).
+        src = GEMM_PROLOGUE + DEQUANT_PERELEM[tname] + GEMM_MAIN
+        path = os.path.join(SHADERS, f"gemm_{tname}.comp")
         with open(path, "w") as f:
             f.write(src)
         count += 1
         # Dequant per type (embedding gather).
         src = DEQUANT_PROLOGUE + DEQUANT_PERELEM[tname] + DEQUANT_MAIN
         path = os.path.join(SHADERS, f"dequant_{tname}.comp")
+        with open(path, "w") as f:
+            f.write(src)
+        count += 1
+    for tname, (scale_off, decode_src) in SDOT_DECODE.items():
+        src = SDOT_PROLOGUE + decode_src + SDOT_MAIN.replace(
+            "SCALE_OFF_PLACEHOLDER", f"{scale_off}u")
+        path = os.path.join(SHADERS, f"gemv_sdot_{tname}.comp")
         with open(path, "w") as f:
             f.write(src)
         count += 1

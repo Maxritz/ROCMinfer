@@ -24,6 +24,20 @@ struct QueueFamily {
     std::uint32_t queues = 0;
 };
 
+// Cooperative-matrix policy (ROCMINFER_VK_COOP_MATRIX):
+//   off/auto - never enable the extension for execution (see below);
+//   on       - request it; the tiled-FMA fallback still runs the quantized
+//              GEMMs today, so "on" only changes probing/logging until a
+//              cooperative-matrix kernel ships for a usable shape.
+// `auto` (the default) deliberately does NOT enable it on AMD discrete
+// GPUs: the Windows AMD driver is the "may not work" case this port is
+// built around, so the portable tiled-FMA GEMM/GEMV path is the shipping
+// prefill/decode path on e.g. the RX 9070 XT regardless of what the driver
+// advertises. A usable shape is still probed and reported so a future
+// cooperative-matrix kernel (or ROCMINFER_VK_COOP_MATRIX=on) can use it
+// when a driver proves it.
+enum class CoopMatrixPolicy { Auto, Off, On };
+
 // Everything the runtime learns about the selected physical device. Consumed
 // by DeviceFacts (core/device.h) for the startup log and by the ops layer for
 // allocation strategy.
@@ -34,12 +48,26 @@ struct PhysicalDeviceInfo {
     std::uint32_t device_id = 0;
     std::uint32_t driver_version = 0;
     std::uint32_t api_version = 0;
+    VkPhysicalDeviceType device_type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     std::uint32_t subgroup_size = 0;          // nominal subgroup size
+    VkShaderStageFlags subgroup_stages = 0;   // stages with subgroups
     VkPhysicalDeviceMemoryProperties mem{};
     std::vector<QueueFamily> compute_families;
     bool push_descriptor = false;
     std::uint32_t max_compute_shared = 0;
     std::uint32_t max_workgroup_invocations = 0;
+    std::uint32_t max_storage_buffer_range = 0; // SSBO range cap (0 = unknown)
+    VkDeviceSize max_memory_allocation_size = 0;
+    // Optional-feature probes (advertised, not necessarily enabled).
+    bool ext_shader_float16_int8 = false;
+    bool feat_shader_float16 = false;
+    bool feat_shader_int8 = false;
+    bool ext_integer_dot_product = false;
+    bool feat_integer_dot_product = false;
+    bool ext_cooperative_matrix = false;
+    bool coop_matrix_usable_shape = false; // subgroup 16x16x16 F16/F16->F32
+    CoopMatrixPolicy coop_matrix_policy = CoopMatrixPolicy::Auto;
+    std::uint32_t api_requested = 0; // version asked for at instance/device creation
     // Index of a memory type with DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT
     // (unified memory — Intel iGPU, AMD APU). -1 when none.
     int uma_type = -1;

@@ -1,0 +1,47 @@
+#version 460
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer XBuf { float xdata[]; };
+layout(std430, binding = 1) writeonly buffer QBuf { uint qdata[]; };
+layout(push_constant) uniform PC {
+    uvec4 p0; // wbase(b0) dim(b1) rows(b2) aux(b3)
+    uvec4 p1; // aux(b4) aux(b5) aux(b6) aux(b7)
+    uvec4 p2; // f0(b8) f1(b9) f2(b10) f3(b11)
+    uvec4 p3; // reserved
+};
+
+shared float sred[32];
+shared uint scode[32];
+
+// Quantize activations to per-32-element int8 blocks (scale = max|.|/127;
+// a zero block gets scale 1 and zero codes): qdata[(t*nb+b)*5] holds the
+// float scale bits, +1..+4 the signed codes packed LSB-first per byte
+// (codes 8k..8k+7 in word k). p0.y = in_dim, p0.z = blocks per token.
+// grid.x = tokens * blocks, one 32-thread workgroup per block.
+void main() {
+    const uint in_dim = p0.y;
+    const uint nb = p0.z;
+    const uint id = gl_WorkGroupID.x;
+    const uint t = id / nb;
+    const uint b = id % nb;
+    const uint lid = gl_LocalInvocationID.x;
+    const float v = xdata[t * in_dim + b * 32u + lid];
+    sred[lid] = abs(v);
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lid < s) sred[lid] = max(sred[lid], sred[lid + s]);
+        barrier();
+    }
+    const float amax = sred[0];
+    const float scale = (amax > 0.0) ? amax / 127.0 : 1.0;
+    int code = (amax > 0.0) ? int(round(v / scale)) : 0;
+    code = clamp(code, -127, 127);
+    scode[lid] = uint(code) & 0xFFu;
+    barrier();
+    const uint base = (t * nb + b) * 5u;
+    if (lid == 0u) qdata[base] = floatBitsToUint(scale);
+    if (lid < 4u) {
+        uint w = 0u;
+        for (uint k = 0u; k < 8u; ++k) w |= scode[lid * 8u + k] << (k * 8u);
+        qdata[base + 1u + lid] = w;
+    }
+}

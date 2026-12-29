@@ -687,6 +687,8 @@ inline int stored_block_elems(std::uint32_t type) {
     case 2: case 6: case 7: case 8: case 20: return 32; // Q4_0 / Q5_0 / Q5_1 / Q8_0 / IQ4_NL
     case 11: case 12: case 13: case 14: return 256;     // Q3_K / Q4_K / Q5_K / Q6_K
     case 34: case 35: return 256;                       // TQ1_0 / TQ2_0
+    case 41: case 142: case 143: case 145: return 128;  // Q1_0 / PQ2_0 / PTQ1_0 / PQ2_0M
+    case 42: case 144: return 64;                       // Q2_0 / PQ1_0
     case 39: return 32;                                // MXFP4
     default: return 0;
     }
@@ -706,6 +708,12 @@ inline int stored_block_bytes(std::uint32_t type) {
     case 20: return 18;  // IQ4_NL
     case 34: return 54;  // TQ1_0
     case 35: return 66;  // TQ2_0
+    case 41: return 18;  // Q1_0
+    case 42: return 18;  // Q2_0
+    case 142: return 34; // PQ2_0
+    case 143: return 28; // PTQ1_0
+    case 144: return 10; // PQ1_0
+    case 145: return 36; // PQ2_0M
     case 39: return 17;  // MXFP4
     default: return 0;
     }
@@ -904,13 +912,17 @@ inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float
         std::memcpy(out, blk, 4);
         return 1;
     case 34: // TQ1_0 (256 ternary weights, 54 bytes)
-        {   // Block layout: d(f16, 2 bytes) + qs[48] + qh[4] = 54 bytes.
-            // 5 trits packed per byte (base-3), interleaved: trit j maps to
-            // byte j%32 (or j%16, j%4), trit position j/32 (or j/16, j/4).
+        {   // Block layout: qs[48] + qh[4] + d(f16 at byte 52) = 54 bytes
+            // (ggml-common.h block_tq1_0). Base-3 trits with the x256/243
+            // rescaled byte packing (gguf-py TQ1_0): the stored byte is
+            // floor(packed*256/243), so digit extraction is the multiply
+            // trick (((byte * 3^pos) & 0xFF) * 3) >> 8, NOT division.
+            // Interleave: trit j maps to byte j%32 (pos j/32), then
+            // 32+(j-160)%16 (pos (j-160)/16), then qh[(j-240)%4] (pos (j-240)/4).
             static constexpr int pow3[5] = {1, 3, 9, 27, 81};
-            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
-            const std::uint8_t* qs = blk + 2;   // 48 bytes (first 32 + next 16)
-            const std::uint8_t* qh = blk + 50;  // 4 bytes (last 16 trits)
+            const float d = fp16_to_f32(std::uint16_t(blk[52] | (blk[53] << 8)));
+            const std::uint8_t* qs = blk;       // 48 bytes (32 + 16)
+            const std::uint8_t* qh = blk + 48;  // 4 bytes (last 16 trits)
             for (int j = 0; j < 256; ++j) {
                 int byte_val, trit_pos;
                 if (j < 160) {
@@ -925,17 +937,18 @@ inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float
                     trit_pos = jj / 4;
                     byte_val = qh[jj % 4];
                 }
-                const int trit = (byte_val / pow3[trit_pos]) % 3;
+                const int trit = (((byte_val * pow3[trit_pos]) & 0xFF) * 3) >> 8;
                 out[j] = d * float(trit - 1); // {0,1,2} → {-1,0,+1}
             }
         }
         return 256;
     case 35: // TQ2_0 (256 ternary weights, 66 bytes)
-        {   // Block layout: d(f16, 2 bytes) + qs[64] = 66 bytes.
+        {   // Block layout: qs[64] + d(f16 at byte 64) = 66 bytes
+            // (ggml-common.h block_tq2_0; the scale is last, not first).
             // 2 bits per trit, 4 per byte, interleaved: trit j maps to
             // byte chunk*32 + j%32, shift 2*(j%128/32).
-            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
-            const std::uint8_t* qs = blk + 2;  // 64 bytes
+            const float d = fp16_to_f32(std::uint16_t(blk[64] | (blk[65] << 8)));
+            const std::uint8_t* qs = blk;  // 64 bytes (scale is last)
             for (int j = 0; j < 256; ++j) {
                 const int chunk  = j / 128;
                 const int within = j % 128;
@@ -946,6 +959,66 @@ inline int dequant_block_host(std::uint32_t type, const std::uint8_t* blk, float
             }
         }
         return 256;
+    case 41: // Q1_0 (128 sign bits, 18 bytes): [d f16][qs 16 bytes]
+    case 144: // PQ1_0 (64 sign bits, 10 bytes): same codec at group 64
+        {   // One sign bit per weight, LSB first; bit=1 -> +d, bit=0 -> -d.
+            const int n = (type == 41) ? 128 : 64;
+            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const std::uint8_t* qs = blk + 2;
+            for (int j = 0; j < n; ++j)
+                out[j] = ((qs[j >> 3] >> (j & 7)) & 1) ? d : -d;
+            return n;
+        }
+    case 42: // Q2_0 (64 values, 18 bytes): [d f16][qs 16 bytes, 2 bits/elem]
+    case 142: // PQ2_0 (128 values, 34 bytes): same codec at group 128
+        {   // Element j: byte qs[j/4], code at shift 2*(j%4); value d*(code-1),
+            // i.e. codes {0,1,2,3} -> {-1,0,1,2}*d (fork ggml_vec_dot_*_generic).
+            const int n = (type == 42) ? 64 : 128;
+            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const std::uint8_t* qs = blk + 2;
+            for (int j = 0; j < n; ++j) {
+                const int code = (qs[j >> 2] >> (2 * (j & 3))) & 3;
+                out[j] = float(code - 1) * d;
+            }
+            return n;
+        }
+    case 145: // PQ2_0M (128 values, 36 bytes): [d f16][m f16][qs 32 bytes]
+        {   // Min/max range variant (fork: KV-cache use): value = m + code*d
+            // with raw codes {0,1,2,3} spanning [min, max].
+            const float d = fp16_to_f32(std::uint16_t(blk[0] | (blk[1] << 8)));
+            const float m = fp16_to_f32(std::uint16_t(blk[2] | (blk[3] << 8)));
+            const std::uint8_t* qs = blk + 4;
+            for (int j = 0; j < 128; ++j) {
+                const int code = (qs[j >> 2] >> (2 * (j & 3))) & 3;
+                out[j] = m + float(code) * d;
+            }
+            return 128;
+        }
+    case 143: // PTQ1_0 (128 ternary values, 28 bytes): [qs 24][qh 2][d f16 @26]
+        {   // Group-128 sibling of TQ1_0 (same rescaled base-3 packing).
+            // Stages: elems 0..79 from qs[0..15] (pos e/16), 80..119 from
+            // qs[16..23] (pos (e-80)/8), 120..127 from qh[0..1] (pos (e-120)/2).
+            static constexpr int pow3[5] = {1, 3, 9, 27, 81};
+            const float d = fp16_to_f32(std::uint16_t(blk[26] | (blk[27] << 8)));
+            for (int j = 0; j < 128; ++j) {
+                int byte_val, trit_pos;
+                if (j < 80) {
+                    trit_pos = j / 16;
+                    byte_val = blk[j % 16];
+                } else if (j < 120) {
+                    const int jj = j - 80;
+                    trit_pos = jj / 8;
+                    byte_val = blk[16 + (jj % 8)];
+                } else {
+                    const int jj = j - 120;
+                    trit_pos = jj / 2;
+                    byte_val = blk[24 + (jj % 2)];
+                }
+                const int trit = (((byte_val * pow3[trit_pos]) & 0xFF) * 3) >> 8;
+                out[j] = d * float(trit - 1); // {0,1,2} → {-1,0,+1}
+            }
+            return 128;
+        }
     default:
         // For unsupported types, zero-fill (caller should check return).
         return 0;

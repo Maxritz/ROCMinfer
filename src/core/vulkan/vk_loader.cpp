@@ -77,6 +77,10 @@ bool load_loader(Funcs& f, std::string& err) {
     LOAD_I(EnumerateDeviceExtensionProperties);
     LOAD_I(CreateDevice);
     LOAD_I(DestroyInstance);
+    // Optional core-1.1 entry point: tolerated when absent (a 1.1 ICD must
+    // expose it, but we would rather probe nothing than fail to start).
+    f.GetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        f.GetInstanceProcAddr(VK_NULL_HANDLE, "vkGetPhysicalDeviceFeatures2"));
 #undef LOAD_I
     return true;
 }

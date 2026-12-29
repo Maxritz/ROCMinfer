@@ -43,9 +43,14 @@ verified with identical greedy token IDs before merging.
   pinned buffer, overlapping H2D copies with compute.
 - **CPU fallback** — `ROCMINFER_CPU_BACKEND=1` runs the full engine on Zen3 AVX2
   with the same quant formats and dequant kernels. No GPU required.
-- **Vulkan backend** — `ROCMINFER_VULKAN_BACKEND=1` runs the dense family on any
-  Vulkan 1.1+ compute device with unified memory (Intel Arc iGPUs included) via
-  SPIR-V compute shaders; no Vulkan SDK needed at build time.
+- **Vulkan backend** — `ROCMINFER_VULKAN_BACKEND=1` runs the dense and
+  qwen35 (incl. Prism Bonsai) families on any Vulkan 1.1+ compute device
+  via SPIR-V compute shaders — discrete GPUs (RX 9070 XT/RDNA4 on
+  Windows, Vulkan 1.3/1.4, weights in VRAM) and unified-memory devices
+  (Intel Arc iGPUs) alike. Cooperative matrix is probed but never
+  required (it crashes in the AMD Windows driver): prefill uses a
+  tiled-FMA GEMM and decode an integer-dot (DP4A/SDOT4) GEMV with an
+  exact float-GEMV fallback. No Vulkan SDK needed at build time.
 - **Bit-exact greedy decode** — token IDs are deterministic for a given prompt +
   seed. Every optimization is verified against the unoptimized baseline before
   merge.
@@ -459,25 +464,32 @@ $env:ROCMINFER_CPU_BACKEND = "1"
 Runs the full engine on Zen3 AVX2 with the same quant formats. No GPU required.
 The CPU path uses `dot_stored_row` (AVX2 DP4A-equivalent) for Q8_0 matmul.
 
-#### Vulkan mode (Intel Arc iGPU & friends)
+#### Vulkan mode (RX 9070 XT Windows, Intel Arc iGPU & friends)
 
 ```powershell
 $env:ROCMINFER_VULKAN_BACKEND = "1"
 .\build\rocminfer_run.exe 'model.gguf' 'prompt' --tokens 32
 ```
 
-Runs the dense family (llama, qwen2, bitnet, muse-glimmer) on a Vulkan 1.1+
-compute device through SPIR-V kernels (dequant+GEMV for Q4_0/Q5_0/Q5_1/Q8_0,
-Q3_K/Q4_K/Q5_K/Q6_K, IQ4_NL, MXFP4, F16/BF16/F32; RMSNorm, RoPE, GQA attention
-with sliding window, FFN activations, logits). Requires a unified-memory
-device (a `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT` heap — Intel Arc iGPUs,
-APUs); on Windows that is Intel's bundled Vulkan driver, on Linux Mesa ANV.
-The loader is resolved dynamically (`vulkan-1.dll` / `libvulkan.so.1`), so no
-Vulkan SDK is needed to build. Everything is submitted synchronously per op
-in v1; MoE experts, unpinned tensors, and tensors over 128 MiB fall back to
-the host kernels over the mapped buffers. `ROCMINFER_VK_DEVICE=<n>` selects
-among usable devices (default: largest device-local heap). See
-`VULKAN_BACKEND.md`.
+Runs the dense family (llama, qwen2, bitnet, muse-glimmer) and qwen35
+(incl. Prism Bonsai, see `BONSAI.md`) on a Vulkan 1.1+ compute device
+through SPIR-V kernels: tiled-FMA GEMM for prefill + integer-dot
+(DP4A/SDOT4) GEMV for decode with float-GEMV fallback
+(Q4_0/Q5_0/Q5_1/Q8_0, Q3_K/Q4_K/Q5_K/Q6_K, IQ4_NL, MXFP4, F16/BF16/F32
+and the Bonsai/ternary TQ1_0, TQ2_0, Q1_0, PQ1_0, Q2_0, PQ2_0, PQ2_0M,
+PTQ1_0; RMSNorm, RoPE, GQA attention with sliding window up to
+head_dim 256, FFN activations, logits), batched into one submit per
+chunk. qwen35's GDN scan and Hadamard rotations run on the host over
+mapped buffers (exact mirrors of the HIP kernels).
+Targets discrete GPUs (9070 XT: weights in VRAM, activations BAR-mapped)
+and unified-memory devices (Intel Arc iGPUs/APUs) — cooperative matrix is
+probed and logged but not required (and crashes on the AMD Windows
+driver; SDOT4 is the decode path there). The loader is resolved
+dynamically (`vulkan-1.dll` / `libvulkan.so.1`), so no Vulkan SDK is
+needed to build. MoE experts, unpinned tensors, and tensors over the
+device SSBO range fall back to the host kernels.
+`ROCMINFER_VK_DEVICE=<n>` selects among usable devices (default:
+largest device-local heap). See `VULKAN_BACKEND.md`.
 
 ### Key environment variables
 
@@ -501,7 +513,7 @@ The engine exposes **236 opt-in environment variables**. All default to off (0)
 | `ROCMINFER_RDNA2_A8_DECODE` | Quant | Int8 decode GEMV |
 | `ROCMINFER_RDNA2_COPY_STREAM` | Transfer | Dedicated async copy stream |
 | `ROCMINFER_CPU_BACKEND` | Backend | CPU fallback (AVX2) |
-| `ROCMINFER_VULKAN_BACKEND` | Backend | Vulkan compute backend (dense family, UMA devices) |
+| `ROCMINFER_VULKAN_BACKEND` | Backend | Vulkan compute backend (dense + qwen35 families; discrete + UMA) |
 | `ROCMINFER_VK_DEVICE` | Backend | Index of the Vulkan device to use |
 
 **Diagnostic knobs:**

@@ -36,6 +36,7 @@ constexpr TypeInfo kTypes[] = {
     {GgmlType::TQ1_0, "TQ1_0", 256, 54, true},
     {GgmlType::TQ2_0, "TQ2_0", 256, 66, true},
     {GgmlType::NVFP4, "NVFP4", 64, 36, true},
+    {GgmlType::Q1_0, "Q1_0", 128, 18, true},
     {GgmlType::Q2_0, "Q2_0", 64, 18, true},
     {GgmlType::Q4_0_ROCMFP4, "Q4_0_ROCMFP4", 32, 18, true},
     {GgmlType::Q4_0_ROCMFP4_FAST, "Q4_0_ROCMFP4_FAST", 32, 17, true},
@@ -48,6 +49,8 @@ constexpr TypeInfo kTypes[] = {
     {GgmlType::IQ2_XS_128, "IQ2_XS_128", 128, 38, true},
     {GgmlType::PQ2_0, "PQ2_0", 128, 34, true},
     {GgmlType::PTQ1_0, "PTQ1_0", 128, 28, true},
+    {GgmlType::PQ1_0, "PQ1_0", 64, 10, true},
+    {GgmlType::PQ2_0M, "PQ2_0M", 128, 36, true},
     {GgmlType::Q4_K_NATIVE, "Q4_K_NATIVE", 256, 148, true},
 };
 

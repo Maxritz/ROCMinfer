@@ -1,5 +1,6 @@
 #include "core/vulkan/vk_runtime.h"
 
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -38,10 +39,36 @@ Runtime::Runtime() {
     facts_.driver_version = info.driver_version;
     facts_.subgroup_size = info.subgroup_size;
     facts_.unified_memory = info.uma_type >= 0;
+    facts_.discrete = info.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     facts_.local_heap_bytes = info.local_heap_bytes;
     facts_.allocator_mode = facts_.unified_memory
                                 ? "uma (device-local host-visible)"
-                                : "discrete (device-local + staged transfers)";
+                                : "discrete (device-local weights + mapped activations)";
+    facts_.api_requested = info.api_requested;
+    facts_.max_storage_buffer_range = info.max_storage_buffer_range;
+    facts_.max_memory_allocation_size = info.max_memory_allocation_size;
+    facts_.max_workgroup_invocations = info.max_workgroup_invocations;
+    facts_.max_compute_shared = info.max_compute_shared;
+    facts_.feat_shader_float16 = info.feat_shader_float16;
+    facts_.feat_shader_int8 = info.feat_shader_int8;
+    facts_.feat_integer_dot_product = info.feat_integer_dot_product;
+    facts_.ext_cooperative_matrix = info.ext_cooperative_matrix;
+    facts_.coop_matrix_usable_shape = info.coop_matrix_usable_shape;
+    facts_.coop_matrix_policy = static_cast<int>(info.coop_matrix_policy);
+    std::fprintf(stderr,
+                 "[rocminfer-vk] %s | api %u.%u.%u (requested %u.%u) driver %u | "
+                 "subgroup %u | %s | local heap %llu MiB | coop_matrix %s -> %s\n",
+                 facts_.device_name.c_str(), VK_VERSION_MAJOR(info.api_version),
+                 VK_VERSION_MINOR(info.api_version), VK_VERSION_PATCH(info.api_version),
+                 VK_VERSION_MAJOR(info.api_requested), VK_VERSION_MINOR(info.api_requested),
+                 info.driver_version, info.subgroup_size,
+                 facts_.discrete ? "discrete" : (facts_.unified_memory ? "UMA" : "other"),
+                 static_cast<unsigned long long>(info.local_heap_bytes >> 20),
+                 info.ext_cooperative_matrix
+                     ? (info.coop_matrix_usable_shape ? "advertised, 16x16x16 F16 shape present"
+                                                      : "advertised, no usable shape")
+                     : "not advertised",
+                 "tiled-FMA GEMM/GEMV fallback (prefill/decode)");
 
     // Persistent staging window for transfers on non-UMA devices.
     staging_ = Buffer(alloc_.get(), alloc_->allocate(kStagingBytes, false, "vk_staging"));

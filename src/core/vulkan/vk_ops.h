@@ -27,13 +27,17 @@ struct QuantInfo {
     const char* suffix = nullptr; // shader name infix, e.g. "q4_0"
     std::uint32_t block_elems = 0;
     std::uint32_t block_bytes = 0;
+    // True when the type also has an integer-dot (DP4A/sdot4) GEMV shader
+    // (gemv_sdot_<suffix>) for the decode path; see op_linear.
+    bool sdot = false;
 };
 
 // Looks up shader info for a GGML stored type id (the same ids used by
 // ops/ggml_host.h: 0=F32, 1=F16, 2=Q4_0, 6=Q5_0, 7=Q5_1, 8=Q8_0, 11=Q3_K,
-// 12=Q4_K, 13=Q5_K, 14=Q6_K, 20=IQ4_NL, 30=BF16, 39=MXFP4). Returns false for
-// types without a shader (TQ1_0/TQ2_0 and anything else) — callers fall back
-// to the host kernels in ggml_host.h.
+// 12=Q4_K, 13=Q5_K, 14=Q6_K, 20=IQ4_NL, 30=BF16, 34=TQ1_0, 35=TQ2_0,
+// 39=MXFP4, 41=Q1_0, 42=Q2_0, 142=PQ2_0, 143=PTQ1_0, 144=PQ1_0,
+// 145=PQ2_0M). Returns false for types without a shader — callers fall
+// back to the host kernels in ggml_host.h.
 [[nodiscard]] bool vk_quant_info(std::uint32_t ggml_type, QuantInfo& out);
 
 // Stored bytes of one weight row of `in_dim` columns; 0 when unsupported or
@@ -42,15 +46,43 @@ struct QuantInfo {
 
 [[nodiscard]] std::uint32_t fbits(float f) noexcept;
 
-// y[t][r] = dot(W[r], x[t]) for t tokens. W is bound at `w_byte_off`.
-void op_gemv(Runtime& rt, const QuantInfo& qi, const Buffer& w, std::uint32_t w_byte_off,
+// y[t][r] = dot(W[r], x[t]) for t tokens. W is bound at `w_byte_off`
+// (64-bit: a discrete-GPU weight pool easily exceeds 4 GiB; the binding
+// offset carries the high bits, shaders index relative to it).
+// y_stride: float row stride of the output (0 = compact `rows`). Nonzero
+// values write y[t * y_stride + r] relative to y_float_off — needed for
+// fused multi-projection buffers (e.g. Qwen3.5 GDN qkvz [q|k|v|z] slices).
+void op_gemv(Runtime& rt, const QuantInfo& qi, const Buffer& w, std::uint64_t w_byte_off,
              std::uint32_t rows, std::uint32_t in_dim, std::uint32_t row_stride_bytes,
              const Buffer& x, std::uint32_t x_float_off, std::uint32_t tokens, const Buffer& y,
-             std::uint32_t y_float_off);
+             std::uint32_t y_float_off, std::uint32_t y_stride = 0);
+
+// Tiled GEMM (prefill): same math as op_gemv, but weights are dequantized
+// into a shared tile once per (row-block x K-block) and reused across a
+// 32-token block, instead of being re-read from VRAM per token. This is
+// the cooperative-matrix-free prefill path (portable FMA on a dequantized
+// shared tile); it needs no optional extension. Returns false when the
+// device cannot run it (workgroup size) so callers fall back to GEMV.
+bool op_gemm(Runtime& rt, const QuantInfo& qi, const Buffer& w, std::uint64_t w_byte_off,
+             std::uint32_t rows, std::uint32_t in_dim, std::uint32_t row_stride_bytes,
+             const Buffer& x, std::uint32_t x_float_off, std::uint32_t tokens, const Buffer& y,
+             std::uint32_t y_float_off, std::uint32_t y_stride = 0);
+
+// Linear dispatcher: GEMM for prefill-sized token counts; for decode,
+// the integer-dot (DP4A) GEMV when the device exposes
+// shaderIntegerDotProduct and the type has an sdot shader (activations
+// int8-quantized per 32 elements by act_q8_0), else the float GEMV.
+// ROCMINFER_VK_SDOT=0 forces the float path (bit-exact vs host).
+// Threshold defaults to 8 tokens (ROCMINFER_VK_GEMM_MIN_TOKENS, 0 = always
+// GEMV); ROCMINFER_VK_PREFILL_GEMM=0 also forces GEMV.
+void op_linear(Runtime& rt, const QuantInfo& qi, const Buffer& w, std::uint64_t w_byte_off,
+               std::uint32_t rows, std::uint32_t in_dim, std::uint32_t row_stride_bytes,
+               const Buffer& x, std::uint32_t x_float_off, std::uint32_t tokens, const Buffer& y,
+               std::uint32_t y_float_off, std::uint32_t y_stride = 0);
 
 // Dequantizes ONE stored row (at w_byte_off) into y[y_float_off .. +elems).
 // Used for embedding gathers (one dispatch per token).
-void op_dequant_one(Runtime& rt, const QuantInfo& qi, const Buffer& w, std::uint32_t w_byte_off,
+void op_dequant_one(Runtime& rt, const QuantInfo& qi, const Buffer& w, std::uint64_t w_byte_off,
                     std::uint32_t elems, std::uint32_t row_stride_bytes, const Buffer& y,
                     std::uint32_t y_float_off);
 
@@ -79,6 +111,8 @@ void op_scatter_kv(Runtime& rt, const Buffer& src, std::uint32_t src_float_off,
 
 // Causal GQA attention with optional sliding window (0 = full history).
 // q/out are [tokens][heads][head_dim]; kc/vc are [ctx][kv_heads][head_dim].
+// head_dim <= 128 uses the 32-position-tile shader; 129..256 uses the
+// 16-position-tile `attention256` (~18.7 KiB shared).
 void op_attention(Runtime& rt, const Buffer& q, std::uint32_t q_float_off, const Buffer& kc,
                   const Buffer& vc, const Buffer& out, std::uint32_t out_float_off,
                   std::uint32_t tokens, std::uint32_t heads, std::uint32_t kv_heads,
