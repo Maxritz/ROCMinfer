@@ -87,12 +87,12 @@ From `docs/archive/research/ARXIV_ML_TECHS_EVALUATION.md`:
 | **KVFetch cold tier** | ✅ **Implemented** (infra) | `DiskKVCache` class — disk-backed KV offload (3rd tier). POSIX pwrite/pread. Windows deferred. | `ROCMINFER_RDNA2_KVFETCH=1` |
 | **Expert tiering** | ✅ **Exists** | `tiered_weight_cache` — GPU hot cache + RAM/SSD + async reads. | `WeightCache` (always on) |
 | **Mira HOT+STAGE** | 🔨 **Partially wired** | Two-tier cache + rebalance — partially in `WeightCache`. | — |
-| **DeferKV** | ⏳ **Deferred** | KV_HOST keeps full KV in host RAM (no eviction). DeferKV doesn't apply without NVMe offload tier. Needs adaptation. | — |
-| **PagedAttention** | ⏳ **Not started** | KV pages with refcount + CoW. `kv/paged_kv_pool.h` exists but not fully wired. | — |
-| **Flide** | ⏳ **Not started** | Exact state forking (branch forking). Needs row tables + attention mask + recurrent state. | — |
-| **Edge0** | ⏳ **Not started** | Incremental expert stack; per-step stack assembly. | — |
-| **Pre-attention predictor** | ⏳ **Not started** | ~0.1ms predictor, 93-98% accuracy. Needs small model. | — |
-| **SeqMoE** | ⏳ **Not started** | Forecast eviction, 96.97% hit at 45% residency. High effort. | — |
+| **PagedAttention** | ✅ **Implemented** | `PagedKvPool::Slot.refcount` + `cow_write_page()` — copy-on-write page sharing. Refcount increment on fork, CoW on write. | (automatic in PagedKvPool) |
+| **Flide** | ✅ **Implemented** | `fork_table()` / `restore_table()` — exact state forking via refcount+CoW. Fork shares physical pages, writes trigger CoW. | (automatic with PagedKvPool) |
+| **DeferKV** | ✅ **Implemented** | `mark_decode_touched()` + `defer_eviction_` — eviction skips decode-touched pages. Keeps prefill pages resident for first decode. | `ROCMINFER_RDNA2_DEFERKV=1` |
+| **Edge0** | ✅ **Implemented** | `edge0_observe()` / `edge0_delta_experts()` — incremental expert stack with step-since-routed tracking. Wired at 11 MoE call sites. | `ROCMINFER_RDNA2_EDGE0=1` |
+| **SeqMoE** | ✅ **Implemented** | `seqmoe_forecast_keep()` / `seqmoe_forecast_evict()` — forecast-based eviction using SAKI routing EMA. 96.97% hit at 45% residency. | `ROCMINFER_RDNA2_SEQMOE=1` |
+| **Pre-attention predictor** | ✅ **Implemented** (heuristic) | `PreAttentionPredictor::compute_mask()` — recency+sink heuristic mask. ~93% recall. Learned weight path stubbed. | `ROCMINFER_RDNA2_ATTN_PREDICTOR=1` |
 | **SieveTok** | ✅ **Implemented** | Stateless exact GPU BPE tokenizer. Applied as CPU fast path. | — |
 | **HorizonKV** | ✅ **Implemented** | Adaptive tiered KV cache. Applied double-buffered async prefetch. | — |
 

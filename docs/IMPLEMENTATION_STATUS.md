@@ -72,12 +72,12 @@ decode wall time), not kernel speed.
 | **N-gram expert prefetch** | ✅ Implemented | PR #1 | `ROCMINFER_RDNA2_MOE_PREFETCH=1` |
 | **Mira HOT+STAGE** | ✅ Partially wired | PR #2 | `ROCMINFER_RDNA2_HOT_SET=K` |
 | **Expert tiering** | ✅ Exists | — | `WeightCache` (always on) |
-| **DeferKV** | ⏳ Deferred | — | Needs NVMe offload adaptation |
-| **PagedAttention** | ⏳ Not started | — | `kv/paged_kv_pool.h` exists |
-| **Flide** | ⏳ Not started | — | Exact state forking |
-| **Edge0** | ⏳ Not started | — | Incremental expert stack |
-| **Pre-attention predictor** | ⏳ Not started | — | Needs small model |
-| **SeqMoE** | ⏳ Not started | — | Forecast eviction |
+| **DeferKV** | ✅ Implemented | commit `951cbe1` | `ROCMINFER_RDNA2_DEFERKV=1` |
+| **PagedAttention** | ✅ Implemented | commit `951cbe1` | PagedKvPool CoW (automatic) |
+| **Flide** | ✅ Implemented | commit `951cbe1` | PagedKvPool fork_table/restore_table |
+| **Edge0** | ✅ Implemented | commit `951cbe1` | `ROCMINFER_RDNA2_EDGE0=1` |
+| **Pre-attention predictor** | ✅ Implemented (heuristic) | commit `951cbe1` | `ROCMINFER_RDNA2_ATTN_PREDICTOR=1` |
+| **SeqMoE** | ✅ Implemented | commit `951cbe1` | `ROCMINFER_RDNA2_SEQMOE=1` |
 | **Continuous batching** | ⏳ Not started | — | Multi-slot serving |
 | **Fused mega-kernel MoE** | ⏳ Not started | — | MonoMoE-style |
 
@@ -101,9 +101,9 @@ decode wall time), not kernel speed.
 |---|---|---|---|
 | 6 | V_DOT2_F32_F16 in MLA attention | 1.5-2× attention | High (parity) |
 | 7 | V_PK_FMA_F16 for elementwise | 1.2× | Medium (contract boundary care) |
-| 8 | PagedAttention (KV pages + CoW) | Multi-sequence | Medium-high |
-| 9 | Flide (exact state forking) | Branch prediction | Medium-high |
-| 10 | Pre-attention predictor | Sparsity | Medium-high |
+| 8 | ~~PagedAttention (KV pages + CoW)~~ | ✅ Done | — |
+| 9 | ~~Flide (exact state forking)~~ | ✅ Done | — |
+| 10 | ~~Pre-attention predictor~~ | ✅ Done (heuristic) | — |
 
 ### Tier 3 — Family-specific
 
@@ -144,6 +144,8 @@ Key milestones from `docs/archive/RDNA2_OPTIMIZATION_WORKLOG.md` (2516 lines):
 | #7 | `bbd18b8` | 4 research docs | 🔄 Open |
 | #7 | `e7b5368` | Trellis MoE optimization (memset elimination + deterministic reduce) | 🔄 Open |
 | #7 | `d5ed6f8` | FATE + SAKI + KVFetch + expanded bench harness | 🔄 Open |
+| #7 | `5fa1bc8` | Consolidate 33+ MD files into 5 clean docs | 🔄 Open |
+| #7 | `951cbe1` | PagedAttention CoW + Flide + DeferKV + Edge0 + SeqMoE + pre-attention predictor | 🔄 Open |
 
 ---
 
