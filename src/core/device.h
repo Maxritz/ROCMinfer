@@ -127,15 +127,20 @@ public:
     PinnedBuffer(const PinnedBuffer&) = delete;
     PinnedBuffer& operator=(const PinnedBuffer&) = delete;
     static PinnedBuffer allocate(std::size_t bytes, unsigned flags = 0);
+    /// Pageable host buffer for bounded host-tier caches: no hipHostMalloc pin cost,
+    /// valid as a hipMemcpyAsync source (the runtime stages pageable copies internally).
+    static PinnedBuffer allocate_pageable(std::size_t bytes, std::size_t alignment = 64);
     void release();
     [[nodiscard]] void* data() const noexcept { return ptr_; }
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
     [[nodiscard]] void* device_pointer() const noexcept { return device_ptr_; }
+    [[nodiscard]] bool pageable() const noexcept { return pageable_; }
 private:
     void* ptr_ = nullptr;
     void* device_ptr_ = nullptr;
     std::size_t bytes_ = 0;
     bool mapped_ = false;
+    bool pageable_ = false;
 };
 
 void memcpy_h2d(void* dst, const void* src, std::size_t bytes, hipStream_t stream, bool async);

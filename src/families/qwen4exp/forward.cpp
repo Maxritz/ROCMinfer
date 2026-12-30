@@ -999,7 +999,12 @@ void GenericRuntime::Impl::init_qwen4() {
         cache->set_dynamic_reserve(c.top_k);
         cache->configure_experts(specs, loaded_profile_ ? &*loaded_profile_ : nullptr,
                                  loaded_decode_profile_ ? &*loaded_decode_profile_ : nullptr);
-        q4_vram_prefetch = std::getenv("ROCMINFER_RDNA2_VRAM_PREFETCH") != nullptr;
+        // Speculative VRAM prefetch (cross-layer predictor) default ON as of 2026-12-31:
+        // with ReBAR zero-copy serving + the staging-window fix, the old 14-25% regression
+        // (copy-stream contention) inverted — measured decode 18.3 -> 25.0 tok/s and
+        // prefill 121.7 -> 179.1 tok/s on Qwen4-35B at --vram-mib 4096. ROCMINFER_RDNA2_NO_VRAM_PREFETCH=1
+        // restores the old off-by-default behavior.
+        q4_vram_prefetch = std::getenv("ROCMINFER_RDNA2_NO_VRAM_PREFETCH") == nullptr;
         if (q4_vram_prefetch) {
             q4_pred_counts.assign(
                 static_cast<std::size_t>(std::max(0, c.layers - 1)) *

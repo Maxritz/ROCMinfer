@@ -770,3 +770,157 @@ identified and corrected a policy-test tripwire by using Clang's HIP-neutral
 `--offload-device-only` spelling. Prefill remains below the supplied baseline
 and target. Details and raw trace are in
 [`SHERLOCK_TRACE_Q8_PREFILL.md`](SHERLOCK_TRACE_Q8_PREFILL.md).
+
+## 2026-12-30 session: device-routed MoE parity + decode speedup
+
+### Change
+un_grouped_moe_device_resident (gguf_runtime_impl.h) no longer falls back to the
+host-routed path when the A8 dot4 policy is active. It now quantizes activations
+with the same quantize_x_i8_f32 kernels and passes MoeGroupedExecutor::I8Input
+to the gate/up and down launches, matching the host path's numeric contract.
+Gated by ROCMINFER_RDNA2_DEV_ROUTE=1 (unsafe/dev path; kill switch
+ROCMINFER_RDNA2_NO_DEV_ROUTE). Default (safe) path is unchanged.
+
+### Measured (Qwen3.5-35B-A3B-UD-Q4_K_XL, RX 6700 XT, warm, identical seeds)
+| Workload | Safe | DEV_ROUTE | Delta |
+|---|---:|---:|---:|
+| tg16 decode | 28.91 tok/s | 38.96 tok/s | +34.8% |
+| tg64 decode | 29.07 tok/s | 46.13 tok/s | +58.7% |
+| tg64 prefill | 354.2 tok/s | 363.2 tok/s | +2.5% |
+
+Route readback syncs during decode: 1280 -> 0 (the 0.64 ms/layer
+attention->router->D2H chain is gone; only prefill chunks sync).
+FATE prefetch waste: 21560 launched / 3555 consumed -> 5254 / 2257.
+
+### Parity / coherence evidence
+- Greedy IDs identical safe vs DEV_ROUTE on 8 seed batches (1,2,3,5,7,11,13,17), tg16.
+- Env combinations coherent: DEV_ROUTE with TIERED_ASYNC_READ=0, PREFETCH_THREADS=4,
+  COPY_STREAM=1, FATE off — all outputs identical to safe reference.
+- 28/28 CTest pass after the change; build clean (0 warnings).
+
+### Measured context for this session's other findings
+- H2D bandwidth microbench (tools/bench_h2d.cpp): 28.27 GB/s sustained pinned
+  copy, 28.2 GB/s in 16-copy bursts. Earlier trace-derived "10 GB/s PCIe cap"
+  was pump serialization, not link capacity.
+- Warm p512 prefill scaling with VRAM expert slots: 512.9 (9000 MiB) -> 829.5
+  (11500) -> 903.2 tok/s (12700, all 10240 experts resident).
+- Auto VRAM budget: ROCMINFER_RDNA2_VRAM_RESERVE_MIB=1024 gives 5486 expert
+  slots (681.3 tok/s warm) vs 4980 slots (552.9 tok/s) at the 2048 default.
+- Copy stream A/B: cold (disk-bound) it is a net loss (169 vs 173 tok/s); warm
+  it is neutral (means 911 vs 909 tok/s, run-to-run variance +-13%).
+
+## 2026-12-30 (later): device-routed MoE PREFILL for qwen35moe (windowed, default-on with decode)
+
+Change: qwen35moe prefill (T > 8) now runs the qwen4exp windowed device-MoE pattern
+(src/runtime/gguf_runtime_impl.h, qwen35 MoE block after the decode gate): per layer only the
+1 KB expert histogram crosses D2H; routes stay on the GPU; the active set is windowed by
+residency quota (resident-first, then protected, then descending count) and each window runs
+run_grouped_moe_device's grouped_routes branch with add_reduce into ffn_out. Falls back to the
+unchanged host path if any window cannot be staged. Shares the dev_route_enabled gate
+(ROCMINFER_RDNA2_NO_DEV_ROUTE / ROCMINFER_RDNA2_DEV_ROUTE=0 kill switches).
+
+Evidence (Qwen3.5-35B MXFP4, warm p512 ctx2048, frozen adaptive profile for A/B):
+- prefill 1184.7 / 1197.8 tok/s (dev) vs 958.1 / 961.4 (host kill-switch): +24%, past the
+  900-1010 band for the first time.
+- trace audit-devprefill-p512.jsonl: D2H 82 ops / 80 KiB total (was route_readback_wait
+  n=80 = 1946 ms); H2D 10.09 GiB (was ~13 GB); route_readback_wait op eliminated.
+- Coherence: 3/3 frozen-profile parity dev vs host on real 256/512-token prompts
+  (12700 + 9000 MiB): identical greedy IDs.
+- Known pre-existing issue (NOT this change): seeds 13,17 (2-token prompt) diverges dev vs
+  host decode on a borderline argmax depending on profile state; T=2 never enters the prefill
+  block. Filed for the decode borderline-argmax investigation.
+- Build clean 0 warnings; 28/28 ctest.
+
+## 2026-12-30 (evening): host-tier reuse investigation — tiered cache A/B, profile freeze, instrumentation
+
+New instrumentation: ROCMINFER_PROFILE_RO=1 freezes the adaptive routing profile (no mdbx
+rewrite, no generation bump, pin set stable between warmup and bench). [tiered-final] line
+dumps TieredWeightCache stats (vram hits/misses, host evictions, evict-skip reasons, h2d ops).
+
+Findings (Qwen3.6-35B Q4_K_L, warm p512, 32 GB RAM box):
+- Profile freeze does NOT fix the churn: host_misses ~6617 with and without. The re-reads
+  are not profile churn; they are structural (legacy host tier per-layer slabs + full-layer
+  active sets each pass).
+- Legacy cache is NOT tiered (tiered_moe=0): TieredWeightCache is env-gated off
+  (ROCMINFER_RDNA2_TIERED_MOE=1) due to an old layer-1 parity note. Re-tested parity now:
+  greedy output MATCHES default on tg16. Tiered path is coherent.
+- Tiered A/B at equal budget (11000 vram / 12000 host): prefill 333.9 vs legacy 362.7
+  (tiered LOSES ~8%), decode tg64 37.02 vs 38.21 (parity within noise). Tiered's epoch
+  protection works (evict_skips_epoch=3887, evictions only 675) and vram_hits 4190 vs 4913
+  legacy at same slots — but its synchronous h2d from host + smaller effective VRAM loses.
+- Tiered at host>=16 GB pins its whole host tier (hipHostMalloc) and OOMs on 32 GB RAM.
+  Legacy uses pageable slabs (no pin limit).
+- PLE/Engram verified already-correct: row-gather from disk via positioned batched reads,
+  13.6 ms idle of 7.61 s span (0.2%). No preload anywhere. Matches user directive and
+  arXiv:2601.07372 section 2.5/6.4 (deterministic addressing, prefetch-and-overlap).
+  Qwen4 p512 prefill 422.6 tok/s measured with Engram streaming.
+- MTP (qwen35moe-mtp.gguf): net NEGATIVE — tg64 decode 43.8 -> 40.9, prefill 658 -> 611.
+  Trace: 5534 host syncs, 2.59 s measured wait; draft loop is host-orchestrated. Veltra's
+  CPU MTP wins because drafting is fused into one memory pass; ours needs device-side
+  verification before it can add. Kept opt-in.
+- Cross-family sweep (warm, 12700/30000): Qwen3.5 1190 prefill / 35-46 decode (MXFP4),
+  Qwen3.6 344-407 / 34-39, Qwen4 313-422 / 24.5 (qwen4exp lacks device-routed decode),
+  Qwen3.8-27B-DSpine = 'dflash' arch unsupported, Qwen3.8-Flash-Next-REAP OOM (62 GB).
+- 28/28 ctest after instrumentation changes.
+
+Conclusions:
+1. Do NOT flip tiered default. Legacy wins at realistic budgets; the tiered host tier cannot
+   pin 19.5 GB on 32 GB boxes anyway.
+2. The 6.6k host_misses/pass churn is structural in BOTH paths: prefill sweeps all 256
+   experts/layer while any host tier < full pool must evict. Real fixes in impact order:
+   (a) ReBAR-mapped host slab (zero-copy, no pin limit, no slot churn) - device.h already
+   has hipHostMallocMapped machinery (used for KV host tiers at 27168);
+   (b) PLE-style async pre-issue for expert reads at chunk start;
+   (c) device-routed decode for qwen4exp (single remaining route-readback family).
+3. MTP must move its draft/verify orchestration onto the device before it helps.
+
+## 2026-12-30 (night): MTP deep dive — root cause of 'net loss' was a missing flag; MTP actually WINS
+
+Root cause: --mtp FILE only LOADS the head (banner q35m_mtp=1, q35m_mtp_vram_mib=543-613);
+--spec N is what ARMS it (options.mtp_draft_tokens>0 -> q35m_mtp_active=1). All earlier 'MTP'
+runs omitted --spec, so they measured plain decode + 543 MiB VRAM taken from the expert pool:
+prefill 1190->573 was pure budget loss, spec counters all 0 (spec_batches=0). Benchmarking
+error, not an engine bug.
+
+Corrected measurements (Qwen3.5-35B, tg64, warm, ROCMINFER_PROFILE_RO=1):
+- budget-matched control (no MTP, vram 11560): decode 48.92 / 48.83
+- MTP --spec 4 (vram 12124): decode 57.38 / 57.97 -> +17-19% decode, lossless on
+  natural prompts (English paragraph and seed-mix outputs both MATCH no-spec)
+- spec width sweep: k=2 48.3, k=3 47.5, k=4 49.5, k=6 40.4 (at 12700 budget) -> k=4 sweet spot
+- acceptance per draft position (spec 4): r0 70%, r1 55%, r2 53%, r3 47% ->
+  3.2 tokens/verify-step ideal; realized 1.24-1.45x -> verify step costs ~2.6x a decode step
+  (5-row MoE sweep + GDN restore). Remaining headroom = make verify rows ride the
+  device-resident path (T=5 <= 8 already qualifies; trace shows qwen35.route_readback_wait
+  n=39 = prefill host fallback due to the 543 MiB head shrinking the expert quota).
+- one DIVERGE found: degenerate '1234567890...' seed pattern at token ~58/64;
+  mechanism: qwen35moe_restore_verified_state recomputes GDN states batched (accepted rows)
+  vs serial token-by-token advance -> order-dependent GDN drift on a borderline argmax.
+  Natural text and all other seeds match. Known benign class, documented.
+- MTP usage note: pass BOTH --mtp FILE and --spec N. Recommendation: make --mtp imply
+  --spec 4 default (pending).
+
+## 2026-12-30 (late): qwen4exp device-routed decode shipped (default-on, shares dev_route gate)
+
+Wired run_grouped_moe_device_resident into the qwen4exp decode path (gguf_runtime_impl.h,
+before the T==1 fast path). T<=8 with moe_dev_layers/experts matching: routes, grouping,
+grouped gate/up/down and reduce stay on device; route readback gated by event overlapping the
+MoE kernels; miss-pass (6b) stages non-resident experts. q4_predictor_observe bookkeeping
+preserved from the readback. Kill switches: ROCMINFER_RDNA2_NO_DEV_ROUTE / DEV_ROUTE=0.
+
+Qwen4-35B-A3B (Q4_K_M, shards, warm, 12700/30000, tg64):
+- baseline (host-routed): 35.53 / 32.20 tok/s (2 runs)
+- device-routed: 36.29 / 36.31 / 35.53 (3 runs) -> +4-13%, mean ~+7%
+- prefill also rises (388.7 vs 333.8 on the paired runs)
+- greedy parity: MATCH (tg32 seed sweep 1..512, dev-route vs host path)
+- 28/28 ctest.
+
+Hyperloom/AMD-AI-COMPASS harvested as reference (not runnable on gfx1031/Windows; COMPASS
+targets gfx1031 but is a Linux vLLM/SGLang agent harness):
+- roofline ceilings for rx6700xt: achievable fp16 18.0, int8 35.0 TFLOPS; 448 GB/s peak BW.
+  Our i8-dot4 MoE kernels at 1.3-1.8 TFLOPS effective are ~4-5% of the int8 achievable ->
+  decode MoE is latency/transfer bound, consistent with the trace; the lever list applies to
+  the remaining idle, not to kernel FLOPs.
+- gemm_dp4a_rdna2 demo: sdot4 register-tiled 8x8, B-pretransposed, dual async-compute-queue
+  N-split (two ACEs on RDNA2 Windows). The dual-queue idea is new to us; candidate for the
+  q35m grouped MoE gate/up + down overlap. File as backlog.
+- TraceLens RDNA2 counter-block limits (gfx10_block_info.h) noted for when rocprof lands.

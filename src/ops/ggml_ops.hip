@@ -10302,6 +10302,23 @@ __device__ __forceinline__ std::uint32_t iq4nl_lookup4(std::uint32_t nibs) {
 }
 
 
+// Map four 4-bit MXFP4 (E2M1) codes (one per byte, low 4 bits) to twice their
+// decoded value as signed int8, so the result is an exact integer in [-12, 12].
+// Two byte permutes pick the magnitude and the negative table, then blend on the
+// sign bit (same pattern as iq4nl_lookup4). The per-32 E8M0 scale is applied after
+// the int8 dot product as `mxfp4_e8m0(e) * 0.5f`.
+__device__ __forceinline__ std::uint32_t mxfp4_code2_lookup4(std::uint32_t nibs) {
+    constexpr std::uint32_t kPos03 = 0x03020100u; // 2 * {0, .5, 1, 1.5}
+    constexpr std::uint32_t kPos47 = 0x0C080604u; // 2 * {2, 3, 4, 6}
+    constexpr std::uint32_t kNeg03 = 0xFDFEFF00u; // 2 * {-0, -.5, -1, -1.5}
+    constexpr std::uint32_t kNeg47 = 0xF4F8FAFCu; // 2 * {-2, -3, -4, -6}
+    const std::uint32_t sel = nibs & 0x07070707u;
+    const std::uint32_t pos = __builtin_amdgcn_perm(kPos47, kPos03, sel);
+    const std::uint32_t neg = __builtin_amdgcn_perm(kNeg47, kNeg03, sel);
+    const std::uint32_t mask = ((nibs & 0x08080808u) >> 3) * 0xFFu;
+    return pos ^ ((pos ^ neg) & mask);
+}
+
 // Expand a 4-bit sign mask to four 0xFF/0x00 bytes (bit j -> byte j).
 __device__ __forceinline__ std::uint32_t iq_sign_mask4(unsigned nib) {
     return (((nib & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
@@ -10426,6 +10443,60 @@ __device__ __forceinline__ void dot4_rows_partial(
                     if constexpr (X2) {
                         int dp2 = i8_sdot4(cwlo[r], xlob, 0);
                         dp2 = i8_sdot4(cwhi[r], xhib, dp2);
+                        c += dw[r] * xscale1 * float(dp2);
+                    }
+                    out[r][t] += c;
+                }
+            }
+        }
+    } else if constexpr (Type == kMXFP4) {
+        // MXFP4: 17-byte blocks {E8M0 scale, 16 bytes of nibbles}. Each lane owns one
+        // 32-value block (four lanes per block) and decodes its eight values to exact
+        // twice-code int8 [-12, 12] for V_DOT4_I32_I8. The block scale matches the dense
+        // A8 tiled64 staging: code2 * (mxfp4_e8m0(e) * 0.5f) * scale_x.
+        const int blocks = k >> 5;
+        const int ngroups = (blocks + 7) >> 3;
+        const int block_local = lane >> 2;
+        const int sub = lane & 3;
+        for (int g = 0; g < ngroups; ++g) {
+            const int b = g * 8 + block_local;
+            if (b >= blocks) continue;
+            std::uint32_t wc0[NROW], wc1[NROW];
+            float dw[NROW];
+#pragma unroll
+            for (int r = 0; r < NROW; ++r) {
+                const std::uint8_t* blk = wrow[r] + std::uint64_t(b) * 17ull;
+                dw[r] = mxfp4_e8m0(blk[0]) * 0.5f;
+                const std::uint32_t qw = detail::load_bytes<std::uint32_t>(blk + 1 + sub * 4);
+                wc0[r] = mxfp4_code2_lookup4(qw & 0x0F0F0F0Fu);
+                wc1[r] = mxfp4_code2_lookup4((qw >> 4) & 0x0F0F0F0Fu);
+            }
+            const int kbase = b * 32 + sub * 4;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (xq[t] == nullptr) continue;
+                const std::uint8_t* xp =
+                    reinterpret_cast<const std::uint8_t*>(xq[t]) + kbase;
+                const std::uint32_t xlo = detail::load_bytes<std::uint32_t>(xp);
+                const std::uint32_t xhi = detail::load_bytes<std::uint32_t>(xp + 16);
+                const float xscale0 = sx[t][b];
+                std::uint32_t xlob = 0, xhib = 0;
+                float xscale1 = 0.0f;
+                if constexpr (X2) {
+                    const std::uint8_t* xp2 =
+                        reinterpret_cast<const std::uint8_t*>(xq2[t]) + kbase;
+                    xlob = detail::load_bytes<std::uint32_t>(xp2);
+                    xhib = detail::load_bytes<std::uint32_t>(xp2 + 16);
+                    xscale1 = sx2[t][b];
+                }
+#pragma unroll
+                for (int r = 0; r < NROW; ++r) {
+                    int dp = i8_sdot4(wc0[r], xlo, 0);
+                    dp = i8_sdot4(wc1[r], xhi, dp);
+                    float c = dw[r] * xscale0 * float(dp);
+                    if constexpr (X2) {
+                        int dp2 = i8_sdot4(wc0[r], xlob, 0);
+                        dp2 = i8_sdot4(wc1[r], xhib, dp2);
                         c += dw[r] * xscale1 * float(dp2);
                     }
                     out[r][t] += c;
@@ -11271,8 +11342,8 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
     int rows, int k, const std::int8_t* __restrict__ xq, const float* __restrict__ sx,
     int x_tokens, const int* __restrict__ x_row_ids, int out_stride, float* __restrict__ out,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
-    static_assert(Type == kIQ2_XS || Type == kIQ3_XXS,
-                  "grouped gate/up tiled kernel: IQ2_XS or IQ3_XXS");
+    static_assert(Type == kIQ2_XS || Type == kIQ3_XXS || Type == kMXFP4,
+                  "grouped gate/up tiled kernel: IQ2_XS, IQ3_XXS or MXFP4");
     static_assert(NT == 16 || NT == 32 || NT == 48 || NT == 64,
                   "grouped gate/up tiled kernel: NT 16, 32, 48 or 64");
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
@@ -11304,7 +11375,7 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
     __shared__ int s_xtok[NT];
     if constexpr (Type == kIQ2_XS) {
         for (int i = tid; i < 512; i += 256) s_grid[i] = kIq2xsGrid[i];
-    } else {
+    } else if constexpr (Type == kIQ3_XXS) {
         for (int i = tid; i < 256; i += 256) s_grid3[i] = kIq3xxsGrid[i];
         if (tid < 128) s_signs[tid] = kSignsIq2xs[tid];
     }
@@ -11314,7 +11385,8 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
     const std::uint8_t* wu = wu_ptrs[expert];
     const int nblocks = k >> 8;
     const std::uint64_t row_bytes =
-        std::uint64_t(nblocks) * (Type == kIQ3_XXS ? 98ull : 74ull);
+        std::uint64_t(nblocks) *
+        (Type == kIQ3_XXS ? 98ull : (Type == kMXFP4 ? 136ull : 74ull));
     const int rp = row_base + pair;
     const bool rp_ok = rp < rows;
     int route_tile = int(blockIdx.z) * NT;
@@ -11425,7 +11497,7 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
                         d0v[ri] * (0.5f + float(nib)) * 0.25f;
                 }
             }
-        } else {
+        } else if constexpr (Type == kIQ3_XXS) {
             const int slice = lane >> 2;
             const int group = lane & 3;
 #pragma unroll
@@ -11459,6 +11531,37 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
                         d0 * (0.5f + float(aux >> 28)) * 0.5f;
                 }
             }
+        } else {
+            // MXFP4: 32 weight rows x 8 blocks of 32 values = 256 blocks; one thread
+            // decodes one block into the staged int8 tile. Low nibbles of bytes 0..15
+            // are positions 0..15, high nibbles are positions 16..31.
+            const int row_local = tid >> 3;
+            const int blk32 = tid & 7;
+            const bool is_up = row_local >= RT;
+            const int rpair = is_up ? row_local - RT : row_local;
+            int gr = row_base + rpair;
+            if (gr >= rows) gr = rows - 1;
+            const std::uint8_t* blk =
+                (is_up ? wu : wg) + std::uint64_t(gr) * row_bytes +
+                std::uint64_t(kb) * 136ull + std::uint64_t(blk32) * 17ull;
+            const std::uint32_t q0 = detail::load_bytes<std::uint32_t>(blk + 1);
+            const std::uint32_t q1 = detail::load_bytes<std::uint32_t>(blk + 5);
+            const std::uint32_t q2 = detail::load_bytes<std::uint32_t>(blk + 9);
+            const std::uint32_t q3 = detail::load_bytes<std::uint32_t>(blk + 13);
+            const uint4 lo4 =
+                make_uint4(mxfp4_code2_lookup4(q0 & 0x0F0F0F0Fu),
+                            mxfp4_code2_lookup4(q1 & 0x0F0F0F0Fu),
+                            mxfp4_code2_lookup4(q2 & 0x0F0F0F0Fu),
+                            mxfp4_code2_lookup4(q3 & 0x0F0F0F0Fu));
+            const uint4 hi4 =
+                make_uint4(mxfp4_code2_lookup4((q0 >> 4) & 0x0F0F0F0Fu),
+                            mxfp4_code2_lookup4((q1 >> 4) & 0x0F0F0F0Fu),
+                            mxfp4_code2_lookup4((q2 >> 4) & 0x0F0F0F0Fu),
+                            mxfp4_code2_lookup4((q3 >> 4) & 0x0F0F0F0Fu));
+            std::int8_t* dst = sw + row_local * kRowStride + blk32 * 32;
+            *reinterpret_cast<uint4*>(dst) = lo4;
+            *reinterpret_cast<uint4*>(dst + 16) = hi4;
+            sws[row_local * kScaleStride + blk32] = mxfp4_e8m0(blk[0]) * 0.5f;
         }
         __syncthreads();
         if (warp_route0 < rem_routes) {
@@ -11509,6 +11612,7 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
                     }
                 }
             } else {
+                constexpr int kScaleStep = (Type == kMXFP4) ? 1 : 2;
                 for (int s = 0; s < 8; ++s) {
                     int ig[NJ];
                     int iu[NJ];
@@ -11543,8 +11647,8 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
                             iu[j] += du;
                         }
                     }
-                    const float wsg = sws[pair * kScaleStride + 2 * s];
-                    const float wsu = sws[(RT + pair) * kScaleStride + 2 * s];
+                    const float wsg = sws[pair * kScaleStride + kScaleStep * s];
+                    const float wsu = sws[(RT + pair) * kScaleStride + kScaleStep * s];
 #pragma unroll
                     for (int j = 0; j < NJ; ++j) {
                         const int rloc = warp_route0 + 2 * j + half;
@@ -11591,7 +11695,8 @@ __global__ void grouped_down_i8_tiled_kernel(
     const std::int8_t* __restrict__ xq, const float* __restrict__ sx,
     int max_count, float* __restrict__ out, int out_stride,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
-    static_assert(Type == kIQ4_NL, "grouped down tiled kernel: IQ4_NL only");
+    static_assert(Type == kIQ4_NL || Type == kMXFP4 || Type == kQ6_K,
+                  "grouped down tiled kernel: IQ4_NL, MXFP4 or Q6_K only");
     static_assert(NT == 16 || NT == 32 || NT == 48 || NT == 64,
                   "grouped down tiled kernel: NT 16, 32, 48 or 64");
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
@@ -11599,7 +11704,9 @@ __global__ void grouped_down_i8_tiled_kernel(
     constexpr int RPW = NT / 8;
     constexpr int NJ = RPW / 2;
     constexpr int kRowStride = 272;
-    constexpr int kScaleStride = 9;
+    // Q6_K has 16 scales per 256-value block (one per 16 values); block-32 types use one
+    // scale per 32 values (stride 9 for bank spacing).
+    constexpr int kScaleStride = (Type == kQ6_K) ? 16 : 9;
     const int expert = int(blockIdx.y);
     if (expert >= n_experts) return;
     const int count = counts[expert];
@@ -11621,7 +11728,9 @@ __global__ void grouped_down_i8_tiled_kernel(
 
     const std::uint8_t* w = w_ptrs[expert];
     const int sb_per_row = k >> 5;
-    const std::uint64_t row_bytes = std::uint64_t(sb_per_row) * 18ull;
+    const std::uint64_t row_bytes =
+        Type == kQ6_K ? std::uint64_t(k >> 8) * 210ull
+                       : std::uint64_t(sb_per_row) * (Type == kMXFP4 ? 17ull : 18ull);
     const int nkblocks = (k + 255) >> 8;
     int route_tile = int(blockIdx.z) * NT;
     for (;;) {
@@ -11683,42 +11792,122 @@ __global__ void grouped_down_i8_tiled_kernel(
             const int idx = tid + it * 256;
             if (idx < kScales) sxs[(idx >> 3) * 9 + (idx & 7)] = scv[it];
         }
-        const int b = lane >> 2;
-        const int sub = lane & 3;
-        std::uint32_t q4v[8];
-        float d0v[8];
+        if constexpr (Type == kQ6_K) {
 #pragma unroll
-        for (int ri = 0; ri < 8; ++ri) {
-            const int row_local = warp * 8 + ri;
-            int gr = row_base + row_local;
-            if (gr >= rows) gr = rows - 1;
-            q4v[ri] = 0u;
-            d0v[ri] = 0.0f;
-            if (b < blocks32) {
+            for (int ri = 0; ri < 8; ++ri) {
+                const int row_local = warp * 8 + ri;
+                int gr = row_base + row_local;
+                if (gr >= rows) gr = rows - 1;
                 const std::uint8_t* blk = w + std::uint64_t(gr) * row_bytes +
-                                          std::uint64_t(kb * 8 + b) * 18ull;
-                const std::uint32_t qlo =
-                    detail::load_bytes<std::uint16_t>(blk + 2 + sub * 4);
-                const std::uint32_t qhi =
-                    detail::load_bytes<std::uint16_t>(blk + 4 + sub * 4);
-                q4v[ri] = qlo | (qhi << 16);
-                if (sub == 0) d0v[ri] = detail::half_at(blk);
-            }
-        }
+                                            std::uint64_t(kb) * 210ull;
 #pragma unroll
-        for (int ri = 0; ri < 8; ++ri) {
-            if (b >= blocks32) continue;
-            const int row_local = warp * 8 + ri;
-            if (sub == 0) sws[row_local * kScaleStride + b] = d0v[ri];
-            const std::uint32_t q4 = q4v[ri];
-            const std::uint32_t lo = iq4nl_lookup4(q4 & 0x0F0F0F0Fu);
-            const std::uint32_t hi = iq4nl_lookup4((q4 >> 4) & 0x0F0F0F0Fu);
-            const int dst_off = row_local * kRowStride + b * 32 + sub * 4;
-            *reinterpret_cast<std::uint32_t*>(sw + dst_off) = lo;
-            *reinterpret_cast<std::uint32_t*>(sw + dst_off + 16) = hi;
+                for (int pass = 0; pass < 2; ++pass) {
+                    const int c = lane + pass * 32;
+                    const int g = c >> 2;
+                    const int kk = c & 3;
+                    const int ip = g >> 3;
+                    const int h = g & 7;
+                    const int ql_off =
+                        64 * ip + ((h & 2) ? 32 : 0) + (h & 1) * 16 + 4 * kk;
+                    const int qh_off = 32 * ip + (h & 1) * 16 + 4 * kk;
+                    const int shift = (h >= 4 ? 4 : 0) + ((h & 2) ? 2 : 0);
+                    const std::uint32_t qlb =
+                        detail::load_bytes<std::uint32_t>(blk + ql_off);
+                    const std::uint32_t nib = (h >= 4) ? ((qlb >> 4) & 0x0F0F0F0Fu)
+                                                        : (qlb & 0x0F0F0F0Fu);
+                    const std::uint32_t qhb =
+                        detail::load_bytes<std::uint32_t>(blk + 128 + qh_off);
+                    const std::uint32_t hb = ((qhb >> shift) & 0x03030303u) << 4;
+                    std::uint32_t sgn = (nib | hb) ^ 0x20202020u;
+                    sgn |= ((sgn & 0x20202020u) << 2) | ((sgn & 0x20202020u) << 1);
+                    *reinterpret_cast<std::uint32_t*>(sw + row_local * kRowStride +
+                                                       c * 4) = sgn;
+                    if (kk == 0) {
+                        const std::int8_t* sc =
+                            reinterpret_cast<const std::int8_t*>(blk + 192);
+                        sws[row_local * kScaleStride + g] =
+                            detail::half_at(blk + 208) * float(sc[g]);
+                    }
+                }
+            }
+        } else {
+            const int b = lane >> 2;
+            const int sub = lane & 3;
+            std::uint32_t q4v[8];
+            float d0v[8];
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                const int row_local = warp * 8 + ri;
+                int gr = row_base + row_local;
+                if (gr >= rows) gr = rows - 1;
+                q4v[ri] = 0u;
+                d0v[ri] = 0.0f;
+                if (b < blocks32) {
+                    const std::uint8_t* blk = w + std::uint64_t(gr) * row_bytes +
+                                              std::uint64_t(kb * 8 + b) *
+                                                  (Type == kMXFP4 ? 17ull : 18ull);
+                    if constexpr (Type == kMXFP4) {
+                        q4v[ri] = detail::load_bytes<std::uint32_t>(blk + 1 + sub * 4);
+                        if (sub == 0) d0v[ri] = mxfp4_e8m0(blk[0]) * 0.5f;
+                    } else {
+                        const std::uint32_t qlo =
+                            detail::load_bytes<std::uint16_t>(blk + 2 + sub * 4);
+                        const std::uint32_t qhi =
+                            detail::load_bytes<std::uint16_t>(blk + 4 + sub * 4);
+                        q4v[ri] = qlo | (qhi << 16);
+                        if (sub == 0) d0v[ri] = detail::half_at(blk);
+                    }
+                }
+            }
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                if (b >= blocks32) continue;
+                const int row_local = warp * 8 + ri;
+                if (sub == 0) sws[row_local * kScaleStride + b] = d0v[ri];
+                const std::uint32_t q4 = q4v[ri];
+                const std::uint32_t lo =
+                    Type == kMXFP4 ? mxfp4_code2_lookup4(q4 & 0x0F0F0F0Fu)
+                                    : iq4nl_lookup4(q4 & 0x0F0F0F0Fu);
+                const std::uint32_t hi =
+                    Type == kMXFP4 ? mxfp4_code2_lookup4((q4 >> 4) & 0x0F0F0F0Fu)
+                                    : iq4nl_lookup4((q4 >> 4) & 0x0F0F0F0Fu);
+                const int dst_off = row_local * kRowStride + b * 32 + sub * 4;
+                *reinterpret_cast<std::uint32_t*>(sw + dst_off) = lo;
+                *reinterpret_cast<std::uint32_t*>(sw + dst_off + 16) = hi;
+            }
         }
         __syncthreads();
         if (warp_route0 < rem_routes) {
+            if constexpr (Type == kQ6_K) {
+                for (int g16 = 0; g16 < 16; ++g16) {
+                    const int off = g16 * 16;
+                    uint4 x0[NJ];
+                    float xs[NJ];
+#pragma unroll
+                    for (int j = 0; j < NJ; ++j) {
+                        const int rloc = warp_route0 + 2 * j + half;
+                        x0[j] =
+                            *reinterpret_cast<const uint4*>(sxq + rloc * kRowStride + off);
+                        xs[j] = sxs[rloc * 9 + (g16 >> 1)];
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int rloc = pair + 16 * i;
+                        const uint4 w0 =
+                            *reinterpret_cast<const uint4*>(sw + rloc * kRowStride + off);
+                        const float ws = sws[rloc * kScaleStride + g16];
+#pragma unroll
+                        for (int j = 0; j < NJ; ++j) {
+                            int d = 0;
+                            d = i8_sdot4(w0.x, x0[j].x, d);
+                            d = i8_sdot4(w0.y, x0[j].y, d);
+                            d = i8_sdot4(w0.z, x0[j].z, d);
+                            d = i8_sdot4(w0.w, x0[j].w, d);
+                            acc[i][j] = fmaf(ws * xs[j], float(d), acc[i][j]);
+                        }
+                    }
+                }
+            } else {
             for (int s = 0; s < blocks32; ++s) {
                 const int off = s * 32;
                 uint4 x0[NJ];
@@ -11753,6 +11942,7 @@ __global__ void grouped_down_i8_tiled_kernel(
                         acc[i][j] = fmaf(ws * xs[j], float(d), acc[i][j]);
                     }
                 }
+            }
             }
         }
         __syncthreads();
@@ -12329,8 +12519,13 @@ __launch_bounds__(256) __global__ void grouped_moe_reduce_kernel(
 // Two-row-per-warp grouped gate+up+SiLU: reuses each activation load across two output rows
 // and both projections; Block256 paths stage activations in a bank-conflict-free padded LDS
 // layout (32-value blocks padded to 36 floats).
+// MXFP4 decode is register-heavy (160 VGPRs with 25 spills when the occupancy target is 6
+// waves/EU); allow it more registers per thread instead of spilling in the inner loop.
+template <std::uint32_t Type> struct GroupedGateUpWaves {
+    static constexpr int value = (Type == kMXFP4) ? 4 : 6;
+};
 template <std::uint32_t Type, int NT, int Act, int Planes = 2>
-__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 8)))
+__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(GroupedGateUpWaves<Type>::value, 8)))
 __global__ void grouped_gate_up_r2_kernel(
     const std::uint8_t* const* __restrict__ wg_ptrs,
     const std::uint8_t* const* __restrict__ wu_ptrs,
@@ -15181,15 +15376,18 @@ __device__ __forceinline__ void stage_i8_tiled64_extra(
         } else if constexpr (Type == kMXFP4) {
             const std::uint8_t* blk = wrow + std::uint64_t((k0 >> 5) + s) * 17;
             const std::uint8_t* qs = blk + 1;
-            const bool hi = v0 >= 16;
-            std::uint64_t codes = 0;
-#pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                const int nib = hi ? (int(qs[(v0 & 15) + t]) >> 4)
-                                    : (int(qs[v0 + t]) & 15);
-                codes = a8_pack_code(codes, t, a8_e2m1_code2(unsigned(nib)));
-            }
-            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
+            const int base = (q & 1) * 8;
+            const std::uint32_t q0 = detail::load_bytes<std::uint32_t>(qs + base);
+            const std::uint32_t q1 = detail::load_bytes<std::uint32_t>(qs + base + 4);
+            const bool hi = q >= 2;
+            const std::uint32_t c0 =
+                mxfp4_code2_lookup4(hi ? ((q0 >> 4) & 0x0F0F0F0Fu)
+                                         : (q0 & 0x0F0F0F0Fu));
+            const std::uint32_t c1 =
+                mxfp4_code2_lookup4(hi ? ((q1 >> 4) & 0x0F0F0F0Fu)
+                                         : (q1 & 0x0F0F0F0Fu));
+            *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) =
+                std::uint64_t(c0) | (std::uint64_t(c1) << 32);
             if (q == 0)
                 sws[s * kRows + perm] = mxfp4_e8m0(blk[0]) * 0.5f;
         } else if constexpr (Type == kIQ1_S) {
@@ -16342,7 +16540,7 @@ bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
 bool ggml_i8_grouped_type_supported(std::uint32_t type) {
     return type == kQ8_0 || type == kQ4_K || type == kQ4_K_NATIVE || type == kQ5_K ||
            type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS ||
-           type == kIQ4_NL;
+           type == kIQ4_NL || type == kMXFP4;
 }
 
 /**
@@ -16472,7 +16670,8 @@ void launch_grouped_gate_up_tiled_i8(
     const unsigned gz = static_cast<unsigned>((max_count + NT - 1) / NT);
     const std::uint64_t wbytes =
         std::uint64_t(2) * std::uint64_t(n_experts) * std::uint64_t(rows) *
-        std::uint64_t(k / 256) * (Type == kIQ3_XXS ? 98ull : 74ull) *
+        std::uint64_t(k / 256) *
+        (Type == kIQ3_XXS ? 98ull : (Type == kMXFP4 ? 136ull : 74ull)) *
         std::uint64_t(gz);
     const std::uint64_t out_bytes = std::uint64_t(max_count) * std::uint64_t(rows) * 4ull;
     const char* kname = GeGLU ? "grouped_moe_gate_up_geglu_i8_tiled_kernel"
@@ -16514,12 +16713,14 @@ void launch_grouped_down_tiled_i8(const std::uint8_t* const* w, const int* count
     const unsigned gy = static_cast<unsigned>(std::max(1, n_experts));
     const unsigned gz = static_cast<unsigned>((max_count + NT - 1) / NT);
     const std::uint64_t wbytes =
-        std::uint64_t(n_experts) * std::uint64_t(rows) * std::uint64_t(k / 32) * 18ull *
+        std::uint64_t(n_experts) * std::uint64_t(rows) *
+        std::uint64_t(k / 32) * (Type == kMXFP4 ? 17ull : 18ull) *
         std::uint64_t(gz);
     const std::uint64_t out_bytes = std::uint64_t(max_count) * std::uint64_t(rows) * 4ull;
     constexpr std::size_t kStaticSmem =
         std::size_t(64 * 272) + std::size_t(NT * 272) +
-        std::size_t(64 * 9) * sizeof(float) + std::size_t(NT * 9) * sizeof(float);
+        std::size_t(64 * (Type == kQ6_K ? 16 : 9)) * sizeof(float) +
+        std::size_t(NT * 9) * sizeof(float);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "grouped_moe_down_i8_tiled_kernel", gx, gy, gz, 256, 1, 1,
         static_cast<unsigned>(kStaticSmem), wbytes, out_bytes);
@@ -16542,8 +16743,8 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
         return false;
     const auto* wg = reinterpret_cast<const std::uint8_t* const*>(gate_ptrs);
     const auto* wu = reinterpret_cast<const std::uint8_t* const*>(up_ptrs);
-    if ((type == kIQ2_XS || type == kIQ3_XXS) && (k & 255) == 0 && max_count > 8 &&
-        std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr) {
+    if ((type == kIQ2_XS || type == kIQ3_XXS || type == kMXFP4) && (k & 255) == 0 &&
+        max_count > 8 && std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr) {
         const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
         const int nt = nt_env ? std::atoi(nt_env)
                               : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : 48));
@@ -16565,8 +16766,12 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
             else if (nt <= 48) dispatch_nt(std::integral_constant<int, 48>{});
             else dispatch_nt(std::integral_constant<int, 64>{});
         };
-        if (type == kIQ3_XXS) go(std::integral_constant<std::uint32_t, kIQ3_XXS>{});
-        else go(std::integral_constant<std::uint32_t, kIQ2_XS>{});
+        if (type == kIQ3_XXS)
+            go(std::integral_constant<std::uint32_t, kIQ3_XXS>{});
+        else if (type == kMXFP4)
+            go(std::integral_constant<std::uint32_t, kMXFP4>{});
+        else
+            go(std::integral_constant<std::uint32_t, kIQ2_XS>{});
         return true;
     }
     switch (type) {
@@ -16579,6 +16784,7 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
     case kIQ2_XS: launch_grouped_gate_up_i8<kIQ2_XS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ3_XXS: launch_grouped_gate_up_i8<kIQ3_XXS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ4_NL: launch_grouped_gate_up_i8<kIQ4_NL>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kMXFP4: launch_grouped_gate_up_i8<kMXFP4>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     default: return false;
     }
 }
@@ -16633,6 +16839,7 @@ bool grouped_moe_gate_up_geglu_i8_f32(std::uint32_t type, const void* const* gat
     case kIQ2_XS: launch_grouped_gate_up_i8<kIQ2_XS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ3_XXS: launch_grouped_gate_up_i8<kIQ3_XXS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ4_NL: launch_grouped_gate_up_i8<kIQ4_NL, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kMXFP4: launch_grouped_gate_up_i8<kMXFP4, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     default: return false;
     }
 }
@@ -16645,26 +16852,38 @@ bool grouped_moe_down_i8_f32(std::uint32_t type, const void* const* w_ptrs, cons
     if (n_experts <= 0 || rows <= 0 || k <= 0 || max_count <= 0 || (k & 31) != 0)
         return false;
     const auto* w = reinterpret_cast<const std::uint8_t* const*>(w_ptrs);
-    if (type == kIQ4_NL && max_count > 8 &&
-        std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr) {
+    const bool tiled_ok =
+        std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr && max_count > 8 &&
+        (type == kIQ4_NL || type == kMXFP4 ||
+         (type == kQ6_K && (k & 255) == 0));
+    if (tiled_ok) {
         const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
         const int nt = nt_env ? std::atoi(nt_env)
                               : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : 48));
-        auto go = [&](auto nt_tag) {
-            constexpr int NT = decltype(nt_tag)::value;
-            if (loop_tiles)
-                launch_grouped_down_tiled_i8<kIQ4_NL, NT, true>(
-                    w, counts, slot_offsets, n_experts, rows, k, xq, sx, max_count, out,
-                    out_stride, stream);
-            else
-                launch_grouped_down_tiled_i8<kIQ4_NL, NT, false>(
-                    w, counts, slot_offsets, n_experts, rows, k, xq, sx, max_count, out,
-                    out_stride, stream);
+        auto go_type = [&](auto type_tag) {
+            constexpr std::uint32_t Type = decltype(type_tag)::value;
+            auto go = [&](auto nt_tag) {
+                constexpr int NT = decltype(nt_tag)::value;
+                if (loop_tiles)
+                    launch_grouped_down_tiled_i8<Type, NT, true>(
+                        w, counts, slot_offsets, n_experts, rows, k, xq, sx, max_count,
+                        out, out_stride, stream);
+                else
+                    launch_grouped_down_tiled_i8<Type, NT, false>(
+                        w, counts, slot_offsets, n_experts, rows, k, xq, sx, max_count,
+                        out, out_stride, stream);
+            };
+            if (nt <= 16) go(std::integral_constant<int, 16>{});
+            else if (nt <= 32) go(std::integral_constant<int, 32>{});
+            else if (nt <= 48) go(std::integral_constant<int, 48>{});
+            else go(std::integral_constant<int, 64>{});
         };
-        if (nt <= 16) go(std::integral_constant<int, 16>{});
-        else if (nt <= 32) go(std::integral_constant<int, 32>{});
-        else if (nt <= 48) go(std::integral_constant<int, 48>{});
-        else go(std::integral_constant<int, 64>{});
+        if (type == kMXFP4)
+            go_type(std::integral_constant<std::uint32_t, kMXFP4>{});
+        else if (type == kQ6_K)
+            go_type(std::integral_constant<std::uint32_t, kQ6_K>{});
+        else
+            go_type(std::integral_constant<std::uint32_t, kIQ4_NL>{});
         return true;
     }
     switch (type) {
@@ -16677,6 +16896,7 @@ bool grouped_moe_down_i8_f32(std::uint32_t type, const void* const* w_ptrs, cons
     case kIQ2_XS: launch_grouped_down_i8<kIQ2_XS>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kIQ3_XXS: launch_grouped_down_i8<kIQ3_XXS>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kIQ4_NL: launch_grouped_down_i8<kIQ4_NL>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
+    case kMXFP4: launch_grouped_down_i8<kMXFP4>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     default: return false;
     }
 }
@@ -16701,6 +16921,7 @@ bool grouped_moe_gate_up_silu_i8_x2_f32(
     case kIQ2_XS: launch_grouped_gate_up_i8<kIQ2_XS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ3_XXS: launch_grouped_gate_up_i8<kIQ3_XXS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ4_NL: launch_grouped_gate_up_i8<kIQ4_NL>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kMXFP4: launch_grouped_gate_up_i8<kMXFP4>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     default: return false;
     }
 }
@@ -16725,6 +16946,7 @@ bool grouped_moe_gate_up_geglu_i8_x2_f32(
     case kIQ2_XS: launch_grouped_gate_up_i8<kIQ2_XS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ3_XXS: launch_grouped_gate_up_i8<kIQ3_XXS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ4_NL: launch_grouped_gate_up_i8<kIQ4_NL, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kMXFP4: launch_grouped_gate_up_i8<kMXFP4, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     default: return false;
     }
 }
@@ -16747,6 +16969,7 @@ bool grouped_moe_down_i8_x2_f32(
     case kIQ2_XS: launch_grouped_down_i8<kIQ2_XS>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     case kIQ3_XXS: launch_grouped_down_i8<kIQ3_XXS>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     case kIQ4_NL: launch_grouped_down_i8<kIQ4_NL>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
+    case kMXFP4: launch_grouped_down_i8<kMXFP4>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     default: return false;
     }
 }

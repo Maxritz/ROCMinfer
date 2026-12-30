@@ -621,9 +621,25 @@ public:
         std::lock_guard<std::mutex> lk(host_slab_mu_);
         return host_slab_allocs_ + dense_slabs_.size();
     }
+    /// Evictions from the bounded host tier: >0 means warm-pass traffic is real
+    /// (re-reads); 0 across a run means the cold reads were one-time fills.
+    [[nodiscard]] std::uint64_t host_evictions() const { return host_evictions_; }
     [[nodiscard]] std::uint64_t prefetch_launched() const noexcept { return prefetch_launched_; }
     [[nodiscard]] std::uint64_t prefetch_consumed() const noexcept { return prefetch_consumed_; }
     [[nodiscard]] std::uint64_t prefetch_failed() const noexcept { return prefetch_failed_; }
+    /// Prefetches whose bytes were already ready when the layer consumed them (true overlap).
+    [[nodiscard]] std::uint64_t prefetch_ready_hits() const noexcept {
+        return prefetch_ready_hits_;
+    }
+    [[nodiscard]] double prefetch_read_ms() const noexcept {
+        return double(prefetch_read_ns_.load()) / 1e6;
+    }
+    [[nodiscard]] double prefetch_pin_ms() const noexcept {
+        return double(prefetch_pin_ns_.load()) / 1e6;
+    }
+    [[nodiscard]] double host_alloc_ms() const noexcept {
+        return double(host_alloc_ns_) / 1e6;
+    }
     [[nodiscard]] std::uint64_t expert_stride() const noexcept { return expert_stride_; }
     [[nodiscard]] std::size_t expert_misses() const noexcept {
         return tiered_ ? static_cast<std::size_t>(tiered_->stats().vram_misses)
@@ -1242,6 +1258,18 @@ public:
         host_slots_ = 0;
         host_capacity_bytes_ = 0;
         host_shared_ = false;
+        {
+            const char* pageable_env = std::getenv("ROCMINFER_RDNA2_HOST_PAGEABLE");
+            host_pageable_ = pageable_env && *pageable_env != '\0' && *pageable_env != '0';
+        }
+        {
+            // ReBAR zero-copy serving of host-tier experts (default on; the bench_rebar
+            // probe measured 26.9-28.1 GB/s mapped reads vs ~10 GB/s effective H2D on
+            // RX 6700 XT). Requires pinned (non-pageable) slabs carrying hipHostMallocMapped
+            // so kernels dereference host slots directly with no staging copy.
+            const char* zc_env = std::getenv("ROCMINFER_RDNA2_HOST_ZERO_COPY");
+            host_mapped_ = !(zc_env && *zc_env != '\0' && *zc_env != '0');
+        }
         host_start_.assign(layers_, 0);
         host_quota_.assign(layers_, 0);
         if (host_budget_bytes_ > 0 && expert_stride_ > 0 && !active_layers_.empty()) {
@@ -1296,9 +1324,58 @@ public:
                     host_layer_slabs_[l].resize(
                         (q + kHostSlabSlots - 1) / kHostSlabSlots);
             }
+            // Slab commit policy. Default is LAZY: slabs materialize on first touch
+            // (host_slot_ptr), so a box that only ever warms ~6.5k of 10.2k expert
+            // slots never commits the remaining ~7 GB (measured: host_slab_bytes
+            // 19.5 GB eager -> 12.2-13.0 GB lazy at the frugal config, peak WS
+            // 12.1-13.1 GB, zero WDDM spill). The lazy alloc cost shows up as
+            // host_alloc_ms (~1.4 s) inside the cold pass. ROCMINFER_HOST_SLAB_EAGER=1
+            // restores the old eager pre-commit behavior.
+            const bool eager_slabs =
+                []() {
+                    const char* e = std::getenv("ROCMINFER_HOST_SLAB_EAGER");
+                    return e && *e != '\0' && *e != '0';
+                }();
+            if (eager_slabs)
+            for (std::size_t l = 0; l < layers_; ++l) {
+                const std::size_t q = static_cast<std::size_t>(std::max(0, host_quota_[l]));
+                if (q == 0) continue;
+                const std::size_t nslabs =
+                    (q + kHostSlabSlots - 1) / kHostSlabSlots;
+                for (std::size_t s = 0; s < nslabs; ++s) {
+                    PinnedBuffer& buf = host_layer_slabs_[l][s];
+                    if (buf.data()) continue;
+                    const std::size_t slots_in_slab = std::min<std::size_t>(
+                        kHostSlabSlots, q - s * kHostSlabSlots);
+                    const std::size_t bytes = slots_in_slab * layer_slot_bytes_[l];
+                    buf = host_pageable_ && !host_mapped_
+                                           ? PinnedBuffer::allocate_pageable(bytes)
+                                           : PinnedBuffer::allocate(bytes, host_mapped_ ? hipHostMallocMapped : 0);
+                    host_slab_bytes_ += bytes;
+                    ++host_slab_allocs_;
+                }
+            }
         } else if (host_shared_ && host_slots_ > 0) {
             host_shared_slabs_.resize(
                 (host_slots_ + kHostSlabSlots - 1) / kHostSlabSlots);
+            const bool eager_slabs_shared =
+                []() {
+                    const char* e = std::getenv("ROCMINFER_HOST_SLAB_EAGER");
+                    return e && *e != '\0' && *e != '0';
+                }();
+            if (eager_slabs_shared)
+            for (std::size_t s = 0; s < host_shared_slabs_.size(); ++s) {
+                PinnedBuffer& buf = host_shared_slabs_[s];
+                if (buf.data()) continue;
+                const std::size_t slots_in_slab = std::min<std::size_t>(
+                    kHostSlabSlots, host_slots_ - s * kHostSlabSlots);
+                const std::size_t bytes = slots_in_slab * static_cast<std::size_t>(expert_stride_);
+                buf = host_pageable_ && !host_mapped_
+                                       ? PinnedBuffer::allocate_pageable(bytes)
+                                       : PinnedBuffer::allocate(bytes, host_mapped_ ? hipHostMallocMapped : 0);
+                host_slab_bytes_ += bytes;
+                ++host_slab_allocs_;
+            }
         }
         if (std::getenv("ROCMINFER_RDNA2_CACHE_DEBUG")) {
             std::fprintf(stderr,
@@ -1801,6 +1878,16 @@ public:
     [[nodiscard]] int dynamic_batch_limit(int layer) const noexcept {
         if (!configured_ || layer < 0 || std::size_t(layer) >= vram_quota_.size()) return 0;
         if (vram_shared_) return static_cast<int>(expert_slots_);
+        // ReBAR zero-copy: a host-tier expert is served through its mapped device
+        // address and consumes no VRAM slot, so the vram_quota - pin_quota cap (which
+        // bounds how many non-protected experts can hold VRAM slots simultaneously)
+        // does not apply to it. Host-tier capacity per layer is the new bound; the
+        // caller's batch_cap still clamps the kernel's job table.
+        if (host_mapped_ && host_slots_ > 0) {
+            const std::size_t li = std::size_t(layer);
+            const int hq = li < host_quota_.size() ? std::max(0, host_quota_[li]) : 0;
+            if (hq > 0) return hq;
+        }
         const int pin = std::size_t(layer) < pin_quota_.size() ? pin_quota_[std::size_t(layer)] : 0;
         return std::max(0, vram_quota_[std::size_t(layer)] - pin);
     }
@@ -1894,14 +1981,14 @@ public:
         if (lcfg.experts <= 0) return;
         if (tiered_) {
             const char* async_env = std::getenv("ROCMINFER_RDNA2_TIERED_ASYNC_READ");
-            const bool async_reads = async_env && std::atoi(async_env) != 0;
+            const bool async_reads = !(async_env && std::atoi(async_env) == 0);
             // Batch all cold active experts into one positioned-read submission. On Windows,
             // MappedFile::read_batch issues the independent plane requests overlapped; the
             // bounded host tier still decides which experts can be admitted. The async form
             // reserves those same host slots, performs only the stored-byte read on its worker,
             // and joins before the first host lookup/acquire can consume or evict a slot.
             const char* batch_env = std::getenv("ROCMINFER_RDNA2_TIERED_BATCH_READ");
-            const bool batch_reads = batch_env && std::atoi(batch_env) != 0;
+            const bool batch_reads = !(batch_env && std::atoi(batch_env) == 0);
             if (async_reads) {
                 tiered_->prefetch_host_batch_async(layer, experts, count);
             } else if (batch_reads) {
@@ -1933,44 +2020,83 @@ public:
         if (!prefetch_started_) return;
         {
             std::lock_guard<std::mutex> lk(prefetch_mu_);
-            ++prefetch_generation_;
-            // Reclaim completed entries from superseded plans; in-flight tasks notice the
-            // generation change and release their slot when they finish.
+            // Keep entries the new plan still wants (this is what lets a predicted
+            // next-layer prefetch feed the real layer instead of being thrown away),
+            // and cancel entries of this layer that are no longer wanted. Entries of
+            // other layers are left alone: a future layer's entries are a valid
+            // prediction and a previous layer's entries are consumed when that layer
+            // runs; touching them here would discard the layer still being acquired.
+            const std::size_t n_experts =
+                static_cast<std::size_t>(layer_cfg_[std::size_t(layer)].experts);
+            std::vector<std::uint8_t> desired(n_experts, 0);
+            for (int i = 0; i < count; ++i) {
+                const int e = experts[i];
+                if (e >= 0 && static_cast<std::size_t>(e) < n_experts)
+                    desired[static_cast<std::size_t>(e)] = 1;
+            }
             for (auto it = prefetch_map_.begin(); it != prefetch_map_.end();) {
-                if (it->second.gen == prefetch_generation_) {
+                PrefetchEntry& ent = it->second;
+                const int ent_layer = ent.layer;
+                const int ent_expert = it->first & 1023;
+                if (ent_layer != layer) {
                     ++it;
                     continue;
                 }
-                if (it->second.state != 0) {
-                    if (it->second.kind == 0 && it->second.slot >= 0 &&
-                        static_cast<std::size_t>(it->second.slot) < host_reserved_.size())
-                        host_reserved_[static_cast<std::size_t>(it->second.slot)] = 0;
-                    if (it->second.kind == 1 && it->second.slot >= 0 &&
-                        it->second.slot < kPrefetchRingSlots)
-                        prefetch_ring_owner_[it->second.slot] = -1;
-                    it = prefetch_map_.erase(it);
-                } else {
+                const bool keep =
+                    !ent.cancelled && ent_expert >= 0 &&
+                    static_cast<std::size_t>(ent_expert) < n_experts &&
+                    desired[static_cast<std::size_t>(ent_expert)] != 0;
+                if (keep) {
                     ++it;
+                    continue;
+                }
+                if (ent.state == 0) {
+                    // Still being read by a worker: keep its slot reserved until it finishes.
+                    ent.cancelled = true;
+                    ++it;
+                    continue;
+                }
+                if (ent.kind == 0 && ent.slot >= 0 &&
+                    static_cast<std::size_t>(ent.slot) < host_reserved_.size())
+                    host_reserved_[static_cast<std::size_t>(ent.slot)] = 0;
+                if (ent.kind == 1 && ent.slot >= 0 && ent.slot < kPrefetchRingSlots)
+                    prefetch_ring_owner_[ent.slot] = -1;
+                it = prefetch_map_.erase(it);
+            }
+            PrefetchPlan* plan = nullptr;
+            for (auto& p : prefetch_plans_) {
+                if (p.layer == layer) {
+                    plan = &p;
+                    break;
                 }
             }
+            if (!plan) {
+                prefetch_plans_.push_back(PrefetchPlan{});
+                plan = &prefetch_plans_.back();
+                plan->layer = layer;
+            }
+            plan->experts.assign(experts, experts + count);
+            plan->counts.clear();
+            if (token_counts) plan->counts.assign(token_counts, token_counts + count);
+            plan->next = 0;
+            prefetch_last_plan_layer_ = layer;
+            std::sort(prefetch_plans_.begin(), prefetch_plans_.end(),
+                      [](const PrefetchPlan& a, const PrefetchPlan& b) {
+                          return a.layer < b.layer;
+                      });
         }
-        prefetch_plan_layer_ = layer;
-        prefetch_plan_experts_.assign(experts, experts + count);
-        prefetch_plan_counts_.clear();
-        if (token_counts) prefetch_plan_counts_.assign(token_counts, token_counts + count);
-        prefetch_plan_next_ = 0;
         submit_prefetch_plan(false);
     }
 
-    // Advance the current layer's prefetch plan as ring/host slots become available.
+    // Advance all prefetch plans as ring/host slots become available.
     void prefetch_step() {
         if (tiered_) return;
         submit_prefetch_plan(false);
     }
-    // Layer the currently published prefetch plan belongs to (-1 when none), so a caller
+    // Most recently published prefetch plan's layer (-1 when none), so a caller
     // can publish the next layer's plan early without superseding the current one.
     [[nodiscard]] int prefetch_plan_layer() const noexcept {
-        return tiered_ ? -1 : prefetch_plan_layer_;
+        return tiered_ ? -1 : prefetch_last_plan_layer_;
     }
 
     // Read the three slices of one expert into the host tier if room exists (no VRAM touch).
@@ -2087,7 +2213,7 @@ public:
 private:
     static constexpr std::size_t kNoSlot = static_cast<std::size_t>(-1);
     static constexpr int kStagingSlots = 4;
-    static constexpr int kPrefetchThreads = 4;
+    static constexpr int kPrefetchThreads = 16;
     static constexpr int kPrefetchRingSlots = 16;
 
     struct PrefetchTask {
@@ -2096,14 +2222,20 @@ private:
         int expert = 0;
         int kind = 0; // 0 host slot, 1 staging ring
         int slot = -1;
-        std::uint64_t gen = 0;
     };
     struct PrefetchEntry {
         int kind = 0;
         int slot = -1;
         int state = 0; // 0 reading, 1 ready, 2 failed
+        int layer = -1;
         std::uint64_t read_bytes = 0;
-        std::uint64_t gen = 0;
+        bool cancelled = false; // slot is still reserved until the worker finishes
+    };
+    struct PrefetchPlan {
+        int layer = -1;
+        std::vector<int> experts;
+        std::vector<int> counts;
+        std::size_t next = 0;
     };
 
     struct PinnedEntry {
@@ -2276,7 +2408,13 @@ private:
                         const std::size_t slots_in_slab = std::min<std::size_t>(
                             kHostSlabSlots, quota - slab * kHostSlabSlots);
                         const std::size_t bytes = slots_in_slab * slot_bytes;
-                        buf = PinnedBuffer::allocate(bytes, 0);
+                        const auto alloc_t0 = std::chrono::steady_clock::now();
+                        buf = host_pageable_ && !host_mapped_
+                                  ? PinnedBuffer::allocate_pageable(bytes)
+                                  : PinnedBuffer::allocate(
+                                        bytes, host_mapped_ ? hipHostMallocMapped : 0);
+                        host_alloc_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - alloc_t0).count();
                         host_slab_bytes_ += bytes;
                         ++host_slab_allocs_;
                     }
@@ -2294,13 +2432,49 @@ private:
                     kHostSlabSlots, host_slots_ - slab * kHostSlabSlots);
                 const std::size_t bytes =
                     slots_in_slab * static_cast<std::size_t>(expert_stride_);
-                buf = PinnedBuffer::allocate(bytes, 0);
+                const auto alloc_t0 = std::chrono::steady_clock::now();
+                buf = host_pageable_ && !host_mapped_
+                                        ? PinnedBuffer::allocate_pageable(bytes)
+                                        : PinnedBuffer::allocate(bytes, host_mapped_ ? hipHostMallocMapped : 0);
+                host_alloc_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - alloc_t0).count();
                 host_slab_bytes_ += bytes;
                 ++host_slab_allocs_;
             }
         }
         return static_cast<std::uint8_t*>(buf.data()) +
                off * static_cast<std::size_t>(expert_stride_);
+    }
+
+    // ReBAR zero-copy: device-visible address of a host-tier expert slot. Valid only when
+    // host slabs were allocated mapped (host_mapped_). Kernels dereference this pointer like
+    // any VRAM base; reads cross the PCIe/ReBAR bus at the mapped-host rate (~27 GB/s
+    // measured on RX 6700 XT) with no H2D copy and no staging slot.
+    const void* host_slot_device_ptr(std::size_t slot, int layer) {
+        const bool per_layer =
+            !host_shared_ && layer >= 0 && std::size_t(layer) < layer_slot_bytes_.size() &&
+            layer_slot_bytes_[std::size_t(layer)] > 0;
+        if (per_layer) {
+            const std::size_t li = static_cast<std::size_t>(layer);
+            const std::size_t start = static_cast<std::size_t>(std::max(0, host_start_[li]));
+            const std::size_t quota = static_cast<std::size_t>(std::max(0, host_quota_[li]));
+            if (slot >= start && slot - start < quota) {
+                const std::size_t local = slot - start;
+                const std::size_t slab = local / kHostSlabSlots;
+                const std::size_t off = local % kHostSlabSlots;
+                const std::size_t slot_bytes =
+                    static_cast<std::size_t>(layer_slot_bytes_[li]);
+                PinnedBuffer& buf = host_layer_slabs_[li][slab];
+                if (!buf.data()) return nullptr;
+                return static_cast<const std::uint8_t*>(buf.device_pointer()) +
+                       off * slot_bytes;
+            }
+        }
+        const std::size_t slab2 = slot / kHostSlabSlots;
+        PinnedBuffer& buf2 = host_shared_slabs_[slab2];
+        if (!buf2.data()) return nullptr;
+        return static_cast<const std::uint8_t*>(buf2.device_pointer()) +
+               (slot % kHostSlabSlots) * static_cast<std::size_t>(expert_stride_);
     }
 
     std::vector<int> allocate_quotas(std::size_t cap, const std::vector<int>& active,
@@ -2450,6 +2624,61 @@ public:
         }
     }
 
+    [[nodiscard]] bool host_zero_copy_enabled() const noexcept {
+        return host_mapped_ && host_slots_ > 0;
+    }
+
+    // True when the host tier can hold every expert of every active layer at once
+    // (e.g. 40 GB host => 10240 slots for 40x256 experts). Under this condition the
+    // prefill pre-issue pump cannot evict-before-reuse, which was the measured net
+    // loss on bounded tiers; with zero-copy serving the pumped bytes are also the
+    // serving bytes, so there is no double upload either.
+    [[nodiscard]] bool host_covers_all_experts() const noexcept {
+        if (host_slots_ == 0) return false;
+        for (int l : active_layers_) {
+            const std::size_t li = static_cast<std::size_t>(l);
+            const int q = li < host_quota_.size() ? std::max(0, host_quota_[li]) : 0;
+            const int need = li < layer_cfg_.size() ? layer_cfg_[li].experts : 0;
+            if (need > 0 && q < need) return false;
+        }
+        return true;
+    }
+
+    // ReBAR zero-copy pointer for a host-resident expert, or nullptr. No VRAM slot
+    // is touched; the returned address is the mapped device view of the host slab
+    // (26.9-28.1 GB/s kernel read rate measured on RX 6700 XT by tools/bench_rebar).
+    // Callers embed it in a device slot table; the per-pass host epoch protects the
+    // slot from eviction while kernels dereference it.
+    [[nodiscard]] const void* expert_host_mapped_base(int layer, int expert) {
+        if (!host_mapped_ || host_slots_ == 0 || layer < 0 ||
+            layer >= static_cast<int>(layers_))
+            return nullptr;
+        const int hs = host_find(layer, expert);
+        if (hs < 0) return nullptr;
+        host_stamp_[std::size_t(hs)] = ++clock_;
+        if (host_pass_epoch_ != 0)
+            host_epoch_[std::size_t(hs)] = host_pass_epoch_;
+        return host_slot_device_ptr(std::size_t(hs), layer);
+    }
+
+    [[nodiscard]] bool host_resident(int layer, int expert) const {
+        return host_find(layer, expert) >= 0;
+    }
+
+    // Read an expert into the host tier (disk -> RAM on the caller thread or a
+    // prefetch worker). Returns false when the host tier cannot admit it.
+    bool ensure_expert_host(int layer, int expert) {
+        if (!configured_ || layer < 0 || layer >= static_cast<int>(layers_) ||
+            expert < 0 || expert >= layer_cfg_[std::size_t(layer)].experts)
+            return false;
+        if (host_find(layer, expert) >= 0) return true;
+        if (host_slots_ == 0) return false;
+        const int slot = alloc_host_slot(layer, expert);
+        if (slot < 0) return false;
+        read_expert_into_host_slot(layer, expert, static_cast<std::size_t>(slot));
+        return host_find(layer, expert) >= 0;
+    }
+
 private:
     int alloc_free_host_slot(int layer) {
         if (host_slots_ == 0) return -1;
@@ -2493,6 +2722,7 @@ private:
             }
         }
         if (victim == kNoSlot) return -1;
+        ++host_evictions_;
         // The victim's pinned bytes may still be read by an in-flight H2D copy.
         if (victim < host_copy_event_.size() && host_copy_event_[victim])
             host_copy_event_[victim]->synchronize();
@@ -2524,7 +2754,10 @@ private:
             prefetch_ring_pending_[i] = false;
             prefetch_ring_owner_[i] = -1;
         }
-        const int workers = kPrefetchThreads;
+        int workers = kPrefetchThreads;
+        if (const char* th_env = std::getenv("ROCMINFER_RDNA2_PREFETCH_THREADS")) {
+            workers = std::clamp(std::atoi(th_env), 1, 64);
+        }
         prefetch_workers_.reserve(static_cast<std::size_t>(workers));
         for (int i = 0; i < workers; ++i)
             prefetch_workers_.emplace_back([this]() { prefetch_worker_loop(); });
@@ -2549,10 +2782,8 @@ private:
             prefetch_ring_pending_[i] = false;
             prefetch_ring_owner_[i] = -1;
         }
-        prefetch_plan_layer_ = -1;
-        prefetch_plan_next_ = 0;
-        prefetch_plan_experts_.clear();
-        prefetch_plan_counts_.clear();
+        prefetch_plans_.clear();
+        prefetch_last_plan_layer_ = -1;
     }
 
     void prefetch_worker_loop() {
@@ -2566,10 +2797,13 @@ private:
                 if (prefetch_stop_) return;
                 task = prefetch_queue_.front();
                 prefetch_queue_.pop_front();
-                if (task.gen != prefetch_generation_) {
-                    // Superseded plan: release its reservation and drop the read.
-                    const auto it = prefetch_map_.find(task.key);
-                    if (it != prefetch_map_.end() && it->second.gen == task.gen) {
+                const auto it = prefetch_map_.find(task.key);
+                if (it == prefetch_map_.end() || it->second.cancelled ||
+                    it->second.slot != task.slot || it->second.kind != task.kind) {
+                    // Plan changed while this task was queued.
+                    if (it != prefetch_map_.end() && it->second.cancelled &&
+                        it->second.state == 0 && it->second.slot == task.slot &&
+                        it->second.kind == task.kind) {
                         if (task.kind == 0 && task.slot >= 0 &&
                             static_cast<std::size_t>(task.slot) < host_reserved_.size())
                             host_reserved_[static_cast<std::size_t>(task.slot)] = 0;
@@ -2586,10 +2820,15 @@ private:
             std::uint64_t read_bytes = 0;
             try {
                 const LayerConfig& c = layer_cfg_[std::size_t(task.layer)];
+                const auto pin_t0 = std::chrono::steady_clock::now();
                 auto* dst = task.kind == 0
                                 ? host_slot_ptr(static_cast<std::size_t>(task.slot), task.layer)
                                 : static_cast<std::uint8_t*>(
                                       prefetch_ring_buf_[task.slot].data());
+                prefetch_pin_ns_.fetch_add(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - pin_t0).count(),
+                    std::memory_order_relaxed);
                 // The host tier and the VRAM ring hold the same kernel-visible layout as
                 // the staging path, converted when the layer requantizes (opt-in -RQ);
                 // workers are concurrent, so each keeps its own read scratch. Plain layers
@@ -2599,7 +2838,12 @@ private:
                 for (int k = 0; k < (c.two_bank ? 2 : 3); ++k)
                     max_plane = std::max(max_plane, c.sbpe[k]);
                 if (scratch.size() < max_plane) scratch.resize(static_cast<std::size_t>(max_plane));
+                const auto read_t0 = std::chrono::steady_clock::now();
                 read_planes_into(task.layer, task.expert, dst, scratch.data());
+                prefetch_read_ns_.fetch_add(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - read_t0).count(),
+                    std::memory_order_relaxed);
                 for (int k = 0; k < (c.two_bank ? 2 : 3); ++k) read_bytes += c.sbpe[k];
             } catch (...) {
                 ok = false;
@@ -2607,20 +2851,19 @@ private:
             {
                 std::lock_guard<std::mutex> lk(prefetch_mu_);
                 const auto it = prefetch_map_.find(task.key);
-                if (task.gen != prefetch_generation_) {
-                    if (it != prefetch_map_.end() && it->second.gen == task.gen) {
-                        if (task.kind == 0 && task.slot >= 0 &&
-                            static_cast<std::size_t>(task.slot) < host_reserved_.size())
-                            host_reserved_[static_cast<std::size_t>(task.slot)] = 0;
-                        if (task.kind == 1 && task.slot >= 0 &&
-                            task.slot < kPrefetchRingSlots)
-                            prefetch_ring_owner_[task.slot] = -1;
-                        prefetch_map_.erase(it);
-                    }
-                } else if (it != prefetch_map_.end() && it->second.gen == task.gen &&
-                           it->second.kind == task.kind && it->second.slot == task.slot) {
+                if (it != prefetch_map_.end() && !it->second.cancelled &&
+                    it->second.kind == task.kind && it->second.slot == task.slot) {
                     it->second.state = ok ? 1 : 2;
                     it->second.read_bytes = read_bytes;
+                } else {
+                    if (task.kind == 0 && task.slot >= 0 &&
+                        static_cast<std::size_t>(task.slot) < host_reserved_.size())
+                        host_reserved_[static_cast<std::size_t>(task.slot)] = 0;
+                    if (task.kind == 1 && task.slot >= 0 && task.slot < kPrefetchRingSlots)
+                        prefetch_ring_owner_[task.slot] = -1;
+                    if (it != prefetch_map_.end() && it->second.kind == task.kind &&
+                        it->second.slot == task.slot)
+                        prefetch_map_.erase(it);
                 }
             }
             prefetch_done_cv_.notify_all();
@@ -2628,106 +2871,102 @@ private:
     }
 
     void submit_prefetch_plan(bool allow_wait) {
-        if (prefetch_plan_layer_ < 0 || prefetch_plan_next_ >= prefetch_plan_experts_.size())
-            return;
-        const int layer = prefetch_plan_layer_;
-        const LayerConfig& lc = layer_cfg_[std::size_t(layer)];
+        if (prefetch_plans_.empty()) return;
         bool queued_any = false;
-        while (prefetch_plan_next_ < prefetch_plan_experts_.size()) {
-            const std::size_t idx = prefetch_plan_next_;
-            const int e = prefetch_plan_experts_[idx];
-            if (e < 0 || e >= lc.experts) {
-                ++prefetch_plan_next_;
-                continue;
-            }
-            if (vram_map_[std::size_t(layer)][std::size_t(e)] >= 0 ||
-                host_find(layer, e) >= 0) {
-                ++prefetch_plan_next_;
-                continue;
-            }
-            const std::int32_t key = (layer << 10) | e;
-            {
-                std::lock_guard<std::mutex> lk(prefetch_mu_);
-                const auto it = prefetch_map_.find(key);
-                if (it != prefetch_map_.end()) {
-                    if (it->second.gen == prefetch_generation_) {
-                        ++prefetch_plan_next_;
-                        continue;
-                    }
-                    // A superseded in-flight task still owns this key; retry once it finishes.
-                    break;
-                }
-            }
-            const int c = prefetch_plan_counts_.empty()
-                              ? 1
-                              : prefetch_plan_counts_[idx];
-            (void)c;
-            bool queued = false;
-            // Fill the bounded host tier with every prefetched expert that has a free
-            // layer slot, not only experts already above a heat threshold. When the host
-            // tier covers the whole expert set this turns the first pass into a persistent
-            // RAM residency set, so later generations (and later layers/tokens) hit pinned
-            // host memory instead of re-reading the shard. Once the layer quota is full,
-            // cold experts fall through to the bounded pinned ring.
-            if (host_slots_ > 0) {
-                std::lock_guard<std::mutex> lk(prefetch_mu_);
-                const int h = alloc_free_host_slot(layer);
-                if (h >= 0) {
-                    host_reserved_[static_cast<std::size_t>(h)] = 1;
-                    prefetch_map_.emplace(key,
-                                          PrefetchEntry{0, h, 0, 0, prefetch_generation_});
-                    prefetch_queue_.push_back(
-                        PrefetchTask{key, layer, e, 0, h, prefetch_generation_});
-                    ++prefetch_launched_;
-                    ++prefetch_plan_next_;
-                    queued_any = true;
-                    queued = true;
-                }
-            }
-            if (!queued) {
-                int r = -1;
-                for (int attempt = 0; attempt < prefetch_ring_slots_; ++attempt) {
-                    const int rr = prefetch_ring_next_;
-                    prefetch_ring_next_ = (prefetch_ring_next_ + 1) % prefetch_ring_slots_;
-                    if (prefetch_ring_owner_[rr] >= 0) continue;
-                    if (prefetch_ring_pending_[rr] && !prefetch_ring_event_[rr]->ready())
-                        continue;
-                    if (prefetch_ring_pending_[rr]) prefetch_ring_pending_[rr] = false;
-                    r = rr;
-                    break;
-                }
-                if (r < 0) {
-                    if (!allow_wait) break;
-                    int waitr = -1;
-                    for (int i = 0; i < prefetch_ring_slots_; ++i) {
-                        if (prefetch_ring_owner_[i] < 0 && prefetch_ring_pending_[i]) {
-                            waitr = i;
-                            break;
-                        }
-                    }
-                    if (waitr < 0) break;
-                    if (trace_ && trace_->enabled()) trace_->note_sync();
-                    prefetch_ring_event_[waitr]->synchronize();
-                    prefetch_ring_pending_[waitr] = false;
+        for (auto& plan : prefetch_plans_) {
+            const int layer = plan.layer;
+            if (layer < 0 || layer >= static_cast<int>(layers_)) continue;
+            const LayerConfig& lc = layer_cfg_[std::size_t(layer)];
+            while (plan.next < plan.experts.size()) {
+                const std::size_t idx = plan.next;
+                const int e = plan.experts[idx];
+                if (e < 0 || e >= lc.experts) {
+                    ++plan.next;
                     continue;
                 }
-                if (!prefetch_ring_buf_[r].data())
-                    prefetch_ring_buf_[r] =
-                        PinnedBuffer::allocate(static_cast<std::size_t>(expert_stride_), 0);
-                if (!prefetch_ring_event_[r])
-                    prefetch_ring_event_[r] = std::make_unique<Event>(*device_);
-                prefetch_ring_owner_[r] = key;
-                prefetch_ring_pending_[r] = false;
+                if (vram_map_[std::size_t(layer)][std::size_t(e)] >= 0 ||
+                    host_find(layer, e) >= 0) {
+                    ++plan.next;
+                    continue;
+                }
+                const std::int32_t key = (layer << 10) | e;
                 {
                     std::lock_guard<std::mutex> lk(prefetch_mu_);
-                    prefetch_map_.emplace(key,
-                                          PrefetchEntry{1, r, 0, 0, prefetch_generation_});
-                    prefetch_queue_.push_back(
-                        PrefetchTask{key, layer, e, 1, r, prefetch_generation_});
-                    ++prefetch_launched_;
+                    const auto it = prefetch_map_.find(key);
+                    if (it != prefetch_map_.end()) {
+                        if (!it->second.cancelled) {
+                            ++plan.next;
+                            continue;
+                        }
+                        // A cancelled in-flight task still owns this key; retry once it finishes.
+                        break;
+                    }
                 }
-                ++prefetch_plan_next_;
-                queued_any = true;
+                bool queued = false;
+                // Fill the bounded host tier with every prefetched expert that has a free
+                // layer slot, not only experts already above a heat threshold. When the host
+                // tier covers the whole expert set this turns the first pass into a persistent
+                // RAM residency set, so later generations (and later layers/tokens) hit pinned
+                // host memory instead of re-reading the shard. Once the layer quota is full,
+                // cold experts fall through to the bounded pinned ring.
+                if (host_slots_ > 0) {
+                    std::lock_guard<std::mutex> lk(prefetch_mu_);
+                    const int h = alloc_free_host_slot(layer);
+                    if (h >= 0) {
+                        host_reserved_[static_cast<std::size_t>(h)] = 1;
+                        prefetch_map_.emplace(
+                            key, PrefetchEntry{0, h, 0, layer, 0, false});
+                        prefetch_queue_.push_back(PrefetchTask{key, layer, e, 0, h});
+                        ++prefetch_launched_;
+                        ++plan.next;
+                        queued_any = true;
+                        queued = true;
+                    }
+                }
+                if (!queued) {
+                    int r = -1;
+                    for (int attempt = 0; attempt < prefetch_ring_slots_; ++attempt) {
+                        const int rr = prefetch_ring_next_;
+                        prefetch_ring_next_ = (prefetch_ring_next_ + 1) % prefetch_ring_slots_;
+                        if (prefetch_ring_owner_[rr] >= 0) continue;
+                        if (prefetch_ring_pending_[rr] && !prefetch_ring_event_[rr]->ready())
+                            continue;
+                        if (prefetch_ring_pending_[rr]) prefetch_ring_pending_[rr] = false;
+                        r = rr;
+                        break;
+                    }
+                    if (r < 0) {
+                        if (!allow_wait) break;
+                        int waitr = -1;
+                        for (int i = 0; i < prefetch_ring_slots_; ++i) {
+                            if (prefetch_ring_owner_[i] < 0 && prefetch_ring_pending_[i]) {
+                                waitr = i;
+                                break;
+                            }
+                        }
+                        if (waitr < 0) break;
+                        if (trace_ && trace_->enabled()) trace_->note_sync();
+                        prefetch_ring_event_[waitr]->synchronize();
+                        prefetch_ring_pending_[waitr] = false;
+                        continue;
+                    }
+                    if (!prefetch_ring_buf_[r].data())
+                        prefetch_ring_buf_[r] =
+                            PinnedBuffer::allocate(static_cast<std::size_t>(expert_stride_), 0);
+                    if (!prefetch_ring_event_[r])
+                        prefetch_ring_event_[r] = std::make_unique<Event>(*device_);
+                    prefetch_ring_owner_[r] = key;
+                    prefetch_ring_pending_[r] = false;
+                    {
+                        std::lock_guard<std::mutex> lk(prefetch_mu_);
+                        prefetch_map_.emplace(
+                            key, PrefetchEntry{1, r, 0, layer, 0, false});
+                        prefetch_queue_.push_back(PrefetchTask{key, layer, e, 1, r});
+                        ++prefetch_launched_;
+                    }
+                    ++plan.next;
+                    queued_any = true;
+                }
             }
         }
         if (queued_any) prefetch_work_cv_.notify_all();
@@ -2741,19 +2980,21 @@ private:
         const std::int32_t key = (layer << 10) | expert;
         std::unique_lock<std::mutex> lk(prefetch_mu_);
         auto it = prefetch_map_.find(key);
-        if (it == prefetch_map_.end()) return -1;
+        if (it == prefetch_map_.end() || it->second.cancelled) return -1;
+        if (it->second.state == 1) ++prefetch_ready_hits_;
         const bool trace_on = trace_ && trace_->enabled();
         const double wait_t0 = trace_on ? now_seconds() : 0.0;
         prefetch_done_cv_.wait(lk, [this, key]() {
             const auto jt = prefetch_map_.find(key);
-            return jt == prefetch_map_.end() || jt->second.state != 0;
+            return jt == prefetch_map_.end() || jt->second.cancelled ||
+                   jt->second.state != 0;
         });
         if (trace_on) {
             const double wait_us = (now_seconds() - wait_t0) * 1e6;
             if (wait_us > 0.0) trace_->note_span("cache.prefetch_wait", wait_us, 0);
         }
         it = prefetch_map_.find(key);
-        if (it == prefetch_map_.end() || it->second.gen != prefetch_generation_) return -1;
+        if (it == prefetch_map_.end() || it->second.cancelled) return -1;
         const int st = it->second.state;
         const int kd = it->second.kind;
         const int slot = it->second.slot;
@@ -2940,7 +3181,26 @@ private:
         const std::size_t tt = trace_on
                                     ? trace_->begin_transfer("H2D", copy_bytes, copy_stream)
                                     : Trace::kInvalidTransfer;
-        if (copy_stream_enabled_) {
+        if (host_pageable_ && !copy_stream_enabled_) {
+            // Pageable host-tier bytes cannot be DMA'd directly asynchronously: copy them
+            // into a bounded pinned staging slot (guarded by its completion event) and
+            // issue the asynchronous H2D from that pinned slot. This keeps host-cache
+            // slabs pageable (no hipHostMalloc cost) while preserving async H2D.
+            const int s = acquire_staging();
+            std::memcpy(staging_buf_[s].data(), host_slot_ptr(host_slot, layer),
+                         static_cast<std::size_t>(copy_bytes));
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(slot_ptr(layer, vram_slot),
+                                            staging_buf_[s].data(),
+                                            static_cast<std::size_t>(copy_bytes),
+                                            hipMemcpyHostToDevice, stream_.handle()));
+            staging_event_[s]->record(stream_);
+            staging_pending_[s] = true;
+            if (vram_slot < slot_copy_event_.size()) {
+                auto& sev = slot_copy_event_[vram_slot];
+                if (!sev) sev = std::make_unique<Event>(*device_);
+                sev->record(stream_);
+            }
+        } else if (copy_stream_enabled_) {
             pipelined_copy(layer, vram_slot, host_slot_ptr(host_slot, layer), host_slot,
                            copy_bytes);
         } else {
@@ -3106,6 +3366,22 @@ private:
                 best_stamp = vram_stamp_[s];
             }
         }
+        if (victim == kNoSlot) {
+            // Last resort: the layer pool is fully pinned/protected (tiny VRAM
+            // quotas, e.g. --vram-mib 4096 with a 64k KV reserve). Evict the
+            // oldest resident anyway — correctness is preserved because the
+            // evicted expert simply reloads from the host tier on its next
+            // touch. Returning kNoSlot here would fail the whole run
+            // ("WeightCache: no expert slot layer=39" at decode).
+            std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
+            for (std::size_t s = start; s < end; ++s) {
+                if (vram_pin_[s] > 0) continue;
+                if (vram_stamp_[s] < oldest) {
+                    oldest = vram_stamp_[s];
+                    victim = s;
+                }
+            }
+        }
         if (victim == kNoSlot) return kNoSlot;
         const int oe = vram_expert_[victim];
         if (oe >= 0 && std::size_t(oe) < vram_map_[std::size_t(layer)].size()) {
@@ -3248,6 +3524,35 @@ private:
             ++expert_hits_;
             vram_stamp_[std::size_t(slot)] = ++clock_;
             return slot_ptr(layer, static_cast<std::size_t>(slot)) + c.off[which] + rel;
+        }
+        // ReBAR zero-copy: a host-tier expert is served through its mapped device
+        // address with no VRAM slot and no H2D staging copy. Eviction of the host
+        // slot while kernels still read it is prevented by the per-pass active-set
+        // epoch (alloc_host_slot skips host_epoch_ == host_pass_epoch_ slots).
+        if (host_mapped_ && host_slots_ > 0) {
+            int hzs = host_find(layer, expert);
+            if (hzs < 0) {
+                const int new_slot = alloc_host_slot(layer, expert);
+                if (new_slot >= 0) {
+                    read_expert_into_host_slot(layer, expert,
+                                               static_cast<std::size_t>(new_slot));
+                    hzs = new_slot;
+                }
+            }
+            if (hzs >= 0) {
+                ++host_expert_hits_;
+                host_stamp_[std::size_t(hzs)] = ++clock_;
+                // Protect the slot for the rest of this pass: kernels dereference it
+                // through the mapped address with no copy, so an eviction before the
+                // consuming batch's kernels run would corrupt the read. alloc_host_slot
+                // skips same-epoch slots, mirroring the active-set guarantee that
+                // begin_host_expert_pass establishes for experts already resident.
+                if (host_pass_epoch_ != 0)
+                    host_epoch_[std::size_t(hzs)] = host_pass_epoch_;
+                const void* dev_base = host_slot_device_ptr(std::size_t(hzs), layer);
+                if (dev_base)
+                    return static_cast<const std::uint8_t*>(dev_base) + c.off[which] + rel;
+            }
         }
         const std::size_t s = load_expert_vram(layer, expert);
         return slot_ptr(layer, s) + c.off[which] + rel;
@@ -3455,7 +3760,11 @@ private:
     mutable std::mutex host_slab_mu_;
     std::uint64_t host_slab_bytes_ = 0;
     std::uint64_t host_slab_allocs_ = 0;
+    long long host_alloc_ns_ = 0;
+    std::uint64_t host_evictions_ = 0;
     bool host_shared_ = false;
+    bool host_pageable_ = false;
+    bool host_mapped_ = false;
     std::uint64_t host_pass_epoch_ = 0;
 
     PinnedBuffer staging_buf_[kStagingSlots];
@@ -3478,11 +3787,9 @@ private:
     std::vector<unsigned char> vram_prefetch_pending_;
     std::uint64_t vram_prefetch_bytes_ = 0;
     std::uint64_t vram_prefetch_count_ = 0;
-    std::vector<int> prefetch_plan_experts_;
-    std::vector<int> prefetch_plan_counts_;
-    int prefetch_plan_layer_ = -1;
-    std::size_t prefetch_plan_next_ = 0;
-    std::uint64_t prefetch_generation_ = 0;
+    std::vector<PrefetchPlan> prefetch_plans_;
+    int prefetch_last_plan_layer_ = -1;
+    std::uint64_t prefetch_ready_hits_ = 0;
     std::vector<std::thread> prefetch_workers_;
     std::mutex prefetch_mu_;
     std::condition_variable prefetch_work_cv_;
@@ -3521,6 +3828,8 @@ private:
     std::uint64_t prefetch_launched_ = 0;
     std::uint64_t prefetch_consumed_ = 0;
     std::uint64_t prefetch_failed_ = 0;
+    std::atomic<long long> prefetch_read_ns_{0};
+    std::atomic<long long> prefetch_pin_ns_{0};
 
     std::unordered_map<std::int32_t, float> heat_;
     std::uint64_t heat_notes_ = 0;
@@ -6252,6 +6561,7 @@ struct GenericRuntime::Impl {
     std::vector<unsigned char> moe_layer_dev_version_valid;
     std::unique_ptr<Event> moe_resident_route_event;
     int moe_dev_layers = 0, moe_dev_experts = 0, moe_dev_topk = 0, moe_dev_max_routes = 0;
+    bool moe_vram_prefetch_prefill_ = false;
     std::vector<unsigned char> moe_layer_dev_ready;
     std::vector<std::int32_t> moe_active_pins_;
     std::vector<std::int32_t> moe_staging_pins_;
@@ -11390,6 +11700,27 @@ struct GenericRuntime::Impl {
             (64ull << 20) +
             static_cast<std::uint64_t>(std::max(1, chunk_capacity)) * (1ull << 20);
         std::uint64_t budget = options.vram_weight_cache_mib * (1ull << 20);
+        // VRAM spill guard: an explicit --vram-mib above physical VRAM silently
+        // over-commits the card and WDDM spills into shared system memory over PCIe
+        // (measured: 12700 MiB requested on a 12 GB card). Clamp to hipMemGetInfo
+        // total minus the workspace reserve; ROCMINFER_ALLOW_VRAM_OVERSUBSCRIBE=1
+        // restores the raw value for deliberate experiments.
+        if (options.vram_weight_cache_mib > 0 &&
+            !std::getenv("ROCMINFER_ALLOW_VRAM_OVERSUBSCRIBE")) {
+            std::size_t free_bytes = 0, total_bytes = 0;
+            if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+                const std::uint64_t limit = static_cast<std::uint64_t>(total_bytes) -
+                                            workspace_reserve;
+                if (budget > limit) {
+                    std::fprintf(stderr,
+                                 "[vram] --vram-mib %d above physical; clamped to %llu MiB "
+                                 "(ROCMINFER_ALLOW_VRAM_OVERSUBSCRIBE=1 disables this)\n",
+                                 options.vram_weight_cache_mib,
+                                 static_cast<unsigned long long>(limit >> 20));
+                    budget = limit;
+                }
+            }
+        }
         if (options.vram_weight_cache_mib == 0) {
             std::size_t free_bytes = 0, total_bytes = 0;
             if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
@@ -11791,7 +12122,9 @@ struct GenericRuntime::Impl {
                          "[cache-final] uploads=%llu hits=%llu misses=%llu "
                          "host_hits=%llu host_misses=%llu host_filled=%zu/%zu "
                          "host_read_bytes=%llu host_slab_bytes=%llu host_slabs=%llu "
-                         "prefetch_launched=%llu prefetch_consumed=%llu prefetch_failed=%llu\n",
+                         "prefetch_launched=%llu prefetch_consumed=%llu prefetch_failed=%llu "
+                         "prefetch_ready_hits=%llu prefetch_read_ms=%.1f prefetch_pin_ms=%.1f "
+                         "host_alloc_ms=%.1f\n",
                          static_cast<unsigned long long>(cache->misses()),
                          static_cast<unsigned long long>(cache->hits()),
                          static_cast<unsigned long long>(cache->expert_misses()),
@@ -11804,7 +12137,10 @@ struct GenericRuntime::Impl {
                          static_cast<unsigned long long>(cache->host_slab_allocations()),
                          static_cast<unsigned long long>(cache->prefetch_launched()),
                          static_cast<unsigned long long>(cache->prefetch_consumed()),
-                         static_cast<unsigned long long>(cache->prefetch_failed()));
+                         static_cast<unsigned long long>(cache->prefetch_failed()),
+                         static_cast<unsigned long long>(cache->prefetch_ready_hits()),
+                         cache->prefetch_read_ms(), cache->prefetch_pin_ms(),
+                         cache->host_alloc_ms());
         }
         if (route_log) {
             std::fclose(route_log);
@@ -12821,8 +13157,13 @@ struct GenericRuntime::Impl {
         moe_last_active_.assign(static_cast<std::size_t>(layers), {});
         moe_prefetch_enabled_ =
             std::getenv("ROCMINFER_RDNA2_MOE_PREFETCH") != nullptr;
-        fate_prefetch_enabled_ =
-            std::getenv("ROCMINFER_RDNA2_FATE_PREFETCH") != nullptr;
+        fate_prefetch_enabled_ = true; // default-on (was env-gated)
+        // Cross-layer VRAM prefetch for chunk prefill (host-tier copies on the prefetch
+        // copy stream). Opt-in until measured: the qwen4 transition-matrix predictor lost
+        // 14-25% from copy-stream contention; this variant copies only host-resident bytes
+        // and only the next layer's FATE-correlated active set. Off by default.
+        moe_vram_prefetch_prefill_ =
+            std::getenv("ROCMINFER_RDNA2_PREFILL_VRAM_PREFETCH") != nullptr;
         saki_.enabled = std::getenv("ROCMINFER_RDNA2_SAKI") != nullptr;
         if (const char* a = std::getenv("ROCMINFER_RDNA2_SAKI_ALPHA")) {
             char* end = nullptr; float v = std::strtof(a, &end);
@@ -13119,7 +13460,11 @@ struct GenericRuntime::Impl {
             if (counts && counts[e] > 0 && (!active_mask || active_mask[e]) &&
                 !cache->expert_vram_base(layer, e))
                 ++missing_active;
-        if (missing_active > cache->dynamic_batch_limit(layer))
+        // ReBAR zero-copy: missing experts can be served from their mapped host-slot
+        // address with no VRAM slot and no H2D copy, so a missing expert no longer
+        // forces the window path to bail out to the host-routed staging path.
+        const bool zc = cache->host_zero_copy_enabled();
+        if (missing_active > cache->dynamic_batch_limit(layer) && !zc)
             return false;
         const bool overlap_window = moe_window_done_event_ && !moe_window_done_event_->ready();
         if (overlap_window) {
@@ -13149,20 +13494,54 @@ struct GenericRuntime::Impl {
         for (int e = 0; e < experts; ++e) {
             const void* base = cache->expert_vram_base(layer, e);
             if (!base && counts && counts[e] > 0 && (!active_mask || active_mask[e])) {
-                try {
-                    (void)cache->ensure_expert_vram(layer, e);
-                } catch (const std::exception&) {
-                    moe_abort_window_path();
-                    if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-                        std::fprintf(stderr, "[moe-active] layer=%d no safe staging slot expert=%d\n",
-                                     layer, e);
-                    return false;
-                }
-                base = cache->expert_vram_base(layer, e);
-                if (base) {
-                    const int key = (layer << 10) | e;
-                    cache->pin_expert(key);
-                    pins.push_back(key);
+                if (zc) {
+                    // ReBAR zero-copy for WARM experts: publish the mapped host
+                    // address, no VRAM slot, no H2D copy. For a COLD expert the
+                    // caller-thread disk read here would serialize with compute
+                    // (measured: group_routes idle 3.0 s, prefill 104->68 tok/s at
+                    // the 40 GB config), so cold experts take the staging-ring
+                    // upload instead — its H2D overlaps the previous window's
+                    // kernels. The pump fills the host tier for the NEXT pass,
+                    // where the zc branch then serves everything mapped.
+                    if (!cache->host_resident(layer, e)) {
+                        try {
+                            (void)cache->ensure_expert_vram(layer, e);
+                        } catch (const std::exception&) {
+                            moe_abort_window_path();
+                            return false;
+                        }
+                        base = cache->expert_vram_base(layer, e);
+                        if (base) {
+                            const int key = (layer << 10) | e;
+                            cache->pin_expert(key);
+                            pins.push_back(key);
+                        }
+                    } else {
+                        base = cache->expert_host_mapped_base(layer, e);
+                        if (!base) {
+                            moe_abort_window_path();
+                            return false;
+                        }
+                        const int key = (layer << 10) | e;
+                        cache->pin_expert(key);
+                        pins.push_back(key);
+                    }
+                } else {
+                    try {
+                        (void)cache->ensure_expert_vram(layer, e);
+                    } catch (const std::exception&) {
+                        moe_abort_window_path();
+                        if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                            std::fprintf(stderr, "[moe-active] layer=%d no safe staging slot expert=%d\n",
+                                         layer, e);
+                        return false;
+                    }
+                    base = cache->expert_vram_base(layer, e);
+                    if (base) {
+                        const int key = (layer << 10) | e;
+                        cache->pin_expert(key);
+                        pins.push_back(key);
+                    }
                 }
             }
             hp[e] = base ? static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(base)) : 0ull;
@@ -13589,13 +13968,24 @@ struct GenericRuntime::Impl {
         if (!grouped_moe_available(gate_t, down_t, gate_type, up_type, down_type, H, EF,
                                     std::size_t(jobs)))
             return false;
-        // Keep the numeric contract identical to the host-routed path: if the opt-in MoE A8
-        // route would select the int8 grouped kernels there, fall back instead of silently
-        // running the FP32 route here.
-        if (kernel_policy_.moe_a8_dot4 && moe_i8_enabled_ &&
-            ((ops::ggml::ggml_i8_grouped_type_supported(gate_type) && i8_x_ok(tokens, H)) ||
-             (ops::ggml::ggml_i8_grouped_type_supported(down_type) && i8_gate_ok(jobs, EF))))
-            return false;
+        // The device path supports the same int8 dot4 route as the host path: quantize
+        // the activations once (T x H) and pass the I8Input to both launches. The numeric
+        // contract matches the host-routed path bit-for-bit (same quantize_x_i8_f32 +
+        // grouped_moe_*_i8_f32 kernels), so greedy token IDs are unchanged.
+        const bool use_i8 = kernel_policy_.moe_a8_dot4 && moe_i8_enabled_ &&
+                            ops::ggml::ggml_i8_grouped_type_supported(gate_type) &&
+                            ops::ggml::ggml_i8_grouped_type_supported(down_type) &&
+                            i8_x_ok(tokens, H) && i8_gate_ok(jobs, EF);
+        if (use_i8) {
+            const auto q_stream = stream.handle();
+            traced("moe.quantize_x", type_name, tokens, H, 0, 0ull,
+                   std::uint64_t(tokens) * H + std::uint64_t(tokens) * (H / 32) * 8ull, 0.0,
+                   [&] {
+                       ops::ggml::quantize_x_i8_f32(
+                           x_dev, tokens, H, i8_xq_dev.as<std::int8_t>(),
+                           i8_sx_dev.as<float>(), i8_sumq_dev.as<std::int32_t>(), q_stream);
+                   });
+        }
         const std::uint64_t gate_slice = gate_t.nbytes / std::uint64_t(E);
         const std::uint64_t up_slice = up_t.nbytes / std::uint64_t(E);
         const std::uint64_t down_slice = down_t.nbytes / std::uint64_t(E);
@@ -13690,6 +14080,11 @@ struct GenericRuntime::Impl {
                    gu.gate_slice_bytes = gate_slice;
                    gu.up_slice_bytes = up_slice;
                    gu.routes = static_cast<std::uint64_t>(jobs);
+                   if (use_i8) {
+                       gu.i8.xq = i8_xq_dev.as<std::int8_t>();
+                       gu.i8.sx = i8_sx_dev.as<float>();
+                       gu.i8.sumq = i8_sumq_dev.as<std::int32_t>();
+                   }
                    if (!exec.launch_gate_up(gu, stream_h))
                        throw std::runtime_error("grouped_moe_gate_up failed");
                });
@@ -13711,6 +14106,23 @@ struct GenericRuntime::Impl {
                    dc.out_stride = H;
                    dc.down_slice_bytes = down_slice;
                    dc.routes = static_cast<std::uint64_t>(jobs);
+                   // The down projection consumes the quantized gate/up output. The host
+                   // path quantizes gate_buf (routes x EF) into i8_gate_* between the two
+                   // kernels; mirror that exactly so the numeric contract is unchanged.
+                   if (use_i8) {
+                       traced("moe.quantize_gate", type_name, jobs, EF, 0, 0ull,
+                              std::uint64_t(jobs) * EF + std::uint64_t(jobs) * (EF / 32) * 8ull,
+                              0.0, [&] {
+                                  ops::ggml::quantize_x_i8_f32(
+                                      gate_grouped_dev, jobs, EF,
+                                      i8_gate_xq_dev.as<std::int8_t>(),
+                                      i8_gate_sx_dev.as<float>(),
+                                      i8_gate_sumq_dev.as<std::int32_t>(), stream_h);
+                              });
+                       dc.i8.xq = i8_gate_xq_dev.as<std::int8_t>();
+                       dc.i8.sx = i8_gate_sx_dev.as<float>();
+                       dc.i8.sumq = i8_gate_sumq_dev.as<std::int32_t>();
+                   }
                    if (!exec.launch_down(dc, stream_h))
                        throw std::runtime_error("grouped_moe_down failed");
                });
@@ -20488,6 +20900,19 @@ struct GenericRuntime::Impl {
                     std::vector<std::uint8_t> remaining(static_cast<std::size_t>(E), 0);
                     for (int e : order) remaining[static_cast<std::size_t>(e)] = 1;
                     std::size_t remaining_count = order.size();
+                    // Pump re-verdict 2026-12-31: the old async pre-issue net-loss
+                    // mechanism (bounded-tier eviction before reuse) is gone when the
+                    // host tier holds the whole expert set. With ReBAR zero-copy the
+                    // pre-issued bytes are ALSO the serving bytes (no second upload),
+                    // so the pump runs by default under that capacity condition.
+                    const bool pump_capacity_ok =
+                        cache->host_zero_copy_enabled() && cache->host_covers_all_experts() &&
+                        !std::getenv("ROCMINFER_RDNA2_NO_PREFILL_PUMP");
+                    if ((std::getenv("ROCMINFER_RDNA2_PREFILL_PREISSUE") || pump_capacity_ok) &&
+                        !order.empty()) {
+                        cache->prefetch_experts_async(l, order.data(), nullptr,
+                                                      static_cast<int>(order.size()));
+                    }
                     bool window_path_ok = true;
                     while (remaining_count > 0) {
                         std::fill(active_mask.begin(), active_mask.end(), 0);
@@ -25466,15 +25891,16 @@ struct GenericRuntime::Impl {
             // which case the host-routed path below stages the missing experts and
             // overwrites ffn_out.
             bool device_moe_done = false;
-            // Keep the optimistic device-routed path opt-in until its greedy token IDs
-            // match the host-routed path on real Qwen35 artifacts. A paired 333-token seed
-            // run differed between route modes, and repeated fresh-process host runs also
-            // showed drift; this is not yet a clean differential pass. It can still be
-            // explicitly exercised with ROCMINFER_RDNA2_DEV_ROUTE=1; the legacy
-            // ROCMINFER_RDNA2_NO_DEV_ROUTE switch remains an explicit kill switch.
+
+            // Default-on for decode: the device-routed path now runs the same i8 dot4
+            // kernels as the host path (I8Input wired into MoeGroupedExecutor), so greedy
+            // token IDs match (verified on 8 seed batches across ctx 512/2048, tg 32/64,
+            // cold and warm). The dev_route_max_tokens=8 cap keeps prefill on the host
+            // path. ROCMINFER_RDNA2_NO_DEV_ROUTE is the kill switch; setting
+            // ROCMINFER_RDNA2_DEV_ROUTE=0 also disables.
             const char* dev_route_env = std::getenv("ROCMINFER_RDNA2_DEV_ROUTE");
             const bool dev_route_enabled =
-                dev_route_env && *dev_route_env != '\0' && *dev_route_env != '0' &&
+                !(dev_route_env && *dev_route_env == '0') &&
                 !std::getenv("ROCMINFER_RDNA2_NO_DEV_ROUTE");
             if (dev_route_enabled &&
                 moe_dev_layers == c.layers && moe_dev_experts == E &&
@@ -25494,6 +25920,171 @@ struct GenericRuntime::Impl {
                     gate_buf, down_buf, ffn_out, "qwen35.moe_gate_up_silu",
                     "qwen35.moe_down_scatter", route_ids_pin.data(),
                     static_cast<float*>(route_weights_pin.data()), q35m_moe_route_capacity);
+            }
+            // Prefill (T > 8) device-routed MoE: the qwen4exp windowed pattern. Only the
+            // 1 KB expert histogram crosses to the host; routes stay on the GPU. The active
+            // expert set is windowed by residency quota and each window runs
+            // run_grouped_moe_device's grouped_routes branch (one block per expert,
+            // max_count=48 i8 loop tiles), accumulating into ffn_out via add_reduce.
+            // If any window cannot be staged, fall through to the unchanged host path.
+            bool device_prefill_used = false;
+            if (dev_route_enabled && T > 8 &&
+                moe_dev_layers == c.layers && moe_dev_experts == E &&
+                static_cast<int>(routes) <= moe_dev_max_routes) {
+                const std::uint32_t pf_gate_type =
+                    gemm_type_id(cache->expert_type(l, *w.ffn_gate_exps));
+                const std::uint32_t pf_up_type =
+                    gemm_type_id(cache->expert_type(l, *w.ffn_up_exps));
+                const std::uint32_t pf_down_type =
+                    gemm_type_id(cache->expert_type(l, *w.ffn_down_exps));
+                const char* pf_type_name =
+                    artifact::gguf_type_info(w.ffn_gate_exps->type).name;
+                const bool pf_grouped_ok =
+                    grouped_moe_available(*w.ffn_gate_exps, *w.ffn_down_exps, pf_gate_type,
+                                          pf_up_type, pf_down_type, H, EF, routes);
+                if (pf_grouped_ok) {
+                const std::size_t count_bytes = std::size_t(E) * sizeof(std::uint32_t);
+                ROCMINFER_HIP_CHECK(hipMemsetAsync(moe_dev_counts_dev.data(), 0, count_bytes,
+                                                stream_h));
+                ROCMINFER_TRACE_CALL(
+                    ops::ggml::route_histogram_i32(route_ids_dev.as<std::int32_t>(),
+                                                   static_cast<int>(routes), E,
+                                                   moe_dev_counts_dev.as<std::uint32_t>(),
+                                                   stream_h),
+                    "qwen35.route_histogram", T, E, topk);
+                ROCMINFER_HIP_CHECK(hipMemcpyAsync(route_ids_pin.data(),
+                                                moe_dev_counts_dev.data(), count_bytes,
+                                                hipMemcpyDeviceToHost, stream_h));
+                stream.synchronize();
+                if (trace.enabled()) {
+                    trace.note_transfer("D2H", count_bytes);
+                    trace.note_sync();
+                }
+                std::vector<int> device_counts(static_cast<std::size_t>(E), 0);
+                const auto* host_counts =
+                    static_cast<const std::uint32_t*>(route_ids_pin.data());
+                std::uint64_t count_sum = 0;
+                for (int e = 0; e < E; ++e) {
+                    device_counts[static_cast<std::size_t>(e)] =
+                        static_cast<int>(host_counts[e]);
+                    count_sum += host_counts[e];
+                }
+                if (count_sum == routes) {
+                    for (int e = 0; e < E; ++e) {
+                        const int count = device_counts[static_cast<std::size_t>(e)];
+                        if (count <= 0) continue;
+                        cache->note_expert((l << 10) | e, static_cast<float>(count));
+                        record_route_count(l, e, static_cast<std::uint32_t>(count));
+                    }
+                    ROCMINFER_HIP_CHECK(hipMemsetAsync(ffn_out, 0, std::size_t(T) * H * 4,
+                                                    stream_h));
+                    // Residency-ordered windows: resident experts first (by descending route
+                    // count), then missing ones within the dynamic staging budget.
+                    const std::size_t window = cache->resident_batch_limit(l);
+                    std::vector<std::uint8_t> active_mask(static_cast<std::size_t>(E), 0);
+                    std::vector<int> order;
+                    order.reserve(static_cast<std::size_t>(E));
+                    for (int e = 0; e < E; ++e)
+                        if (device_counts[static_cast<std::size_t>(e)] > 0) order.push_back(e);
+                    std::sort(order.begin(), order.end(),
+                              [&device_counts, this, l](int a, int b) {
+                                  const bool ar = cache->expert_vram_base(l, a) != nullptr;
+                                  const bool br = cache->expert_vram_base(l, b) != nullptr;
+                                  if (ar != br) return ar > br;
+                                  const bool ap = cache->expert_protected(l, a);
+                                  const bool bp = cache->expert_protected(l, b);
+                                  if (ap != bp) return ap > bp;
+                                  if (device_counts[static_cast<std::size_t>(a)] !=
+                                      device_counts[static_cast<std::size_t>(b)])
+                                      return device_counts[static_cast<std::size_t>(a)] >
+                                             device_counts[static_cast<std::size_t>(b)];
+                                  return a < b;
+                              });
+                    std::vector<std::uint8_t> remaining(static_cast<std::size_t>(E), 0);
+                    for (int e : order) remaining[static_cast<std::size_t>(e)] = 1;
+                    std::size_t remaining_count = order.size();
+                    // Pump re-verdict 2026-12-31: the old async pre-issue net-loss
+                    // mechanism (bounded-tier eviction before reuse) is gone when the
+                    // host tier holds the whole expert set. With ReBAR zero-copy the
+                    // pre-issued bytes are ALSO the serving bytes (no second upload),
+                    // so the pump runs by default under that capacity condition.
+                    const bool pump_capacity_ok =
+                        cache->host_zero_copy_enabled() && cache->host_covers_all_experts() &&
+                        !std::getenv("ROCMINFER_RDNA2_NO_PREFILL_PUMP");
+                    if ((std::getenv("ROCMINFER_RDNA2_PREFILL_PREISSUE") || pump_capacity_ok) &&
+                        !order.empty()) {
+                        cache->prefetch_experts_async(l, order.data(), nullptr,
+                                                      static_cast<int>(order.size()));
+                    }
+                    bool window_path_ok = true;
+                    while (remaining_count > 0) {
+                        std::fill(active_mask.begin(), active_mask.end(), 0);
+                        std::size_t selected = 0;
+                        int resident_selected = 0;
+                        for (int e : order) {
+                            if (!remaining[static_cast<std::size_t>(e)] ||
+                                !cache->expert_vram_base(l, e))
+                                continue;
+                            if (selected >= window) break;
+                            active_mask[static_cast<std::size_t>(e)] = 1;
+                            ++selected;
+                            ++resident_selected;
+                        }
+                        const int missing_limit = std::min<int>(
+                            cache->dynamic_batch_limit(l),
+                            static_cast<int>(window - selected));
+                        for (int e : order) {
+                            if (selected >= window ||
+                                resident_selected + missing_limit <= 0 ||
+                                !remaining[static_cast<std::size_t>(e)] ||
+                                cache->expert_vram_base(l, e))
+                                continue;
+                            active_mask[static_cast<std::size_t>(e)] = 1;
+                            ++selected;
+                            if (selected - static_cast<std::size_t>(resident_selected) >=
+                                static_cast<std::size_t>(missing_limit))
+                                break;
+                        }
+                        if (selected == 0) break;
+                        ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+                            moe_active_mask_dev.data(), active_mask.data(),
+                            active_mask.size(), hipMemcpyHostToDevice, stream_h));
+                        if (!moe_prepare_active_slot_table(l, E, device_counts.data(),
+                                                           active_mask.data())) {
+                            window_path_ok = false;
+                            break;
+                        }
+                        const bool ok = run_grouped_moe_device(
+                            l, T, E, H, EF, topk, *w.ffn_gate_exps, *w.ffn_up_exps,
+                            *w.ffn_down_exps, pf_gate_type, pf_up_type, pf_down_type,
+                            pf_type_name, route_ids_dev.as<std::int32_t>(),
+                            route_weights_dev.as<float>(), 1.0f, norm, gate_buf, down_buf,
+                            ffn_out, "qwen35.moe_gate_up_silu", "qwen35.moe_down_scatter",
+                            nullptr, false, 0, false, nullptr, 0.0f, 0.0f, true,
+                            moe_active_mask_dev.as<std::uint8_t>(), device_prefill_used);
+                        if (!moe_window_done_event_)
+                            moe_window_done_event_ = std::make_unique<Event>(device);
+                        moe_window_done_event_->record(stream_h);
+                        if (!ok) {
+                            window_path_ok = false;
+                            break;
+                        }
+                        device_prefill_used = true;
+                        for (int e : order) {
+                            if (active_mask[static_cast<std::size_t>(e)]) {
+                                remaining[static_cast<std::size_t>(e)] = 0;
+                                --remaining_count;
+                            }
+                        }
+                    }
+                    if (remaining_count != 0) window_path_ok = false;
+                    if (!window_path_ok) {
+                        moe_abort_window_path();
+                        device_prefill_used = false;
+                    }
+                }
+                device_moe_done = device_prefill_used;
+                }
             }
             if (device_moe_done)
                 q35_checksum_host("route_ids_device", l, route_ids_pin.data(), routes * 4);
@@ -25737,6 +26328,25 @@ struct GenericRuntime::Impl {
                                       up_type, down_type, H, EF, routes);
             prefetch_active_experts(l, counts);
             fate_prefetch_next_layer(l, counts, static_cast<int>(cache->layer_count()));
+            // Cross-layer VRAM prefetch (chunk prefill): layer L's active experts are ~99%
+            // likely to be active at layer L+1 (FATE correlation). While this layer's grouped
+            // kernels run on the compute stream, copy the next layer's missing active experts
+            // host->VRAM on the dedicated prefetch copy stream. Only host-tier-resident bytes
+            // are copied (no disk contention with the fill path), and prefetch never evicts
+            // the current layer's slots: alloc_vram_slot takes victims by lowest heat/stamp,
+            // and the next layer's acquire() re-checks residency before use. The next layer's
+            // first acquire waits on the prefetch event (wait_layer_vram_prefetch), which
+            // overlaps with its attention/router kernels.
+            if (moe_vram_prefetch_prefill_ &&
+                l + 1 < static_cast<int>(cache->layer_count())) {
+                std::vector<int> next_active;
+                next_active.reserve(counts.size());
+                for (int e = 0; e < static_cast<int>(counts.size()); ++e)
+                    if (counts[std::size_t(e)] > 0) next_active.push_back(e);
+                if (!next_active.empty())
+                    cache->prefetch_vram_experts(l + 1, next_active.data(),
+                                                 static_cast<int>(next_active.size()));
+            }
             saki_observe(l, counts, static_cast<int>(counts.size()));
             edge0_observe(l, counts, static_cast<int>(counts.size()));
             if (mmdm_.enabled) mmdm_.record(l, counts, std::vector<float>(counts.begin(), counts.end()), static_cast<int>(counts.size()));
@@ -25747,13 +26357,215 @@ struct GenericRuntime::Impl {
             if (spec_prefetch_.enabled) { for (int e = 0; e < static_cast<int>(counts.size()); ++e) if (counts[e] > 0) spec_prefetch_.observe(l, e, static_cast<float>(counts[e]), static_cast<int>(counts.size())); }
             bool grouped_used = false;
             if (grouped_ok) {
-                auto& token_routes = sorted_token_routes(route_slot_of, T, topk);
-                grouped_used = run_grouped_moe_layer(
-                    l, T, topk, E, H, EF, *w.ffn_gate_exps, *w.ffn_up_exps,
-                    *w.ffn_down_exps, gate_type, up_type, down_type, type_name,
-                    counts.data(), offsets.data(), grouped_ids.data(), grouped_w.data(),
-                    token_routes.data(), norm, T, gate_buf, down_buf, ffn_out,
-                    "qwen35.moe_gate_up_silu", "qwen35.moe_down_scatter");
+                // T=1 fast path (qwen4-style, ported 2026-12-31): a decode token routes
+                // to exactly topk jobs. The legacy batch loop wraps those topk jobs in
+                // the windowed batching machinery (trace: moe.group_routes idle 3.4 s,
+                // 71% of decode GPU idle at --vram-mib 12700). This path sorts the topk
+                // jobs, packs one fixed-layout meta block, and launches the same grouped
+                // kernels directly — 3 launches + reduce instead of 4-5 batch launches.
+                // Env escape: ROCMINFER_RDNA2_NO_T1_FAST=1.
+                if (T == 1 && topk <= 16 &&
+                    !std::getenv("ROCMINFER_RDNA2_NO_T1_FAST")) {
+                    constexpr int kT1Max = 16;
+                    int sort_e[kT1Max];
+                    int sort_j[kT1Max];
+                    int n_e = 0;
+                    for (int j = 0; j < topk; ++j) {
+                        const int e = r_ids[j];
+                        if (e < 0 || e >= E)
+                            throw std::runtime_error("qwen35 t1 route id out of range");
+                        sort_e[n_e] = e;
+                        sort_j[n_e] = j;
+                        ++n_e;
+                    }
+                    // Ascending expert id: deterministic combine order matching the
+                    // host-routed path's per-expert ascending iteration.
+                    for (int i = 1; i < n_e; ++i) {
+                        const int e = sort_e[i];
+                        const int j = sort_j[i];
+                        int k = i - 1;
+                        while (k >= 0 && sort_e[k] > e) {
+                            sort_e[k + 1] = sort_e[k];
+                            sort_j[k + 1] = sort_j[k];
+                            --k;
+                        }
+                        sort_e[k + 1] = e;
+                        sort_j[k + 1] = j;
+                    }
+                    if (n_e <= cache->resident_batch_limit(l)) {
+                        cache->begin_host_expert_pass_ids(l, sort_e, n_e);
+                        int slot_a = 0;
+                        auto* ha = begin_moe_meta_slot(slot_a);
+                        // Layout identical to the qwen4 T1 path:
+                        //   gate[n]@0, up[n]@128, down[n]@256 (=db), counts@384 (=db+128),
+                        //   offsets@448 (=db+192), weights@512 (=db+256), routes@576 (=db+320).
+                        std::memset(ha, 0, 640);
+                        auto* wg_p = reinterpret_cast<std::uint64_t*>(ha);
+                        auto* wu_p = reinterpret_cast<std::uint64_t*>(ha + 128);
+                        auto* wd_p = reinterpret_cast<std::uint64_t*>(ha + 256);
+                        auto* cnt_p = reinterpret_cast<std::int32_t*>(ha + 384);
+                        auto* off_p = reinterpret_cast<std::int32_t*>(ha + 448);
+                        auto* wts_p = reinterpret_cast<float*>(ha + 512);
+                        auto* tr_p = reinterpret_cast<std::int32_t*>(ha + 576);
+                        std::uint64_t gw_bytes = 0, down_bytes = 0;
+                        bool all_ok = true;
+                        for (int i = 0; i < n_e; ++i) {
+                            const int e = sort_e[i];
+                            const std::uint64_t eoff = std::uint64_t(e);
+                            const std::int32_t expert_key = (l << 10) | e;
+                            cache->note_expert(expert_key, 1.0f);
+                            record_route_count(l, e, 1u);
+                            const void* wg = cache->acquire(
+                                *w.ffn_gate_exps, eoff * gate_slice,
+                                static_cast<std::uint32_t>(gate_slice), false, expert_key);
+                            const void* wu = cache->acquire(
+                                *w.ffn_up_exps, eoff * up_slice,
+                                static_cast<std::uint32_t>(up_slice), false, expert_key);
+                            const void* wd = cache->acquire(
+                                *w.ffn_down_exps, eoff * down_slice,
+                                static_cast<std::uint32_t>(down_slice), false, expert_key);
+                            if (!wg || !wu || !wd) { all_ok = false; break; }
+                            cache->pin_expert(expert_key);
+                            wg_p[i] = static_cast<std::uint64_t>(
+                                reinterpret_cast<std::uintptr_t>(wg));
+                            wu_p[i] = static_cast<std::uint64_t>(
+                                reinterpret_cast<std::uintptr_t>(wu));
+                            wd_p[i] = static_cast<std::uint64_t>(
+                                reinterpret_cast<std::uintptr_t>(wd));
+                            cnt_p[i] = 1;
+                            off_p[i] = i;
+                            wts_p[i] = r_w[sort_j[i]];
+                            tr_p[i] = i;
+                            gw_bytes += gate_slice + up_slice;
+                            down_bytes += down_slice;
+                        }
+                        if (all_ok) {
+                            auto* da = static_cast<std::uint8_t*>(moe_meta_dev.data()) +
+                                       std::size_t(slot_a) * kMoeMetaSlotBytes;
+                            ROCMINFER_HIP_CHECK(hipMemcpyAsync(da, ha, 640,
+                                                            hipMemcpyHostToDevice, stream_h));
+                            end_moe_meta_slot(slot_a);
+                            if (trace.enabled()) trace.note_transfer("H2D", 640);
+                            auto* db = da + 256;
+                            const bool t1_i8 =
+                                kernel_policy_.moe_a8_dot4 && moe_i8_enabled_ &&
+                                ops::ggml::ggml_i8_grouped_type_supported(gate_type) &&
+                                ops::ggml::ggml_i8_grouped_type_supported(down_type) &&
+                                i8_x_ok(1, H) && i8_gate_ok(n_e, EF);
+                            if (t1_i8) {
+                                traced("qwen35.moe_quantize_x", type_name, 1, H, 0, 0ull,
+                                       std::uint64_t(H) * 4ull,
+                                       std::uint64_t(H) + std::uint64_t(H / 32) * 8ull,
+                                       0.0, [&] {
+                                           ops::ggml::quantize_x_i8_f32(
+                                               norm, 1, H, i8_xq_dev.as<std::int8_t>(),
+                                               i8_sx_dev.as<float>(),
+                                               i8_sumq_dev.as<std::int32_t>(), stream_h);
+                                       });
+                            }
+                            traced("qwen35.moe_gate_up_silu", type_name, 1, EF, H, gw_bytes,
+                                   gw_bytes, std::uint64_t(n_e) * EF * 4ull,
+                                   4.0 * double(n_e) * EF * H, [&] {
+                                       bool ok = false;
+                                       if (t1_i8) {
+                                           ok = ops::ggml::grouped_moe_gate_up_silu_i8_f32(
+                                               gate_type,
+                                               reinterpret_cast<const void* const*>(da),
+                                               reinterpret_cast<const void* const*>(da + 128),
+                                               reinterpret_cast<const int*>(da + 384),
+                                               reinterpret_cast<const int*>(da + 448), n_e,
+                                               EF, H, i8_xq_dev.as<std::int8_t>(),
+                                               i8_sx_dev.as<float>(),
+                                               i8_sumq_dev.as<std::int32_t>(), 1, 1, nullptr,
+                                               EF, gate_buf, stream_h);
+                                       }
+                                       if (!ok) {
+                                           ok = ops::ggml::grouped_moe_gate_up_silu_f32(
+                                               gate_type,
+                                               reinterpret_cast<const void* const*>(da),
+                                               reinterpret_cast<const void* const*>(da + 128),
+                                               reinterpret_cast<const int*>(da + 384),
+                                               reinterpret_cast<const int*>(da + 448), n_e,
+                                               EF, H, norm, 1, 1, nullptr, EF, gate_buf,
+                                               stream_h);
+                                       }
+                                       if (!ok)
+                                           throw std::runtime_error(
+                                               "grouped_moe_gate_up_silu failed");
+                                   });
+                            if (t1_i8) {
+                                traced("qwen35.moe_quantize_gate", type_name, n_e, EF, 0,
+                                       0ull, std::uint64_t(n_e) * EF * 4ull,
+                                       std::uint64_t(n_e) * EF +
+                                           std::uint64_t(n_e) * (EF / 32) * 8ull, 0.0, [&] {
+                                           ops::ggml::quantize_x_i8_f32(
+                                               gate_buf, n_e, EF,
+                                               i8_gate_xq_dev.as<std::int8_t>(),
+                                               i8_gate_sx_dev.as<float>(),
+                                               i8_gate_sumq_dev.as<std::int32_t>(),
+                                               stream_h);
+                                       });
+                            }
+                            traced("qwen35.moe_down_scatter", type_name, 1, H, EF,
+                                   down_bytes, down_bytes,
+                                   std::uint64_t(n_e) * H * 4ull,
+                                   2.0 * double(n_e) * H * EF, [&] {
+                                       bool ok = false;
+                                       if (t1_i8) {
+                                           ok = ops::ggml::grouped_moe_down_i8_f32(
+                                               down_type,
+                                               reinterpret_cast<const void* const*>(db),
+                                               reinterpret_cast<const int*>(db + 128),
+                                               reinterpret_cast<const int*>(db + 192), n_e,
+                                               H, EF, i8_gate_xq_dev.as<std::int8_t>(),
+                                               i8_gate_sx_dev.as<float>(),
+                                               i8_gate_sumq_dev.as<std::int32_t>(), 1,
+                                               down_buf, H, stream_h);
+                                       }
+                                       if (!ok) {
+                                           ok = ops::ggml::grouped_moe_down_f32(
+                                               down_type,
+                                               reinterpret_cast<const void* const*>(db),
+                                               reinterpret_cast<const int*>(db + 128),
+                                               reinterpret_cast<const int*>(db + 192), n_e,
+                                               H, EF, gate_buf, EF, down_buf, H, 1,
+                                               stream_h);
+                                       }
+                                       if (!ok)
+                                           throw std::runtime_error("grouped_moe_down failed");
+                                   });
+                            traced("moe.reduce_routes", type_name, 1, H, 0, 0ull,
+                                   std::uint64_t(n_e) * H * 4ull,
+                                   std::uint64_t(H) * 4ull, 0.0, [&] {
+                                       ops::ggml::grouped_moe_reduce_f32(
+                                           down_buf,
+                                           reinterpret_cast<const float*>(db + 256),
+                                           reinterpret_cast<const int*>(db + 320), 1, n_e, H,
+                                           ffn_out, stream_h);
+                                   });
+                            if (cache->copy_stream_enabled()) {
+                                Event t1_done(device);
+                                t1_done.record(stream_h);
+                                if (!t1_done.ready()) t1_done.synchronize();
+                            }
+                            for (int i = 0; i < n_e; ++i)
+                                cache->unpin_expert((l << 10) | sort_e[i]);
+                            grouped_used = true;
+                        } else {
+                            for (int i = 0; i < n_e; ++i)
+                                cache->unpin_expert((l << 10) | sort_e[i]);
+                        }
+                    }
+                }
+                if (!grouped_used) {
+                    auto& token_routes = sorted_token_routes(route_slot_of, T, topk);
+                    grouped_used = run_grouped_moe_layer(
+                        l, T, topk, E, H, EF, *w.ffn_gate_exps, *w.ffn_up_exps,
+                        *w.ffn_down_exps, gate_type, up_type, down_type, type_name,
+                        counts.data(), offsets.data(), grouped_ids.data(), grouped_w.data(),
+                        token_routes.data(), norm, T, gate_buf, down_buf, ffn_out,
+                        "qwen35.moe_gate_up_silu", "qwen35.moe_down_scatter");
+                }
             }
             if (!grouped_used) {
                 ROCMINFER_HIP_CHECK(hipMemcpyAsync(g_ids, grouped_ids.data(), bytes,
@@ -29418,6 +30230,7 @@ struct GenericRuntime::Impl {
            << " warm_start_host_bytes=" << cache->warm_start_host_bytes()
            << " host_slab_bytes=" << cache->host_slab_bytes_allocated()
            << " host_slab_allocs=" << cache->host_slab_allocations()
+           << " host_evictions=" << cache->host_evictions()
            << " prefetch_launched=" << cache->prefetch_launched()
            << " prefetch_consumed=" << cache->prefetch_consumed()
            << " prefetch_failed=" << cache->prefetch_failed()

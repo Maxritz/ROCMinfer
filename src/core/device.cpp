@@ -250,13 +250,24 @@ void DeviceBuffer::zero(const Stream& stream) const {
 }
 
 PinnedBuffer::~PinnedBuffer() { release(); }
+PinnedBuffer PinnedBuffer::allocate_pageable(std::size_t bytes, std::size_t alignment) {
+    PinnedBuffer b;
+    if (bytes == 0) return b;
+    b.ptr_ = aligned_host_allocate(bytes, alignment);
+    if (!b.ptr_) throw std::runtime_error("pageable host allocation failed");
+    b.device_ptr_ = b.ptr_;
+    b.bytes_ = bytes;
+    b.pageable_ = true;
+    return b;
+}
 PinnedBuffer::PinnedBuffer(PinnedBuffer&& other) noexcept
     : ptr_(other.ptr_), device_ptr_(other.device_ptr_), bytes_(other.bytes_),
-      mapped_(other.mapped_) {
+      mapped_(other.mapped_), pageable_(other.pageable_) {
     other.ptr_ = nullptr;
     other.device_ptr_ = nullptr;
     other.bytes_ = 0;
     other.mapped_ = false;
+    other.pageable_ = false;
 }
 PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
     if (this != &other) {
@@ -265,13 +276,16 @@ PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept {
         device_ptr_ = other.device_ptr_;
         bytes_ = other.bytes_;
         mapped_ = other.mapped_;
+        pageable_ = other.pageable_;
         other.ptr_ = nullptr;
         other.device_ptr_ = nullptr;
         other.bytes_ = 0;
         other.mapped_ = false;
+        other.pageable_ = false;
     }
     return *this;
 }
+
 PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
     PinnedBuffer b;
     if (cpu_backend_enabled()) {
@@ -293,7 +307,7 @@ PinnedBuffer PinnedBuffer::allocate(std::size_t bytes, unsigned flags) {
 }
 void PinnedBuffer::release() {
     if (ptr_) {
-        if (cpu_backend_enabled()) {
+        if (cpu_backend_enabled() || pageable_) {
             aligned_host_free(ptr_);
         } else {
             (void)hipHostFree(ptr_);
@@ -302,6 +316,7 @@ void PinnedBuffer::release() {
         device_ptr_ = nullptr;
         bytes_ = 0;
         mapped_ = false;
+        pageable_ = false;
     }
 }
 

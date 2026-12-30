@@ -93,6 +93,7 @@ def main():
     spans = []
     summary = {}
     floor = {}
+    traps = {}
 
     for _, rec in parse_trace(path):
         kind = rec.get("kind", "")
@@ -110,6 +111,8 @@ def main():
             summary = rec
         elif kind == "floor":
             floor = rec
+        elif kind == "trap":
+            traps[rec.get("trap", "")] = rec
 
     if not ops and not summary:
         print("error: no op or summary records found in trace", file=sys.stderr)
@@ -168,6 +171,49 @@ def main():
     # Sort ops by device_ms descending.
     ranked_ops = sorted(op_agg.items(), key=lambda x: x[1]["device_ms"], reverse=True)
 
+    # --- Device timeline (first kernel start -> last kernel end) ---
+    # Summing per-op spans overcounts overlapping ops and misses host-serialized gaps
+    # between ops, which is where GPU idle time actually lives.
+    valid_kernels = [k for k in kernels if k.get("start_us") is not None and
+                      k.get("end_us") is not None and k.get("valid", True)]
+    timeline_ms = 0.0
+    timeline_idle_ms = 0.0
+    max_gap_ms = 0.0
+    gap_by_op = defaultdict(float)
+    if valid_kernels:
+        ordered = sorted(valid_kernels, key=lambda k: k["start_us"])
+        t0 = ordered[0]["start_us"]
+        t1 = max(k["end_us"] for k in ordered)
+        timeline_ms = (t1 - t0) / 1000.0
+        # Idle = time inside the timeline not covered by any kernel. Attribute each gap
+        # to the op of the kernel that follows it (that op waited for host work).
+        covered = 0.0
+        cur_s = None
+        cur_e = None
+        for k in ordered:
+            s, e = k["start_us"], k["end_us"]
+            if cur_s is None:
+                cur_s, cur_e = s, e
+            elif s <= cur_e:
+                cur_e = max(cur_e, e)
+            else:
+                covered += cur_e - cur_s
+                cur_s, cur_e = s, e
+        if cur_s is not None:
+            covered += cur_e - cur_s
+        prev_e = None
+        for k in ordered:
+            if prev_e is not None and k["start_us"] > prev_e:
+                gap_by_op[k.get("op", "?")] += (k["start_us"] - prev_e) / 1000.0
+            prev_e = k["end_us"] if prev_e is None else max(prev_e, k["end_us"])
+        timeline_idle_ms = max(0.0, timeline_ms - covered / 1000.0)
+        if gap_by_op:
+            max_gap_ms = max(gap_by_op.values())
+    if "dependency" in traps and traps["dependency"].get("timeline_us"):
+        timeline_ms = float(traps["dependency"]["timeline_us"]) / 1000.0
+        timeline_idle_ms = float(traps["dependency"].get("idle_gap_us", 0)) / 1000.0
+        max_gap_ms = float(traps["dependency"].get("max_gap_us", 0)) / 1000.0
+
     # --- Aggregate transfers ---
     transfer_agg = defaultdict(lambda: {"count": 0, "bytes": 0, "us": 0})
     for t in transfers:
@@ -197,7 +243,10 @@ def main():
         # JSON output: one object per section.
         print(json.dumps({"section": "totals",
             "ops": len(ops), "kernels": len(kernels), "launches": total_launches,
-            "device_ms": round(total_device_ms, 4), "span_ms": round(total_span_ms, 4),
+            "device_ms": round(total_device_ms, 4),
+            "timeline_ms": round(timeline_ms, 4),
+            "timeline_idle_ms": round(timeline_idle_ms, 4),
+            "span_ms": round(total_span_ms, 4),
             "idle_ms": round(total_idle_ms, 4), "host_ms": round(total_host_ms, 4),
             "weight_bytes": total_weight_bytes, "read_bytes": total_read_bytes,
             "write_bytes": total_write_bytes, "flops": total_flops,
@@ -228,9 +277,12 @@ def main():
     print(f"  Kernels      : {len(kernels)}")
     print(f"  Launches     : {total_launches}")
     print(f"  Device time  : {fmt_time(total_device_ms)}")
-    print(f"  Span time    : {fmt_time(total_span_ms)}")
-    print(f"  Idle (GPU)   : {fmt_time(total_idle_ms)}  "
-          f"({total_idle_ms / total_span_ms * 100:.1f}% of span)" if total_span_ms > 0 else "")
+    print(f"  Device span  : {fmt_time(timeline_ms)}  (first kernel start -> last kernel end)")
+    if timeline_ms > 0:
+        print(f"  Idle (GPU)   : {fmt_time(timeline_idle_ms)}  "
+              f"({timeline_idle_ms / timeline_ms * 100:.1f}% of device span)")
+    if max_gap_ms > 0:
+        print(f"  Max GPU gap  : {fmt_time(max_gap_ms)}")
     print(f"  Host time    : {fmt_time(total_host_ms)}")
     print(f"  Weight I/O   : {fmt_bytes(total_weight_bytes)}")
     print(f"  Read I/O     : {fmt_bytes(total_read_bytes)}")
@@ -254,7 +306,16 @@ def main():
     print()
 
     # Idle breakdown
-    if total_idle_ms > 0:
+    if gap_by_op:
+        print("--- Idle Breakdown (GPU gaps between kernels, attributed to next op) ---")
+        idle_ops = sorted(gap_by_op.items(), key=lambda x: x[1], reverse=True)
+        for name, gap_ms in idle_ops[:5]:
+            if gap_ms <= 0:
+                continue
+            pct = gap_ms / timeline_idle_ms * 100 if timeline_idle_ms > 0 else 0
+            print(f"  {name:<40} idle={fmt_time(gap_ms)}  ({pct:.1f}% of total idle)")
+        print()
+    elif total_idle_ms > 0:
         print("--- Idle Breakdown (GPU gaps between kernels) ---")
         idle_ops = sorted(op_agg.items(), key=lambda x: x[1]["idle_ms"], reverse=True)
         for name, a in idle_ops[:5]:
@@ -315,10 +376,10 @@ def main():
         top_op, top_a = ranked_ops[0]
         pct = top_a["device_ms"] / total_device_ms * 100 if total_device_ms > 0 else 0
         print(f"  Biggest device-time consumer: {top_op} ({pct:.1f}% of device time)")
-        if total_idle_ms > total_device_ms * 0.3:
-            print(f"  GPU is IDLE {total_idle_ms / total_span_ms * 100:.0f}% of the time — "
-                  "look for host bottlenecks, sync stalls, or serialization.")
-        elif total_host_ms > total_span_ms * 0.5:
+        if timeline_ms > 0 and timeline_idle_ms > total_device_ms * 0.3:
+            print(f"  GPU is IDLE {timeline_idle_ms / timeline_ms * 100:.0f}% of the device span "
+                  "— look for host bottlenecks, sync stalls, or serialization.")
+        elif total_host_ms > timeline_ms * 0.5:
             print("  Host work dominates — the GPU is starved. Reduce host-side work.")
         elif top_a["weight_bytes"] > 0 and top_a["device_ms"] > 0:
             bw = (top_a["read_bytes"] + top_a["write_bytes"]) / (top_a["device_ms"] * 1e6)

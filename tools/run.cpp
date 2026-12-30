@@ -87,6 +87,11 @@ int main(int argc, char** argv) {
             opt.mtp_draft_tokens = spec;
         } else if (a == "--mtp" && i + 1 < argc) {
             opt.mtp_model_path = next();
+            // An MTP head without a width silently does nothing: q35m_mtp_active stays 0,
+            // the head's VRAM is still reserved, and benchmarks read as a net loss.
+            // Default the width to the measured sweet spot (4) unless --spec also given.
+            if (spec == 0) spec = 4;
+            opt.mtp_draft_tokens = spec;
         } else if (a == "--dflash" && i + 1 < argc) {
             opt.dflash_model_path = next();
         } else if (a == "--dflash-tokens" && i + 1 < argc) {

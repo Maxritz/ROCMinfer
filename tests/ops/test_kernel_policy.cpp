@@ -80,9 +80,14 @@ int main() {
         KernelPolicyInputs in;
         in.family = FamilyKind::qwen35moe;
         const KernelPolicy p = select_kernel_policy(in);
-        expect(!p.dense_a8_dot4 && !p.moe_a8_dot4,
-               "qwen35moe stays A16 unless opted in");
-        expect(std::string(p.dense_route) == "a16-fp32", "qwen35moe default route");
+        expect(p.dense_a8_dot4 && p.moe_a8_dot4,
+               "qwen35moe defaults to dense A8 and MoE A8");
+        expect(std::string(p.dense_route) == "a8-dot4-q35moe-family",
+               "qwen35moe default route");
+        in.env_no_dense_a8 = true;
+        const KernelPolicy p_no = select_kernel_policy(in);
+        expect(!p_no.dense_a8_dot4 && !p_no.moe_a8_dot4,
+               "qwen35moe NO_DENSE_A8 disables dense and MoE A8");
     }
     {
         KernelPolicyInputs in;
@@ -90,6 +95,7 @@ int main() {
         in.env_dot4 = true;
         const KernelPolicy p = select_kernel_policy(in);
         expect(p.dense_a8_dot4 && p.moe_a8_dot4, "qwen35moe explicit DOT4 enables A8+MoE A8");
+        expect(std::string(p.dense_route) == "a8-dot4", "qwen35moe explicit route label");
     }
     {
         KernelPolicyInputs in;
@@ -124,11 +130,11 @@ int main() {
     }
     {
         KernelPolicyInputs in;
-        in.family = FamilyKind::qwen35moe;
+        in.family = FamilyKind::qwen3moe;
         in.env_moe_a8 = true;
         const KernelPolicy p = select_kernel_policy(in);
         expect(!p.dense_a8_dot4 && p.moe_a8_dot4,
-               "qwen35moe MOE_A8 opts into MoE A8 alone");
+               "qwen3moe MOE_A8 opts into MoE A8 alone");
     }
     {
         KernelPolicyInputs in;

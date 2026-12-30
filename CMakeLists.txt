@@ -222,6 +222,7 @@ endif()
 add_library(rocminfer_artifact
   src/artifact/gguf.cpp
   src/artifact/mapped_file.cpp
+  src/artifact/ds_io.cpp
 )
 target_include_directories(rocminfer_artifact PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -267,6 +268,9 @@ target_include_directories(rocminfer_retile PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}
 
 # Kernel test harness: plugs into each HIP kernel, measures timing, bandwidth,
 # and TOPS/TFLOPS with HIP events. Standalone — no model required.
+add_executable(rocminfer_bench_h2d tools/bench_h2d.cpp)
+target_link_libraries(rocminfer_bench_h2d PRIVATE rocminfer_engine)
+
 add_executable(rocminfer_bench_kernel tools/bench_kernel.cpp)
 target_link_libraries(rocminfer_bench_kernel PRIVATE rocminfer_engine)
 target_include_directories(rocminfer_bench_kernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

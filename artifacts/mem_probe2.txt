@@ -1,0 +1,44 @@
+[vram] clamping explicit --vram-mib 12700 -> physical 12272 MiB (WDDM spill guard)
+[cache] vram_shared=0 slots=5533 pinned_bytes=1704755200 budget=12243173376 host_slots=10240 host_capacity=19503513600
+[cache] layer=0 slot_bytes=2039808 quota=207 pin=175 dyn=32 host_quota=256 hosts=256
+[cache] layer=1 slot_bytes=2039808 quota=237 pin=200 dyn=37 host_quota=256 hosts=256
+[cache] layer=2 slot_bytes=2039808 quota=241 pin=204 dyn=37 host_quota=256 hosts=256
+[cache] layer=3 slot_bytes=2039808 quota=190 pin=160 dyn=30 host_quota=256 hosts=256
+[cache] layer=4 slot_bytes=2039808 quota=168 pin=141 dyn=27 host_quota=256 hosts=256
+[cache] layer=5 slot_bytes=1769472 quota=190 pin=160 dyn=30 host_quota=256 hosts=256
+[cache] layer=6 slot_bytes=1769472 quota=179 pin=151 dyn=28 host_quota=256 hosts=256
+[cache] layer=7 slot_bytes=2039808 quota=163 pin=137 dyn=26 host_quota=256 hosts=256
+[cache] layer=8 slot_bytes=1769472 quota=146 pin=123 dyn=23 host_quota=256 hosts=256
+[cache] layer=9 slot_bytes=1769472 quota=133 pin=112 dyn=21 host_quota=256 hosts=256
+[cache] layer=10 slot_bytes=2039808 quota=151 pin=127 dyn=24 host_quota=256 hosts=256
+[cache] layer=11 slot_bytes=1769472 quota=164 pin=138 dyn=26 host_quota=256 hosts=256
+[cache] layer=12 slot_bytes=1769472 quota=131 pin=110 dyn=21 host_quota=256 hosts=256
+[cache] layer=13 slot_bytes=2039808 quota=112 pin=94 dyn=18 host_quota=256 hosts=256
+[cache] layer=14 slot_bytes=1769472 quota=113 pin=95 dyn=18 host_quota=256 hosts=256
+[cache] layer=15 slot_bytes=1769472 quota=131 pin=110 dyn=21 host_quota=256 hosts=256
+[cache] layer=16 slot_bytes=2039808 quota=100 pin=84 dyn=16 host_quota=256 hosts=256
+[cache] layer=17 slot_bytes=1769472 quota=121 pin=102 dyn=19 host_quota=256 hosts=256
+[cache] layer=18 slot_bytes=1769472 quota=156 pin=131 dyn=25 host_quota=256 hosts=256
+[cache] layer=19 slot_bytes=2039808 quota=121 pin=102 dyn=19 host_quota=256 hosts=256
+[cache] layer=20 slot_bytes=1769472 quota=156 pin=131 dyn=25 host_quota=256 hosts=256
+[cache] layer=21 slot_bytes=1769472 quota=142 pin=119 dyn=23 host_quota=256 hosts=256
+[cache] layer=22 slot_bytes=2039808 quota=157 pin=132 dyn=25 host_quota=256 hosts=256
+[cache] layer=23 slot_bytes=1769472 quota=132 pin=111 dyn=21 host_quota=256 hosts=256
+[cache] layer=24 slot_bytes=1769472 quota=131 pin=110 dyn=21 host_quota=256 hosts=256
+[cache] layer=25 slot_bytes=2039808 quota=108 pin=90 dyn=18 host_quota=256 hosts=256
+[cache] layer=26 slot_bytes=1769472 quota=126 pin=106 dyn=20 host_quota=256 hosts=256
+[cache] layer=27 slot_bytes=1769472 quota=122 pin=102 dyn=20 host_quota=256 hosts=256
+[cache] layer=28 slot_bytes=2039808 quota=89 pin=74 dyn=15 host_quota=256 hosts=256
+[cache] layer=29 slot_bytes=1769472 quota=131 pin=110 dyn=21 host_quota=256 hosts=256
+[cache] layer=30 slot_bytes=1769472 quota=127 pin=107 dyn=20 host_quota=256 hosts=256
+[cache] layer=31 slot_bytes=2039808 quota=102 pin=85 dyn=17 host_quota=256 hosts=256
+[cache] layer=32 slot_bytes=1769472 quota=108 pin=90 dyn=18 host_quota=256 hosts=256
+[cache] layer=33 slot_bytes=1769472 quota=131 pin=110 dyn=21 host_quota=256 hosts=256
+[cache] layer=34 slot_bytes=2039808 quota=111 pin=93 dyn=18 host_quota=256 hosts=256
+[cache] layer=35 slot_bytes=2039808 quota=118 pin=99 dyn=19 host_quota=256 hosts=256
+[cache] layer=36 slot_bytes=2039808 quota=105 pin=88 dyn=17 host_quota=256 hosts=256
+[cache] layer=37 slot_bytes=2039808 quota=92 pin=77 dyn=15 host_quota=256 hosts=256
+[cache] layer=38 slot_bytes=2039808 quota=85 pin=71 dyn=14 host_quota=256 hosts=256
+[cache] layer=39 slot_bytes=2039808 quota=106 pin=89 dyn=17 host_quota=256 hosts=256
+[cache-final] uploads=6524 hits=0 misses=6524 host_hits=160 host_misses=6524 host_filled=6524/10240 host_read_bytes=12444524544 host_slab_bytes=13060276224 host_slabs=428 prefetch_launched=0 prefetch_consumed=0 prefetch_failed=0 prefetch_ready_hits=0 prefetch_read_ms=0.0 prefetch_pin_ms=0.0 host_alloc_ms=1415.6 host_evictions=0
+full_layers=40 partial_layers=0 quota_total=10240 valid_total=6524 sparse=0:234/256,3:229/256,4:215/256,5:211/256,6:206/256,7:193/256,8:175/256,9:162/256,10:176/256,11:167/256,12:160/256,13:146/256,14:136/256,15:153/256,16:127/256,17:125/256,18:161/256,19:149/256,20:179/256,21:166/256,22:179/256,23:155/256,24:151/256,25:142/256,26:145/256,27:152/256,28:125/256,29:136/256,30:161/256,31:135/256,32:136/256,33:156/256,34:137/256,35:145/256,36:137/256,37:113/256,38:111/256,39:139/256

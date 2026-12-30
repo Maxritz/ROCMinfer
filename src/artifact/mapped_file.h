@@ -10,6 +10,10 @@
 
 namespace rocminfer::artifact {
 
+// DirectStorage file id for this shard (ds_io.h). -1 = not registered (DS
+// disabled or unavailable); all reads then take the overlapped path.
+constexpr int kDsIdNone = -1;
+
 // One positioned read for read_batch. `part` is only used by MappedFiles::read_batch.
 struct ReadRequest {
     std::uint64_t offset = 0;
@@ -59,7 +63,13 @@ public:
 
     void close() noexcept;
 
+    // DirectStorage registration id (ds_io.h). kDsIdNone when DS is off.
+    [[nodiscard]] int ds_id() const noexcept { return ds_id_; }
+
 private:
+    // Windows overlapped implementation of read_batch (the DS fallback target).
+    void read_batch_overlapped(const ReadRequest* requests, int count) const;
+
     const std::uint8_t* data_ = nullptr;
     std::uint64_t size_ = 0;
     std::filesystem::path path_;
@@ -72,6 +82,7 @@ private:
     int read_fd_ = -1;
 #endif
     std::shared_ptr<std::mutex> read_mu_;
+    int ds_id_ = -1;
 };
 
 // The mapped files of a GGUF model (one for a single-file GGUF, several for a split GGUF).

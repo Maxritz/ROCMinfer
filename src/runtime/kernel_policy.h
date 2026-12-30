@@ -66,14 +66,21 @@ struct KernelPolicy {
     //    head-sharing alone (566.2 pre-change), decode 48.73 vs 48.68, identical greedy
     //    IDs. MoE A8 is rejected for this family: it was slower (430.9 tok/s) and changed
     //    the 16-token IDs at token 12.
+    //  - qwen35moe (Qwen3.5-35B-A3B MXFP4/Q6_K) uses A8 for both dense and grouped MoE.
+    //    Measured on Qwen3.5-35B-A3B-UD-Q4_K_XL p512 (FATE, warmup=1): default A16 320.5
+    //    tok/s; MoE A8 433.6; dense+MoE A8 482.6, identical greedy IDs over 16 tokens.
+    //    Traced device time for the MoE kernels drops 151.6->93.1 ms gate/up and
+    //    53.9->35.7 ms down with LDS-tiled MXFP4 A8. Opt out with
+    //    ROCMINFER_RDNA2_NO_DENSE_A8 or ROCMINFER_RDNA2_NO_MOE_I8.
     // Other families and MoE A8 remain opt-in until their own parity evidence exists.
     const bool dense_q8_default =
         in.family == families::FamilyKind::dense && in.dense_q8_only;
     const bool dense_q35_default = in.family == families::FamilyKind::qwen35;
+    const bool dense_q35moe_default = in.family == families::FamilyKind::qwen35moe;
     const bool dense_ds2_default = in.family == families::FamilyKind::deepseek2;
     p.dense_a8_dot4 = !in.env_no_dense_a8 &&
                        (dot4_opt_in || dense_q8_default || dense_q35_default ||
-                        dense_ds2_default);
+                        dense_q35moe_default || dense_ds2_default);
 
     const bool moe_i8_family =
         !in.env_no_moe_i8 &&
@@ -82,8 +89,10 @@ struct KernelPolicy {
     p.moe_a8_dot4 = (p.dense_a8_dot4 || in.env_moe_a8) && !in.env_no_dense_a8 &&
                      moe_i8_family;
     // Only qwen35moe/other MoE families are affected by the MoE flag; for qwen35 dense it
-    // is unused. Keep MoE A8 opt-in when the dense default (not the user) enabled A8.
-    if (!dot4_opt_in && !in.env_moe_a8 && in.family != families::FamilyKind::dense)
+    // is unused. Keep MoE A8 opt-in when the dense default (not the user) enabled A8,
+    // except qwen35moe where the family default enables both.
+    if (!dot4_opt_in && !in.env_moe_a8 && in.family != families::FamilyKind::dense &&
+        !dense_q35moe_default)
         p.moe_a8_dot4 = false;
 
     p.a8_x2 = in.env_a8_x2 ||
@@ -95,6 +104,7 @@ struct KernelPolicy {
     const char* default_route =
         dense_q8_default ? "a8-dot4-q8-family"
          : dense_q35_default ? "a8-dot4-q35-family"
+         : dense_q35moe_default ? "a8-dot4-q35moe-family"
          : dense_ds2_default ? "a8-dot4-ds2-family"
          : "a8-dot4";
     p.dense_route = p.dense_a8_dot4 ? (dot4_opt_in ? "a8-dot4" : default_route)

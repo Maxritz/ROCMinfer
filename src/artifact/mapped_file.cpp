@@ -1,5 +1,7 @@
 #include "artifact/mapped_file.h"
 
+#include "artifact/ds_io.h"
+
 #include <algorithm>
 #include <cstring>
 
@@ -36,9 +38,11 @@ MappedFile::MappedFile(MappedFile&& other) noexcept
 #else
       , fd_(other.fd_), read_fd_(other.read_fd_)
 #endif
+      , ds_id_(other.ds_id_)
 {
     other.data_ = nullptr;
     other.size_ = 0;
+    other.ds_id_ = -1;
 #if defined(_WIN32)
     other.file_ = nullptr;
     other.mapping_ = nullptr;
@@ -69,6 +73,8 @@ MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
         other.fd_ = -1;
         other.read_fd_ = -1;
 #endif
+        ds_id_ = other.ds_id_;
+        other.ds_id_ = -1;
         other.data_ = nullptr;
         other.size_ = 0;
     }
@@ -97,6 +103,10 @@ MappedFile MappedFile::open(const std::filesystem::path& path) {
         path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (read_handle != INVALID_HANDLE_VALUE) out.read_handle_ = read_handle;
+    // DirectStorage registration (no-op unless ROCMINFER_DS=1 and dstorage.dll
+    // loads; failure leaves ds_id_ at -1 and everything takes the overlapped
+    // path as before).
+    out.ds_id_ = DsIo::instance().register_file(path);
     if (out.size_ == 0) {
         out.data_ = nullptr;
         return out;
@@ -267,6 +277,33 @@ void MappedFile::read_batch(const ReadRequest* requests, int count) const {
             throw std::invalid_argument("MappedFile: read_batch null destination");
     }
 #if defined(_WIN32)
+    // DirectStorage path (ROCMINFER_DS=1): the whole validated batch goes
+    // through the DS queue; requests DS cannot serve take the overlapped
+    // fallback inside DsIo. The lambda closes over `this` and re-enters the
+    // overlapped implementation below via read_batch_impl.
+    if (ds_id_ >= 0 && DsIo::instance().enabled()) {
+        DsIo::instance().read_batch(
+            ds_id_, reinterpret_cast<const DsReadRequest*>(requests), count,
+            [this](const DsReadRequest& r) {
+                ReadRequest req{r.offset, r.dst, r.bytes};
+                read_batch_overlapped(&req, 1);
+            });
+        return;
+    }
+    read_batch_overlapped(requests, count);
+#else
+    for (int i = 0; i < count; ++i) {
+        const ReadRequest& r = requests[i];
+        read_at(r.offset, r.dst, r.bytes);
+    }
+#endif
+}
+
+#if defined(_WIN32)
+// Windows overlapped implementation of read_batch; also the DirectStorage
+// fallback target (each fallback request arrives alone).
+void MappedFile::read_batch_overlapped(const ReadRequest* requests, int count) const {
+    if (count <= 0) return;
     if (!file_) throw map_error(path_, "read_at without handle");
     if (!read_handle_) {
         // Non-overlapped fallback: serialized positioned reads under the file mutex.
@@ -359,13 +396,8 @@ void MappedFile::read_batch(const ReadRequest* requests, int count) const {
             segments[i].remaining -= got;
         }
     }
-#else
-    for (int i = 0; i < count; ++i) {
-        const ReadRequest& r = requests[i];
-        read_at(r.offset, r.dst, r.bytes);
-    }
-#endif
 }
+#endif // defined(_WIN32)
 
 void MappedFile::close() noexcept {
 #if defined(_WIN32)
@@ -387,6 +419,10 @@ void MappedFile::close() noexcept {
 #endif
     data_ = nullptr;
     size_ = 0;
+    if (ds_id_ >= 0) {
+        DsIo::instance().unregister_file(ds_id_);
+        ds_id_ = -1;
+    }
 }
 
 MappedFiles::MappedFiles(std::vector<std::filesystem::path> paths) {
