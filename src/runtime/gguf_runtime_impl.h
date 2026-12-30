@@ -796,7 +796,35 @@ public:
             std::uint8_t* host_dst = nullptr;
             std::uint8_t* dev_dst = nullptr;
             if (alloc_host(need, host_dst, dev_dst)) {
-                files_.read_at(t.part, t.file_offset, host_dst, t.nbytes);
+                // Parallel tensor read: split into chunks to saturate NVMe/IO.
+                const std::uint64_t chunk = 4ull << 20;
+                const int nthreads = (t.nbytes > chunk) ? 4 : 1;
+                if (nthreads == 1) {
+                    files_.read_at(t.part, t.file_offset, host_dst, t.nbytes);
+                } else {
+                    std::vector<std::thread> th;
+                    th.reserve(nthreads);
+                    std::atomic<int> err{0};
+                    std::string emsg;
+                    std::mutex emu;
+                    std::atomic<std::uint64_t> next{0};
+                    for (int ti = 0; ti < nthreads; ++ti) {
+                        th.emplace_back([&]() {
+                            try {
+                                for (;;) {
+                                    const std::uint64_t off = next.fetch_add(chunk);
+                                    if (off >= t.nbytes) break;
+                                    const std::uint64_t len = std::min(chunk, t.nbytes - off);
+                                    files_.read_at(t.part, t.file_offset + off, host_dst + off, len);
+                                }
+                            } catch (const std::exception& e) {
+                                std::lock_guard<std::mutex> lk(emu); emsg = e.what(); err = 1;
+                            }
+                        });
+                    }
+                    for (auto& t0 : th) t0.join();
+                    if (err) throw std::runtime_error(emsg);
+                }
                 if (need > t.nbytes)
                     std::memset(host_dst + t.nbytes, 0, static_cast<std::size_t>(need - t.nbytes));
                 pinned_tensors_.emplace(tkey, PinnedEntry{t.nbytes, dev_dst});
@@ -822,7 +850,36 @@ public:
         std::uint64_t done = 0;
         while (done < t.nbytes) {
             const std::uint64_t chunk = std::min(stage_bytes, t.nbytes - done);
-            files_.read_at(t.part, t.file_offset + done, stage.data(), chunk);
+            // Parallel chunk read to saturate NVMe.
+            const int nread = (chunk > (4ull << 20)) ? 4 : 1;
+            if (nread == 1) {
+                files_.read_at(t.part, t.file_offset + done, stage.data(), chunk);
+            } else {
+                std::vector<std::thread> rth;
+                rth.reserve(nread);
+                std::atomic<std::uint64_t> roff{0};
+                const std::uint64_t rchunk = 4ull << 20;
+                std::atomic<int> rerr{0};
+                std::string remsg;
+                std::mutex remu;
+                for (int ti = 0; ti < nread; ++ti) {
+                    rth.emplace_back([&]() {
+                        try {
+                            for (;;) {
+                                const std::uint64_t o = roff.fetch_add(rchunk);
+                                if (o >= chunk) break;
+                                const std::uint64_t ln = std::min(rchunk, chunk - o);
+                                files_.read_at(t.part, t.file_offset + done + o,
+                                               static_cast<std::uint8_t*>(stage.data()) + o, ln);
+                            }
+                        } catch (const std::exception& e) {
+                            std::lock_guard<std::mutex> lk(remu); remsg = e.what(); rerr = 1;
+                        }
+                    });
+                }
+                for (auto& th : rth) th.join();
+                if (rerr) throw std::runtime_error(remsg);
+            }
             if (cpu_backend_enabled()) {
                 std::memcpy(dst + done, stage.data(), static_cast<std::size_t>(chunk));
             } else {
@@ -6592,6 +6649,13 @@ struct GenericRuntime::Impl {
     hipGraph_t decode_graph = nullptr;
     hipGraphExec_t decode_graph_exec = nullptr;
     bool decode_graph_captured = false;
+    // T1 MoE graph (qwen35moe): captures the 5-kernel decode sequence (quantize_x,
+    // gate_up_silu, quantize_gate, down, reduce) with fixed device buffer args; meta
+    // contents are H2D'd to a fixed slot before replay. Opt-in: ROCMINFER_RDNA2_T1_GRAPH=1.
+    hipGraph_t t1_moe_graph_ = nullptr;
+    hipGraphExec_t t1_moe_graph_exec_ = nullptr;
+    bool t1_moe_graph_captured_ = false;
+    int t1_moe_graph_n_ = 0;
     PinnedBuffer decode_pos_host;
     // V3 §1.1: Consolidated dynamic device parameter block for graph-captureable decode.
     // Holds token_id, position, seq_len, valid_vocab, rng_counter, next_token_id in one
@@ -26481,8 +26545,6 @@ struct GenericRuntime::Impl {
                             const int e = sort_e[i];
                             const std::uint64_t eoff = std::uint64_t(e);
                             const std::int32_t expert_key = (l << 10) | e;
-                            cache->note_expert(expert_key, 1.0f);
-                            record_route_count(l, e, 1u);
                             // Resolve the expert base once (acquire does VRAM/host lookup + stamp).
                             // gate/up/down slices are contiguous in the same expert slot:
                             // gate@0, up@gate_slice, down@gate_slice+up_slice.
@@ -26493,7 +26555,6 @@ struct GenericRuntime::Impl {
                             const auto* base = static_cast<const std::uint8_t*>(wg);
                             const void* wu = base + gate_slice;
                             const void* wd = base + gate_slice + up_slice;
-                            cache->pin_expert(expert_key);
                             wg_p[i] = static_cast<std::uint64_t>(
                                 reinterpret_cast<std::uintptr_t>(wg));
                             wu_p[i] = static_cast<std::uint64_t>(
@@ -26506,6 +26567,13 @@ struct GenericRuntime::Impl {
                             tr_p[i] = i;
                             gw_bytes += gate_slice + up_slice;
                             down_bytes += down_slice;
+                        }
+                        // Bookkeeping after pointer resolution (host-side, off critical GPU-feed path).
+                        for (int i = 0; i < n_e; ++i) {
+                            const std::int32_t expert_key = (l << 10) | sort_e[i];
+                            cache->note_expert(expert_key, 1.0f);
+                            record_route_count(l, sort_e[i], 1u);
+                            cache->pin_expert(expert_key);
                         }
                         if (all_ok) {
                             auto* da = static_cast<std::uint8_t*>(moe_meta_dev.data()) +
