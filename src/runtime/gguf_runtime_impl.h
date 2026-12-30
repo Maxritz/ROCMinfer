@@ -768,8 +768,9 @@ public:
                 return std::uint64_t(std::max(0, std::atoi(v))) << 20;
             return 32ull << 20;
         }();
-        const bool try_host_pin = host_mapped_ && dense_host_limit_ > 0 &&
-                                  t.nbytes >= kHostPinMinBytes;
+        static const bool kDenseHostExplicit = std::getenv("ROCMINFER_RDNA2_DENSE_HOST_MIB") != nullptr;
+        const bool try_host_pin = host_mapped_ &&
+                                  kDenseHostExplicit && dense_host_limit_ > 0 && t.nbytes >= kHostPinMinBytes;
         if (try_host_pin) {
             auto alloc_host = [&](std::uint64_t bytes, std::uint8_t*& host_dst,
                                   std::uint8_t*& dev_dst) -> bool {
@@ -26482,16 +26483,16 @@ struct GenericRuntime::Impl {
                             const std::int32_t expert_key = (l << 10) | e;
                             cache->note_expert(expert_key, 1.0f);
                             record_route_count(l, e, 1u);
+                            // Resolve the expert base once (acquire does VRAM/host lookup + stamp).
+                            // gate/up/down slices are contiguous in the same expert slot:
+                            // gate@0, up@gate_slice, down@gate_slice+up_slice.
                             const void* wg = cache->acquire(
                                 *w.ffn_gate_exps, eoff * gate_slice,
                                 static_cast<std::uint32_t>(gate_slice), false, expert_key);
-                            const void* wu = cache->acquire(
-                                *w.ffn_up_exps, eoff * up_slice,
-                                static_cast<std::uint32_t>(up_slice), false, expert_key);
-                            const void* wd = cache->acquire(
-                                *w.ffn_down_exps, eoff * down_slice,
-                                static_cast<std::uint32_t>(down_slice), false, expert_key);
-                            if (!wg || !wu || !wd) { all_ok = false; break; }
+                            if (!wg) { all_ok = false; break; }
+                            const auto* base = static_cast<const std::uint8_t*>(wg);
+                            const void* wu = base + gate_slice;
+                            const void* wd = base + gate_slice + up_slice;
                             cache->pin_expert(expert_key);
                             wg_p[i] = static_cast<std::uint64_t>(
                                 reinterpret_cast<std::uintptr_t>(wg));
