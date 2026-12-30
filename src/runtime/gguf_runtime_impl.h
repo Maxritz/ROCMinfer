@@ -745,7 +745,56 @@ public:
         }
         const std::uint64_t tkey = tensor_key(t);
         if (pinned_tensors_.find(tkey) != pinned_tensors_.end()) return true;
+        // Lazy init for the pin-before-configure ordering used by MoE families:
+        // configure_experts() sets host_mapped_/dense_host_limit_ but tensors are pinned
+        // before it runs, so read the envs here too (idempotent; configure clamps later).
+        if (!configured_) {
+            const char* zc_env = std::getenv("ROCMINFER_RDNA2_HOST_ZERO_COPY");
+            host_mapped_ = !(zc_env && *zc_env != '\0' && *zc_env != '0');
+            if (dense_host_limit_ == 0) {
+                if (const char* value = std::getenv("ROCMINFER_RDNA2_DENSE_HOST_MIB"))
+                    dense_host_limit_ = std::uint64_t(std::max(0, std::atoi(value))) << 20;
+            }
+        }
         const std::uint64_t need = align_up(t.nbytes, 256);
+        // Host-mapped pin path (MoE opt-in via ROCMINFER_RDNA2_DENSE_HOST_MIB): store the
+        // dense tensor in ReBAR-mapped host RAM and return its device pointer. Frees VRAM
+        // pool space for expert slots. No-op unless dense_host_limit_ > 0.
+        if (host_mapped_ && dense_host_limit_ > 0) {
+            auto alloc_host = [&](std::uint64_t bytes, std::uint8_t*& host_dst,
+                                  std::uint8_t*& dev_dst) -> bool {
+                if (dense_host_free_ < bytes &&
+                    dense_host_limit_ - dense_host_alloc_ >= bytes) {
+                    const auto slab = std::max<std::uint64_t>(
+                        64ull << 20,
+                        std::min<std::uint64_t>(256ull << 20, dense_host_limit_ - dense_host_alloc_));
+                    const auto size = std::max<std::uint64_t>(bytes, std::min<std::uint64_t>(
+                        slab, dense_host_limit_ - dense_host_alloc_));
+                    dense_slabs_.push_back(PinnedBuffer::allocate(
+                        size, hipHostMallocMapped | hipHostMallocNonCoherent));
+                    dense_host_alloc_ += size;
+                    dense_host_free_ = size;
+                }
+                if (dense_host_free_ < bytes) return false;
+                auto& slab = dense_slabs_.back();
+                host_dst = static_cast<std::uint8_t*>(slab.data()) + slab.bytes() - dense_host_free_;
+                dev_dst = static_cast<std::uint8_t*>(slab.device_pointer()) + slab.bytes() - dense_host_free_;
+                dense_host_free_ -= bytes;
+                return true;
+            };
+            std::uint8_t* host_dst = nullptr;
+            std::uint8_t* dev_dst = nullptr;
+            if (alloc_host(need, host_dst, dev_dst)) {
+                files_.read_at(t.part, t.file_offset, host_dst, t.nbytes);
+                if (need > t.nbytes)
+                    std::memset(host_dst + t.nbytes, 0, static_cast<std::size_t>(need - t.nbytes));
+                pinned_tensors_.emplace(tkey, PinnedEntry{t.nbytes, dev_dst});
+                pinned_bytes_ += t.nbytes;
+                dense_host_used_ += need;
+                return true;
+            }
+            // fall through to VRAM pin when host budget exhausted
+        }
         if (pinned_cursor_ + need > pinned_limit_) {
             dense_pin_failed_ = true;
             return false;
@@ -1187,6 +1236,13 @@ public:
                 dense_used_.resize(dense_ring_slots_);
             }
             dense_host_limit_ = dense_host_default_;
+            if (const char* value = std::getenv("ROCMINFER_RDNA2_DENSE_HOST_MIB"))
+                dense_host_limit_ = std::min<std::uint64_t>(host_budget_bytes_,
+                    std::uint64_t(std::max(0, std::atoi(value))) << 20);
+        } else if (!active_layers_.empty()) {
+            // MoE: default 0 (no behavior change). Opt-in via ROCMINFER_RDNA2_DENSE_HOST_MIB
+            // to pin dense (non-expert) weights into mapped host RAM instead of VRAM,
+            // freeing VRAM pool space for expert slots. ReBAR-mapped reads are ~27 GB/s.
             if (const char* value = std::getenv("ROCMINFER_RDNA2_DENSE_HOST_MIB"))
                 dense_host_limit_ = std::min<std::uint64_t>(host_budget_bytes_,
                     std::uint64_t(std::max(0, std::atoi(value))) << 20);
@@ -3572,7 +3628,8 @@ private:
             if (dense_host_free_ < bytes && dense_host_limit_ - dense_host_alloc_ >= bytes) {
                 const auto size = std::min<std::uint64_t>(64ull << 20,
                                                           dense_host_limit_ - dense_host_alloc_);
-                dense_slabs_.push_back(PinnedBuffer::allocate(size, 0));
+                const unsigned flags = host_mapped_ ? (hipHostMallocMapped | hipHostMallocNonCoherent) : 0u;
+                dense_slabs_.push_back(PinnedBuffer::allocate(size, flags));
                 dense_host_alloc_ += size;
                 dense_host_free_ = size;
             }
