@@ -760,7 +760,17 @@ public:
         // Host-mapped pin path (MoE opt-in via ROCMINFER_RDNA2_DENSE_HOST_MIB): store the
         // dense tensor in ReBAR-mapped host RAM and return its device pointer. Frees VRAM
         // pool space for expert slots. No-op unless dense_host_limit_ > 0.
-        if (host_mapped_ && dense_host_limit_ > 0) {
+        // Selective: only spill tensors >= min_bytes (default 32 MiB) so small/hot per-layer
+        // dense weights (attn/norm/ssm projections) stay in VRAM. Large tensors (embedding,
+        // output head) are bandwidth-light per token and safe to serve over ReBAR.
+        static const std::uint64_t kHostPinMinBytes = []() -> std::uint64_t {
+            if (const char* v = std::getenv("ROCMINFER_RDNA2_DENSE_HOST_MIN_MIB"))
+                return std::uint64_t(std::max(0, std::atoi(v))) << 20;
+            return 32ull << 20;
+        }();
+        const bool try_host_pin = host_mapped_ && dense_host_limit_ > 0 &&
+                                  t.nbytes >= kHostPinMinBytes;
+        if (try_host_pin) {
             auto alloc_host = [&](std::uint64_t bytes, std::uint8_t*& host_dst,
                                   std::uint8_t*& dev_dst) -> bool {
                 if (dense_host_free_ < bytes &&
