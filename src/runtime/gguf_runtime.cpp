@@ -1096,6 +1096,97 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
                 continue;
             }
         }
+        const bool can_graph_capture =
+            !im.trace.enabled() && !logit_debug && spec_max == 0 &&
+            !im.graph_capture_disabled_by_env();
+        if (can_graph_capture &&
+            families::family_kind(im.arch) == families::FamilyKind::dense &&
+            im.dense_chain_ready()) {
+            const int valid_vocab = static_cast<int>(im.tokenizer.public_token_count());
+            if (im.capture_decode_graph(pos, valid_vocab)) {
+                const int remaining =
+                    go.max_new_tokens - static_cast<int>(result.output_token_ids.size());
+                const int ctx_left = im.options.max_context - pos;
+                const int cap = 8;
+                const int steps = std::min({cap, remaining, ctx_left});
+                if (steps > 0) {
+                    const bool terminal =
+                        remaining <= cap && remaining <= ctx_left;
+                    std::int32_t chain_ids[8];
+                    if (im.graph_decode_chain(token, pos, valid_vocab, steps, chain_ids)) {
+                        const int append_count = terminal ? steps : steps - 1;
+                        bool stop = false;
+                        for (int i = 0; i < append_count; ++i) {
+                            const int t = chain_ids[i];
+                            if (is_stop(t)) {
+                                result.hit_stop = true;
+                                stop = true;
+                                break;
+                            }
+                            emit_token(result, go, t);
+                            if (static_cast<int>(result.output_token_ids.size()) >=
+                                go.max_new_tokens) {
+                                stop = true;
+                                break;
+                            }
+                        }
+                        if (terminal) {
+                            pos += steps;
+                            break;
+                        }
+                        if (stop) break;
+                        next = chain_ids[steps - 1];
+                        pos += steps;
+                        decode_step += steps;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (can_graph_capture &&
+            families::family_kind(im.arch) == families::FamilyKind::qwen35 &&
+            im.qwen35d_tok_embd_resident()) {
+            const int valid_vocab = static_cast<int>(im.tokenizer.public_token_count());
+            if (im.capture_qwen35d_decode_graph(pos, valid_vocab)) {
+                const int remaining =
+                    go.max_new_tokens - static_cast<int>(result.output_token_ids.size());
+                const int ctx_left = im.options.max_context - pos;
+                const int cap = 8;
+                const int steps = std::min({cap, remaining, ctx_left});
+                if (steps > 0) {
+                    const bool terminal =
+                        remaining <= cap && remaining <= ctx_left;
+                    std::int32_t chain_ids[8];
+                    if (im.graph_decode_chain(token, pos, valid_vocab, steps, chain_ids)) {
+                        const int append_count = terminal ? steps : steps - 1;
+                        bool stop = false;
+                        for (int i = 0; i < append_count; ++i) {
+                            const int t = chain_ids[i];
+                            if (is_stop(t)) {
+                                result.hit_stop = true;
+                                stop = true;
+                                break;
+                            }
+                            emit_token(result, go, t);
+                            if (static_cast<int>(result.output_token_ids.size()) >=
+                                go.max_new_tokens) {
+                                stop = true;
+                                break;
+                            }
+                        }
+                        if (terminal) {
+                            pos += steps;
+                            break;
+                        }
+                        if (stop) break;
+                        next = chain_ids[steps - 1];
+                        pos += steps;
+                        decode_step += steps;
+                        continue;
+                    }
+                }
+            }
+        }
         const bool dense_chain = families::family_kind(im.arch) == families::FamilyKind::dense &&
                                  im.dense_chain_ready() &&
                                  !im.trace.enabled() && !logit_debug && spec_max == 0 &&

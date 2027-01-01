@@ -679,4 +679,10 @@ void monomoe_fused_forward_f32(
     float* out, float* scratch_gate_up, float* scratch_partial,
     hipStream_t stream);
 
+// Advance consolidated DecodeParams in place for chained HIP Graph decode:
+// writes out_ids_dev[params[6]] = params[5], sets token_id = next_token_id,
+// increments position, seq_len, and step index (params[6]).
+void decode_params_advance_i32(std::int32_t* params_dev, std::int32_t* out_ids_dev,
+                               hipStream_t stream);
+
 } // namespace rocminfer::ops::ggml

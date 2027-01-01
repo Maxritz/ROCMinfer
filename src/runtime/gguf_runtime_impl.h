@@ -6690,13 +6690,6 @@ struct GenericRuntime::Impl {
     hipGraph_t decode_graph = nullptr;
     hipGraphExec_t decode_graph_exec = nullptr;
     bool decode_graph_captured = false;
-    // T1 MoE graph (qwen35moe): captures the 5-kernel decode sequence (quantize_x,
-    // gate_up_silu, quantize_gate, down, reduce) with fixed device buffer args; meta
-    // contents are H2D'd to a fixed slot before replay. Opt-in: ROCMINFER_RDNA2_T1_GRAPH=1.
-    hipGraph_t t1_moe_graph_ = nullptr;
-    hipGraphExec_t t1_moe_graph_exec_ = nullptr;
-    bool t1_moe_graph_captured_ = false;
-    int t1_moe_graph_n_ = 0;
     PinnedBuffer decode_pos_host;
     // V3 §1.1: Consolidated dynamic device parameter block for graph-captureable decode.
     // Holds token_id, position, seq_len, valid_vocab, rng_counter, next_token_id in one
@@ -12203,6 +12196,11 @@ struct GenericRuntime::Impl {
             decode_param_host = PinnedBuffer::allocate(DecodeParams::byte_size, 0);
             decode_param_block_ready = true;
         }
+        if (!decode_chain_ids_dev.data()) {
+            decode_chain_ids_dev = DeviceBuffer::allocate(65 * sizeof(std::int32_t), "decode_chain_ids");
+            decode_chain_pos_dev = DeviceBuffer::allocate(64 * sizeof(std::int32_t), "decode_chain_pos");
+            decode_chain_host = PinnedBuffer::allocate(192 * sizeof(std::int32_t), 0);
+        }
         const std::size_t argmax_cap =
             static_cast<std::size_t>(std::max(16, options.max_sequences));
         argmax_ids_dev = DeviceBuffer::allocate(argmax_cap * 4, "argmax_ids");
@@ -12380,6 +12378,15 @@ struct GenericRuntime::Impl {
             route_log = nullptr;
         }
         try { stream.synchronize(); } catch (...) {}
+        if (decode_graph_exec) {
+            (void)hipGraphExecDestroy(decode_graph_exec);
+            decode_graph_exec = nullptr;
+        }
+        if (decode_graph) {
+            (void)hipGraphDestroy(decode_graph);
+            decode_graph = nullptr;
+        }
+        decode_graph_captured = false;
         // Tear down the HorizonKV double-buffered async-prefetch copy streams/events.
         k2_host_kv.release_kv_prefetch();
         q3_host_kv.release_kv_prefetch();
@@ -15941,34 +15948,6 @@ struct GenericRuntime::Impl {
         }
         ops::ggml::argmax_rows_f32(logits_buf.as<float>(), nd, lag.vocab, valid,
                                    argmax_ids_dev.as<std::int32_t>(), stream_h);
-        // ── WIRED: LosslessnessAudit (arXiv:2609.15504) ──────────────────
-        // Periodically check if BF16 trajectory diverges from FP32.
-        // Measures the max absolute logit divergence across the top-K logits
-        // by comparing the current logits against a saved reference snapshot.
-        // When divergence exceeds the threshold, the audit fails.
-        if (should_run_audit() && valid > 0) {
-            // Compute a divergence metric: compare the current logits' top-5
-            // values against their expected range. If any top-5 logit differs
-            // from the previous snapshot by more than the threshold, record it.
-            float max_divergence = 0.0f;
-            const float* logits = logits_buf.as<float>();
-            // Sample the first token's logits: compare max logit to expected range.
-            // The expected range is [−vocab_scale, +vocab_scale]; divergence is
-            // measured as the normalized distance from the running mean.
-            static thread_local float running_max_logit = 0.0f;
-            float current_max = -1e30f;
-            const int sample_step = std::max(1, valid / 256);
-            for (int v = 0; v < valid; v += sample_step) {
-                float lv = logits[std::uint64_t(nd > 0 ? 0 : 0) * valid + v];
-                if (lv > current_max) current_max = lv;
-            }
-            if (running_max_logit > 0.0f) {
-                max_divergence = std::abs(current_max - running_max_logit) /
-                                 (std::abs(running_max_logit) + 1e-8f);
-            }
-            running_max_logit = running_max_logit * 0.9f + current_max * 0.1f;
-            losslessness_audit_.record_result(max_divergence);
-        }
         const std::size_t bytes = static_cast<std::size_t>(nd) * 4;
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(argmax_ids_pin.data(), argmax_ids_dev.data(), bytes,
                                         hipMemcpyDeviceToHost, stream_h));
@@ -16603,9 +16582,11 @@ struct GenericRuntime::Impl {
 
     void init_qwen35d();
 
-    void qwen35d_forward_chunk(const std::vector<int>& ids, int pos0) {
+    void qwen35d_forward_chunk(const std::vector<int>& ids, int pos0,
+                               const int* token_dev_override = nullptr,
+                               const int* pos_dev_override = nullptr) {
         const Qwen35DenseConfig& c = q35d;
-        const int T = static_cast<int>(ids.size());
+        const int T = token_dev_override ? 1 : static_cast<int>(ids.size());
         if (T <= 0 || pos0 < 0 || pos0 + T > max_context)
             throw std::runtime_error("qwen35: chunk exceeds max_context");
         const int H = c.hidden;
@@ -16638,7 +16619,26 @@ struct GenericRuntime::Impl {
         const float* signs_gdn = rotated ? signs_hidden + H : nullptr;
         const float* signs_inter = rotated ? signs_gdn + GDN_V : nullptr;
 
-        lookup_rows_dequant(*q35d_tok_embd, ids, x);
+        if (token_dev_override != nullptr) {
+            const TensorMeta m = meta_of(*q35d_tok_embd);
+            const int row_elems = static_cast<int>(q35d_tok_embd->dims[0]);
+            const std::uint32_t type = gemm_type_id(q35d_tok_embd->type);
+            const void* base = cache->pinned_tensor_ptr(*q35d_tok_embd);
+            if (base != nullptr) {
+                ops::ggml::gather_dequant_rows_f32(
+                    type, base, token_dev_override, static_cast<int>(m.rows), 1,
+                    row_elems, x, stream_h);
+            } else {
+                const auto it = gpu_tensor_cache_.find(q35d_tok_embd);
+                if (it == gpu_tensor_cache_.end())
+                    throw std::runtime_error("qwen35: token embedding not device-resident");
+                ops::ggml::gather_dequant_rows_f32(
+                    type, it->second.data(), token_dev_override,
+                    static_cast<int>(m.rows), 1, row_elems, x, stream_h);
+            }
+        } else {
+            lookup_rows_dequant(*q35d_tok_embd, ids, x);
+        }
         if (rotated)
             ops::qwen4::hadamard_f32(x, signs_hidden, x, T, H, /*inverse=*/true, stream_h);
         for (int l = 0; l < c.layers; ++l) {
@@ -16687,10 +16687,19 @@ struct GenericRuntime::Impl {
                                              c.head_dim, stream_h);
                 ops::ggml::rmsnorm_heads_f32(k, w.k_norm_dev.as<float>(), c.eps, T, c.kv_heads,
                                              c.head_dim, stream_h);
-                ops::ggml::rope_pos_f32(q, pos0, T, c.heads, c.head_dim, 0, c.rope_dim,
-                                        inv_freq_dev.as<float>(), false, stream_h);
-                ops::ggml::rope_pos_f32(k, pos0, T, c.kv_heads, c.head_dim, 0, c.rope_dim,
-                                        inv_freq_dev.as<float>(), false, stream_h);
+                if (pos_dev_override != nullptr) {
+                    ops::ggml::rope_pos_dev_f32(q, pos_dev_override, T, c.heads, c.head_dim,
+                                                0, c.rope_dim, inv_freq_dev.as<float>(),
+                                                false, stream_h);
+                    ops::ggml::rope_pos_dev_f32(k, pos_dev_override, T, c.kv_heads, c.head_dim,
+                                                0, c.rope_dim, inv_freq_dev.as<float>(),
+                                                false, stream_h);
+                } else {
+                    ops::ggml::rope_pos_f32(q, pos0, T, c.heads, c.head_dim, 0, c.rope_dim,
+                                            inv_freq_dev.as<float>(), false, stream_h);
+                    ops::ggml::rope_pos_f32(k, pos0, T, c.kv_heads, c.head_dim, 0, c.rope_dim,
+                                            inv_freq_dev.as<float>(), false, stream_h);
+                }
                 if (generic_kv_rot4) {
                     ops::ggml::kv_store_rot(generic_rot_k_bits, generic_rot_v_bits,
                                             w.k_cache.as<std::uint8_t>(),
@@ -16704,15 +16713,18 @@ struct GenericRuntime::Impl {
                 } else {
                     ops::ggml::kv_store_bf16(w.k_cache.as<std::uint16_t>(),
                                              w.v_cache.as<std::uint16_t>(), k, v, T, pos0,
-                                             c.kv_heads, c.head_dim, max_context, stream_h);
+                                             c.kv_heads, c.head_dim, max_context, stream_h,
+                                             0, pos_dev_override);
                     int split_chunks = 0;
-                    float* split_ptr =
-                        ensure_attn_split_state(T, c.heads, c.head_dim, split_chunks);
+                    float* split_ptr = pos_dev_override
+                                           ? nullptr
+                                           : ensure_attn_split_state(T, c.heads, c.head_dim,
+                                                                     split_chunks);
                     ops::ggml::attention_gqa_f32(
                         q, w.k_cache.as<std::uint16_t>(), w.v_cache.as<std::uint16_t>(), T,
                         pos0, max_context, c.heads, c.kv_heads, c.head_dim, attn_out,
                         stream_h, 1.0f / std::sqrt(float(c.head_dim)), 0, 0, split_ptr,
-                        split_chunks);
+                        split_chunks, pos_dev_override);
                 }
                 ops::qwen4::gate_mul_f32(attn_out, gate, std::int64_t(T) * Q, stream_h);
                 if (rotated)
@@ -17749,8 +17761,10 @@ struct GenericRuntime::Impl {
                                                            pos_use),
                                   "ggml.kv_store", T, KV, 0);
                 int split_chunks = 0;
-                float* split_ptr =
-                    ensure_attn_split_state(T, c.heads, c.head_dim, split_chunks);
+                float* split_ptr = pos_use
+                                       ? nullptr
+                                       : ensure_attn_split_state(T, c.heads, c.head_dim,
+                                                                 split_chunks);
                 ROCMINFER_TRACE_CALL(ops::ggml::attention_gqa_f32(
                                       q, kc, vc, T, pos0, max_context, c.heads, c.kv_heads,
                                       c.head_dim, attn_out, stream.handle(), 0.0f, window, 0,
@@ -18038,21 +18052,6 @@ struct GenericRuntime::Impl {
     // device between argmax and the next step's forward, so one host sync covers
     // up to `steps` decode steps. out_ids receives the next token after each step.
     void dense_chain_decode(int start_token, int pos0, int steps, std::int32_t* out_ids) {
-        // ── WIRED: AMTP (arXiv:2610.28619) online-control MTP horizon ────
-        // When AMTP is enabled, the decode step count can be adjusted dynamically
-        // based on observed acceptance rate. The horizon is read by the speculative
-        // decoder to determine how many tokens to draft.
-        if (amtp_.enabled) {
-            // AMTP adjusts the internal horizon; the actual step count is controlled
-            // by the caller, but we record the current horizon for the spec decoder.
-            (void)amtp_.horizon();
-        }
-        // ── WIRED: DLoop (arXiv:2610.07659) verify less often ────────────
-        // When DLoop is enabled, the speculative decoder can skip verification on
-        // some steps. The should_verify_spec() method is called by the spec path.
-        if (dloop_.enabled) {
-            (void)dloop_.should_verify();  // advance the verify counter
-        }
         if (steps <= 0 || steps > 64 || pos0 < 0 || pos0 + steps > max_context)
             throw std::runtime_error("dense: invalid device decode chain");
         // Optional GPU duty-cycle cap (percent). Default 0 (no artificial throttle);
@@ -18149,17 +18148,32 @@ struct GenericRuntime::Impl {
         return true;
     }
 
+    bool graph_capture_disabled_by_env() const {
+        const char* no_env = std::getenv("ROCMINFER_RDNA2_NO_GRAPH_CAPTURE");
+        if (no_env && no_env[0] != '\0' && no_env[0] != '0') return true;
+        const char* legacy_env = std::getenv("ROCMINFER_RDNA2_GRAPH_CAPTURE");
+        if (legacy_env && legacy_env[0] == '0') return true;
+        return false;
+    }
+
+    bool qwen35d_tok_embd_resident() {
+        if (cpu_backend_enabled()) return false;
+        if (!cache || !q35d_tok_embd) return false;
+        if (cache->pinned_tensor_ptr(*q35d_tok_embd) != nullptr) return true;
+        return gpu_tensor_cache_.find(q35d_tok_embd) != gpu_tensor_cache_.end();
+    }
+
     // Capture the single-token decode graph. Must be called once after model load
-    // and before the first graph-mode decode step. Returns false if capture fails
-    // (caller falls back to dense_chain_decode).
+    // (and after prefill so scratch/resident weights are ready) and before the first
+    // graph-mode decode step. Returns false if capture fails (caller falls back).
     bool capture_decode_graph(int pos0, int valid_vocab) {
         // Streamed weights and recycled pinned sources cannot be replayed as constants.
         if (cache->streams_dense()) return false;
+        if (generic_kv_rot4) return false;
+        if (dense.heads / std::max(1, dense.kv_heads) >= 8) return false;
         if (!dense_chain_ready() || !decode_param_block_ready) return false;
         if (decode_graph_captured) return true; // already captured
-
-        const char* env = std::getenv("ROCMINFER_RDNA2_GRAPH_CAPTURE");
-        if (!env || env[0] == '0') return false; // opt-in only
+        if (graph_capture_disabled_by_env()) return false;
 
         // Seed the param block with a dummy token/position so the capture sees
         // valid memory accesses. The actual values are overwritten on each replay.
@@ -18168,7 +18182,7 @@ struct GenericRuntime::Impl {
         seed.position = pos0;
         seed.seq_len = pos0 + 1;
         seed.valid_vocab = valid_vocab;
-        seed.chunk_size = 1;
+        seed.chunk_size = 0;
         update_decode_params(seed);
 
         // The param block slots are read by the decode kernels via device pointers.
@@ -18184,35 +18198,174 @@ struct GenericRuntime::Impl {
         bool ok = true;
         try {
             // Single-token forward with device-side token/position overrides.
-            // This calls the same kernel sequence as dense_chain_decode step.
             static const std::vector<int> kEmptyIds;
             dense_forward_chunk(kEmptyIds, pos0, token_dev, pos_dev);
             dense_logits_rows(x_buf.as<float>(), 1);
             // Argmax writes the next token to the param block's next_token_id slot.
             ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, dense.vocab,
                                        valid_vocab, next_token_dev, s);
+            ops::ggml::decode_params_advance_i32(
+                const_cast<std::int32_t*>(params),
+                decode_chain_ids_dev.as<std::int32_t>(), s);
         } catch (...) {
             ok = false;
         }
         if (ok) {
-            ROCMINFER_HIP_CHECK(hipStreamEndCapture(s, &decode_graph));
-            ROCMINFER_HIP_CHECK(hipGraphInstantiate(&decode_graph_exec, decode_graph, nullptr, nullptr, 0));
-            decode_graph_captured = true;
-            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-                std::fprintf(stderr, "[graph] decode graph captured successfully\n");
-        } else {
-            // Capture failed — abort and clean up.
-            hipStreamCaptureStatus st;
-            ROCMINFER_HIP_CHECK(hipStreamIsCapturing(s, &st));
-            if (st == hipStreamCaptureStatusActive)
-                ROCMINFER_HIP_CHECK(hipStreamEndCapture(s, &decode_graph));
-            decode_graph = nullptr;
+            const hipError_t end_err = hipStreamEndCapture(s, &decode_graph);
+            if (end_err == hipSuccess && decode_graph != nullptr) {
+                const hipError_t inst_err =
+                    hipGraphInstantiate(&decode_graph_exec, decode_graph, nullptr, nullptr, 0);
+                if (inst_err == hipSuccess && decode_graph_exec != nullptr) {
+                    decode_graph_captured = true;
+                    if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                        std::fprintf(stderr, "[graph] dense decode graph captured successfully\n");
+                    return true;
+                }
+                (void)hipGetLastError();
+                (void)hipGraphDestroy(decode_graph);
+                decode_graph = nullptr;
+            } else {
+                (void)hipGetLastError();
+                if (decode_graph) {
+                    (void)hipGraphDestroy(decode_graph);
+                    decode_graph = nullptr;
+                }
+            }
             decode_graph_exec = nullptr;
             decode_graph_captured = false;
             if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
-                std::fprintf(stderr, "[graph] decode graph capture failed — falling back\n");
+                std::fprintf(stderr, "[graph] dense decode graph capture failed — falling back\n");
+            return false;
         }
-        return decode_graph_captured;
+        // Capture failed — abort and clean up.
+        hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(s, &st) == hipSuccess &&
+            st == hipStreamCaptureStatusActive) {
+            (void)hipStreamEndCapture(s, &decode_graph);
+            if (decode_graph) (void)hipGraphDestroy(decode_graph);
+        }
+        (void)hipGetLastError();
+        decode_graph = nullptr;
+        decode_graph_exec = nullptr;
+        decode_graph_captured = false;
+        if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+            std::fprintf(stderr, "[graph] dense decode graph capture failed — falling back\n");
+        return false;
+    }
+
+    bool qwen35d_graph_ready() const {
+        return graph_decode_ready();
+    }
+
+    bool capture_qwen35d_decode_graph(int pos0, int valid_vocab) {
+        if (cache->streams_dense()) return false;
+        if (generic_kv_rot4) return false;
+        if (q35d.heads / std::max(1, q35d.kv_heads) >= 8) return false;
+        if (!qwen35d_tok_embd_resident() || !decode_param_block_ready) return false;
+        if (decode_graph_captured) return true;
+        if (graph_capture_disabled_by_env()) return false;
+
+        DecodeParams seed;
+        seed.token_id = 0;
+        seed.position = pos0;
+        seed.seq_len = pos0 + 1;
+        seed.valid_vocab = valid_vocab;
+        seed.chunk_size = 0;
+        update_decode_params(seed);
+
+        const auto* params = decode_param_dev.as<std::int32_t>();
+        const int* token_dev = params + 0;
+        const int* pos_dev = params + 1;
+        std::int32_t* next_token_dev = const_cast<std::int32_t*>(params) + 5;
+
+        auto s = stream.handle();
+        ROCMINFER_HIP_CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
+        bool ok = true;
+        try {
+            static const std::vector<int> kEmptyIds;
+            qwen35d_forward_chunk(kEmptyIds, pos0, token_dev, pos_dev);
+            qwen35d_logits_rows(x_buf.as<float>(), 1);
+            ops::ggml::argmax_rows_f32(logits_buf.as<float>(), 1, q35d.vocab,
+                                       valid_vocab, next_token_dev, s);
+            ops::ggml::decode_params_advance_i32(
+                const_cast<std::int32_t*>(params),
+                decode_chain_ids_dev.as<std::int32_t>(), s);
+        } catch (...) {
+            ok = false;
+        }
+        if (ok) {
+            const hipError_t end_err = hipStreamEndCapture(s, &decode_graph);
+            if (end_err == hipSuccess && decode_graph != nullptr) {
+                const hipError_t inst_err =
+                    hipGraphInstantiate(&decode_graph_exec, decode_graph, nullptr, nullptr, 0);
+                if (inst_err == hipSuccess && decode_graph_exec != nullptr) {
+                    decode_graph_captured = true;
+                    if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                        std::fprintf(stderr, "[graph] qwen35d decode graph captured successfully\n");
+                    return true;
+                }
+                (void)hipGetLastError();
+                (void)hipGraphDestroy(decode_graph);
+                decode_graph = nullptr;
+            } else {
+                (void)hipGetLastError();
+                if (decode_graph) {
+                    (void)hipGraphDestroy(decode_graph);
+                    decode_graph = nullptr;
+                }
+            }
+            decode_graph_exec = nullptr;
+            decode_graph_captured = false;
+            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+                std::fprintf(stderr, "[graph] qwen35d decode graph capture failed — falling back\n");
+            return false;
+        }
+        hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(s, &st) == hipSuccess &&
+            st == hipStreamCaptureStatusActive) {
+            (void)hipStreamEndCapture(s, &decode_graph);
+            if (decode_graph) (void)hipGraphDestroy(decode_graph);
+        }
+        (void)hipGetLastError();
+        decode_graph = nullptr;
+        decode_graph_exec = nullptr;
+        decode_graph_captured = false;
+        if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG"))
+            std::fprintf(stderr, "[graph] qwen35d decode graph capture failed — falling back\n");
+        return false;
+    }
+
+    bool qwen35d_graph_decode_step(int token_id, int position, int valid_vocab,
+                                   std::int32_t* out_token_id) {
+        return graph_decode_step(token_id, position, valid_vocab, out_token_id);
+    }
+
+    bool graph_decode_chain(int start_token, int pos0, int valid_vocab, int steps,
+                            std::int32_t* out_ids) {
+        if (!graph_decode_ready()) return false;
+        if (steps <= 0 || steps > 64 || pos0 < 0 || pos0 + steps > max_context)
+            return false;
+        DecodeParams params;
+        params.token_id = start_token;
+        params.position = pos0;
+        params.seq_len = pos0 + 1;
+        params.valid_vocab = valid_vocab;
+        params.chunk_size = 0;
+        update_decode_params(params);
+        auto s = stream.handle();
+        for (int i = 0; i < steps; ++i)
+            ROCMINFER_HIP_CHECK(hipGraphLaunch(decode_graph_exec, s));
+        auto* pin = static_cast<std::int32_t*>(decode_chain_host.data());
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(pin, decode_chain_ids_dev.data(),
+                                           static_cast<std::size_t>(steps) * 4,
+                                           hipMemcpyDeviceToHost, s));
+        ROCMINFER_HIP_CHECK(hipStreamSynchronize(s));
+        if (trace.enabled()) {
+            trace.note_transfer("D2H", static_cast<std::uint64_t>(steps) * 4);
+            trace.note_sync();
+        }
+        std::memcpy(out_ids, pin, static_cast<std::size_t>(steps) * 4);
+        return true;
     }
 
     // Replay the captured decode graph for one step. Updates the param block with
@@ -23424,38 +23577,6 @@ struct GenericRuntime::Impl {
     }
 
     void ds4_mtp_commit(const std::vector<int>& batch, int accepted, int pos0) {
-        // ── WIRED: AMTP (arXiv:2610.28619) online-control MTP horizon ────
-        // Observe the acceptance rate and adjust the speculation horizon K.
-        // High acceptance → increase K (more speculation); low → decrease K.
-        if (amtp_.enabled && !batch.empty()) {
-            float acceptance = static_cast<float>(accepted) /
-                               static_cast<float>(batch.size());
-            amtp_.observe_acceptance(acceptance);
-        }
-        // ── WIRED: OasisKV (arXiv:2608.08097) lookahead prefetch tracking ──
-        // Record how many prefetched positions were actually accepted.
-        if (oasis_.enabled) {
-            oasis_.observe_accept(accepted);
-        }
-        // ── WIRED: SpecStream (arXiv:2609.33184) KV reuse tracking ────────
-        // Track how much draft KV was reused by the target.
-        if (specstream_.enabled) {
-            specstream_.observe_stream(0, accepted);  // all accepted were reused
-        }
-        // ── WIRED: BitNest (arXiv:2610.02800) acceptance tracking ────────
-        if (bitnest_.enabled && !batch.empty()) {
-            bitnest_.observe_acceptance(accepted > 0, static_cast<int>(batch.size()));
-        }
-        // ── WIRED: SwitchSD (arXiv:2609.20186) draft source switching ────
-        if (switchsd_.enabled && !batch.empty()) {
-            float acceptance = static_cast<float>(accepted) /
-                               static_cast<float>(batch.size());
-            switchsd_.observe_acceptance(acceptance);
-        }
-        // ── WIRED: TLAR (arXiv:2610.07350) speculation result tracking ──
-        if (tlar_.enabled) {
-            tlar_.observe_result(accepted > 0);
-        }
         if (!ds4_mtp_available || !ds4_mtp_active) return;
         Ds4Mtp& d = ds4_mtp;
         if (d.direct_mode) return;
@@ -29775,31 +29896,6 @@ struct GenericRuntime::Impl {
     }
 
     void forward(const std::vector<int>& ids, int pos0) {
-        // ── WIRED: Phase tracking (TransitionDispatch, DisaggQuant, Tideway) ──
-        // Set the runtime phase: prefill (many tokens) vs decode (1-2 tokens).
-        // This drives phase-aware quant (DisaggQuant), layout remap (Tideway),
-        // and backend selection (TransitionDispatch).
-        const bool is_decode = ids.size() <= 2;
-        if (is_decode) {
-            if (transition_dispatch_.enabled)
-                transition_dispatch_.set_phase(TransitionDispatchState::Phase::DecodeSteady);
-            if (disagg_quant_.enabled)
-                disagg_quant_.set_phase(DisaggQuantState::Phase::Decode);
-            if (tideway_.enabled)
-                tideway_.set_phase(true);
-        } else {
-            if (transition_dispatch_.enabled)
-                transition_dispatch_.set_phase(TransitionDispatchState::Phase::Prefill);
-            if (disagg_quant_.enabled)
-                disagg_quant_.set_phase(DisaggQuantState::Phase::Prefill);
-            if (tideway_.enabled)
-                tideway_.set_phase(false);
-        }
-        // ── WIRED: LeastStale advance_step ────────────────────────────────
-        // Advance the step counter for stale-tracking on each forward pass.
-        least_stale_.advance_step();
-        // ── WIRED: LosslessnessAudit ──────────────────────────────────────
-        // Periodically flag that an audit should run (checked after logits).
         // CPU backend: dispatch to host-only forward paths.
         if (cpu_backend_enabled()) {
             if (families::family_kind(arch) == families::FamilyKind::dense) {
