@@ -34,8 +34,13 @@ verified with identical greedy token IDs before merging.
 
 ### Core inference
 
-- **Pure HIP/ROCm** — no CUDA, no cuBLAS. Every kernel is hand-written HIP
-  targeting `gfx1031` (RDNA2) with SDOT4 dot-product int8 and FP16 dual-issue.
+- **Pure HIP/ROCm** — no CUDA, no cuBLAS. Hand-written HIP kernels target
+  `gfx1031` (RDNA2) with SDOT4 dot-product int8 and FP16 dual-issue.
+- **rocBLAS HH_HPA Tensile FP16 GEMM** (`src/ops/rocblas_gemm.hip`, built with
+  `-DROCMINFER_USE_ROCBLAS=ON`) — direct-to-FP16 dequant with 4096-row strip
+  tiling and `f16` in/out + `f32` accumulate (`HH_HPA`), hitting tuned
+  `gfx1031` Tensile assembly for high-throughput prefill (`tokens >= 768` or
+  non-SDOT4/x2 paths).
 - **GGUF-native** — weights are memory-mapped directly from `.gguf` files. No
   conversion step, no sidecar files, no host-copy of the full model.
 - **Streaming weight cache** — bounded VRAM tile cache with an LRU pool and
@@ -49,18 +54,33 @@ verified with identical greedy token IDs before merging.
 
 ### MoE (Mixture-of-Experts)
 
-- **Tiered expert cache** — GPU VRAM hot tier + pinned host RAM warm tier + disk
-  cold tier. LRU eviction with dirty tracking and async prefetch.
+- **Tiered expert cache with ReBAR / Smart Access Memory** — GPU VRAM hot tier +
+  zero-copy ReBAR-mapped pinned host RAM warm tier + disk cold tier. The host
+  expert cache auto-sizes up to 75% of available RAM (capped to model expert
+  footprint + 512 MiB, up to 32 GiB), delivering zero host evictions on 48 GB
+  systems. LRU eviction with dirty tracking, `begin_host_expert_pass` eviction
+  guards, and async prefetch.
+- **Async prefill pump** — overlaps host-to-device expert prefetching with
+  compute during multi-chunk MoE prefill (disable via
+  `ROCMINFER_RDNA2_NO_PREFILL_PUMP=1`).
 - **Device-routed MoE decode** — routing histograms and expert dispatch run
-  entirely on-device for decode (no host readback per token).
-- **Grouped MoE GEMM** — fused gate-up + SiLU, fused down + scatter, deterministic
-  reduction (no atomicAdd + memset).
+  entirely on-device for decode (no host readback per token), with single-window
+  ReBAR zero-copy dispatch and shared `prepare_a8_activation` across windows.
+- **Tiled INT8 & grouped MoE GEMM** — fused gate-up + SiLU/GeGLU and fused down
+  + scatter with deterministic reduction (no atomicAdd + memset). Tiled INT8
+  MoE kernels cover `Q4_0`, `Q4_K`, `MXFP4`, and `Q6_K`, automatically selecting
+  `NT=64` for `tokens >= 1024`.
 - **15 dispatch hub methods** — every routing, cache, attention, and quantization
   decision flows through a central dispatch hub with 236 env-var knobs.
 
 ### Attention
 
 - **GQA BF16/FP16 attention** with sliding window and global sink support.
+- **Split-KV decode** (`split_chunks=8`, enabled by default across `dense`,
+  `qwen35`, `qwen35moe`, `qwen3moe`, `qwen4exp`, `gemma4`, and `laguna`) —
+  prevents low-CU under-occupancy on long-context FP16/BF16 KV decode (nearly
+  doubling `Qwen3.5-35B` FP16 decode at `ctx=32768`). Disable with
+  `ROCMINFER_RDNA2_NO_SPLIT_KV=1`.
 - **Dot2 FP16 attention** (`ROCMINFER_RDNA2_ATTN_DOT2=1`) — FP16 operand
   dot-product attention using `dot2_f16` for QK and PV.
 - **Sparse attention** (`ROCMINFER_RDNA2_SPARSE_ATTN=1`) — sliding window + global
@@ -75,8 +95,9 @@ verified with identical greedy token IDs before merging.
 - **Paged KV pool** (`src/kv/paged_kv_pool.h`) — 4 KiB pages, LRU eviction,
   dirty tracking, host backing, async prefetch, refcount + copy-on-write, fork
   and restore tables for multi-sequence generation.
-- **KV quantization** — INT8, ROT2-8, KIVI (per-channel INT8 K + BF16 V),
-  NVFP4, and VQ codecs. Selectable per-layer.
+- **KV quantization codecs** (`ROCMINFER_RDNA2_KV_ROT_MODE`) — `rot4`, `rot8`,
+  `rot2`, `k8v4`, `k4v8`, `nvfp4`, `nvfp4-qjl`, `kivi`, `kivi-k2v1`, `kvlinc`,
+  `kvlinc-qjl`, `flagrot`, `flagrot-qw`, `saw-int4`, and `off`.
 - **Host-backed KV** (`ROCMINFER_RDNA2_KV_HOST=1`) — offloads KV to host RAM
   with bounded GPU staging for cards with limited VRAM.
 - **Disk KV tier** (`ROCMINFER_RDNA2_KVFETCH=1`) — cross-platform (Windows
@@ -146,23 +167,26 @@ for the full index.
 ## Platform & build
 
 **Windows first.** Developed and tested on Windows 11 with the ROCm LLVM
-toolchain (`C:/Rocm10`) targeting the AMD Radeon RX 6700 XT (`gfx1031`) via the
+toolchain (`<ROCM_PATH>`) targeting the AMD Radeon RX 6700 XT (`gfx1031`) via the
 WDDM driver. The build auto-stages ROCm runtime DLLs (`amdhip64_7.dll`,
-`amd_comgr.dll`, `rocm_kpack.dll`) next to every executable, so the `build\`
+`amd_comgr.dll`, `rocm_kpack.dll`) next to every executable, so the `build/`
 directory is self-contained — no system PATH changes.
 
-All commands use PowerShell. Backtick (`` ` ``) is the line continuation.
+All PowerShell examples use backtick (`` ` ``) for line continuation and
+`<MODELS_DIR>` / `<ROCM_PATH>` placeholders so paths stay portable across
+machines and drives.
 
 ### Requirements
 
-- [ROCm](https://rocm.docs.amd.com/) (default `C:/Rocm10`)
+- [ROCm](https://rocm.docs.amd.com/) (pass via `-DROCM_PATH=<ROCM_PATH>`)
 - CMake >= 3.24
 - Ninja
 
 ### Build
 
 ```powershell
-cmake -S . -B build -G Ninja -DROCM_PATH=C:/Rocm10 -DCMAKE_BUILD_TYPE=Release
+# Recommended build (enables rocBLAS HH_HPA Tensile FP16 prefill GEMM)
+cmake -S . -B build -G Ninja -DROCM_PATH=<ROCM_PATH> -DCMAKE_BUILD_TYPE=Release -DROCMINFER_USE_ROCBLAS=ON
 cmake --build build -j 8
 ```
 
@@ -178,9 +202,9 @@ from the main ops library so it is compiled once, and edits to it regenerate the
 HSACO instead of leaving the runner to load an old code object from the build
 directory.
 
-If ROCm is elsewhere:
+To build without rocBLAS (pure hand-written HIP kernels only):
 ```powershell
-cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DROCM_PATH=<ROCM_PATH> -DCMAKE_BUILD_TYPE=Release -DROCMINFER_USE_ROCBLAS=OFF
 ```
 
 ### Executables
@@ -199,10 +223,10 @@ cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm -DCMAKE_BUILD_TYPE=Release
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `ROCM_PATH` | `C:/Rocm10` | ROCm installation root |
+| `ROCM_PATH` | `<ROCM_PATH>` | ROCm installation root |
 | `ROCMINFER_GPU_ARCHS` | `gfx1031` | HIP offload architectures |
 | `ROCMINFER_HIP_OFFLOAD_LTO` | OFF | HIP device LTO; leave off for normal Windows builds |
-| `ROCMINFER_USE_ROCBLAS` | OFF | Link rocBLAS for dense GEMM |
+| `ROCMINFER_USE_ROCBLAS` | OFF | Link rocBLAS (`src/ops/rocblas_gemm.hip`) for `HH_HPA` FP16 prefill GEMM (**recommended ON**) |
 | `ROCMINFER_USE_HIPBLASLT` | OFF | Link hipBLASLt for dense GEMM |
 | `ROCMINFER_USE_HIPCUB` | OFF | hipCUB device reductions |
 | `ROCMINFER_USE_ROCRAND` | OFF | rocRAND sampling |
@@ -212,30 +236,54 @@ cmake -S . -B build -G Ninja -DROCM_PATH=D:/ROCm -DCMAKE_BUILD_TYPE=Release
 
 ## Quick start
 
-**Generate text:**
+**Dense text generation:**
 ```powershell
-.\build\rocminfer_run.exe 'C:\Models\Llama-3.2-1B-Instruct-Q8_0.gguf' `
-  'Write a short story about a robot learning to paint.' `
+./build/rocminfer_run.exe "<MODELS_DIR>/Llama-3.2-1B-Instruct-Q8_0.gguf" `
+  "Write a short story about a robot learning to paint." `
   --tokens 100 --context 512 --warmup 1 --ids
 ```
 
-**Run a MoE model that exceeds VRAM** (host RAM expert cache):
+**Large MoE hybrid VRAM + RAM offload (12 GB VRAM + ReBAR/SAM):**
 ```powershell
-.\build\rocminfer_run.exe 'C:\Models\Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf' `
-  'Explain quantum computing in one paragraph.' `
-  --tokens 100 --context 512 --vram-mib 8000 --host-mib 30000 --warmup 1 --ids
+./build/rocminfer_run.exe "<MODELS_DIR>/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf" `
+  "Explain quantum computing in one paragraph." `
+  --tokens 64 --context 32768 --chunk 2048 --vram-mib 9000 --warmup 1 --ids
 ```
 
-**Benchmark prefill and decode:**
+**Long-context quantized KV (`rot8` / `rot4` / `k8v4`):**
 ```powershell
-.\build\rocminfer_run.exe 'C:\Models\model.gguf' benchmark `
-  --seed 1,2,3,4,5,6,7,8 --tokens 128 --context 2048 --chunk 512 `
-  --warmup 1 --bench-runs 5 --ids
+$env:ROCMINFER_RDNA2_KV_ROT_MODE = "rot8"
+./build/rocminfer_run.exe "<MODELS_DIR>/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf" `
+  "Summarize the key tradeoffs in sparse MoE architectures." `
+  --tokens 64 --context 32768 --chunk 2048 --vram-mib 9000 --warmup 1 --ids
+Remove-Item Env:ROCMINFER_RDNA2_KV_ROT_MODE
 ```
 
-**Serve an API:**
+**Benchmark prefill and decode (dense or MoE):**
 ```powershell
-.\build\rocminfer_serve.exe 'C:\Models\Llama-3.2-1B-Instruct-Q8_0.gguf' --port 8080
+./build/rocminfer_run.exe "<MODELS_DIR>/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf" benchmark `
+  --seed 1,2,3,4,5,6,7,8 --tokens 32 --context 2048 --chunk 512 `
+  --warmup 1 --bench-runs 3 --ids
+```
+
+**Speculative decoding (`--lookup`, `--spec`/`--mtp`, `--dflash`):**
+```powershell
+# Lossless context-lookup n-gram speculation
+./build/rocminfer_run.exe "<MODELS_DIR>/gemma-4-26B_q4_0-it.gguf" `
+  "Repeat the exact sequence and continue..." --lookup 4 --tokens 64 --vram-mib 9000 --ids
+
+# MTP head speculation (embedded or standalone --mtp file)
+./build/rocminfer_run.exe "<MODELS_DIR>/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf" `
+  "Write a concise binary search in C++." --spec 3 --tokens 64 --vram-mib 9000 --ids
+
+# DFlash block-diffusion drafter
+./build/rocminfer_run.exe "<MODELS_DIR>/model.gguf" `
+  "Prompt text" --dflash "<MODELS_DIR>/dflash-draft.gguf" --dflash-tokens 4 --tokens 64 --ids
+```
+
+**Serve an OpenAI / Anthropic-compatible HTTP API:**
+```powershell
+./build/rocminfer_serve.exe "<MODELS_DIR>/Llama-3.2-1B-Instruct-Q8_0.gguf" --port 8080 --context 4096
 ```
 
 ---
@@ -262,11 +310,15 @@ rocminfer_run <model.gguf> <prompt|benchmark|-> [options]
 | `--requests N` | 1 | Sequential requests (multi-sequence) |
 | `--a8` | off | Allow A8 linear policy (int8 weights) |
 | `--ids` | off | Print generated token IDs |
+| `--stats` | off | Print final runtime/cache statistics |
 | `--seed IDS` | none | Comma-separated seed token IDs for reproducible output |
 | `--trace FILE` | off | Write JSONL per-kernel trace to FILE |
+| `--adaptive FILE` | off | Path to persistent adaptive profile (JSON/MDBX) |
+| `--capability-manifest FILE` | off | Path to device/model capability manifest JSON |
 | `--prompt-file FILE` | off | Read prompt from file |
 | `--requant N` | 0 | Runtime requantize dense weights to N bits (4/8/16) |
 | `--ppl` | off | Perplexity evaluation mode |
+| `--ppl-bos N` | off | Prepend BOS token ID N for perplexity scoring |
 | `--ppl-file FILE` | off | Perplexity on a text file |
 | `--bos N` | off | Generate starting from BOS token ID N |
 
@@ -481,8 +533,15 @@ shows a repeatable win over the sequential fallback.
 
 | Variable | Category | Effect |
 |----------|----------|--------|
+| `ROCMINFER_RDNA2_NO_ROCBLAS=1` | GEMM | Opt out of rocBLAS `HH_HPA` Tensile FP16 prefill GEMM (on by default when built with `-DROCMINFER_USE_ROCBLAS=ON`) |
+| `ROCMINFER_RDNA2_NO_SPLIT_KV=1` | Attention | Opt out of split-KV decode (`split_chunks=8` is on by default for FP16/BF16 KV) |
+| `ROCMINFER_RDNA2_NO_PREFILL_PUMP=1` | MoE | Opt out of async MoE prefill prefetch pump |
+| `ROCMINFER_RDNA2_KV_ROT_MODE=<mode>` | KV | Quantized/rotated KV codec: `rot4`, `rot8`, `rot2`, `k8v4`, `k4v8`, `nvfp4`, `nvfp4-qjl`, `kivi`, `kivi-k2v1`, `kvlinc`, `kvlinc-qjl`, `flagrot`, `flagrot-qw`, `saw-int4`, `off` |
+| `ROCMINFER_RDNA2_KV_ROT4=1` | KV | Shorthand for `ROCMINFER_RDNA2_KV_ROT_MODE=rot4` |
+| `ROCMINFER_RDNA2_NO_A8_X2=1` | Quant | Disable double-pass A8 activation scaling |
+| `ROCMINFER_RDNA2_NO_TILED_MOE=1` | MoE | Disable tiled INT8 MoE GEMM (`Q4_0`, `Q4_K`, `MXFP4`, `Q6_K`) |
 | `ROCMINFER_RDNA2_KV_HOST` | KV | Offload KV cache to host RAM |
-| `ROCMINFER_RDNA2_GRAPH_CAPTURE` | Decode | HIP graph capture for single-token decode |
+| `ROCMINFER_RDNA2_GRAPH_CAPTURE` | Decode | HIP graph capture for single-token decode (experimental) |
 | `ROCMINFER_RDNA2_FREE_TOKEN` | MoE | Bandwidth-adaptive CPU/GPU MoE split |
 | `ROCMINFER_RDNA2_TIERED_BATCH_READ=1` | MoE/SSD | Batch current active experts' stored GGUF reads within the bounded host tier (experimental; default off) |
 | `ROCMINFER_RDNA2_TIERED_ASYNC_READ=1` | MoE/SSD | Opt-in async batch of stored expert reads into reserved bounded host slots; joins before consumption (experimental; default off) |
@@ -503,6 +562,7 @@ shows a repeatable win over the sequential fallback.
 
 | Variable | Effect |
 |----------|--------|
+| `ROCMINFER_RDNA2_MOE_DEBUG=1` | Print MoE cache, prefetch, and graph diagnostics |
 | `ROCMINFER_RDNA2_CACHE_DEBUG` | Print cache hit/miss stats on shutdown |
 | `ROCMINFER_RDNA2_SECTION_TIMER` | Print per-section timing (attn/moe/ple/hc) |
 | `ROCMINFER_RDNA2_DISPATCH_LOG` | Log dispatch hub decisions |
@@ -513,7 +573,7 @@ shows a repeatable win over the sequential fallback.
 
 ## How to test
 
-### Unit tests (25 CTest targets)
+### Unit tests (28 CTest targets)
 
 ```powershell
 ctest --test-dir build --output-on-failure
@@ -559,7 +619,7 @@ Computes causal log-probabilities in non-overlapping windows (matching
 
 **Standalone benchmark (matches llama-bench pp/tg):**
 ```powershell
-.\scripts\benchmark-gfx1031.ps1 -Model 'C:\Models\model.gguf'
+./scripts/benchmark-gfx1031.ps1 -Model "<MODELS_DIR>/model.gguf"
 ```
 
 Sweeps prefill lengths (32, 128, 512, 1024, 2048, 4096) and decode lengths
@@ -568,7 +628,7 @@ starting. Results saved to `artifacts/benchmarks/`.
 
 **Model matrix benchmark:**
 ```powershell
-.\scripts\benchmark-model-matrix.ps1 -ModelPaths @('C:\Models\m1.gguf','C:\Models\m2.gguf')
+./scripts/benchmark-model-matrix.ps1 -ModelPaths @("<MODELS_DIR>/m1.gguf","<MODELS_DIR>/m2.gguf")
 ```
 
 **Kernel benchmark:**
@@ -721,7 +781,7 @@ src/families   one directory per model family (13 families)
 src/text       tokenizer (BPE/SPM), chat templates, Jinja, grammar, decode_single
 src/adaptive   11-subsystem adaptive engine (MIP, AIRS, URIM, KIAE, ...)
 tools          CLI tools (run, serve, retile, tokenize, bench, perf_chase, perf_ab)
-tests          27 test files, 25 CTest targets
+tests          28 CTest targets
 scripts        benchmark scripts, trace analyzer, perf chase workflow
 docs           architecture, tuning guide, research analysis, paper index
 third_party    cpp-httplib, libmdbx, llama-jinja, nlohmann/json, utf8proc, xgrammar
@@ -731,9 +791,10 @@ third_party    cpp-httplib, libmdbx, llama-jinja, nlohmann/json, utf8proc, xgram
 
 | File | Lines | Contents |
 |------|-------|----------|
-| `src/ops/ggml_ops.hip` | ~21,500 | All HIP kernels: matmul, attention, MoE, trellis, quant, sampling |
-| `src/runtime/gguf_runtime_impl.h` | ~24,000 | Runtime: dispatch hub, 117+ papers, cache, batching, drafting |
-| `src/ops/ggml_kernels.h` | ~680 | Kernel launch declarations |
+| `src/ops/ggml_ops.hip` | ~22,120 | All HIP kernels: matmul, attention, MoE, trellis, quant, sampling |
+| `src/ops/rocblas_gemm.hip` | ~430 | rocBLAS `HH_HPA` Tensile FP16 prefill GEMM + direct-to-FP16 dequant |
+| `src/runtime/gguf_runtime_impl.h` | ~30,570 | Runtime: dispatch hub, 117+ papers, cache, batching, drafting |
+| `src/ops/ggml_kernels.h` | ~700 | Kernel launch declarations |
 | `src/kv/paged_kv_pool.h` | ~884 | Paged KV: LRU, dirty tracking, CoW, fork/restore |
 | `src/ops/weight_format_convert.h` | ~184 | Float → 2-bit/ternary weight conversion |
 | `src/core/device.h` | ~173 | Device/Stream/Event/DeviceBuffer/PinnedBuffer/DeviceArena |
@@ -762,28 +823,49 @@ third_party    cpp-httplib, libmdbx, llama-jinja, nlohmann/json, utf8proc, xgram
 
 ## Benchmark results
 
-### RX 6700 XT (gfx1031) — latest verified end-to-end run
+### Latest verified end-to-end results (RX 6700 XT, `gfx1031`)
 
-Llama-3.2-1B Q8_0, one warm-up and five measured runs, pooled throughput.
-Prefill used the exact 512 seed IDs `1..512`, context 2048 and chunk 512;
-decode used seed ID `1`, 128 generated tokens and context 512. Results below
-are from the Windows gfx1031 no-device-LTO build. These do not meet the prefill
-stretch goal yet.
+All runs below are untraced, exclusive-GPU measurements with `--warmup 1 --ids`
+and **exact greedy token ID parity** verified against baseline. Test platform:
+AMD Radeon RX 6700 XT (`gfx1031`, 12 GB VRAM, 384 GB/s, 40 CUs, ReBAR / Smart
+Access Memory enabled), Ryzen 5 5600X, 48 GB system RAM, Windows 11, ROCm 10,
+built with `-DROCMINFER_USE_ROCBLAS=ON`. Test suite: **28/28 CTest PASS**.
 
-| Metric | RocmInfer | llama.cpp ref | Delta |
-|--------|----------:|--------------:|-------|
+| Model | Quant | Workload | KV / VRAM | Prefill (tok/s) | Decode (tok/s) | Speedup vs prior baseline |
+|-------|-------|----------|-----------|----------------:|---------------:|---------------------------|
+| Llama-3.2-1B-Instruct | Q8_0 | `p512 / tg64` | FP16 | **6,033.1** | **166.76** | +10.5% prefill (from 5,461.7) |
+| Qwen3.5-9B | Q4_K_M | `p512 / tg16` | FP16 | **828.7** | **47.29** | +0.4% prefill, +2.2% decode (from 825.1 / 46.26) |
+| Qwen3.5-9B | Q4_K_M | `p1024 / tg32` | FP16 | **928.3–934.3** | **45.14–46.13** | +8.7% prefill (from 859.5) |
+| DeepSeek-Coder-V2-Lite-Instruct | Q4_K_M | `p512 / tg16` | FP16 | **1,017.1** | **81.93** | **1.79× prefill** (from 567.2), parity decode |
+| Gemma-4-26B-it | Q4_0 | `p512 / tg16` | FP16, `--vram-mib 9000` | **275.7** | **15.00** | **+32.0% prefill** (from 208.9) |
+| Qwen3.5-35B-A3B | UD-Q4_K_XL | `p2048 / tg32` | FP16, `ctx=2560`, `--vram-mib 9000` | **1,123.1–1,136.9** | **53.90** | **2.19× prefill, 1.83× decode** (from 512.9 / 29.40) |
+| Qwen3.5-35B-A3B | UD-Q4_K_XL | `p2048 / tg32` | FP16, `ctx=32768`, `--vram-mib 9000` | **1,095.5** | **56.05** | **+13.5% prefill, 1.99× decode** (from 964.8 / 28.14) |
+| Qwen3.5-35B-A3B | UD-Q4_K_XL | `p2048 / tg32` | `ROT8`, `ctx=32768`, `--vram-mib 9000` | **926.2** | **52.24** | — |
+| Qwen3.5-35B-A3B | UD-Q4_K_XL | `p2048 / tg32` | `ROT4`, `ctx=32768`, `--vram-mib 9000` | **881.4** | **53.97** | — |
+
+Key drivers behind these gains:
+- **rocBLAS `HH_HPA` Tensile FP16 GEMM** (`src/ops/rocblas_gemm.hip`) + **tiled INT8 MoE GEMM** (`Q4_0`, `Q4_K`, `MXFP4`, `Q6_K`).
+- **Auto-sized ReBAR host expert cache** (`host_cache_slots=10240`, `host_evictions=0` on `Qwen3.5-35B-A3B`), **async prefill pump**, and **single-window ReBAR zero-copy dispatch** with `begin_host_expert_pass` eviction protection.
+- **Split-KV decode** (`split_chunks=8`) wired across all primary attention families (`Qwen3.5-35B-A3B` `ctx=32768` FP16 decode jumped from `28.14` to `56.05 tok/s`).
+
+### Historical reference: Llama-3.2-1B vs llama.cpp (pp512 / tg128)
+
+Earlier Windows gfx1031 no-device-LTO reference run (one warm-up and five
+measured runs, pooled throughput; exact 512 seed IDs `1..512`, `ctx=2048`,
+`chunk=512` for prefill; seed ID `1`, 128 generated tokens, `ctx=512` for
+decode).
+
+| Metric | RocmInfer (historical) | llama.cpp ref | Delta |
+|--------|-----------------------:|--------------:|-------|
 | Prefill pp512 | 4,576.7 tok/s | 6,369 tok/s | -28.1% |
 | Decode tg128 | 224.12 tok/s | 108.75 tok/s | +106.1% |
 
-The requested targets against these references are 7,642.8 tok/s prefill
-(+20%) and 163.13 tok/s decode (+50%). Decode clears its target; prefill does
-not. The separate 206.24 tok/s fast-reference decode would require 309.36
-tok/s for +50%, which is also not yet reached.
-
-Evidence: [`docs/research/GFX1031_VALIDATION_STATUS.md`](docs/research/GFX1031_VALIDATION_STATUS.md),
+The earlier stretch targets against these references were 7,642.8 tok/s prefill
+(+20%) and 163.13 tok/s decode (+50%). Evidence:
+[`docs/research/GFX1031_VALIDATION_STATUS.md`](docs/research/GFX1031_VALIDATION_STATUS.md),
 [`docs/research/SHERLOCK_TRACE_Q8_PREFILL.md`](docs/research/SHERLOCK_TRACE_Q8_PREFILL.md).
 
-### Other models (benchmark runs)
+### Historical pre-optimization baseline (prior run)
 
 | Model | Prefill tok/s | Decode tok/s |
 |-------|-------------:|-------------:|
@@ -801,7 +883,7 @@ Evidence: [`docs/research/GFX1031_VALIDATION_STATUS.md`](docs/research/GFX1031_V
 | MXFP4 grouped gate/up (prefill) | 63–74 GB/s | |
 | MXFP4 grouped gate/up (decode) | 116–118 GB/s | |
 
-### Model matrix (42 models, screening run)
+### Model matrix (42 models, historical screening run)
 
 A one-run-per-model screening with a fixed 512-token prompt, context 2048,
 chunk 512, 128 requested tokens. These are screening numbers, not a stable
@@ -957,7 +1039,7 @@ methodologies, not literal execution modes):
 
 - **One GPU process at a time.** WDDM does not time-slice VRAM well between
   processes. ~15-second spacing between benchmark runs.
-- **Paths with spaces.** Always quote model paths: `'C:\My Models\model.gguf'`.
+- **Paths with spaces.** Always quote model paths: `"<MODELS_DIR>/my model.gguf"`.
 - **UTF-8 prompts.** PowerShell may mangle non-ASCII. Use `--prompt-file` or
   pipe to `rocminfer_tokenize` via stdin.
 - **VRAM envelope.** `--vram-mib` is the whole VRAM budget (weights + KV +
