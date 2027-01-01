@@ -775,18 +775,28 @@ public:
             return 32ull << 20;
         }();
         static const bool kDenseHostExplicit = std::getenv("ROCMINFER_RDNA2_DENSE_HOST_MIB") != nullptr;
-        const bool try_host_pin = host_mapped_ &&
-                                  kDenseHostExplicit && dense_host_limit_ > 0 && t.nbytes >= kHostPinMinBytes;
+        // VRAM-first, ReBAR-overflow: once VRAM is full, spill the remaining dense tensors to
+        // mapped host RAM (zero-copy over ReBAR) instead of per-token disk/ring streaming.
+        const bool vram_full = pinned_cursor_ + need > pinned_limit_;
+        static const bool kNoOverflow = std::getenv("ROCMINFER_RDNA2_NO_DENSE_OVERFLOW") != nullptr;
+        std::uint64_t host_limit = dense_host_limit_;
+        if (vram_full && host_mapped_ && !kNoOverflow && !cpu_backend_enabled() && host_limit == 0)
+            host_limit = std::min<std::uint64_t>(host_budget_bytes_ ? host_budget_bytes_ : (24ull << 30),
+                                                 24ull << 30);
+        const bool try_host_pin = host_mapped_ && !cpu_backend_enabled() &&
+                                  (vram_full ? host_limit > 0
+                                             : (kDenseHostExplicit && host_limit > 0 &&
+                                                t.nbytes >= kHostPinMinBytes));
         if (try_host_pin) {
             auto alloc_host = [&](std::uint64_t bytes, std::uint8_t*& host_dst,
                                   std::uint8_t*& dev_dst) -> bool {
                 if (dense_host_free_ < bytes &&
-                    dense_host_limit_ - dense_host_alloc_ >= bytes) {
+                    host_limit > dense_host_alloc_ && host_limit - dense_host_alloc_ >= bytes) {
                     const auto slab = std::max<std::uint64_t>(
                         64ull << 20,
-                        std::min<std::uint64_t>(256ull << 20, dense_host_limit_ - dense_host_alloc_));
+                        std::min<std::uint64_t>(256ull << 20, host_limit - dense_host_alloc_));
                     const auto size = std::max<std::uint64_t>(bytes, std::min<std::uint64_t>(
-                        slab, dense_host_limit_ - dense_host_alloc_));
+                        slab, host_limit - dense_host_alloc_));
                     dense_slabs_.push_back(PinnedBuffer::allocate(
                         size, hipHostMallocMapped | hipHostMallocNonCoherent));
                     dense_host_alloc_ += size;
