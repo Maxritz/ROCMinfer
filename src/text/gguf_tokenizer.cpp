@@ -278,7 +278,8 @@ GgufTokenizer::GgufTokenizer(const artifact::GgufFile& gguf) {
     }
 
     const auto& pre = gguf.value("tokenizer.ggml.pre").require_string("tokenizer.ggml.pre");
-    const bool no_nfc_pre = pre == "laguna" || pre == "inkling2" || pre == "k2-horizon";
+    const bool no_nfc_pre = pre == "laguna" || pre == "inkling2" || pre == "k2-horizon" ||
+                            pre == "tekken" || pre == "pixtral";
     const bool ignore_merges_pre = pre == "inkling2";
     std::string_view split_pattern;
     if (pre == "qwen35" || pre == "qwen2" || pre == "qwen3" || pre == "qwen4") {
@@ -291,6 +292,8 @@ GgufTokenizer::GgufTokenizer(const artifact::GgufFile& gguf) {
         split_pattern = ::rocminfer::text::kLagunaSplitPattern;
     } else if (pre == "inkling2" || pre == "llama4") {
         split_pattern = ::rocminfer::text::kO200kSplitPattern;
+    } else if (pre == "tekken" || pre == "pixtral") {
+        split_pattern = ::rocminfer::text::kTekkenSplitPattern;
     } else if (pre == "glm4" || pre == "llama-bpe" || pre == "smollm" || pre == "minicpm5" ||
                pre == "k2-horizon") {
         split_pattern = ::rocminfer::text::kLetterDigit3Pattern;

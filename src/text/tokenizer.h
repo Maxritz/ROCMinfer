@@ -66,7 +66,8 @@ enum class BpeSplit : std::uint8_t {
     DeepseekLlm,
     Deepseek3,
     Laguna,
-    Flint
+    Flint,
+    Tekken
 };
 
 struct BpePipeline {

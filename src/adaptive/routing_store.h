@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,6 +17,31 @@ struct RoutingProfile {
     static constexpr int kMaxExperts = 512;
     static constexpr int kMaxTopN = 128;
     static constexpr int kDefaultTopN = 64;
+    static constexpr int kNumTimeBuckets = 12;
+    static constexpr int kBucketTopN = 16;
+
+    // Session-age buckets (seconds): <1m, <2m, <5m, <10m, <15m, <30m, <40m, <45m, <50m, <55m, <60m, >=60m
+    static constexpr std::array<int, kNumTimeBuckets> kBucketThresholdsSec = {
+        60, 120, 300, 600, 900, 1800, 2400, 2700, 3000, 3300, 3600,
+        std::numeric_limits<int>::max()};
+    static constexpr std::array<const char*, kNumTimeBuckets> kBucketLabels = {
+        "lt_1m", "lt_2m", "lt_5m", "lt_10m", "lt_15m", "lt_30m",
+        "lt_40m", "lt_45m", "lt_50m", "lt_55m", "lt_60m", "ge_60m"};
+
+    static int time_bucket_for_seconds(double elapsed_s) noexcept {
+        for (int i = 0; i < kNumTimeBuckets - 1; ++i) {
+            if (elapsed_s < double(kBucketThresholdsSec[static_cast<std::size_t>(i)])) return i;
+        }
+        return kNumTimeBuckets - 1;
+    }
+
+    struct TimeBucketSection {
+        std::uint64_t runs = 0;
+        std::uint64_t routed_calls = 0;
+        double total_seconds = 0.0;
+        std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> prefill_hot;
+        std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> decode_hot;
+    };
 
     std::uint64_t schema = 2;
     std::string fingerprint;
@@ -45,6 +72,12 @@ struct RoutingProfile {
     // hot-first). Stored in MDBX's slot_order table.
     std::vector<std::vector<std::uint16_t>> slot_order;
     std::vector<std::vector<std::uint16_t>> decode_slot_order;
+
+    // Duration-bucketed routing sections so short runs only update lt_1m and never
+    // overwrite or decay longer-session buckets, plus consolidated common hot experts.
+    std::array<TimeBucketSection, kNumTimeBuckets> time_buckets{};
+    int populated_buckets = 0;
+    std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> common_hot;
 
     bool has_routing() const;
     bool has_decode() const;

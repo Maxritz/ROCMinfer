@@ -271,6 +271,70 @@ int main() {
         remove_profile(base2 + ".json");
     }
 
+    // 4) Time-bucketed JSON/MDBX round-trip + consolidation independence.
+    {
+        const std::string jp =
+            (fs::temp_directory_path() / "rocminfer_routing_buckets.json").string();
+        const std::string mp = jp + ".mdbx";
+        remove_profile(jp);
+        RoutingProfile p;
+        p.schema = 2;
+        p.fingerprint = "fp-buckets";
+        p.arch = "qwen35moe";
+        p.model = "bucket-test.gguf";
+        p.layers = 4;
+        p.experts = 64;
+        p.top_k = 4;
+        p.top_n = 16;
+        p.counts.assign(4, std::vector<std::uint32_t>(64, 0));
+        p.decode_counts.assign(4, std::vector<std::uint32_t>(64, 0));
+        p.counts[0][5] = 100;
+        p.decode_counts[0][5] = 50;
+        // Bucket 0 (lt_1m): experts 5 (top) and 9 hot.
+        auto& b0 = p.time_buckets[0];
+        b0.runs = 1;
+        b0.routed_calls = 1000;
+        b0.total_seconds = 25.0;
+        b0.prefill_hot.resize(4);
+        b0.decode_hot.resize(4);
+        b0.decode_hot[0] = {{5, 100}, {9, 40}};
+        // Bucket 3 (lt_10m): experts 5 (top) and 17 hot.
+        auto& b3 = p.time_buckets[3];
+        b3.runs = 1;
+        b3.routed_calls = 5000;
+        b3.total_seconds = 420.0;
+        b3.prefill_hot.resize(4);
+        b3.decode_hot.resize(4);
+        b3.decode_hot[0] = {{5, 300}, {17, 120}};
+
+        check(RoutingStore::save(jp, mp, p), "bucket save failed", 70);
+        RoutingProfile loaded;
+        check(RoutingStore::load(jp, mp, loaded), "bucket mdbx load failed", 71);
+        check(loaded.populated_buckets == 2, "expected 2 populated buckets", 72);
+        check(loaded.time_buckets[0].runs == 1 && loaded.time_buckets[3].runs == 1,
+              "bucket runs lost in MDBX", 73);
+        check(loaded.time_buckets[3].decode_hot[0].size() == 2 &&
+                  loaded.time_buckets[3].decode_hot[0][1].first == 17,
+              "lt_10m bucket content mismatch", 74);
+        check(!loaded.common_hot[0].empty() && loaded.common_hot[0][0].first == 5,
+              "consolidated_common failed to rank expert 5 first", 75);
+
+        // Update only lt_1m; lt_10m must remain untouched.
+        loaded.time_buckets[0].runs += 1;
+        loaded.time_buckets[0].routed_calls += 500;
+        check(RoutingStore::save(jp, mp, loaded), "bucket update save failed", 76);
+        std::error_code ec;
+        fs::remove_all(mp, ec);
+        RoutingProfile from_json;
+        check(RoutingStore::load(jp, mp, from_json), "bucket json->mdbx rebuild failed", 77);
+        check(from_json.time_buckets[0].runs == 2 && from_json.time_buckets[3].runs == 1 &&
+                  from_json.time_buckets[3].routed_calls == 5000,
+              "lt_10m altered or lost on json rebuild", 78);
+        check(!from_json.common_hot[0].empty() && from_json.common_hot[0][0].first == 5,
+              "json-rebuilt consolidated_common mismatch", 79);
+        remove_profile(jp);
+    }
+
     std::printf("adaptive test passed\n");
     return 0;
 }

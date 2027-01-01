@@ -465,7 +465,9 @@ GenerationResult GenericRuntime::generate_tokens(std::vector<int> prompt_ids,
         }
     }
     while (pos < prompt_len) {
-        const int T = std::min(im.chunk_capacity, prompt_len - pos);
+        int T = std::min(im.chunk_capacity, prompt_len - pos);
+        if (dflash_use && im.dflash_capture_rows > 0)
+            T = std::min(T, static_cast<int>(im.dflash_capture_rows));
         std::vector<int> ids(prompt_ids.begin() + pos, prompt_ids.begin() + pos + T);
         im.trace.set_step("prefill", prefill_step++);
         if (dflash_use) im.dflash_capture_armed = true;

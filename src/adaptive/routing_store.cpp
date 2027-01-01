@@ -37,6 +37,7 @@ constexpr const char* kDbCounts = "route_counts";
 constexpr const char* kDbDecode = "route_decode";
 constexpr const char* kDbHot = "hot_experts";
 constexpr const char* kDbSlot = "slot_order";
+constexpr const char* kDbBuckets = "time_buckets";
 
 std::uint64_t fnv1a64(const std::string& s) {
     std::uint64_t h = 1469598103934665603ull;
@@ -285,6 +286,45 @@ std::string build_json(const RoutingProfile& p, std::string* err) {
     j["decode"] = {{"route_total", decode_total},
                   {"dropped_mass", decode_dropped},
                   {"hot", hot_json(p.decode_hot)}};
+    nlohmann::ordered_json buckets_j = nlohmann::ordered_json::object();
+    const int json_bucket_cap =
+        p.layers > 64 ? std::max(4, std::min(RoutingProfile::kBucketTopN, 512 / std::max(1, p.layers)))
+                      : RoutingProfile::kBucketTopN;
+    auto bucket_hot_json = [&](const std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>>& rows) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (int l = 0; l < p.layers; ++l) {
+            nlohmann::json row = nlohmann::json::array();
+            if (l < static_cast<int>(rows.size())) {
+                const std::size_t lim = std::min<std::size_t>(rows[static_cast<std::size_t>(l)].size(),
+                                                              static_cast<std::size_t>(json_bucket_cap));
+                for (std::size_t i = 0; i < lim; ++i) {
+                    const auto& kv = rows[static_cast<std::size_t>(l)][i];
+                    row.push_back(nlohmann::json::array({kv.first, kv.second}));
+                }
+            }
+            arr.push_back(std::move(row));
+        }
+        return arr;
+    };
+    for (int bi = 0; bi < RoutingProfile::kNumTimeBuckets; ++bi) {
+        const auto& b = p.time_buckets[static_cast<std::size_t>(bi)];
+        const char* label = RoutingProfile::kBucketLabels[static_cast<std::size_t>(bi)];
+        if (b.runs == 0) {
+            buckets_j[label] = {{"runs", 0}};
+        } else {
+            nlohmann::ordered_json bj;
+            bj["runs"] = b.runs;
+            bj["routed_calls"] = b.routed_calls;
+            bj["total_seconds"] = b.total_seconds;
+            bj["prefill_hot"] = bucket_hot_json(b.prefill_hot);
+            bj["decode_hot"] = bucket_hot_json(b.decode_hot);
+            buckets_j[label] = std::move(bj);
+        }
+    }
+    j["time_buckets"] = std::move(buckets_j);
+    j["consolidated_common"] = {
+        {"populated_buckets", p.populated_buckets},
+        {"hot", hot_json(p.common_hot)}};
     try {
         std::string out = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
         out.push_back('\n');
@@ -419,6 +459,54 @@ void RoutingStore::derive(RoutingProfile& profile) {
         profile.slot_order[li] = deriv_slot_row(profile.counts[li]);
         profile.decode_slot_order[li] = deriv_slot_row(profile.decode_counts[li]);
     }
+    // Consolidate common hot experts across all populated duration buckets (empty buckets ignored).
+    int pop = 0;
+    for (int bi = 0; bi < RoutingProfile::kNumTimeBuckets; ++bi) {
+        auto& b = profile.time_buckets[static_cast<std::size_t>(bi)];
+        if (b.runs == 0) continue;
+        ++pop;
+        b.prefill_hot.resize(static_cast<std::size_t>(profile.layers));
+        b.decode_hot.resize(static_cast<std::size_t>(profile.layers));
+    }
+    profile.populated_buckets = pop;
+    profile.common_hot.assign(static_cast<std::size_t>(profile.layers), {});
+    if (pop > 0) {
+        const int cap = std::min(profile.top_n, 32);
+        for (int l = 0; l < profile.layers; ++l) {
+            const std::size_t li = static_cast<std::size_t>(l);
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> score_acc(
+                static_cast<std::size_t>(profile.experts), {0u, 0u});
+            for (int e = 0; e < profile.experts; ++e)
+                score_acc[static_cast<std::size_t>(e)].first = static_cast<std::uint32_t>(e);
+            for (int bi = 0; bi < RoutingProfile::kNumTimeBuckets; ++bi) {
+                const auto& b = profile.time_buckets[static_cast<std::size_t>(bi)];
+                if (b.runs == 0) continue;
+                const auto& src = (li < b.decode_hot.size() && !b.decode_hot[li].empty())
+                                      ? b.decode_hot[li]
+                                      : (li < b.prefill_hot.size() ? b.prefill_hot[li]
+                                                                   : b.decode_hot[li]);
+                const std::size_t n = src.size();
+                for (std::size_t r = 0; r < n; ++r) {
+                    const std::uint32_t e = src[r].first;
+                    if (e >= static_cast<std::uint32_t>(profile.experts)) continue;
+                    const std::uint32_t rank_bonus =
+                        static_cast<std::uint32_t>(RoutingProfile::kBucketTopN -
+                                                   std::min<std::size_t>(r, RoutingProfile::kBucketTopN));
+                    score_acc[e].second += 1000u + rank_bonus;
+                }
+            }
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> out_row;
+            for (const auto& kv : score_acc)
+                if (kv.second > 0) out_row.push_back(kv);
+            std::sort(out_row.begin(), out_row.end(), [](const auto& a, const auto& b) {
+                if (a.second != b.second) return a.second > b.second;
+                return a.first < b.first;
+            });
+            if (static_cast<int>(out_row.size()) > cap)
+                out_row.resize(static_cast<std::size_t>(cap));
+            profile.common_hot[li] = std::move(out_row);
+        }
+    }
 }
 
 bool RoutingStore::import_json(const std::string& path, RoutingProfile& out,
@@ -491,6 +579,51 @@ bool RoutingStore::import_json(const std::string& path, RoutingProfile& out,
         };
         if (!parse_phase("prefill", p.counts)) return false;
         if (!parse_phase("decode", p.decode_counts)) return false;
+        // Optional backward-compatible time_buckets section.
+        if (auto tbit = j.find("time_buckets"); tbit != j.end() && tbit->is_object()) {
+            auto parse_bucket_hot =
+                [&](const nlohmann::json& arr,
+                    std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>>& dst) {
+                    dst.assign(static_cast<std::size_t>(p.layers), {});
+                    if (!arr.is_array()) return;
+                    const std::size_t nlayers =
+                        std::min<std::size_t>(arr.size(), static_cast<std::size_t>(p.layers));
+                    for (std::size_t l = 0; l < nlayers; ++l) {
+                        if (!arr[l].is_array()) continue;
+                        for (const auto& kv : arr[l]) {
+                            if (!kv.is_array() || kv.size() != 2) continue;
+                            if (!(kv[0].is_number_integer() || kv[0].is_number_unsigned()) ||
+                                !(kv[1].is_number_integer() || kv[1].is_number_unsigned()))
+                                continue;
+                            const auto e64 = kv[0].get<std::int64_t>();
+                            const auto c64 = kv[1].get<std::int64_t>();
+                            if (e64 < 0 || e64 >= p.experts || c64 <= 0) continue;
+                            const auto cap = static_cast<std::int64_t>(
+                                std::numeric_limits<std::uint32_t>::max());
+                            dst[l].emplace_back(static_cast<std::uint32_t>(e64),
+                                                static_cast<std::uint32_t>(c64 < cap ? c64 : cap));
+                            if (static_cast<int>(dst[l].size()) >= RoutingProfile::kBucketTopN)
+                                break;
+                        }
+                    }
+                };
+            for (int bi = 0; bi < RoutingProfile::kNumTimeBuckets; ++bi) {
+                const char* label = RoutingProfile::kBucketLabels[static_cast<std::size_t>(bi)];
+                auto bit = tbit->find(label);
+                if (bit == tbit->end() || !bit->is_object()) continue;
+                auto& b = p.time_buckets[static_cast<std::size_t>(bi)];
+                b.runs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, bit->value("runs", 0LL)));
+                b.routed_calls = static_cast<std::uint64_t>(
+                    std::max<std::int64_t>(0, bit->value("routed_calls", 0LL)));
+                b.total_seconds = std::max(0.0, bit->value("total_seconds", 0.0));
+                if (b.runs > 0) {
+                    if (auto ph = bit->find("prefill_hot"); ph != bit->end())
+                        parse_bucket_hot(*ph, b.prefill_hot);
+                    if (auto dh = bit->find("decode_hot"); dh != bit->end())
+                        parse_bucket_hot(*dh, b.decode_hot);
+                }
+            }
+        }
         derive(p);
         out = std::move(p);
         return true;
@@ -533,17 +666,18 @@ bool RoutingStore::save_mdbx(const std::string& path, RoutingProfile& profile,
         set_err(err, msg);
         return false;
     };
-    MDBX_dbi meta = 0, counts_db = 0, decode_db = 0, hot_db = 0, slot_db = 0;
+    MDBX_dbi meta = 0, counts_db = 0, decode_db = 0, hot_db = 0, slot_db = 0, bucket_db = 0;
     if (mdbx_dbi_open(txn, kDbMeta, MDBX_CREATE, &meta) != 0 ||
         mdbx_dbi_open(txn, kDbCounts, MDBX_CREATE, &counts_db) != 0 ||
         mdbx_dbi_open(txn, kDbDecode, MDBX_CREATE, &decode_db) != 0 ||
         mdbx_dbi_open(txn, kDbHot, MDBX_CREATE, &hot_db) != 0 ||
-        mdbx_dbi_open(txn, kDbSlot, MDBX_CREATE, &slot_db) != 0) {
+        mdbx_dbi_open(txn, kDbSlot, MDBX_CREATE, &slot_db) != 0 ||
+        mdbx_dbi_open(txn, kDbBuckets, MDBX_CREATE, &bucket_db) != 0) {
         return fail("cannot open MDBX tables");
     }
     if (mdbx_drop(txn, meta, 0) != 0 || mdbx_drop(txn, counts_db, 0) != 0 ||
         mdbx_drop(txn, decode_db, 0) != 0 || mdbx_drop(txn, hot_db, 0) != 0 ||
-        mdbx_drop(txn, slot_db, 0) != 0) {
+        mdbx_drop(txn, slot_db, 0) != 0 || mdbx_drop(txn, bucket_db, 0) != 0) {
         return fail("cannot clear MDBX tables");
     }
     if (!db_put_str(txn, meta, "schema", kSchema) ||
@@ -618,6 +752,42 @@ bool RoutingStore::save_mdbx(const std::string& path, RoutingProfile& profile,
             !put_index(slot_db, 1, profile.decode_hot, profile.decode_slot_order, false)) {
             return fail("cannot write MDBX index rows");
         }
+    }
+    // Persist populated duration buckets: key=[bucket_idx(1B), phase(1B: 0=meta,1=prefill,2=decode), layer_u32_le(4B)].
+    for (int bi = 0; bi < RoutingProfile::kNumTimeBuckets; ++bi) {
+        const auto& b = profile.time_buckets[static_cast<std::size_t>(bi)];
+        if (b.runs == 0) continue;
+        std::uint8_t mkey[6] = {static_cast<std::uint8_t>(bi), 0u, 0u, 0u, 0u, 0u};
+        std::uint8_t mval[24];
+        std::memcpy(mval + 0, &b.runs, 8);
+        std::memcpy(mval + 8, &b.routed_calls, 8);
+        std::memcpy(mval + 16, &b.total_seconds, 8);
+        if (!db_put(txn, bucket_db, mkey, sizeof(mkey), mval, sizeof(mval)))
+            return fail("cannot write MDBX bucket meta");
+        auto put_bphase = [&](std::uint8_t phase,
+                              const std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>>& rows) {
+            for (int l = 0; l < profile.layers; ++l) {
+                const std::size_t li = static_cast<std::size_t>(l);
+                if (li >= rows.size() || rows[li].empty()) continue;
+                std::uint8_t key[6];
+                key[0] = static_cast<std::uint8_t>(bi);
+                key[1] = phase;
+                put_u32_le(key + 2, static_cast<std::uint32_t>(l));
+                hot_bytes.clear();
+                const std::size_t lim = std::min<std::size_t>(
+                    rows[li].size(), static_cast<std::size_t>(RoutingProfile::kBucketTopN));
+                hot_bytes.resize(lim * 8u);
+                for (std::size_t i = 0; i < lim; ++i) {
+                    put_u32_le(hot_bytes.data() + i * 8u, rows[li][i].first);
+                    put_u32_le(hot_bytes.data() + i * 8u + 4u, rows[li][i].second);
+                }
+                if (!db_put(txn, bucket_db, key, sizeof(key), hot_bytes.data(), hot_bytes.size()))
+                    return false;
+            }
+            return true;
+        };
+        if (!put_bphase(1u, b.prefill_hot) || !put_bphase(2u, b.decode_hot))
+            return fail("cannot write MDBX bucket hot rows");
     }
     if (mdbx_txn_commit(txn) != 0) {
         set_err(err, "MDBX commit failed");
@@ -724,6 +894,50 @@ bool RoutingStore::load_mdbx(const std::string& path, RoutingProfile& out,
     };
     read_rows(kDbCounts, p.counts);
     read_rows(kDbDecode, p.decode_counts);
+    {
+        MDBX_dbi bdb = 0;
+        if (mdbx_dbi_open(txn, kDbBuckets, static_cast<MDBX_db_flags_t>(0), &bdb) == 0) {
+            for (int bi = 0; bi < RoutingProfile::kNumTimeBuckets; ++bi) {
+                std::uint8_t mkey[6] = {static_cast<std::uint8_t>(bi), 0u, 0u, 0u, 0u, 0u};
+                MDBX_val k{mkey, sizeof(mkey)};
+                MDBX_val val{nullptr, 0};
+                if (mdbx_get(txn, bdb, &k, &val) != 0 || !val.iov_base || val.iov_len < 24)
+                    continue;
+                auto& b = p.time_buckets[static_cast<std::size_t>(bi)];
+                const auto* src = static_cast<const std::uint8_t*>(val.iov_base);
+                std::memcpy(&b.runs, src + 0, 8);
+                std::memcpy(&b.routed_calls, src + 8, 8);
+                std::memcpy(&b.total_seconds, src + 16, 8);
+                b.prefill_hot.assign(static_cast<std::size_t>(p.layers), {});
+                b.decode_hot.assign(static_cast<std::size_t>(p.layers), {});
+                auto read_bphase = [&](std::uint8_t phase,
+                                       std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>>& dst) {
+                    for (int l = 0; l < p.layers; ++l) {
+                        std::uint8_t key[6];
+                        key[0] = static_cast<std::uint8_t>(bi);
+                        key[1] = phase;
+                        put_u32_le(key + 2, static_cast<std::uint32_t>(l));
+                        MDBX_val bk{key, sizeof(key)};
+                        MDBX_val bv{nullptr, 0};
+                        if (mdbx_get(txn, bdb, &bk, &bv) != 0 || !bv.iov_base) continue;
+                        const std::size_t pairs = std::min<std::size_t>(
+                            bv.iov_len / 8u, static_cast<std::size_t>(RoutingProfile::kBucketTopN));
+                        const auto* ps = static_cast<const std::uint8_t*>(bv.iov_base);
+                        auto& row = dst[static_cast<std::size_t>(l)];
+                        row.reserve(pairs);
+                        for (std::size_t i = 0; i < pairs; ++i) {
+                            const std::uint32_t e = get_u32_le(ps + i * 8u);
+                            const std::uint32_t c = get_u32_le(ps + i * 8u + 4u);
+                            if (e < static_cast<std::uint32_t>(p.experts) && c > 0)
+                                row.emplace_back(e, c);
+                        }
+                    }
+                };
+                read_bphase(1u, b.prefill_hot);
+                read_bphase(2u, b.decode_hot);
+            }
+        }
+    }
     mdbx_txn_abort(txn);
     derive(p);
     out = std::move(p);

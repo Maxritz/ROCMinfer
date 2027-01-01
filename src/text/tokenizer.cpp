@@ -60,7 +60,7 @@ BpePipeline parse_pipeline(const Json& root, const Json& model) {
         require(pattern == kQwenSplitPattern || pattern == kLetterDigit3Pattern ||
                     pattern == kO200kSplitPattern || pattern == kDeepseekLlmPattern ||
                     pattern == kDeepseek3Pattern || pattern == kLagunaSplitPattern ||
-                    pattern == kFlintSplitPattern,
+                    pattern == kFlintSplitPattern || pattern == kTekkenSplitPattern,
                 "pre_tokenizer.Split.pattern");
         if (pattern == kQwenSplitPattern) {
             pipeline.split = BpeSplit::LetterMarkDigit1;
@@ -74,6 +74,8 @@ BpePipeline parse_pipeline(const Json& root, const Json& model) {
             pipeline.split = BpeSplit::Laguna;
         } else if (pattern == kFlintSplitPattern) {
             pipeline.split = BpeSplit::Flint;
+        } else if (pattern == kTekkenSplitPattern) {
+            pipeline.split = BpeSplit::Tekken;
         } else {
             pipeline.split = BpeSplit::Deepseek3;
         }
@@ -902,6 +904,22 @@ std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t beg
         return word_end_deepseek3(text, begin);
     case BpeSplit::Laguna:
         return word_end<BpeSplit::Laguna>(text, begin);
+    case BpeSplit::Tekken: {
+        const uni::CodepointSpan first = input_codepoint_at(text, begin);
+        const std::size_t after_first = begin + first.length;
+        const std::int32_t cp = first.value;
+        const bool is_prefix = cp != '\r' && cp != '\n' && !uni::is_letter(cp) && !uni::is_number(cp);
+        if (is_prefix) {
+            if (const std::size_t body = match_o200k_lower_word_body(text, after_first)) return body;
+        }
+        if (const std::size_t body = match_o200k_lower_word_body(text, begin)) return body;
+        if (is_prefix) {
+            if (const std::size_t body = match_o200k_upper_word_body(text, after_first)) return body;
+        }
+        if (const std::size_t body = match_o200k_upper_word_body(text, begin)) return body;
+        if (uni::is_number(cp)) return after_first;
+        return word_end_o200k(text, begin);
+    }
     case BpeSplit::Flint: {
         const uni::CodepointSpan first = input_codepoint_at(text, begin);
         const std::size_t after_first = begin + first.length;

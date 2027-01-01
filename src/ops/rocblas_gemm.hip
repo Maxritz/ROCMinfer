@@ -210,6 +210,61 @@ __global__ void dequant_q6_k_to_f16_kernel(const std::uint8_t* __restrict__ src,
     }
 }
 
+__global__ void dequant_pq2_0_to_f16_kernel(const std::uint8_t* __restrict__ src,
+                                            int rows, int k, __half* __restrict__ dst) {
+    const int blocks_per_row = k >> 7;
+    const int total_blocks = rows * blocks_per_row;
+    const int tid = int(threadIdx.x);
+    const int b_local = tid >> 5;   // 8 blocks of 128 elems per 256-thread WG
+    const int lane = tid & 31;
+    const int b = int(blockIdx.x) * 8 + b_local;
+    if (b >= total_blocks) return;
+    const std::uint8_t* blk = src + std::uint64_t(b) * 34ull;
+    const float d = detail::half_at(blk);
+    const unsigned q = blk[2 + lane];
+    __half* out = dst + std::uint64_t(b) * 128ull + lane * 4;
+    out[0] = __float2half_rn(d * float(int(q & 3u) - 1));
+    out[1] = __float2half_rn(d * float(int((q >> 2) & 3u) - 1));
+    out[2] = __float2half_rn(d * float(int((q >> 4) & 3u) - 1));
+    out[3] = __float2half_rn(d * float(int((q >> 6) & 3u) - 1));
+}
+
+__global__ void dequant_ptq1_0_to_f16_kernel(const std::uint8_t* __restrict__ src,
+                                             int rows, int k, __half* __restrict__ dst) {
+    const int blocks_per_row = k >> 7;
+    const int total_blocks = rows * blocks_per_row;
+    const int tid = int(threadIdx.x);
+    const int b_local = tid >> 5;   // 8 blocks of 128 elems per 256-thread WG
+    const int lane = tid & 31;
+    const int b = int(blockIdx.x) * 8 + b_local;
+    if (b >= total_blocks) return;
+    const std::uint8_t* blk = src + std::uint64_t(b) * 28ull;
+    const float d = detail::half_at(blk + 26);
+    __half* out = dst + std::uint64_t(b) * 128ull;
+    static constexpr int kPow3[5] = {1, 3, 9, 27, 81};
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int j = lane + pass * 32;
+        unsigned q = 0;
+        int t = 0;
+        if (j < 80) {
+            t = j / 16;
+            q = blk[j - t * 16];
+        } else if (j < 120) {
+            const int jj = j - 80;
+            t = jj / 8;
+            q = blk[16 + jj - t * 8];
+        } else {
+            const int jj = j - 120;
+            t = jj / 2;
+            q = blk[24 + (jj - t * 2)];
+        }
+        const unsigned rem = (q * unsigned(kPow3[t])) & 0xFFu;
+        const int digit = int((rem * 3u) >> 8);
+        out[j] = __float2half_rn(d * float(digit - 1));
+    }
+}
+
 struct RocblasState {
     rocblas_handle handle = nullptr;
     bool failed = false;
@@ -278,6 +333,10 @@ std::size_t quant_row_bytes(std::uint32_t type, int k) {
     case kIQ4_NL: return std::size_t(k >> 5) * 18ull;
     case kQ2_K: return std::size_t(k >> 8) * 84ull;
     case kQ3_K: return std::size_t(k >> 8) * 110ull;
+    case kPQ2_0: return std::size_t(k >> 7) * 34ull;
+    case kPTQ1_0: return std::size_t(k >> 7) * 28ull;
+    case kTQ1_0: return std::size_t(k >> 8) * 54ull;
+    case kTQ2_0: return std::size_t(k >> 8) * 66ull;
     case kF16:
     case kBF16: return std::size_t(k) * 2ull;
     case kF32: return std::size_t(k) * 4ull;
@@ -331,6 +390,22 @@ bool dequant_strip_to_f16(std::uint32_t type, const std::uint8_t* w_strip, int s
                 w_strip, strip_rows, k, dst_f16);
             return hipGetLastError() == hipSuccess;
         }
+    case kPQ2_0:
+        if ((k & 127) != 0) return false;
+        {
+            const int blocks = strip_rows * (k >> 7);
+            dequant_pq2_0_to_f16_kernel<<<(blocks + 7) / 8, 256, 0, stream>>>(
+                w_strip, strip_rows, k, dst_f16);
+            return hipGetLastError() == hipSuccess;
+        }
+    case kPTQ1_0:
+        if ((k & 127) != 0) return false;
+        {
+            const int blocks = strip_rows * (k >> 7);
+            dequant_ptq1_0_to_f16_kernel<<<(blocks + 7) / 8, 256, 0, stream>>>(
+                w_strip, strip_rows, k, dst_f16);
+            return hipGetLastError() == hipSuccess;
+        }
     case kF16:
         return hipMemcpyAsync(dst_f16, w_strip, elems * 2ull, hipMemcpyDeviceToDevice,
                               stream) == hipSuccess;
@@ -362,8 +437,10 @@ bool rocblas_matmul_quant_f32(std::uint32_t type, const void* w_dev, int rows, i
     const std::size_t row_bytes = quant_row_bytes(type, k);
     if (row_bytes == 0) return false;
     if ((type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kQ2_K ||
-         type == kQ3_K) &&
+         type == kQ3_K || type == kTQ1_0 || type == kTQ2_0) &&
         (k & 255) != 0)
+        return false;
+    if ((type == kPQ2_0 || type == kPTQ1_0) && (k & 127) != 0)
         return false;
 
     RocblasState& s = state();

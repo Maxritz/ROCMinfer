@@ -29,6 +29,11 @@ void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const fl
 // Decode `rows` contiguous rows of `row_elems` elements from `src_dev` to FP32.
 void dequant_rows_f32(std::uint32_t type, const void* src_dev, int rows, int row_elems,
                       float* out, hipStream_t stream);
+// Fast GPU GEMV / small-batch (tokens 1..8) for PTQ1_0, PQ2_0, TQ1_0, TQ2_0.
+// Returns false if type/alignment/shape is unsupported.
+bool ternary_matmul_small_m_f32(std::uint32_t type, const void* w_dev, int rows, int k,
+                                const float* x_dev, int tokens, int out_stride,
+                                float* out_dev, hipStream_t stream);
 // rocBLAS Tensile FP16 GEMM (FP32 accumulate) with direct-to-FP16 dequantization for
 // dense prefill projections. Returns false when built without ROCMINFER_USE_ROCBLAS or
 // for unsupported shapes/types so the caller falls back cleanly to custom kernels.

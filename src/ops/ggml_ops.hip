@@ -4956,6 +4956,12 @@ void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const fl
         launch_ternary_lut_gemv(static_cast<const std::uint8_t*>(w_dev), x, rows, k, tokens, out, stream);
         return;
     }
+    // Fast GPU GEMV / small-batch path for PTQ1_0 (143), PQ2_0 (142), TQ1_0 (34), TQ2_0 (35).
+    if (x_row_ids == nullptr && tokens >= 1 && tokens <= 8 &&
+        (type == kPTQ1_0 || type == kPQ2_0 || type == kTQ1_0 || type == kTQ2_0)) {
+        if (ternary_matmul_small_m_f32(type, w_dev, rows, k, x, tokens, out_stride, out, stream))
+            return;
+    }
     switch (type) {
     case kF32: launch_matmul_type<kF32>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kF16: launch_matmul_type<kF16>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;

@@ -843,6 +843,25 @@ public:
                 }
                 if (need > t.nbytes)
                     std::memset(host_dst + t.nbytes, 0, static_cast<std::size_t>(need - t.nbytes));
+                // Apply bitnet.<tensor>.scale block-scale patching for TQ1_0/TQ2_0 exports
+                // whose stored FP16 block scales are zero (e.g. qwen-tq2-fixed.gguf).
+                if ((t.type == 34 || t.type == 35) &&
+                    gguf_.contains("bitnet." + t.name + ".scale")) {
+                    const float s = static_cast<float>(
+                        gguf_.value("bitnet." + t.name + ".scale").require_f64("bitnet.scale"));
+                    if (s != 1.0f && s != 0.0f) {
+                        const std::uint64_t bbytes = (t.type == 34) ? 54ull : 66ull;
+                        const std::uint64_t doff = bbytes - 2ull;
+                        for (std::uint64_t bo = 0; bo + bbytes <= t.nbytes; bo += bbytes) {
+                            std::uint16_t h;
+                            std::memcpy(&h, host_dst + bo + doff, 2);
+                            const float old_d = host_half_to_float(h);
+                            const std::uint16_t nh =
+                                host_float_to_half(old_d == 0.0f ? s : old_d * s);
+                            std::memcpy(host_dst + bo + doff, &nh, 2);
+                        }
+                    }
+                }
                 pinned_tensors_.emplace(tkey, PinnedEntry{t.nbytes, dev_dst});
                 pinned_bytes_ += t.nbytes;
                 dense_host_used_ += need;
@@ -895,6 +914,25 @@ public:
                 }
                 for (auto& th : rth) th.join();
                 if (rerr) throw std::runtime_error(remsg);
+            }
+            if ((t.type == 34 || t.type == 35) &&
+                gguf_.contains("bitnet." + t.name + ".scale")) {
+                const float s = static_cast<float>(
+                    gguf_.value("bitnet." + t.name + ".scale").require_f64("bitnet.scale"));
+                if (s != 1.0f && s != 0.0f) {
+                    const std::uint64_t bbytes = (t.type == 34) ? 54ull : 66ull;
+                    const std::uint64_t doff = bbytes - 2ull;
+                    auto* buf = static_cast<std::uint8_t*>(stage.data());
+                    const std::uint64_t first = ((done + bbytes - 1ull) / bbytes) * bbytes - done;
+                    for (std::uint64_t bo = first; bo + bbytes <= chunk; bo += bbytes) {
+                        std::uint16_t h;
+                        std::memcpy(&h, buf + bo + doff, 2);
+                        const float old_d = host_half_to_float(h);
+                        const std::uint16_t nh =
+                            host_float_to_half(old_d == 0.0f ? s : old_d * s);
+                        std::memcpy(buf + bo + doff, &nh, 2);
+                    }
+                }
             }
             if (cpu_backend_enabled()) {
                 std::memcpy(dst + done, stage.data(), static_cast<std::size_t>(chunk));
@@ -5210,6 +5248,9 @@ struct GenericRuntime::Impl {
     int last_plan_experts = 0;
     std::optional<WeightCache::RouteCounts> loaded_profile_;
     std::optional<WeightCache::RouteCounts> loaded_decode_profile_;
+    double session_start_time_ = 0.0;
+    std::vector<std::uint32_t> saved_plan_counts_;
+    std::vector<std::uint32_t> saved_decode_plan_counts_;
 
     void record_route_count(int layer, int expert, std::uint32_t count) {
         if (plan_counts.empty()) return;
@@ -10931,9 +10972,88 @@ struct GenericRuntime::Impl {
     std::uint64_t kv_bytes_total = 0;
     std::uint64_t workspace_bytes_total = 0;
 
+    static text::GgufTokenizer init_tokenizer_with_donor(
+        const GgufFile& g, const std::filesystem::path& model_path) {
+        if (g.contains("tokenizer.ggml.tokens")) return text::GgufTokenizer(g);
+        const std::string target_arch =
+            g.contains("general.architecture")
+                ? g.value("general.architecture").require_string("general.architecture")
+                : "";
+        std::uint64_t target_vocab = 0;
+        if (g.has_tensor("token_embd.weight")) {
+            const auto& d = g.tensor("token_embd.weight").dims;
+            if (d.size() >= 2) target_vocab = d[1];
+        }
+        std::vector<std::filesystem::path> candidates;
+        if (const char* env_tok = std::getenv("ROCMINFER_TOKENIZER_GGUF"))
+            if (*env_tok) candidates.emplace_back(env_tok);
+        std::error_code ec;
+        const auto dir = model_path.parent_path();
+        std::vector<std::filesystem::path> search_dirs;
+        auto add_search_dir = [&](const std::filesystem::path& d) {
+            if (d.empty()) return;
+            std::error_code dec;
+            if (!std::filesystem::exists(d, dec) || dec) return;
+            for (const auto& existing : search_dirs) {
+                std::error_code eec;
+                if (std::filesystem::equivalent(existing, d, eec) && !eec) return;
+                if (existing == d) return;
+            }
+            search_dirs.push_back(d);
+        };
+        add_search_dir(dir);
+        add_search_dir("E:\\");
+        add_search_dir("D:\\");
+        add_search_dir("C:\\models");
+        for (const auto& sdir : search_dirs) {
+            std::error_code dec;
+            for (const auto& entry : std::filesystem::directory_iterator(sdir, dec)) {
+                if (dec) break;
+                if (!entry.is_regular_file(dec) || dec) continue;
+                if (entry.path().extension() != ".gguf") continue;
+                if (entry.path() == model_path) continue;
+                const auto sz = entry.file_size(dec);
+                if (dec || sz > (5ull << 30)) continue;
+                candidates.push_back(entry.path());
+            }
+        }
+        std::sort(candidates.begin(), candidates.end(),
+                  [&](const auto& a, const auto& b) {
+                      const bool asame = !dir.empty() && a.parent_path() == dir;
+                      const bool bsame = !dir.empty() && b.parent_path() == dir;
+                      if (asame != bsame) return asame;
+                      const bool atok = a.filename().string().find("tok") != std::string::npos;
+                      const bool btok = b.filename().string().find("tok") != std::string::npos;
+                      if (atok != btok) return atok;
+                      return a.string() < b.string();
+                  });
+        for (const auto& cand : candidates) {
+            try {
+                const GgufFile donor = artifact::parse_gguf_file(cand);
+                if (!donor.contains("tokenizer.ggml.tokens")) continue;
+                const std::string darch =
+                    donor.contains("general.architecture")
+                        ? donor.value("general.architecture").require_string("general.architecture")
+                        : "";
+                if (!target_arch.empty() && !darch.empty() && darch != target_arch) continue;
+                const auto& toks = donor.value("tokenizer.ggml.tokens")
+                                       .require_strings("tokenizer.ggml.tokens");
+                if (target_vocab > 0 && toks.size() != target_vocab) continue;
+                std::fprintf(stderr, "[tokenizer] using donor '%s' for tokenizer-less '%s'\n",
+                             cand.string().c_str(), model_path.filename().string().c_str());
+                return text::GgufTokenizer(donor);
+            } catch (...) {
+                continue;
+            }
+        }
+        return text::GgufTokenizer(g);
+    }
+
     Impl(EngineOptions opts, const Device& dev, Stream& st, Trace& tr, const GgufFile& g)
         : options(std::move(opts)), device(dev), stream(st), trace(tr), gguf(g),
-          files(gguf.part_paths()), tokenizer(gguf) {
+          files(gguf.part_paths()),
+          tokenizer(init_tokenizer_with_donor(g, options.model_path)),
+          session_start_time_(now_seconds()) {
         arch = gguf.value("general.architecture").require_string("general.architecture");
         // V3 §3: Detect trellis tile layout version from GGUF metadata.
         // Retiled models carry a "trellis.layout_version" key; original models don't.
@@ -11363,10 +11483,16 @@ struct GenericRuntime::Impl {
                 return kv_pair_bytes(rows, kh, hd, generic_kv_rot4, generic_rot_k_bits,
                                      generic_rot_v_bits);
             };
-            if (a == "llama" || a == "qwen2" || a == "bitnet" || a == "qwen3") {
+            if (a == "llama" || a == "qwen2" || a == "bitnet" || a == "qwen3" ||
+                a == "phi3" || a == "mistral3") {
                 const std::uint64_t layers = get_meta_u64(a + ".block_count");
                 const std::uint64_t kh = get_meta_u64(a + ".attention.head_count_kv", 1);
                 std::uint64_t hd = get_meta_u64(a + ".attention.key_length", 0);
+                if (hd == 0 && a == "phi3") {
+                    const std::uint64_t h = get_meta_u64("phi3.embedding_length", 0);
+                    const std::uint64_t nh = get_meta_u64("phi3.attention.head_count", 1);
+                    if (h > 0 && nh > 0) hd = h / nh;
+                }
                 if ((hd == 0 || kh == 0) && gguf.has_tensor("blk.0.attn_k.weight")) {
                     const auto& d = gguf.tensor("blk.0.attn_k.weight").dims;
                     if (d.size() >= 2 && kh > 0) hd = d[1] / kh;
@@ -12678,13 +12804,23 @@ struct GenericRuntime::Impl {
         const GgufTensor* virt = cache->requant_virtual_of(t_in);
         const GgufTensor& t = virt ? *virt : t_in;
         const TensorMeta m = meta_of(t);
-        if (static_cast<int>(t.dims[0]) != k)
-            throw std::invalid_argument("linear '" + t.name + "': k mismatch");
+        std::uint64_t rrow = m.row_bytes;
+        if (static_cast<int>(t.dims[0]) != k) {
+            // Allow flattened [256, N] TQ1_0/TQ2_0 exports whose total elements match rows * k.
+            const bool flat_tq =
+                (t.type == 34 || t.type == 35) && t.dims.size() == 2 &&
+                (k & 255) == 0 &&
+                (t.dims[0] * t.dims[1]) ==
+                    (static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(k));
+            if (!flat_tq)
+                throw std::invalid_argument("linear '" + t.name + "': k mismatch");
+            rrow = (static_cast<std::uint64_t>(k) / 256ull) *
+                   (t.type == 34 ? 54ull : 66ull);
+        }
         // Converted expert slices (opt-in -RQ): the slot holds the requantized layout,
         // so the kernel type and row width come from the target format, not the stored
         // one. Non-converted tensors keep the stored type exactly.
         std::uint32_t rtype = t.type;
-        std::uint64_t rrow = m.row_bytes;
         if (expert_key >= 0) {
             rtype = cache->expert_type(expert_key >> 10, t_in);
             if (rtype != t.type) {
@@ -12715,9 +12851,12 @@ struct GenericRuntime::Impl {
                    // Try rocBLAS Tensile HH_HPA FP16 GEMM (FP32 accumulate) where it wins:
                    // long prefills (tokens >= 768) and non-INT8 / a8_x2 families (tokens >= 64).
                    // Single-pass INT8 families at tokens < 768 stay on matmul_i8_tiled64_kernel.
+                   const bool is_ternary_or_pq2 =
+                       type == 142u || type == 143u || type == 34u || type == 35u;
                    const bool rocblas_preferred =
                        tokens >= 768 ||
-                       (tokens >= 64 && (!kernel_policy_.dense_a8_dot4 || a8_x2_enabled_));
+                       (!is_ternary_or_pq2 && tokens >= 64 &&
+                        (!kernel_policy_.dense_a8_dot4 || a8_x2_enabled_));
                    if (!no_rocblas_env_ && rocblas_preferred && x_row_ids == nullptr &&
                        rows >= 64 && (k & 31) == 0) {
                        if (const void* pinned = cache->pinned_tensor_ptr(t)) {
@@ -12954,6 +13093,66 @@ struct GenericRuntime::Impl {
             prof.experts = plan_experts;
             if (prof.top_n < 1) prof.top_n = rocminfer::adaptive::RoutingProfile::kDefaultTopN;
             prof.resize_rows();
+            // Record delta routed counts into the elapsed session duration bucket ONLY,
+            // so short runs update lt_1m without decaying longer-session buckets (lt_5m..ge_60m).
+            const std::size_t ntotal = plan_counts.size();
+            if (saved_plan_counts_.size() != ntotal) saved_plan_counts_.assign(ntotal, 0);
+            const bool have_decode_rows = decode_plan_counts.size() == ntotal;
+            if (have_decode_rows && saved_decode_plan_counts_.size() != ntotal)
+                saved_decode_plan_counts_.assign(ntotal, 0);
+            std::uint64_t delta_total = 0;
+            for (std::size_t i = 0; i < ntotal; ++i)
+                if (plan_counts[i] > saved_plan_counts_[i])
+                    delta_total += plan_counts[i] - saved_plan_counts_[i];
+            if (delta_total > 0) {
+                const double elapsed_s =
+                    session_start_time_ > 0.0 ? std::max(0.0, now_seconds() - session_start_time_) : 0.0;
+                const int bi = rocminfer::adaptive::RoutingProfile::time_bucket_for_seconds(elapsed_s);
+                auto& b = prof.time_buckets[static_cast<std::size_t>(bi)];
+                b.runs += 1;
+                b.routed_calls += delta_total;
+                b.total_seconds += elapsed_s;
+                b.prefill_hot.resize(static_cast<std::size_t>(plan_layers));
+                b.decode_hot.resize(static_cast<std::size_t>(plan_layers));
+                auto merge_bucket_row = [&](std::vector<std::pair<std::uint32_t, std::uint32_t>>& row,
+                                            int l, const std::vector<std::uint32_t>& cur,
+                                            const std::vector<std::uint32_t>& prev) {
+                    std::vector<std::uint64_t> acc(static_cast<std::size_t>(plan_experts), 0);
+                    for (const auto& kv : row)
+                        if (kv.first < static_cast<std::uint32_t>(plan_experts))
+                            acc[kv.first] += static_cast<std::uint64_t>(double(kv.second) * 0.5);
+                    for (int e = 0; e < plan_experts; ++e) {
+                        const std::size_t idx =
+                            static_cast<std::size_t>(l) * static_cast<std::size_t>(plan_experts) +
+                            static_cast<std::size_t>(e);
+                        if (cur[idx] > prev[idx]) acc[static_cast<std::size_t>(e)] += cur[idx] - prev[idx];
+                    }
+                    row.clear();
+                    for (int e = 0; e < plan_experts; ++e) {
+                        const auto v = acc[static_cast<std::size_t>(e)];
+                        if (v > 0)
+                            row.emplace_back(static_cast<std::uint32_t>(e),
+                                             static_cast<std::uint32_t>(
+                                                 std::min<std::uint64_t>(
+                                                     v, std::numeric_limits<std::uint32_t>::max())));
+                    }
+                    std::sort(row.begin(), row.end(), [](const auto& a, const auto& c) {
+                        if (a.second != c.second) return a.second > c.second;
+                        return a.first < c.first;
+                    });
+                    if (static_cast<int>(row.size()) > rocminfer::adaptive::RoutingProfile::kBucketTopN)
+                        row.resize(static_cast<std::size_t>(rocminfer::adaptive::RoutingProfile::kBucketTopN));
+                };
+                for (int l = 0; l < plan_layers; ++l) {
+                    merge_bucket_row(b.prefill_hot[static_cast<std::size_t>(l)], l,
+                                     plan_counts, saved_plan_counts_);
+                    if (have_decode_rows)
+                        merge_bucket_row(b.decode_hot[static_cast<std::size_t>(l)], l,
+                                         decode_plan_counts, saved_decode_plan_counts_);
+                }
+                saved_plan_counts_ = plan_counts;
+                if (have_decode_rows) saved_decode_plan_counts_ = decode_plan_counts;
+            }
             // Do not let tiny probe/smoke/benchmark runs (a handful of tokens) halve and
             // overwrite a real learned profile: require a meaningful routed sample unless
             // no profile exists yet.
@@ -12968,10 +13167,11 @@ struct GenericRuntime::Impl {
                         for (std::uint32_t v : row) prior_total += v;
                 const char* force = std::getenv("ROCMINFER_PROFILE_FORCE_SAVE");
                 if (have && prior_total > 0 && sample < min_sample &&
-                    !(force && *force && *force != '0'))
+                    !(force && *force && *force != '0')) {
+                    rocminfer::adaptive::RoutingStore::save(json_path, mdbx_path, prof, nullptr);
                     return;
+                }
             }
-            const bool have_decode_rows = decode_plan_counts.size() == plan_counts.size();
             std::uint64_t total = 0, decode_total = 0;
             for (int l = 0; l < plan_layers; ++l) {
                 for (int e = 0; e < plan_experts; ++e) {
@@ -18199,6 +18399,7 @@ struct GenericRuntime::Impl {
     bool capture_decode_graph(int pos0, int valid_vocab) {
         // Streamed weights and recycled pinned sources cannot be replayed as constants.
         if (cache->streams_dense()) return false;
+        if (dense.moe) return false;
         if (generic_kv_rot4) return false;
         if (dense.heads / std::max(1, dense.kv_heads) >= 8) return false;
         if (!dense_chain_ready() || !decode_param_block_ready) return false;

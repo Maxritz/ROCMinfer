@@ -11,6 +11,7 @@ void GenericRuntime::Impl::init_dense() {
         c.qwen3 = (a == "qwen3");
         c.qk_norm = c.muse || c.qwen3;
         c.phi3 = (a == "phi3");
+        c.mistral3 = (a == "mistral3");
         c.layers = static_cast<int>(gguf.value(a + ".block_count").require_u64((a + ".block_count").c_str()));
         c.hidden = static_cast<int>(gguf.value(a + ".embedding_length").require_u64((a + ".embedding_length").c_str()));
         c.heads = static_cast<int>(gguf.value(a + ".attention.head_count").require_u64((a + ".attention.head_count").c_str()));
@@ -59,11 +60,22 @@ void GenericRuntime::Impl::init_dense() {
         dense_output_norm = &tensor("output_norm.weight");
         dense_layers.resize(static_cast<std::size_t>(c.layers));
         const GgufTensor& k0 = tensor(c.phi3 ? "blk.0.attn_qkv.weight" : "blk.0.attn_k.weight");
-        if (k0.dims.size() != 2 || static_cast<int>(k0.dims[0]) != c.hidden)
+        if (k0.dims.size() != 2)
             throw std::runtime_error("dense: attn_k shape mismatch");
-        if (c.phi3) {} else if (c.kv_heads <= 0 || static_cast<int>(k0.dims[1]) % c.kv_heads != 0)
+        std::uint64_t k_out = k0.dims[1];
+        if (static_cast<int>(k0.dims[0]) != c.hidden) {
+            // Accept flattened [256, N] TQ1_0/TQ2_0 exports whose total elements match [hidden, k_out].
+            const std::uint64_t total_elems = k0.dims[0] * k0.dims[1];
+            if (k0.dims[0] == 256 && (k0.type == 34 || k0.type == 35) &&
+                (total_elems % std::uint64_t(c.hidden)) == 0) {
+                k_out = total_elems / std::uint64_t(c.hidden);
+            } else {
+                throw std::runtime_error("dense: attn_k shape mismatch");
+            }
+        }
+        if (c.phi3) {} else if (c.kv_heads <= 0 || static_cast<int>(k_out) % c.kv_heads != 0)
             throw std::runtime_error("dense: head_dim derivation failed");
-        c.head_dim = c.phi3 ? c.hidden / c.heads : static_cast<int>(k0.dims[1]) / c.kv_heads;
+        c.head_dim = c.phi3 ? c.hidden / c.heads : static_cast<int>(k_out) / c.kv_heads;
         if (c.rope_dim == 0) c.rope_dim = c.head_dim;
         if (c.rope_dim > c.head_dim || (c.rope_dim & 1) != 0)
             throw std::runtime_error("dense: invalid rope_dim");
@@ -164,6 +176,45 @@ void GenericRuntime::Impl::init_dense() {
             if (rt == "linear") {
                 if (factor > 0.0f && factor != 1.0f)
                     for (float& f : inv) f /= factor;
+            } else if (rt == "yarn") {
+                const int orig_ctx = gguf.contains(a + ".rope.scaling.original_context_length")
+                    ? static_cast<int>(gguf.value(a + ".rope.scaling.original_context_length")
+                                           .require_u64((a + ".rope.scaling.original_context_length").c_str()))
+                    : 4096;
+                const float beta_fast = gguf.contains(a + ".rope.scaling.yarn_beta_fast")
+                    ? static_cast<float>(gguf.value(a + ".rope.scaling.yarn_beta_fast").require_f64("yarn_beta_fast"))
+                    : (gguf.contains(a + ".rope.scaling.beta_fast")
+                           ? static_cast<float>(gguf.value(a + ".rope.scaling.beta_fast").require_f64("beta_fast"))
+                           : 32.0f);
+                const float beta_slow = gguf.contains(a + ".rope.scaling.yarn_beta_slow")
+                    ? static_cast<float>(gguf.value(a + ".rope.scaling.yarn_beta_slow").require_f64("yarn_beta_slow"))
+                    : (gguf.contains(a + ".rope.scaling.beta_slow")
+                           ? static_cast<float>(gguf.value(a + ".rope.scaling.beta_slow").require_f64("beta_slow"))
+                           : 1.0f);
+                const float yarn_log_mul = gguf.contains(a + ".rope.scaling.yarn_log_multiplier")
+                    ? static_cast<float>(gguf.value(a + ".rope.scaling.yarn_log_multiplier").require_f64("yarn_log_multiplier"))
+                    : 0.0f;
+                if (factor > 1.0f && orig_ctx > 0) {
+                    const double freq_scale = 1.0 / double(factor);
+                    auto corr_dim = [&](double n_rot) {
+                        return double(c.rope_dim) *
+                               std::log(double(orig_ctx) / (n_rot * 2.0 * 3.14159265358979323846)) /
+                               (2.0 * std::log(double(c.rope_theta)));
+                    };
+                    const double corr0 = std::max(0.0, std::floor(corr_dim(double(beta_fast))));
+                    const double corr1 = std::min(double(c.rope_dim - 1), std::ceil(corr_dim(double(beta_slow))));
+                    for (int p = 0; p < half; ++p) {
+                        const double inv_base = 1.0 / std::pow(double(c.rope_theta), 2.0 * p / double(c.rope_dim));
+                        const double y = (double(p) - corr0) / std::max(0.001, corr1 - corr0);
+                        const double ramp = 1.0 - std::min(1.0, std::max(0.0, y));
+                        inv[static_cast<std::size_t>(p)] =
+                            static_cast<float>(inv_base * (freq_scale * (1.0 - ramp) + ramp));
+                    }
+                    if (yarn_log_mul > 0.0f) {
+                        const double mscale = 1.0 + 0.1 * double(yarn_log_mul) * std::log(double(factor));
+                        c.rope_attn_scale *= static_cast<float>(mscale * mscale);
+                    }
+                }
             } else if (rt != "none") {
                 throw std::runtime_error("dense: unsupported rope scaling type '" + rt + "'");
             }
@@ -175,7 +226,16 @@ void GenericRuntime::Impl::init_dense() {
                 const GgufTensor& rf = tensor(fname);
                 const std::uint8_t* src = files.at(rf.part, rf.file_offset, rf.nbytes);
                 for (int p = 0; p < half && p < int(rf.dims[0]); ++p) {
-                    float v; std::memcpy(&v, src + 4 * p, 4);
+                    float v = 1.0f;
+                    if (rf.type == 0) {
+                        std::memcpy(&v, src + 4 * p, 4);
+                    } else if (rf.type == 1) {
+                        std::uint16_t h; std::memcpy(&h, src + 2 * p, 2); v = host_half_to_float(h);
+                    } else if (rf.type == 30) {
+                        std::uint16_t h; std::memcpy(&h, src + 2 * p, 2); v = host_bf16_to_float(h);
+                    } else {
+                        throw std::runtime_error("dense: unsupported phi3 rope_factors type");
+                    }
                     inv[std::size_t(p)] /= v;
                 }
             }

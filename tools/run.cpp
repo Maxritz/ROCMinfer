@@ -50,6 +50,7 @@ int main(int argc, char** argv) {
     int spec = 0;
     int lookup = 0;
     bool print_ids = false;
+    bool use_chat = false;
     bool print_final_stats = false;
     bool ppl_mode = false;
     bool ppl_bos = false;
@@ -126,6 +127,8 @@ int main(int argc, char** argv) {
             gen_bos_id = std::atoi(next());
         } else if (a == "--ids") {
             print_ids = true;
+        } else if (a == "--chat") {
+            use_chat = true;
         } else if (a == "--stats") {
             print_final_stats = true;
         } else {
@@ -150,6 +153,14 @@ int main(int argc, char** argv) {
             prompt = prompt_text;
         }
         Rdna2Engine engine(opt);        std::printf("%s", engine.startup_report().c_str());
+        if (use_chat && !ppl_mode && seed_ids.empty()) {
+            try {
+                const std::string rendered = engine.render_chat(prompt);
+                if (!rendered.empty() && rendered != engine.render_chat(""))
+                    prompt = rendered;
+            } catch (...) {
+            }
+        }
         if (ppl_mode) {
             // Accuracy check for lossy-path comparisons: mean negative log-likelihood
             // of the token sequence under the model (lower is better; PPL = exp(nll)).
