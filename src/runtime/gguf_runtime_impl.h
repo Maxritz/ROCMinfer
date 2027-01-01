@@ -12954,6 +12954,23 @@ struct GenericRuntime::Impl {
             prof.experts = plan_experts;
             if (prof.top_n < 1) prof.top_n = rocminfer::adaptive::RoutingProfile::kDefaultTopN;
             prof.resize_rows();
+            // Do not let tiny probe/smoke/benchmark runs (a handful of tokens) halve and
+            // overwrite a real learned profile: require a meaningful routed sample unless
+            // no profile exists yet.
+            {
+                std::uint64_t sample = 0;
+                for (std::uint64_t v : plan_counts) sample += v;
+                const std::uint64_t min_sample =
+                    static_cast<std::uint64_t>(plan_layers) * 256ull;
+                std::uint64_t prior_total = 0;
+                if (have)
+                    for (const auto& row : prof.counts)
+                        for (std::uint32_t v : row) prior_total += v;
+                const char* force = std::getenv("ROCMINFER_PROFILE_FORCE_SAVE");
+                if (have && prior_total > 0 && sample < min_sample &&
+                    !(force && *force && *force != '0'))
+                    return;
+            }
             const bool have_decode_rows = decode_plan_counts.size() == plan_counts.size();
             std::uint64_t total = 0, decode_total = 0;
             for (int l = 0; l < plan_layers; ++l) {
