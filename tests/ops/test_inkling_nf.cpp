@@ -38,13 +38,13 @@ bool run_case(int bits, int group) {
     const float norm = 0.75f;
     std::memcpy(&table[static_cast<std::size_t>(1344 + bits - 3)], &norm, sizeof(norm));
 
-    const std::size_t data_words = static_cast<std::size_t>(rows / 32) * groups * n_words * 32;
+    const std::size_t data_words = static_cast<std::size_t>(rows / 32) * groups * n_words;
     std::vector<std::uint32_t> data(data_words);
     for (std::size_t i = 0; i < data.size(); ++i) data[i] = u32(rng);
     for (int rb = 0; rb < rows / 32; ++rb) {
         for (int g = 0; g < groups; ++g) {
             std::uint32_t* base = data.data() +
-                (static_cast<std::size_t>(rb) * groups + g) * n_words * 32;
+                (static_cast<std::size_t>(rb) * groups + g) * n_words;
             for (int r = 0; r < 32; ++r) {
                 reinterpret_cast<std::uint16_t*>(base)[r] = 0x3c00u; // FP16 1.0
             }
@@ -63,7 +63,7 @@ bool run_case(int bits, int group) {
             float acc = 0.0f;
             for (int g = 0; g < groups; ++g) {
                 const std::size_t base =
-                    (static_cast<std::size_t>(r / 32) * groups + g) * n_words * 32;
+                    (static_cast<std::size_t>(r / 32) * groups + g) * n_words;
                 const std::uint32_t* words = data.data() + base;
                 int sum = 0;
                 for (int i = 0; i < group; i += 2) {

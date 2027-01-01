@@ -307,7 +307,7 @@ void trellis_mul_mat_id_tb_kernel(
     const float* __restrict__ route_w,
     float* __restrict__ scatter_dst,
     int scatter_stride) {
-    const int row   = static_cast<int>(blockIdx.x);
+    const int row   = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
     const int group = static_cast<int>(blockIdx.y);
     if (row >= n_rows) return;
 
@@ -334,33 +334,30 @@ void trellis_mul_mat_id_tb_kernel(
     float sum = 0.0f;
 
     for (int tile = 0; tile < n_tiles; ++tile) {
-        std::uint32_t w2 = data[base + 32 * (n_words - 2)];
-        std::uint32_t w1 = data[base + 32 * (n_words - 1)];
-        std::uint32_t w0 = data[base];
-        int k = 0, end = lead, isum = 0;
-        for (int t = 0; t < 144; t += 4) {
-            end += 4 * rate;
-            if (end > 32 * (k + 1)) { ++k; w2 = w1; w1 = w0; w0 = data[base + 32 * k]; }
-            for (int i = 0; i < 4; ++i) {
-                const int shift = 32 * (k + 1) - end - i * rate;
-                std::uint32_t lo = (shift <= 0) ? w0 : ((shift >= 32) ? 0 : ((w1 << (32 - shift)) | (w0 >> shift)));
-                std::uint32_t hi = (shift <= 0) ? w1 : ((shift >= 32) ? w0 : ((w2 << (32 - shift)) | (w1 >> shift)));
-                const int es = (3 - i) * rate;
-                std::uint32_t m = (es == 0) ? (lo & 0xFFFF) : (((hi << (32 - es)) | (lo >> es)) & 0xFFFF);
-                m ^= m >> 8; m = (m * 0x88B5) & 0xFFFF; m ^= m >> 7;
-                m = (m * 0xDB2D) & 0xFFFF; m ^= m >> 9;
-                const std::uint32_t c = codebook[m & 1023];
-                const std::uint32_t neg = ((m >> 10) & 0xF) * 0x00204081u & 0x01010101u;
-                const int rot = (m >> 14) & 3;
-                std::uint32_t rotated = (rot == 0) ? c : ((c >> (rot * 8)) | (c << (32 - rot * 8)));
-                const int w = static_cast<int>(rotated ^ (neg * 255));
-                const std::uint32_t yval = y[y_off + n_tiles + tile * 144 + t + i];
-                const int8_t* wp = reinterpret_cast<const int8_t*>(&w);
-                const int8_t* yp = reinterpret_cast<const int8_t*>(&yval);
-                for (int b = 0; b < 4; ++b) isum += wp[b] * yp[b];
-                const int8_t* np = reinterpret_cast<const int8_t*>(&neg);
-                for (int b = 0; b < 4; ++b) isum -= np[b] * yp[b];
+        std::uint64_t window =
+            (std::uint64_t(data[base + 32 * (n_words - 1)]) << 32) | data[base];
+        int k = 0, isum = 0;
+        for (int t = 0; t < 144; ++t) {
+            const int end = lead + (t + 1) * rate;
+            if (end > 32 * (k + 1)) {
+                window = (window << 32) | data[base + 32 * (++k)];
             }
+            std::uint32_t m =
+                static_cast<std::uint32_t>(window >> (32 * (k + 1) - end)) & 0xFFFFu;
+            m ^= m >> 8; m = (m * 0x88B5u) & 0xFFFFu; m ^= m >> 7;
+            m = (m * 0xDB2Du) & 0xFFFFu; m ^= m >> 9;
+            const std::uint32_t c = codebook[m & 1023u];
+            const std::uint32_t neg = (((m >> 10) & 0xFu) * 0x00204081u) & 0x01010101u;
+            const int rot = (m >> 14) & 3;
+            const std::uint32_t rotated =
+                (rot == 0) ? c : ((c >> (rot * 8)) | (c << (32 - rot * 8)));
+            const std::uint32_t w = rotated ^ (neg * 255u);
+            const std::uint32_t yval = y[y_off + n_tiles + tile * 144 + t];
+            const std::int8_t* wp = reinterpret_cast<const std::int8_t*>(&w);
+            const std::int8_t* yp = reinterpret_cast<const std::int8_t*>(&yval);
+            const std::uint8_t* np = reinterpret_cast<const std::uint8_t*>(&neg);
+#pragma unroll
+            for (int b = 0; b < 4; ++b) isum += (int(wp[b]) + int(np[b])) * int(yp[b]);
         }
         sum += static_cast<float>(isum) * __uint_as_float(y[y_off + tile]);
         base += 32 * n_words;
@@ -405,7 +402,7 @@ void trellis_mul_mat_id_tb_fused_silu_kernel(
     int ids_stride, int y_stride_used, int y_stride_token,
     int d_stride_used, int d_stride_token, int map_rows,
     float gate_cap, float up_cap) {
-    const int row_act = static_cast<int>(blockIdx.x);  // activation row [0, EF)
+    const int row_act = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);  // activation row [0, EF)
     const int group   = static_cast<int>(blockIdx.y);
     if (row_act >= n_rows_act) return;
 
@@ -436,33 +433,30 @@ void trellis_mul_mat_id_tb_fused_silu_kernel(
         int base = index[2 * a] + (row / 32) * 32 * n_tiles * n_words + row % 32;
         float sum = 0.0f;
         for (int tile = 0; tile < n_tiles; ++tile) {
-            std::uint32_t w2 = data[base + 32 * (n_words - 2)];
-            std::uint32_t w1 = data[base + 32 * (n_words - 1)];
-            std::uint32_t w0 = data[base];
-            int k = 0, end = lead, isum = 0;
-            for (int t = 0; t < 144; t += 4) {
-                end += 4 * rate;
-                if (end > 32 * (k + 1)) { ++k; w2 = w1; w1 = w0; w0 = data[base + 32 * k]; }
-                for (int i = 0; i < 4; ++i) {
-                    const int shift = 32 * (k + 1) - end - i * rate;
-                    std::uint32_t lo = (shift <= 0) ? w0 : ((shift >= 32) ? 0 : ((w1 << (32 - shift)) | (w0 >> shift)));
-                    std::uint32_t hi = (shift <= 0) ? w1 : ((shift >= 32) ? w0 : ((w2 << (32 - shift)) | (w1 >> shift)));
-                    const int es = (3 - i) * rate;
-                    std::uint32_t m = (es == 0) ? (lo & 0xFFFF) : (((hi << (32 - es)) | (lo >> es)) & 0xFFFF);
-                    m ^= m >> 8; m = (m * 0x88B5) & 0xFFFF; m ^= m >> 7;
-                    m = (m * 0xDB2D) & 0xFFFF; m ^= m >> 9;
-                    const std::uint32_t c = codebook[m & 1023];
-                    const std::uint32_t neg = ((m >> 10) & 0xF) * 0x00204081u & 0x01010101u;
-                    const int rot = (m >> 14) & 3;
-                    std::uint32_t rotated = (rot == 0) ? c : ((c >> (rot * 8)) | (c << (32 - rot * 8)));
-                    const int w = static_cast<int>(rotated ^ (neg * 255));
-                    const std::uint32_t yval = y[y_off + n_tiles + tile * 144 + t + i];
-                    const int8_t* wp = reinterpret_cast<const int8_t*>(&w);
-                    const int8_t* yp = reinterpret_cast<const int8_t*>(&yval);
-                    for (int b = 0; b < 4; ++b) isum += wp[b] * yp[b];
-                    const int8_t* np = reinterpret_cast<const int8_t*>(&neg);
-                    for (int b = 0; b < 4; ++b) isum -= np[b] * yp[b];
+            std::uint64_t window =
+                (std::uint64_t(data[base + 32 * (n_words - 1)]) << 32) | data[base];
+            int k = 0, isum = 0;
+            for (int t = 0; t < 144; ++t) {
+                const int end = lead + (t + 1) * rate;
+                if (end > 32 * (k + 1)) {
+                    window = (window << 32) | data[base + 32 * (++k)];
                 }
+                std::uint32_t m =
+                    static_cast<std::uint32_t>(window >> (32 * (k + 1) - end)) & 0xFFFFu;
+                m ^= m >> 8; m = (m * 0x88B5u) & 0xFFFFu; m ^= m >> 7;
+                m = (m * 0xDB2Du) & 0xFFFFu; m ^= m >> 9;
+                const std::uint32_t c = codebook[m & 1023u];
+                const std::uint32_t neg = (((m >> 10) & 0xFu) * 0x00204081u) & 0x01010101u;
+                const int rot = (m >> 14) & 3;
+                const std::uint32_t rotated =
+                    (rot == 0) ? c : ((c >> (rot * 8)) | (c << (32 - rot * 8)));
+                const std::uint32_t w = rotated ^ (neg * 255u);
+                const std::uint32_t yval = y[y_off + n_tiles + tile * 144 + t];
+                const std::int8_t* wp = reinterpret_cast<const std::int8_t*>(&w);
+                const std::int8_t* yp = reinterpret_cast<const std::int8_t*>(&yval);
+                const std::uint8_t* np = reinterpret_cast<const std::uint8_t*>(&neg);
+#pragma unroll
+                for (int b = 0; b < 4; ++b) isum += (int(wp[b]) + int(np[b])) * int(yp[b]);
             }
             sum += static_cast<float>(isum) * __uint_as_float(y[y_off + tile]);
             base += 32 * n_words;
@@ -515,9 +509,10 @@ void trellis_mul_mat_id_tb(const std::uint32_t* data, const std::uint32_t* y,
         : row_to_vocab
             ? std::uint64_t(n_tokens) * output_stride * 4ull
         : std::uint64_t(n_tokens) * n_used * n_rows * 4ull;
+    const unsigned grid_x = static_cast<unsigned>((n_rows + 63) / 64);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
-        "trellis_mul_mat_id_tb", n_rows, n_groups, 1, 64, 1, 1, 0, y_bytes, out_bytes);
-    dim3 grid(n_rows, n_groups, 1);
+        "trellis_mul_mat_id_tb", grid_x, n_groups, 1, 64, 1, 1, 0, y_bytes, out_bytes);
+    dim3 grid(grid_x, n_groups, 1);
     trellis_mul_mat_id_tb_kernel<<<grid, 64, 0, stream>>>(
         data, y, ids, index, scale, codebook, map, dst,
         n_rows, n_tiles, n_used, n_b, n_tokens, n_as, grouped,
@@ -554,10 +549,11 @@ void trellis_mul_mat_id_tb_fused_silu(
     const int d_stride_token = n_used * n_rows_act;
     const std::uint64_t y_bytes = std::uint64_t(n_tokens) * y_per_token * 4ull;
     const std::uint64_t out_bytes = std::uint64_t(n_tokens) * n_used * n_rows_act * 4ull;
+    const unsigned grid_x = static_cast<unsigned>((n_rows_act + 63) / 64);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
-        "trellis_mul_mat_id_tb_fused_silu", n_rows_act, n_groups, 1, 64, 1, 1, 0,
+        "trellis_mul_mat_id_tb_fused_silu", grid_x, n_groups, 1, 64, 1, 1, 0,
         y_bytes, out_bytes);
-    dim3 grid(n_rows_act, n_groups, 1);
+    dim3 grid(grid_x, n_groups, 1);
     trellis_mul_mat_id_tb_fused_silu_kernel<<<grid, 64, 0, stream>>>(
         data, y, ids, index, scale, codebook, map, dst,
         n_rows_act, n_tiles, n_used, n_b, n_tokens, n_as, grouped,

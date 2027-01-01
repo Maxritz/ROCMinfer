@@ -1874,7 +1874,7 @@ __launch_bounds__(32) __global__ void nf_matmul_i8_kernel(
     for (int g = 0; g < n_groups; ++g) {
         const std::size_t group_base =
             (std::size_t(row_block) * std::size_t(n_groups) + std::size_t(g)) *
-            std::size_t(n_words) * 32u;
+            std::size_t(n_words);
         const std::uint32_t* words = data + group_base;
         const float wscale = __half2float(reinterpret_cast<const __half*>(words)[row_lane]);
         const std::int8_t* x = activation + std::size_t(token) * std::size_t(n_cols) +
@@ -2021,7 +2021,7 @@ void nf_matmul_i8(const std::uint32_t* data, const std::uint32_t* table,
     const dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(tokens), 1);
     const std::uint64_t in_bytes = std::uint64_t(tokens) * n_cols +
         std::uint64_t(tokens) * (n_cols / 128) * sizeof(float) +
-        std::uint64_t(n_rows) * n_groups * n_words * sizeof(std::uint32_t);
+        std::uint64_t(n_rows / 32) * n_groups * n_words * sizeof(std::uint32_t);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "ink.nf_matmul_i8", grid.x, grid.y, 1, 32, 1, 1, 0, in_bytes,
         std::uint64_t(tokens) * n_rows * sizeof(float));
