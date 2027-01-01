@@ -10,6 +10,7 @@ void GenericRuntime::Impl::init_dense() {
         c.muse = (a == "muse-glimmer");
         c.qwen3 = (a == "qwen3");
         c.qk_norm = c.muse || c.qwen3;
+        c.phi3 = (a == "phi3");
         c.layers = static_cast<int>(gguf.value(a + ".block_count").require_u64((a + ".block_count").c_str()));
         c.hidden = static_cast<int>(gguf.value(a + ".embedding_length").require_u64((a + ".embedding_length").c_str()));
         c.heads = static_cast<int>(gguf.value(a + ".attention.head_count").require_u64((a + ".attention.head_count").c_str()));
@@ -57,12 +58,12 @@ void GenericRuntime::Impl::init_dense() {
         dense_output = gguf.has_tensor("output.weight") ? &tensor("output.weight") : dense_tok_embd;
         dense_output_norm = &tensor("output_norm.weight");
         dense_layers.resize(static_cast<std::size_t>(c.layers));
-        const GgufTensor& k0 = tensor("blk.0.attn_k.weight");
+        const GgufTensor& k0 = tensor(c.phi3 ? "blk.0.attn_qkv.weight" : "blk.0.attn_k.weight");
         if (k0.dims.size() != 2 || static_cast<int>(k0.dims[0]) != c.hidden)
             throw std::runtime_error("dense: attn_k shape mismatch");
-        if (c.kv_heads <= 0 || static_cast<int>(k0.dims[1]) % c.kv_heads != 0)
+        if (c.phi3) {} else if (c.kv_heads <= 0 || static_cast<int>(k0.dims[1]) % c.kv_heads != 0)
             throw std::runtime_error("dense: head_dim derivation failed");
-        c.head_dim = static_cast<int>(k0.dims[1]) / c.kv_heads;
+        c.head_dim = c.phi3 ? c.hidden / c.heads : static_cast<int>(k0.dims[1]) / c.kv_heads;
         if (c.rope_dim == 0) c.rope_dim = c.head_dim;
         if (c.rope_dim > c.head_dim || (c.rope_dim & 1) != 0)
             throw std::runtime_error("dense: invalid rope_dim");
@@ -77,9 +78,13 @@ void GenericRuntime::Impl::init_dense() {
         for (int l = 0; l < c.layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             rocminfer::families::dense::DenseLayer& w = dense_layers[static_cast<std::size_t>(l)];
-            w.attn_q = &tensor(p + "attn_q.weight");
-            w.attn_k = &tensor(p + "attn_k.weight");
-            w.attn_v = &tensor(p + "attn_v.weight");
+            if (c.phi3) {
+                w.attn_q = w.attn_k = w.attn_v = &tensor(p + "attn_qkv.weight");
+            } else {
+                w.attn_q = &tensor(p + "attn_q.weight");
+                w.attn_k = &tensor(p + "attn_k.weight");
+                w.attn_v = &tensor(p + "attn_v.weight");
+            }
             w.attn_output = &tensor(p + "attn_output.weight");
             if (gguf.has_tensor(p + "attn_norm.weight")) {
                 w.attn_norm = &tensor(p + "attn_norm.weight");
@@ -127,8 +132,12 @@ void GenericRuntime::Impl::init_dense() {
                 w.ffn_up_exps = &tensor(p + "ffn_up_exps.weight");
                 w.ffn_down_exps = &tensor(p + "ffn_down_exps.weight");
             } else {
-                w.ffn_gate = &tensor(p + "ffn_gate.weight");
-                w.ffn_up = &tensor(p + "ffn_up.weight");
+                if (c.phi3) {
+                    w.ffn_gate = w.ffn_up = &tensor(p + "ffn_up.weight");
+                } else {
+                    w.ffn_gate = &tensor(p + "ffn_gate.weight");
+                    w.ffn_up = &tensor(p + "ffn_up.weight");
+                }
                 w.ffn_down = &tensor(p + "ffn_down.weight");
             }
             if (w.attn_q_bias) { c.has_q_bias = true; copy_tensor_f32_to_device(*w.attn_q_bias, w.q_bias_dev); }
@@ -157,6 +166,22 @@ void GenericRuntime::Impl::init_dense() {
                     for (float& f : inv) f /= factor;
             } else if (rt != "none") {
                 throw std::runtime_error("dense: unsupported rope scaling type '" + rt + "'");
+            }
+        }
+        if (c.phi3) {
+            const bool use_long = max_context > (gguf.contains(a + ".rope.scaling.original_context_length") ? int(gguf.value(a + ".rope.scaling.original_context_length").require_u64("orig_ctx")) : 4096);
+            const char* fname = use_long ? "rope_factors_long.weight" : "rope_factors_short.weight";
+            if (gguf.has_tensor(fname)) {
+                const GgufTensor& rf = tensor(fname);
+                const std::uint8_t* src = files.at(rf.part, rf.file_offset, rf.nbytes);
+                for (int p = 0; p < half && p < int(rf.dims[0]); ++p) {
+                    float v; std::memcpy(&v, src + 4 * p, 4);
+                    inv[std::size_t(p)] /= v;
+                }
+            }
+            if (gguf.contains(a + ".rope.scaling.attn_factor")) {
+                const float af = float(gguf.value(a + ".rope.scaling.attn_factor").require_f64("attn_factor"));
+                c.rope_attn_scale = af * af;
             }
         }
         if (gguf.has_tensor("rope_freqs.weight")) {

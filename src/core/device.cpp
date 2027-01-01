@@ -215,7 +215,12 @@ DeviceBuffer DeviceBuffer::allocate(std::size_t bytes, const char* label) {
             b.ptr_ = aligned_host_allocate(bytes, 64);
             if (!b.ptr_) throw std::runtime_error("CPU backend: allocation failed");
         } else {
-            ROCMINFER_HIP_CHECK(hipMalloc(&b.ptr_, bytes));
+            if (hipMalloc(&b.ptr_, bytes) != hipSuccess) {
+                (void)hipGetLastError();
+                throw std::runtime_error("hipMalloc out of memory: label='" + b.label_ +
+                                         "' bytes=" + std::to_string(bytes) +
+                                         " live_bytes=" + std::to_string(g_alloc_live_bytes.load()));
+            }
         }
     }
     g_alloc_calls.fetch_add(1, std::memory_order_relaxed);

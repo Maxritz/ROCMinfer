@@ -17355,7 +17355,7 @@ struct GenericRuntime::Impl {
             }
 
             // RoPE
-            const bool rope_interleaved = !(c.qwen2 || c.bitnet || c.qwen3);
+            const bool rope_interleaved = !(c.qwen2 || c.bitnet || c.qwen3 || c.phi3);
             const bool muse_rope = !c.muse || w.swa;
             if (muse_rope) {
                 for (int t = 0; t < T; ++t) {
@@ -17709,9 +17709,10 @@ struct GenericRuntime::Impl {
                                          x, w.attn_norm_dev.as<float>(), c.eps, T, H, norm,
                                          stream.handle()),
                                      "ggml.rmsnorm", T, H, H);
+            const std::uint64_t qkv_row_bytes = c.phi3 ? w.attn_q->nbytes / std::uint64_t(Q + 2 * KV) : 0;
             linear(*w.attn_q, 0, Q, H, norm, T, Q, q, nullptr, true, -1, qkv_a8);
-            linear(*w.attn_k, 0, KV, H, norm, T, KV, k, nullptr, true, -1, qkv_a8);
-            linear(*w.attn_v, 0, KV, H, norm, T, KV, v, nullptr, true, -1, qkv_a8);
+            linear(*w.attn_k, qkv_row_bytes * Q, KV, H, norm, T, KV, k, nullptr, true, -1, qkv_a8);
+            linear(*w.attn_v, qkv_row_bytes * (Q + KV), KV, H, norm, T, KV, v, nullptr, true, -1, qkv_a8);
             if (c.has_q_bias && w.q_bias_dev.data())
                 ROCMINFER_TRACE_CALL(ops::ggml::add_bias_rows_f32(q, w.q_bias_dev.as<float>(), T, Q, stream.handle()),
                                   "ggml.add_bias_rows", T, Q, 0);
@@ -17734,7 +17735,7 @@ struct GenericRuntime::Impl {
             }
             // GGUF Qwen2 and BitNet keep HF's split-half (NEOX) rotation; the llama
             // converter permutes Q/K rows into consecutive-pair layout.
-            const bool rope_interleaved = !(c.qwen2 || c.bitnet || c.qwen3);
+            const bool rope_interleaved = !(c.qwen2 || c.bitnet || c.qwen3 || c.phi3);
             // Only the device decode chain provides a device-side position. Eager
             // prefill/decode know pos0 on the host, so using decode_pos_dev here would
             // add a 4-byte H2D copy and reuse a pinned staging buffer without waiting.
@@ -17767,6 +17768,8 @@ struct GenericRuntime::Impl {
                 }
             }
             const int window = (c.muse && w.swa) ? c.window : 0;
+            if (c.rope_attn_scale != 1.0f)
+                ops::ggml::scale_inplace_f32(q, T * Q, c.rope_attn_scale, stream.handle());
             if (generic_kv_rot4) {
                 auto* kb = w.k_cache.as<std::uint8_t>();
                 auto* vb = w.v_cache.as<std::uint8_t>();
@@ -17866,7 +17869,7 @@ struct GenericRuntime::Impl {
                 if (!q8_fused_done) {
                     linear(*w.ffn_gate, 0, FF, H, norm, T, FF, gate, nullptr, true,
                            -1, ffn_pair_a8);
-                    linear(*w.ffn_up, 0, FF, H, norm, T, FF, up, nullptr, true,
+                    linear(*w.ffn_up, c.phi3 ? (w.ffn_up->nbytes / 2) : 0, FF, H, norm, T, FF, up, nullptr, true,
                            -1, ffn_pair_a8);
                     if (c.bitnet) {
                         ROCMINFER_TRACE_CALL(
