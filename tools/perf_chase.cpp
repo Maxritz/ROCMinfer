@@ -762,6 +762,7 @@ void set_env_var(const char* name, const char* value) {
 #else
     setenv(name, value, 1);
 #endif
+    rocminfer::ops::ggml::refresh_dispatch_env();
 }
 
 void unset_env_var(const char* name) {
@@ -770,6 +771,7 @@ void unset_env_var(const char* name) {
 #else
     unsetenv(name);
 #endif
+    rocminfer::ops::ggml::refresh_dispatch_env();
 }
 
 // A/B comparison: set env var to 0 (baseline), bench, then set to 1, bench.

@@ -605,6 +605,12 @@ public:
     [[nodiscard]] std::uint64_t host_read_bytes() const noexcept {
         return tiered_ ? tiered_->stats().host_read_bytes : host_read_bytes_;
     }
+    [[nodiscard]] std::uint64_t warm_start_vram_experts() const noexcept {
+        return warm_start_vram_experts_;
+    }
+    [[nodiscard]] std::uint64_t warm_start_vram_bytes() const noexcept {
+        return warm_start_vram_bytes_;
+    }
     [[nodiscard]] std::uint64_t warm_start_host_experts() const noexcept {
         return tiered_ ? tiered_->stats().warm_start_experts : warm_start_host_experts_;
     }
@@ -1634,119 +1640,144 @@ public:
     }
 
     void warm_start_hot_hosts() {
-        if (host_slots_ == 0 || layers_ == 0) return;
+        if (layers_ == 0 || active_layers_.empty()) return;
         const bool have_profile = profile_counts_.size() == layers_;
         const bool have_decode = decode_profile_counts_.size() == layers_;
         if (!have_profile && !have_decode) return;
-        // This is an expert-map warm start, not a full RAM residency preload. Seed only a
-        // small hot subset and let the bounded host tier fill lazily from streaming demand
-        // and the prefetch workers. Loading every host slot here was both a startup stall
-        // and a violation of the streaming MoE design. The budget is env-tunable: a larger
-        // warm-start seeds more hot experts into the host tier before the first token,
-        // reducing cold-start disk reads. Veltra uses up to 2048 MiB for prompt cache;
-        // 256 MiB is conservative, 512-1024 MiB is a good A/B range for chat workloads.
-        const std::uint64_t warm_budget = [this] {
-            const char* env = std::getenv("ROCMINFER_RDNA2_WARM_START_MIB");
-            const std::uint64_t cap =
-                env ? static_cast<std::uint64_t>(std::atoll(env)) << 20
-                    : (256ull << 20);
-            return std::min<std::uint64_t>(host_capacity_bytes_, cap);
-        }();
-        if (tiered_) {
-            std::vector<std::vector<int>> ranked(static_cast<std::size_t>(layers_));
-            for (std::size_t li = 0; li < layers_; ++li) {
-                const int experts = layer_cfg_[li].experts;
-                if (experts <= 0) continue;
+        // Build per-layer hot rankings from the compact JSON/MDBX routing profile:
+        //   Priority 1: decode-hot experts (sorted count desc, expert id asc)
+        //   Priority 2: remaining combined/prefill-hot experts not already in Priority 1
+        auto rank_layer = [&](std::size_t li, int experts) {
+            std::vector<int> ranked;
+            if (experts <= 0) return ranked;
+            std::vector<std::uint8_t> seen(static_cast<std::size_t>(experts), 0);
+            auto append_sorted = [&](const RouteCounts& src) {
+                if (src.size() != layers_ ||
+                    src[li].size() != static_cast<std::size_t>(experts))
+                    return;
                 std::vector<std::pair<std::uint64_t, int>> items;
-                std::vector<std::uint8_t> seen(static_cast<std::size_t>(experts), 0);
-                bool have_layer_decode = false;
-                if (have_decode &&
-                    decode_profile_counts_[li].size() == static_cast<std::size_t>(experts)) {
-                    for (int e = 0; e < experts; ++e) {
-                        const std::uint64_t c =
-                            decode_profile_counts_[li][static_cast<std::size_t>(e)];
-                        if (c == 0) continue;
-                        have_layer_decode = true;
-                        seen[static_cast<std::size_t>(e)] = 1;
-                        items.emplace_back(c, e);
-                    }
-                }
-                if (!have_layer_decode && have_profile &&
-                    profile_counts_[li].size() == static_cast<std::size_t>(experts)) {
-                    for (int e = 0; e < experts; ++e) {
-                        const std::uint64_t c =
-                            profile_counts_[li][static_cast<std::size_t>(e)];
-                        if (c == 0 || seen[static_cast<std::size_t>(e)]) continue;
-                        seen[static_cast<std::size_t>(e)] = 1;
-                        items.emplace_back(c, e);
-                    }
+                items.reserve(static_cast<std::size_t>(experts));
+                for (int e = 0; e < experts; ++e) {
+                    const std::uint64_t c = src[li][static_cast<std::size_t>(e)];
+                    if (c == 0 || seen[static_cast<std::size_t>(e)]) continue;
+                    seen[static_cast<std::size_t>(e)] = 1;
+                    items.emplace_back(c, e);
                 }
                 std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
                     if (a.first != b.first) return a.first > b.first;
                     return a.second < b.second;
                 });
-                ranked[li].reserve(items.size());
-                for (const auto& it : items) ranked[li].push_back(it.second);
+                for (const auto& it : items) ranked.push_back(it.second);
+            };
+            if (have_decode) append_sorted(decode_profile_counts_);
+            if (have_profile) append_sorted(profile_counts_);
+            return ranked;
+        };
+
+        std::uint64_t vram_expert_budget_bytes = 0;
+        if (!vram_shared_) {
+            for (int l : active_layers_) {
+                const std::size_t li = static_cast<std::size_t>(l);
+                if (vram_quota_[li] > 0)
+                    vram_expert_budget_bytes +=
+                        std::uint64_t(vram_quota_[li]) * layer_slot_bytes_[li];
             }
-            tiered_->warm_start(ranked, warm_budget);
+        } else {
+            vram_expert_budget_bytes = std::uint64_t(expert_slots_) * expert_stride_;
+        }
+        const std::uint64_t warm_vram_budget = [&] {
+            if (const char* env = std::getenv("ROCMINFER_RDNA2_WARM_START_VRAM_MIB")) {
+                const long long mib = std::atoll(env);
+                return mib <= 0 ? 0ull
+                                : std::min<std::uint64_t>(
+                                      vram_expert_budget_bytes,
+                                      static_cast<std::uint64_t>(mib) << 20);
+            }
+            return std::min<std::uint64_t>(vram_expert_budget_bytes, 4096ull << 20);
+        }();
+        const std::uint64_t warm_budget = [this] {
+            if (const char* env = std::getenv("ROCMINFER_RDNA2_WARM_START_MIB")) {
+                const long long mib = std::atoll(env);
+                return mib <= 0 ? 0ull
+                                : std::min<std::uint64_t>(
+                                      host_capacity_bytes_,
+                                      static_cast<std::uint64_t>(mib) << 20);
+            }
+            return std::min<std::uint64_t>(host_capacity_bytes_, 512ull << 20);
+        }();
+        const std::size_t n_active_layers = std::max<std::size_t>(1, active_layers_.size());
+        std::vector<std::vector<int>> ranked_all(layers_);
+        for (int l : active_layers_) {
+            const std::size_t li = static_cast<std::size_t>(l);
+            ranked_all[li] = rank_layer(li, layer_cfg_[li].experts);
+        }
+
+        // Phase A: Warm-start the hottest profile experts directly into VRAM so 2nd load
+        // serves them from GPU memory on token 0 instead of cold-fetching from disk/RAM.
+        if (warm_vram_budget > 0) {
+            const std::uint64_t layer_vram_budget = warm_vram_budget / n_active_layers;
+            bool any_vram_loaded = false;
+            for (int l : active_layers_) {
+                const std::size_t li = static_cast<std::size_t>(l);
+                const int quota = vram_shared_ ? static_cast<int>(expert_slots_)
+                                               : vram_quota_[li];
+                if (quota <= 0) continue;
+                const int vram_limit =
+                    (!vram_shared_ && li < pin_quota_.size() && pin_quota_[li] > 0)
+                        ? std::min(quota, pin_quota_[li])
+                        : quota;
+                const std::uint64_t sb = layer_slot_bytes_[li];
+                if (sb == 0) continue;
+                std::uint64_t layer_bytes = 0;
+                int loaded = 0;
+                for (int expert : ranked_all[li]) {
+                    if (loaded >= vram_limit) break;
+                    if (layer_bytes + sb > layer_vram_budget && loaded > 0) break;
+                    if (vram_has(l, expert)) {
+                        ++loaded;
+                        layer_bytes += sb;
+                        continue;
+                    }
+                    if (!ensure_expert_vram(l, expert)) break;
+                    ++warm_start_vram_experts_;
+                    warm_start_vram_bytes_ += sb;
+                    layer_bytes += sb;
+                    ++loaded;
+                    any_vram_loaded = true;
+                }
+            }
+            if (any_vram_loaded) stream_.synchronize();
+        }
+
+        // Phase B: Warm-start the next-hottest experts (not already in VRAM) into the
+        // bounded pinned host RAM tier. Do NOT skip `expert_protected(layer, expert)`:
+        // protected experts are the hottest ones, and Phase A may have only covered a
+        // fraction of them under a bounded VRAM warm-start budget.
+        if (host_slots_ == 0 || warm_budget == 0) return;
+        if (tiered_) {
+            tiered_->warm_start(ranked_all, warm_budget);
             warm_start_host_experts_ = tiered_->stats().warm_start_experts;
             warm_start_host_bytes_ = tiered_->stats().warm_start_bytes;
             return;
         }
-        const std::uint64_t layer_budget = warm_budget / std::max<std::size_t>(1, layers_);
-        for (std::size_t li = 0; li < layers_; ++li) {
-            const int layer = static_cast<int>(li);
-            const int experts = layer_cfg_[li].experts;
-            if (experts <= 0) continue;
-            const std::size_t quota = host_range_count(layer);
+        const std::uint64_t layer_budget = warm_budget / n_active_layers;
+        for (int l : active_layers_) {
+            const std::size_t li = static_cast<std::size_t>(l);
+            const std::size_t quota = host_range_count(l);
             if (quota == 0) continue;
-            std::vector<std::pair<std::uint64_t, int>> ranked;
-            ranked.reserve(static_cast<std::size_t>(experts));
-            std::vector<std::uint8_t> seen(static_cast<std::size_t>(experts), 0);
-            // Decode routing is a different distribution from combined prefill routing.
-            // Use decode-hot experts when that layer has a decode profile; otherwise fall
-            // back to the combined profile, instead of letting large prefill counts mask
-            // decode-hot experts in one sorted list.
-            bool have_layer_decode = false;
-            if (have_decode && li < decode_profile_counts_.size() &&
-                decode_profile_counts_[li].size() == static_cast<std::size_t>(experts)) {
-                for (int e = 0; e < experts; ++e) {
-                    const std::uint64_t c =
-                        decode_profile_counts_[li][static_cast<std::size_t>(e)];
-                    if (c == 0) continue;
-                    have_layer_decode = true;
-                    seen[static_cast<std::size_t>(e)] = 1;
-                    ranked.emplace_back(c, e);
-                }
-            }
-            if (!have_layer_decode && have_profile && li < profile_counts_.size() &&
-                profile_counts_[li].size() == static_cast<std::size_t>(experts)) {
-                for (int e = 0; e < experts; ++e) {
-                    const std::uint64_t c = profile_counts_[li][static_cast<std::size_t>(e)];
-                    if (c == 0 || seen[static_cast<std::size_t>(e)]) continue;
-                    seen[static_cast<std::size_t>(e)] = 1;
-                    ranked.emplace_back(c, e);
-                }
-            }
-            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
-                if (a.first != b.first) return a.first > b.first;
-                return a.second < b.second;
-            });
+            const std::uint64_t sb = layer_slot_bytes_[li];
             std::uint64_t layer_bytes = 0;
             std::size_t admitted = 0;
-            for (const auto& item : ranked) {
+            for (int expert : ranked_all[li]) {
                 if (admitted >= quota) break;
                 if (layer_bytes >= layer_budget && admitted > 0) break;
-                const int expert = item.second;
-                if (host_find(layer, expert) >= 0 || vram_has(layer, expert) ||
-                    expert_protected(layer, expert))
-                    continue;
-                const int slot = alloc_free_host_slot(layer);
+                if (host_find(l, expert) >= 0 || vram_has(l, expert)) continue;
+                const int slot = alloc_free_host_slot(l);
                 if (slot < 0) break;
-                read_expert_into_host_slot(layer, expert, static_cast<std::size_t>(slot));
+                read_expert_into_host_slot(l, expert, static_cast<std::size_t>(slot));
                 ++warm_start_host_experts_;
-                warm_start_host_bytes_ += layer_slot_bytes_[li];
-                layer_bytes += layer_slot_bytes_[li];
+                warm_start_host_bytes_ += sb;
+                layer_bytes += sb;
                 ++admitted;
             }
         }
@@ -1765,6 +1796,14 @@ public:
         if (layer < 0 || std::size_t(layer) >= vram_map_.size()) return false;
         const auto& m = vram_map_[std::size_t(layer)];
         return expert >= 0 && std::size_t(expert) < m.size() && m[std::size_t(expert)] >= 0;
+    }
+
+    void expert_plane_offsets(int layer, std::uint64_t& off0, std::uint64_t& off1,
+                              std::uint64_t& off2) const {
+        const LayerConfig& c = layer_cfg_[static_cast<std::size_t>(layer)];
+        off0 = c.off[0];
+        off1 = c.off[1];
+        off2 = c.off[2];
     }
 
     // Pinned host copy of one expert's gate/up/down planes for the CPU share. Returns the
@@ -3948,6 +3987,8 @@ private:
     // event traffic only costs.
     bool copy_stream_enabled_ = false;
     std::uint64_t host_read_bytes_ = 0;
+    std::uint64_t warm_start_vram_experts_ = 0;
+    std::uint64_t warm_start_vram_bytes_ = 0;
     std::uint64_t warm_start_host_experts_ = 0;
     std::uint64_t warm_start_host_bytes_ = 0;
     std::uint64_t prefetch_launched_ = 0;
@@ -6669,6 +6710,23 @@ struct GenericRuntime::Impl {
     DeviceBuffer i8_gate_xq_dev, i8_gate_sx_dev, i8_gate_sumq_dev;
     DeviceBuffer i8_gate_xq2_dev, i8_gate_sx2_dev, i8_gate_sumq2_dev;
     bool a8_x2_enabled_ = false;
+    bool a8_decode_enabled_ = false;
+    bool no_dense_a8_env_ = false;
+    bool no_rocblas_env_ = false;
+    bool no_split_kv_env_ = false;
+    bool no_prefetch_priority_env_ = false;
+    bool no_prefill_pump_env_ = false;
+    bool prefill_preissue_env_ = false;
+    int moe_max_count_env_ = 0;
+    bool dispatch_log_env_ = false;
+    bool fuse_norm_a8_env_ = false;
+    bool no_fused_moe_env_ = false;
+    bool moe_debug_env_ = false;
+    bool q35_checksum_env_ = false;
+    bool moe_stage_checksum_env_ = false;
+    int moe_stage_checksum_max_layer_env_ = std::numeric_limits<int>::max();
+    bool moe_batch_debug_env_ = false;
+    bool moe_input_audit_env_ = false;
     int i8_x_max_rows = 0, i8_x_max_k = 0;
     int i8_gate_max_rows = 0, i8_gate_max_k = 0;
     DeviceBuffer moe_slot_table_dev, moe_job_wg_dev, moe_job_wu_dev, moe_job_wd_dev,
@@ -11708,7 +11766,8 @@ struct GenericRuntime::Impl {
         auto arch_chunk_cap = [&](const std::string& a) -> std::uint64_t {
             const std::uint64_t cfg = static_cast<std::uint64_t>(std::max(1, options.prefill_chunk));
             if (a == "qwen4exp") return std::min<std::uint64_t>(cfg, 1024);
-            if (a == "laguna" || a == "qwen35moe" || a == "qwen35" || a == "k2-horizon" ||
+            if (a == "qwen35moe") return std::min<std::uint64_t>(cfg, 2048);
+            if (a == "laguna" || a == "qwen35" || a == "k2-horizon" ||
                 a == "deepseek4" || a == "deepseek41" || a == "inkling2_loop" ||
                 a == "gemma4" || a == "flint" || a == "hy_v4_flash")
                 return std::min<std::uint64_t>(cfg, 64);
@@ -11828,9 +11887,13 @@ struct GenericRuntime::Impl {
         // (64 MiB base + 1 MiB/token covers measured Qwen4 0.92 MiB/token, Inkling-2 Mini
         // 0.79, Qwen3.5-9B 0.38). The weight pool must not consume this or Windows spills
         // VRAM into shared system memory and copies over PCIe.
+        const std::uint64_t workspace_per_tok =
+            families::family_kind(arch) == families::FamilyKind::qwen35moe
+                ? (448ull << 10)
+                : (1ull << 20);
         const std::uint64_t workspace_reserve =
             (64ull << 20) +
-            static_cast<std::uint64_t>(std::max(1, chunk_capacity)) * (1ull << 20);
+            static_cast<std::uint64_t>(std::max(1, chunk_capacity)) * workspace_per_tok;
         std::uint64_t budget = options.vram_weight_cache_mib * (1ull << 20);
         // VRAM spill guard: an explicit --vram-mib above physical VRAM silently
         // over-commits the card and WDDM spills into shared system memory over PCIe
@@ -11845,9 +11908,9 @@ struct GenericRuntime::Impl {
                                             workspace_reserve;
                 if (budget > limit) {
                     std::fprintf(stderr,
-                                 "[vram] --vram-mib %d above physical; clamped to %llu MiB "
+                                 "[vram] --vram-mib %llu above physical; clamped to %llu MiB "
                                  "(ROCMINFER_ALLOW_VRAM_OVERSUBSCRIBE=1 disables this)\n",
-                                 options.vram_weight_cache_mib,
+                                 static_cast<unsigned long long>(options.vram_weight_cache_mib),
                                  static_cast<unsigned long long>(limit >> 20));
                     budget = limit;
                 }
@@ -11969,12 +12032,26 @@ struct GenericRuntime::Impl {
             if (GlobalMemoryStatusEx(&ms)) avail = ms.ullAvailPhys;
 #endif
             if (avail == 0) avail = 16ull << 30;
+            std::uint64_t total_expert_bytes = 0;
+            for (const GgufTensor& t : gguf.tensors) {
+                if (t.name.find("_exps") != std::string::npos ||
+                    t.name.find("expert") != std::string::npos)
+                    total_expert_bytes += t.nbytes;
+            }
             const std::uint64_t reserve = 8ull << 30;
-            std::uint64_t dyn = avail > reserve ? (avail - reserve) / 4 : (2ull << 30);
             const std::uint64_t lo = 2ull << 30;
-            const std::uint64_t hi = 16ull << 30;
+            const std::uint64_t hi =
+                total_expert_bytes > 0
+                    ? std::min<std::uint64_t>(
+                          32ull << 30,
+                          std::max<std::uint64_t>(16ull << 30,
+                                                  total_expert_bytes + (512ull << 20)))
+                    : (16ull << 30);
+            std::uint64_t dyn = avail > reserve ? ((avail - reserve) * 3) / 4 : lo;
             if (dyn < lo) dyn = lo;
             if (dyn > hi) dyn = hi;
+            if (total_expert_bytes > 0 && dyn > total_expert_bytes + (512ull << 20))
+                dyn = total_expert_bytes + (512ull << 20);
             host_budget = dyn;
         }
         if (ink_ds_host_kv_bytes > 0)
@@ -12166,6 +12243,30 @@ struct GenericRuntime::Impl {
         moe_i8_enabled_ = kernel_policy_.moe_a8_dot4;
         const auto family = policy_in.family;
         a8_x2_enabled_ = kernel_policy_.a8_x2;
+        a8_decode_enabled_ = std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr;
+        no_dense_a8_env_ = std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") != nullptr;
+        no_rocblas_env_ = std::getenv("ROCMINFER_RDNA2_NO_ROCBLAS") != nullptr;
+        no_split_kv_env_ = std::getenv("ROCMINFER_RDNA2_NO_SPLIT_KV") != nullptr;
+        no_prefetch_priority_env_ =
+            std::getenv("ROCMINFER_RDNA2_NO_PREFETCH_PRIORITY") != nullptr;
+        no_prefill_pump_env_ = std::getenv("ROCMINFER_RDNA2_NO_PREFILL_PUMP") != nullptr;
+        prefill_preissue_env_ = std::getenv("ROCMINFER_RDNA2_PREFILL_PREISSUE") != nullptr;
+        if (const char* mc = std::getenv("ROCMINFER_RDNA2_MOE_MAX_COUNT"))
+            moe_max_count_env_ = std::max(1, std::atoi(mc));
+        dispatch_log_env_ = std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr;
+        fuse_norm_a8_env_ = std::getenv("ROCMINFER_RDNA2_FUSE_NORM_A8") != nullptr;
+        no_fused_moe_env_ = std::getenv("ROCMINFER_RDNA2_NO_FUSED_MOE") != nullptr;
+        moe_debug_env_ = std::getenv("ROCMINFER_RDNA2_MOE_DEBUG") != nullptr;
+        if (const char* cs = std::getenv("ROCMINFER_RDNA2_Q35_CHECKSUM"))
+            q35_checksum_env_ = (*cs != '\0' && *cs != '0');
+        if (const char* sc = std::getenv("ROCMINFER_RDNA2_MOE_STAGE_CHECKSUM"))
+            moe_stage_checksum_env_ = (*sc != '\0' && *sc != '0');
+        if (const char* sm = std::getenv("ROCMINFER_RDNA2_MOE_STAGE_CHECKSUM_MAX_LAYER"))
+            moe_stage_checksum_max_layer_env_ = std::max(0, std::atoi(sm));
+        if (const char* bd = std::getenv("ROCMINFER_RDNA2_MOE_BATCH_DEBUG"))
+            moe_batch_debug_env_ = (*bd != '\0' && *bd != '0');
+        if (const char* ia = std::getenv("ROCMINFER_RDNA2_MOE_INPUT_AUDIT"))
+            moe_input_audit_env_ = (*ia != '\0' && *ia != '0');
 
         switch (families::family_kind(arch)) {
         case families::FamilyKind::laguna:
@@ -12365,7 +12466,7 @@ struct GenericRuntime::Impl {
             if (placement == 1 /* CPU */) {
                 // Expert is assigned to CPU — skip GPU prefetch, let CPU handle it.
                 // The actual CPU expert computation happens in the host forward path.
-                if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
+                if (dispatch_log_env_)
                     std::fprintf(stderr, "[dispatch] expert layer=%d → CPU placement\n", layer);
                 return;
             }
@@ -12395,7 +12496,7 @@ struct GenericRuntime::Impl {
         // ROCMINFER_RDNA2_NO_PREFETCH_PRIORITY keeps the router's ascending expert order
         // (the order run_grouped_moe_layer consumes batches in) for A/B measurement.
         const bool use_priority =
-            adaptive_expert_priority && std::getenv("ROCMINFER_RDNA2_NO_PREFETCH_PRIORITY") == nullptr;
+            adaptive_expert_priority && !no_prefetch_priority_env_;
         if (n > 1 && use_priority) {
             for (int i = 1; i < n; ++i) {
                 int ae = active_experts[i], ac = active_counts[i], ap = active_prio[i];
@@ -12437,20 +12538,12 @@ struct GenericRuntime::Impl {
         fate_prev_counts_.assign(counts, counts + n_experts);
         // ── WIRED: LayerScope (arXiv:2509.23638) cross-layer prediction ──
         // LayerScope predicts which experts the NEXT layer will need based on
-        // co-activation history. The prediction is stored and can be used to
-        // pre-stage experts before the gate is even computed.
+        // co-activation history.
         if (layerscope_.enabled) {
             std::vector<int> active;
             for (int e = 0; e < n_experts; ++e)
                 if (counts[e] > 0) active.push_back(e);
             layerscope_.observe_layer(layer, active);
-        }
-        // ── WIRED: TELLER (arXiv:2608.01975) cross-layer trace prediction ──
-        // TELLER uses the routing trace to predict the next layer's routing.
-        // If the prediction is available, it can be used to pre-fetch experts.
-        if (teller_.enabled) {
-            // The prediction is stored; the actual pre-fetch would use it.
-            (void)teller_.predict_next_layer(layer, 0);
         }
     }
     void fate_prefetch_next_layer(int layer, const std::vector<int>& counts, int n_layers) {
@@ -12542,24 +12635,27 @@ struct GenericRuntime::Impl {
 
     // Streaming matrix multiply: out[t, row] = W[row] . x[row_ids ? row_ids[t] : t].
     // W is tensor `t` at row slice [0, rows) starting at slice_byte_offset.
+    float* ensure_attn_split_state(int tokens, int q_heads, int head_dim,
+                                   int& split_chunks) {
+        if (no_split_kv_env_ || tokens <= 0 || tokens > 8 ||
+            (head_dim != 128 && head_dim != 256 && head_dim != 512)) {
+            split_chunks = 0;
+            return nullptr;
+        }
+        split_chunks = 8;
+        const std::size_t need =
+            std::size_t(8) * static_cast<std::size_t>(q_heads) *
+            static_cast<std::size_t>(split_chunks) * 4ull *
+            static_cast<std::size_t>(head_dim + 2) * sizeof(float);
+        if (attn_split_state.bytes() < need)
+            attn_split_state = DeviceBuffer::allocate(need, "attn_split_state");
+        return attn_split_state.as<float>();
+    }
+
     void linear(const GgufTensor& t_in, std::uint64_t slice_byte_offset, int rows, int k,
                 const float* x, int tokens, int out_stride, float* out, const int* x_row_ids,
                 bool want_pin, std::int32_t expert_key = -1,
                 bool activation_prequantized = false) {
-        // ── WIRED: select_weight_bits() (GAMMA/DuoRate/RotaryQuant/W4A4/etc.) ──
-        // When a weight quantization policy is enabled, it can override the
-        // effective quant type for this layer. The override returns -1 when no
-        // policy is active (use the model's native type). The layer index is
-        // extracted from the expert_key (top 10 bits) or defaults to 0.
-        const int policy_layer = expert_key >= 0 ? (expert_key >> 10) : 0;
-        const int policy_bits = select_weight_bits(policy_layer);
-        if (policy_bits > 0 && policy_bits < 16 && expert_key < 0) {
-            // Log that a policy override is in effect (the actual requant would
-            // use cache->requant_virtual_of or a pre-converted tensor).
-            if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
-                std::fprintf(stderr, "[dispatch] weight_bits policy: layer=%d bits=%d\n",
-                             policy_layer, policy_bits);
-        }
         // Runtime requantization (`-RQ`): a pinned tensor may have been re-encoded into a
         // smaller target format at pin time; consume the virtual tensor in its place.
         const GgufTensor* virt = cache->requant_virtual_of(t_in);
@@ -12599,15 +12695,51 @@ struct GenericRuntime::Impl {
                                              stream.handle(), x_row_ids, gemm_split_ws.as<float>(), gemm_split_ws.bytes() / 4);
                        return;
                    }
+                   // Try rocBLAS Tensile HH_HPA FP16 GEMM (FP32 accumulate) where it wins:
+                   // long prefills (tokens >= 768) and non-INT8 / a8_x2 families (tokens >= 64).
+                   // Single-pass INT8 families at tokens < 768 stay on matmul_i8_tiled64_kernel.
+                   const bool rocblas_preferred =
+                       tokens >= 768 ||
+                       (tokens >= 64 && (!kernel_policy_.dense_a8_dot4 || a8_x2_enabled_));
+                   if (!no_rocblas_env_ && rocblas_preferred && x_row_ids == nullptr &&
+                       rows >= 64 && (k & 31) == 0) {
+                       if (const void* pinned = cache->pinned_tensor_ptr(t)) {
+                           const void* w =
+                               static_cast<const std::uint8_t*>(pinned) + slice_byte_offset;
+                           if (ops::ggml::rocblas_matmul_quant_f32(
+                                   type, w, rows, k, x, tokens, out_stride, out,
+                                   stream.handle()))
+                               return;
+                       } else {
+                           bool all_ok = true;
+                           for (std::uint64_t row0 = 0; row0 < static_cast<std::uint64_t>(rows);
+                                row0 += rows_per_tile) {
+                               const int tile_rows = static_cast<int>(std::min<std::uint64_t>(
+                                   rows_per_tile, static_cast<std::uint64_t>(rows) - row0));
+                               const std::uint32_t bytes =
+                                   static_cast<std::uint32_t>(std::uint64_t(tile_rows) * rrow);
+                               const void* w = cache->acquire(
+                                   t, slice_byte_offset + row0 * rrow, bytes, want_pin,
+                                   expert_key);
+                               if (!ops::ggml::rocblas_matmul_quant_f32(
+                                       type, w, tile_rows, k, x, tokens, out_stride,
+                                       out + row0, stream.handle())) {
+                                   all_ok = false;
+                                   break;
+                               }
+                           }
+                           if (all_ok) return;
+                       }
+                   }
                    // Decide from tensor format and shape first. Do not put i8_x_ok() in
                    // this predicate: it is a workspace-capacity check. Doing so made the
                    // first-use A8 path unreachable for non-Q8 and unpinned projections;
                    // Q8 had a separate pinned-only allocation workaround.
-                    const bool dense_i8_candidate =
-                        x_row_ids == nullptr &&
-                        (tokens > 8 || std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr) &&
-                        (k & 31) == 0 && kernel_policy_.dense_a8_dot4 &&
-                       std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") == nullptr &&
+                   const bool dense_i8_candidate =
+                       x_row_ids == nullptr &&
+                       (tokens > 8 || a8_decode_enabled_) &&
+                       (k & 31) == 0 && kernel_policy_.dense_a8_dot4 &&
+                       !no_dense_a8_env_ &&
                        ops::ggml::ggml_i8_dense_type_supported(type, tokens, k);
                    if (dense_i8_candidate) {
                        if (activation_prequantized) {
@@ -12658,16 +12790,6 @@ struct GenericRuntime::Impl {
                            }
                         }
                        else {
-                           ok = ops::ggml::matmul_i8_dense_f32(
-                               type, w, tile_rows, k, i8_xq_dev.as<std::int8_t>(),
-                               a8_x2_enabled_ ? i8_xq2_dev.as<std::int8_t>() : nullptr,
-                               i8_sx_dev.as<float>(),
-                               a8_x2_enabled_ ? i8_sx2_dev.as<float>() : nullptr,
-                               i8_sumq_dev.as<std::int32_t>(),
-                               a8_x2_enabled_ ? i8_sumq2_dev.as<std::int32_t>() : nullptr, tokens,
-                               out_stride, dst, stream.handle());
-                       }
-                       if (!ok) {
                            ok = ops::ggml::matmul_i8_dense_f32(
                                type, w, tile_rows, k, i8_xq_dev.as<std::int8_t>(),
                                a8_x2_enabled_ ? i8_xq2_dev.as<std::int8_t>() : nullptr,
@@ -13195,15 +13317,25 @@ struct GenericRuntime::Impl {
     // True when this dense projection can consume the shared int8 activation layout.
     // This is deliberately independent of workspace allocation/capacity.
     bool dense_a8_candidate(const GgufTensor& tensor, int tokens, int k) const {
-        const bool allow_decode = std::getenv("ROCMINFER_RDNA2_A8_DECODE") != nullptr;
-        const std::uint32_t type = gemm_type_id(tensor.type);
-        if ((tokens <= 8 && !allow_decode) || tokens <= 0 || k <= 0 || (k & 31) != 0 ||
-            !kernel_policy_.dense_a8_dot4 ||
-            std::getenv("ROCMINFER_RDNA2_NO_DENSE_A8") != nullptr)
+        if ((tokens <= 8 && !a8_decode_enabled_) || tokens <= 0 || k <= 0 || (k & 31) != 0 ||
+            !kernel_policy_.dense_a8_dot4 || no_dense_a8_env_)
             return false;
         const GgufTensor* virt = cache->requant_virtual_of(tensor);
         const GgufTensor& effective = virt ? *virt : tensor;
         return ops::ggml::ggml_i8_dense_type_supported(gemm_type_id(effective.type), tokens, k);
+    }
+
+    // Quantize an activation once for sibling linear() projections sharing the same
+    // (x, tokens, k). Safe to call unconditionally: returns false when A8 is inactive.
+    bool prequantize_a8_for(const float* x, int tokens, int k) {
+        if (tokens <= 0 || k <= 0 || (k & 31) != 0 ||
+            (tokens <= 8 && !a8_decode_enabled_) ||
+            !kernel_policy_.dense_a8_dot4 || no_dense_a8_env_)
+            return false;
+        if (!i8_x_ok(tokens, k)) ensure_a8_workspace(tokens, k);
+        ROCMINFER_TRACE_CALL(prepare_a8_activation(x, tokens, k),
+                             "ggml.quantize_x_i8", tokens, k, k);
+        return true;
     }
 
     // Lazily prepack a whole pinned Q8_0 tensor into padded qs rows + fp32 d rows
@@ -13263,8 +13395,7 @@ struct GenericRuntime::Impl {
     void prepare_a8_rmsnorm(const float* x, const float* weight, float eps, int rows,
                             int width, float* norm_out) {
         ensure_a8_workspace(rows, width);
-        if (!a8_x2_enabled_ &&
-            std::getenv("ROCMINFER_RDNA2_FUSE_NORM_A8") != nullptr) {
+        if (!a8_x2_enabled_ && fuse_norm_a8_env_) {
             bool fused = false;
             ROCMINFER_TRACE_CALL(
                 (fused = ops::ggml::rmsnorm_quantize_i8_f32(
@@ -13582,21 +13713,25 @@ struct GenericRuntime::Impl {
         const std::size_t stride = static_cast<std::size_t>(moe_dev_experts);
         auto* hp = static_cast<std::uint64_t*>(moe_slot_table_pin.data()) +
                    static_cast<std::size_t>(layer) * stride;
-        int active = 0;
-        for (int e = 0; e < experts; ++e)
-            if (counts && counts[e] > 0 && (!active_mask || active_mask[e])) ++active;
-        if (active <= 0 || static_cast<std::size_t>(active) > cache->resident_batch_limit(layer))
-            return false;
-        int missing_active = 0;
-        for (int e = 0; e < experts; ++e)
-            if (counts && counts[e] > 0 && (!active_mask || active_mask[e]) &&
-                !cache->expert_vram_base(layer, e))
-                ++missing_active;
-        // ReBAR zero-copy: missing experts can be served from their mapped host-slot
-        // address with no VRAM slot and no H2D copy, so a missing expert no longer
-        // forces the window path to bail out to the host-routed staging path.
+        // ReBAR zero-copy: host-resident experts are served from their mapped host-slot
+        // address with no VRAM slot and no H2D copy, so they do not consume the VRAM
+        // window or staging budget.
         const bool zc = cache->host_zero_copy_enabled();
-        if (missing_active > cache->dynamic_batch_limit(layer) && !zc)
+        int active = 0;
+        int vram_active = 0;
+        int cold_missing = 0;
+        for (int e = 0; e < experts; ++e) {
+            if (!(counts && counts[e] > 0 && (!active_mask || active_mask[e]))) continue;
+            ++active;
+            const bool in_vram = cache->expert_vram_base(layer, e) != nullptr;
+            const bool in_host_zc = zc && cache->host_resident(layer, e);
+            if (in_vram || !in_host_zc) ++vram_active;
+            if (!in_vram && !in_host_zc) ++cold_missing;
+        }
+        if (active <= 0 ||
+            static_cast<std::size_t>(vram_active) > cache->resident_batch_limit(layer))
+            return false;
+        if (cold_missing > cache->dynamic_batch_limit(layer))
             return false;
         const bool overlap_window = moe_window_done_event_ && !moe_window_done_event_->ready();
         if (overlap_window) {
@@ -13857,10 +13992,9 @@ struct GenericRuntime::Impl {
         // kernel processes in one pass. 48 maximizes weight reuse; lower values (16, 32)
         // reduce register pressure (the NT=32 tiled run regressed from register pressure
         // per the KERNEL_OPTIMIZATION_DEBATE verdict). Env-tunable for A/B experiments.
-        const int default_max_count = grouped_routes ? 48 : 1;
-        const char* mc_env = std::getenv("ROCMINFER_RDNA2_MOE_MAX_COUNT");
+        const int default_max_count = grouped_routes ? (tokens >= 1024 ? 64 : 48) : 1;
         const int max_count_launch =
-            (mc_env && grouped_routes) ? std::max(1, std::atoi(mc_env)) : default_max_count;
+            (moe_max_count_env_ > 0 && grouped_routes) ? moe_max_count_env_ : default_max_count;
         if (grouped_routes) {
             traced("moe.group_routes", type_name, tokens, E, topk,
                    std::uint64_t(jobs) * 12ull + std::uint64_t(E) * 32ull,
@@ -13897,7 +14031,8 @@ struct GenericRuntime::Impl {
                                                          topk, stream_h);
                });
         const bool dot4_enabled = kernel_policy_.moe_a8_dot4 &&
-                                  moe_i8_enabled_;
+                                  moe_i8_enabled_ &&
+                                  (tokens > 8 || arch != "deepseek2");
         const bool use_i8_up =
             (activation == 0 || activation == 2) &&
             dot4_enabled && ops::ggml::ggml_i8_grouped_type_supported(gate_type) &&
@@ -14884,15 +15019,8 @@ struct GenericRuntime::Impl {
             return dbase;
         };
         auto stream_h = stream.handle();
-        const char* stage_checksum_env =
-            std::getenv("ROCMINFER_RDNA2_MOE_STAGE_CHECKSUM");
-        const bool stage_checksum_enabled = stage_checksum_env && *stage_checksum_env != '\0' &&
-                                            *stage_checksum_env != '0';
-        const char* stage_checksum_max_env =
-            std::getenv("ROCMINFER_RDNA2_MOE_STAGE_CHECKSUM_MAX_LAYER");
-        const int stage_checksum_max_layer =
-            stage_checksum_max_env ? std::max(0, std::atoi(stage_checksum_max_env)) :
-                                     std::numeric_limits<int>::max();
+        const bool stage_checksum_enabled = moe_stage_checksum_env_;
+        const int stage_checksum_max_layer = moe_stage_checksum_max_layer_env_;
         auto checksum_grouped_stage = [&](const char* stage, int batch, int route_start,
                                           int batch_routes, const float* data, int width) {
             if (!stage_checksum_enabled || layer > stage_checksum_max_layer || !data ||
@@ -14916,7 +15044,8 @@ struct GenericRuntime::Impl {
                          static_cast<unsigned long long>(hash));
         };
         const bool dot4_enabled = kernel_policy_.moe_a8_dot4 &&
-                                  moe_i8_enabled_;
+                                  moe_i8_enabled_ &&
+                                  (T > 8 || arch != "deepseek2");
         const bool use_i8_up =
             (activation == 0 || activation == 2) && swiglu_limit <= 0.0f && dot4_enabled &&
             ops::ggml::ggml_i8_grouped_type_supported(gate_type) && i8_x_ok(x_tokens, H);
@@ -14949,9 +15078,7 @@ struct GenericRuntime::Impl {
             const int b1 = batch_begin[bi + 1];
             const int nb = b1 - b0;
             if (nb <= 0) continue;
-            const char* batch_debug_env = std::getenv("ROCMINFER_RDNA2_MOE_BATCH_DEBUG");
-            if (batch_debug_env && *batch_debug_env != '\0' && *batch_debug_env != '0' &&
-                layer == 6) {
+            if (moe_batch_debug_env_ && layer == 6) {
                 std::fprintf(stderr, "MOE_BATCH_MAP layer=%d batch=%d experts=", layer, bi);
                 for (int i = 0; i < nb; ++i) {
                     const int idx = b0 + i;
@@ -15005,13 +15132,17 @@ struct GenericRuntime::Impl {
                     down_weight_bytes += down_slice;
                 }
             }
+            // Overlap batch bi+1 host disk reads with batch bi GPU compute.
+            if (bi + 1 < n_batches) {
+                const int nb_next = batch_begin[bi + 2] - batch_begin[bi + 1];
+                if (nb_next > 0)
+                    cache->prefetch_experts_async(layer, active_e + batch_begin[bi + 1],
+                                                  active_cnt + batch_begin[bi + 1], nb_next);
+            }
             // Opt-in byte-level input audit for the first Qwen35 layer-6 batch.
             // It distinguishes a bad grouped kernel from stale/wrong cache payloads
             // or a changed activation without altering the normal execution path.
-            const char* input_audit_env =
-                std::getenv("ROCMINFER_RDNA2_MOE_INPUT_AUDIT");
-            if (input_audit_env && *input_audit_env != '\0' && *input_audit_env != '0' &&
-                layer == 6 && bi == 0) {
+            if (moe_input_audit_env_ && layer == 6 && bi == 0) {
                 auto hash_device_bytes = [&](const void* device_ptr, std::size_t bytes) {
                     std::vector<std::uint8_t> host(bytes);
                     ROCMINFER_HIP_CHECK(hipMemcpy(host.data(), device_ptr, bytes,
@@ -16244,11 +16375,14 @@ struct GenericRuntime::Impl {
                                                            c.head_dim, max_context, stream_h,
                                                            w.cache_rows),
                                   "ggml.kv_store", T, KV, 0);
+                int split_chunks = 0;
+                float* split_ptr =
+                    ensure_attn_split_state(T, w.heads, c.head_dim, split_chunks);
                 ROCMINFER_TRACE_CALL(ops::ggml::attention_gqa_f32(
                                      q, w.k_cache.as<std::uint16_t>(),
                                      w.v_cache.as<std::uint16_t>(), T, pos0, max_context,
                                      w.heads, c.kv_heads, c.head_dim, attn_out, stream_h, 0.0f,
-                                     window, w.cache_rows),
+                                     window, w.cache_rows, split_ptr, split_chunks),
                                   "ggml.attention_gqa", T, w.q_dim, c.head_dim);
             }
             ROCMINFER_TRACE_CALL(ops::ggml::attn_gate_softplus_mul_f32(
@@ -16512,15 +16646,17 @@ struct GenericRuntime::Impl {
             ops::ggml::rmsnorm_f32(x, w.attn_norm_dev.as<float>(), c.eps, T, H, norm,
                                    stream_h);
             if (w.recurrent) {
+                const bool pq_norm = prequantize_a8_for(norm, T, H);
                 linear(*w.ssm_beta, 0, c.gdn_v_heads, H, norm, T, 2 * c.gdn_v_heads, ba,
-                       nullptr, true);
+                       nullptr, true, -1, pq_norm);
                 linear(*w.ssm_alpha, 0, c.gdn_v_heads, H, norm, T, 2 * c.gdn_v_heads,
-                       ba + c.gdn_v_heads, nullptr, true);
+                       ba + c.gdn_v_heads, nullptr, true, -1, pq_norm);
                 if (rotated)
                     ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
                 const float* rot_in = rotated ? rot : norm;
-                linear(*w.attn_qkv, 0, GDN_QKV, H, rot_in, T, QKVZ, qkvz, nullptr, true);
-                linear(*w.attn_gate, 0, GDN_V, H, rot_in, T, QKVZ, qkvz + GDN_QKV, nullptr, true);
+                const bool pq_rot = rotated ? prequantize_a8_for(rot_in, T, H) : pq_norm;
+                linear(*w.attn_qkv, 0, GDN_QKV, H, rot_in, T, QKVZ, qkvz, nullptr, true, -1, pq_rot);
+                linear(*w.attn_gate, 0, GDN_V, H, rot_in, T, QKVZ, qkvz + GDN_QKV, nullptr, true, -1, pq_rot);
                 ops::qwen4::gdn_prep_f32(qkvz, w.ssm_conv_dev.as<float>(),
                                          w.conv_state.as<float>(), T, c.gdn_v_heads,
                                          c.gdn_k_heads, c.gdn_head_dim, QKVZ, c.eps, stream_h);
@@ -16542,10 +16678,11 @@ struct GenericRuntime::Impl {
                 if (rotated)
                     ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
                 const float* rot_in = rotated ? rot : norm;
-                linear(*w.attn_q, 0, 2 * Q, H, rot_in, T, 2 * Q, qg, nullptr, true);
+                const bool pq_rot = prequantize_a8_for(rot_in, T, H);
+                linear(*w.attn_q, 0, 2 * Q, H, rot_in, T, 2 * Q, qg, nullptr, true, -1, pq_rot);
                 ops::qwen4::qsa_extract_qg_f32(qg, q, gate, T, c.heads, c.head_dim, stream_h);
-                linear(*w.attn_k, 0, KV, H, rot_in, T, KV, k, nullptr, true);
-                linear(*w.attn_v, 0, KV, H, rot_in, T, KV, v, nullptr, true);
+                linear(*w.attn_k, 0, KV, H, rot_in, T, KV, k, nullptr, true, -1, pq_rot);
+                linear(*w.attn_v, 0, KV, H, rot_in, T, KV, v, nullptr, true, -1, pq_rot);
                 ops::ggml::rmsnorm_heads_f32(q, w.q_norm_dev.as<float>(), c.eps, T, c.heads,
                                              c.head_dim, stream_h);
                 ops::ggml::rmsnorm_heads_f32(k, w.k_norm_dev.as<float>(), c.eps, T, c.kv_heads,
@@ -16568,10 +16705,14 @@ struct GenericRuntime::Impl {
                     ops::ggml::kv_store_bf16(w.k_cache.as<std::uint16_t>(),
                                              w.v_cache.as<std::uint16_t>(), k, v, T, pos0,
                                              c.kv_heads, c.head_dim, max_context, stream_h);
+                    int split_chunks = 0;
+                    float* split_ptr =
+                        ensure_attn_split_state(T, c.heads, c.head_dim, split_chunks);
                     ops::ggml::attention_gqa_f32(
                         q, w.k_cache.as<std::uint16_t>(), w.v_cache.as<std::uint16_t>(), T,
                         pos0, max_context, c.heads, c.kv_heads, c.head_dim, attn_out,
-                        stream_h, 1.0f / std::sqrt(float(c.head_dim)));
+                        stream_h, 1.0f / std::sqrt(float(c.head_dim)), 0, 0, split_ptr,
+                        split_chunks);
                 }
                 ops::qwen4::gate_mul_f32(attn_out, gate, std::int64_t(T) * Q, stream_h);
                 if (rotated)
@@ -16585,8 +16726,9 @@ struct GenericRuntime::Impl {
             if (rotated)
                 ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
             const float* rot_in = rotated ? rot : norm;
-            linear(*w.ffn_gate, 0, I, H, rot_in, T, I, ffn_gate_buf, nullptr, true);
-            linear(*w.ffn_up, 0, I, H, rot_in, T, I, ffn_up_buf, nullptr, true);
+            const bool pq_ffn = prequantize_a8_for(rot_in, T, H);
+            linear(*w.ffn_gate, 0, I, H, rot_in, T, I, ffn_gate_buf, nullptr, true, -1, pq_ffn);
+            linear(*w.ffn_up, 0, I, H, rot_in, T, I, ffn_up_buf, nullptr, true, -1, pq_ffn);
             ops::ggml::silu_mul_f32(ffn_gate_buf, ffn_up_buf, T * I, ffn_gate_buf, stream_h);
             if (rotated)
                 ops::qwen4::hadamard_f32(ffn_gate_buf, signs_inter, ffn_gate_buf, T, I, false,
@@ -17606,10 +17748,13 @@ struct GenericRuntime::Impl {
                                                            c.head_dim, max_context, stream.handle(), 0,
                                                            pos_use),
                                   "ggml.kv_store", T, KV, 0);
+                int split_chunks = 0;
+                float* split_ptr =
+                    ensure_attn_split_state(T, c.heads, c.head_dim, split_chunks);
                 ROCMINFER_TRACE_CALL(ops::ggml::attention_gqa_f32(
                                       q, kc, vc, T, pos0, max_context, c.heads, c.kv_heads,
                                       c.head_dim, attn_out, stream.handle(), 0.0f, window, 0,
-                                      nullptr, 0, pos_use),
+                                      split_ptr, split_chunks, pos_use),
                                   "ggml.attention_gqa", T, Q, c.head_dim);
             }
             if (c.muse) {
@@ -18407,7 +18552,7 @@ struct GenericRuntime::Impl {
                                                   d, attn_out, stream_h, 1.0f,
                                                   full ? 0 : c.window, w.cache_rows,
                                                   attn_split_state.as<float>(),
-                                                  std::getenv("ROCMINFER_RDNA2_NO_SPLIT_KV") ? 0 : 8)),
+                                                  no_split_kv_env_ ? 0 : 8)),
                     "gemma4.attention", T, c.heads, d);
             }
             linear(*w.attn_output, 0, H, Qd, attn_out, T, H, proj, nullptr, true);
@@ -20876,11 +21021,15 @@ struct GenericRuntime::Impl {
                                     1.0f / std::sqrt(float(c.head_dim)), 0);
                             }
                         } else {
+                            int split_chunks = 0;
+                            float* split_ptr =
+                                ensure_attn_split_state(T, c.q_heads, c.head_dim, split_chunks);
                             ops::ggml::attention_gqa_f32(
                                 q, w.k_cache.as<std::uint16_t>(),
                                 w.v_cache.as<std::uint16_t>(), T, pos0, max_context, c.q_heads,
                                 c.kv_heads, c.head_dim, q4_attn_out.as<float>(), stream_h,
-                                1.0f / std::sqrt(float(c.head_dim)));
+                                1.0f / std::sqrt(float(c.head_dim)), 0, 0, split_ptr,
+                                split_chunks);
                         }
                     }
                     ops::qwen4::gate_mul_f32(q4_attn_out.as<float>(), gate,
@@ -21008,6 +21157,9 @@ struct GenericRuntime::Impl {
                         prof_routes_total += static_cast<std::uint64_t>(count);
                         prof_routes_total_dec += T == 1 ? static_cast<std::uint64_t>(count) : 0;
                     }
+                    // Stamp host_pass_epoch_ for active host-mapped experts before the
+                    // async prefetch pump or window loop can allocate/evict host slots.
+                    cache->begin_host_expert_pass(l, device_counts.data(), E);
                     ROCMINFER_HIP_CHECK(hipMemsetAsync(ffn_out, 0, std::size_t(T) * H * 4,
                                                     stream_h));
                     const std::size_t window = cache->resident_batch_limit(l);
@@ -21039,9 +21191,8 @@ struct GenericRuntime::Impl {
                     // so the pump runs by default under that capacity condition.
                     const bool pump_capacity_ok =
                         cache->host_zero_copy_enabled() && cache->host_covers_all_experts() &&
-                        !std::getenv("ROCMINFER_RDNA2_NO_PREFILL_PUMP");
-                    if ((std::getenv("ROCMINFER_RDNA2_PREFILL_PREISSUE") || pump_capacity_ok) &&
-                        !order.empty()) {
+                        !no_prefill_pump_env_;
+                    if ((prefill_preissue_env_ || pump_capacity_ok) && !order.empty()) {
                         cache->prefetch_experts_async(l, order.data(), nullptr,
                                                       static_cast<int>(order.size()));
                     }
@@ -24337,12 +24488,13 @@ struct GenericRuntime::Impl {
                 }
                 linear(*w.attn_output, 0, H, na * vdim, v_out, T, H, proj, nullptr, true);
             } else {
-                linear(*w.attn_q, 0, na * qdim, H, norm, T, na * qdim, q_proj, nullptr, true);
+                const bool pq_norm = prequantize_a8_for(norm, T, H);
+                linear(*w.attn_q, 0, na * qdim, H, norm, T, na * qdim, q_proj, nullptr, true, -1, pq_norm);
                 ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_f32(q_proj, pos0, T, na, qdim, ds2.nope_dim,
                                                           ds2.rope_dim, inv_freq_dev.as<float>(), true,
                                                           stream.handle(), na * qdim, qdim),
                                   "ggml.rope", T, na * qdim, ds2.rope_dim);
-                linear(*w.attn_kv_a_mqa, 0, kvw, H, norm, T, kvw, kv_pe, nullptr, true);
+                linear(*w.attn_kv_a_mqa, 0, kvw, H, norm, T, kvw, kv_pe, nullptr, true, -1, pq_norm);
                 ROCMINFER_TRACE_CALL(ops::ggml::rope_pos_f32(kv_pe, pos0, T, 1, kvw, ds2.kv_rank,
                                                           ds2.rope_dim, inv_freq_dev.as<float>(), true,
                                                           stream.handle(), kvw, kvw),
@@ -25474,9 +25626,13 @@ struct GenericRuntime::Impl {
                                                            q3.kv_heads, q3.head_dim,
                                                            max_context, stream.handle()),
                                   "ggml.kv_store", T, KV, 0);
+                int split_chunks = 0;
+                float* split_ptr =
+                    ensure_attn_split_state(T, q3.heads, q3.head_dim, split_chunks);
                 ROCMINFER_TRACE_CALL(ops::ggml::attention_gqa_f32(
                                       q, kcache, vcache, T, pos0, max_context, q3.heads,
-                                      q3.kv_heads, q3.head_dim, attn_out, stream.handle()),
+                                      q3.kv_heads, q3.head_dim, attn_out, stream.handle(),
+                                      0.0f, 0, 0, split_ptr, split_chunks),
                                   "ggml.attention_gqa", T, Q, q3.head_dim);
             }
             linear(*w.attn_output, 0, H, Q, attn_out, T, H, proj, nullptr, true);
@@ -25756,9 +25912,7 @@ struct GenericRuntime::Impl {
         auto* up_buf = q35m_up_buf.as<float>();
         auto* down_buf = q35m_down_buf.as<float>();
         auto* router_logits = route_logits_buf.as<float>();
-        const char* q35_checksum_env = std::getenv("ROCMINFER_RDNA2_Q35_CHECKSUM");
-        const bool q35_checksum_enabled =
-            q35_checksum_env && *q35_checksum_env != '\0' && *q35_checksum_env != '0';
+        const bool q35_checksum_enabled = q35_checksum_env_;
         auto q35_checksum_host = [&](const char* stage, int layer, const void* data,
                                      std::size_t bytes) {
             if (!q35_checksum_enabled || !data) return;
@@ -25783,7 +25937,7 @@ struct GenericRuntime::Impl {
             q35_checksum_host(stage, layer, host.data(), bytes);
         };
         auto moe_dbg = [&](int layer_idx, const char* stage, const float* ptr, std::size_t n) {
-            if (std::getenv("ROCMINFER_RDNA2_MOE_DEBUG") == nullptr) return;
+            if (!moe_debug_env_) return;
             std::vector<float> tmp(n);
             ROCMINFER_HIP_CHECK(hipMemcpyAsync(tmp.data(), ptr, n * 4, hipMemcpyDeviceToHost,
                                                 stream_h));
@@ -25885,13 +26039,14 @@ struct GenericRuntime::Impl {
                                                      norm, stream_h),
                               "ggml.rmsnorm", T, H, H);
             if (w.recurrent) {
-                linear(*w.attn_qkv, 0, GDN_QKV, H, norm, T, QKVZ, qkvz, nullptr, true);
+                const bool pq_norm = prequantize_a8_for(norm, T, H);
+                linear(*w.attn_qkv, 0, GDN_QKV, H, norm, T, QKVZ, qkvz, nullptr, true, -1, pq_norm);
                 if (l == 0) moe_dbg(l, "attn_qkv", qkvz, static_cast<std::size_t>(T) * GDN_QKV);
-                linear(*w.attn_gate, 0, GDN_V, H, norm, T, QKVZ, qkvz + GDN_QKV, nullptr, true);
+                linear(*w.attn_gate, 0, GDN_V, H, norm, T, QKVZ, qkvz + GDN_QKV, nullptr, true, -1, pq_norm);
                 linear(*w.ssm_beta, 0, c.gdn_v_heads, H, norm, T, 2 * c.gdn_v_heads, ba,
-                       nullptr, true);
+                       nullptr, true, -1, pq_norm);
                 linear(*w.ssm_alpha, 0, c.gdn_v_heads, H, norm, T, 2 * c.gdn_v_heads,
-                       ba + c.gdn_v_heads, nullptr, true);
+                       ba + c.gdn_v_heads, nullptr, true, -1, pq_norm);
                 if (l == 0) moe_dbg(l, "ba", ba, static_cast<std::size_t>(T) * 2 * c.gdn_v_heads);
                 if (q4_record_state && (q35m_mtp_active || q35m_df2_active)) {
                     const std::size_t rowbase =
@@ -25924,13 +26079,14 @@ struct GenericRuntime::Impl {
                 linear(*w.ssm_out, 0, H, GDN_V, gated, T, H, proj, nullptr, true);
                 if (l == 0) moe_dbg(l, "ssm_out", proj, static_cast<std::size_t>(T) * H);
             } else {
-                linear(*w.attn_q, 0, 2 * Q, H, norm, T, 2 * Q, qg, nullptr, true);
+                const bool pq_norm = prequantize_a8_for(norm, T, H);
+                linear(*w.attn_q, 0, 2 * Q, H, norm, T, 2 * Q, qg, nullptr, true, -1, pq_norm);
                 ROCMINFER_TRACE_CALL(
                     ops::qwen4::qsa_extract_qg_f32(qg, q, gate, T, c.heads, c.head_dim,
                                                     stream_h),
                     "qwen35.qsa_extract_qg", T, Q, c.head_dim);
-                linear(*w.attn_k, 0, KV, H, norm, T, KV, k, nullptr, true);
-                linear(*w.attn_v, 0, KV, H, norm, T, KV, v, nullptr, true);
+                linear(*w.attn_k, 0, KV, H, norm, T, KV, k, nullptr, true, -1, pq_norm);
+                linear(*w.attn_v, 0, KV, H, norm, T, KV, v, nullptr, true, -1, pq_norm);
                 ROCMINFER_TRACE_CALL(
                     ops::ggml::rmsnorm_heads_f32(q, w.q_norm_dev.as<float>(), c.eps, T, c.heads,
                                                  c.head_dim, stream_h),
@@ -25967,11 +26123,15 @@ struct GenericRuntime::Impl {
                                                  w.v_cache.as<std::uint16_t>(), k, v, T, pos0,
                                                  c.kv_heads, c.head_dim, max_context, stream_h),
                         "qwen35.kv_store", T, c.kv_heads, c.head_dim);
+                    int split_chunks = 0;
+                    float* split_ptr =
+                        ensure_attn_split_state(T, c.heads, c.head_dim, split_chunks);
                     ROCMINFER_TRACE_CALL(
                         ops::ggml::attention_gqa_f32(
                             q, w.k_cache.as<std::uint16_t>(), w.v_cache.as<std::uint16_t>(), T,
                             pos0, max_context, c.heads, c.kv_heads, c.head_dim, attn_out,
-                            stream_h, 1.0f / std::sqrt(float(c.head_dim))),
+                            stream_h, 1.0f / std::sqrt(float(c.head_dim)), 0, 0, split_ptr,
+                            split_chunks),
                         "qwen35.attention", T, c.heads, c.head_dim);
                 }
                 ROCMINFER_TRACE_CALL(
@@ -26108,6 +26268,9 @@ struct GenericRuntime::Impl {
                         cache->note_expert((l << 10) | e, static_cast<float>(count));
                         record_route_count(l, e, static_cast<std::uint32_t>(count));
                     }
+                    // Stamp host_pass_epoch_ for active host-mapped experts before the
+                    // async prefetch pump or window loop can allocate/evict host slots.
+                    cache->begin_host_expert_pass(l, device_counts.data(), E);
                     ROCMINFER_HIP_CHECK(hipMemsetAsync(ffn_out, 0, std::size_t(T) * H * 4,
                                                     stream_h));
                     // Residency-ordered windows: resident experts first (by descending route
@@ -26142,40 +26305,61 @@ struct GenericRuntime::Impl {
                     // so the pump runs by default under that capacity condition.
                     const bool pump_capacity_ok =
                         cache->host_zero_copy_enabled() && cache->host_covers_all_experts() &&
-                        !std::getenv("ROCMINFER_RDNA2_NO_PREFILL_PUMP");
-                    if ((std::getenv("ROCMINFER_RDNA2_PREFILL_PREISSUE") || pump_capacity_ok) &&
-                        !order.empty()) {
+                        !no_prefill_pump_env_;
+                    if ((prefill_preissue_env_ || pump_capacity_ok) && !order.empty()) {
                         cache->prefetch_experts_async(l, order.data(), nullptr,
                                                       static_cast<int>(order.size()));
+                    }
+                    const bool zc = cache->host_zero_copy_enabled();
+                    const bool moe_use_i8_up =
+                        kernel_policy_.moe_a8_dot4 && moe_i8_enabled_ &&
+                        ops::ggml::ggml_i8_grouped_type_supported(pf_gate_type) &&
+                        i8_x_ok(T, H);
+                    if (moe_use_i8_up) {
+                        traced("moe.quantize_x", pf_type_name, T, H, 0, 0ull,
+                               std::uint64_t(T) * H * 4ull,
+                               std::uint64_t(T) * H + std::uint64_t(T) * (H / 32) * 8ull,
+                               0.0, [&] { prepare_a8_activation(norm, T, H); });
                     }
                     bool window_path_ok = true;
                     while (remaining_count > 0) {
                         std::fill(active_mask.begin(), active_mask.end(), 0);
                         std::size_t selected = 0;
-                        int resident_selected = 0;
+                        std::size_t vram_selected = 0;
+                        int cold_selected = 0;
                         for (int e : order) {
                             if (!remaining[static_cast<std::size_t>(e)] ||
                                 !cache->expert_vram_base(l, e))
                                 continue;
-                            if (selected >= window) break;
+                            if (vram_selected >= window) break;
                             active_mask[static_cast<std::size_t>(e)] = 1;
                             ++selected;
-                            ++resident_selected;
+                            ++vram_selected;
+                        }
+                        if (zc) {
+                            for (int e : order) {
+                                if (!remaining[static_cast<std::size_t>(e)] ||
+                                    cache->expert_vram_base(l, e) ||
+                                    !cache->host_resident(l, e))
+                                    continue;
+                                active_mask[static_cast<std::size_t>(e)] = 1;
+                                ++selected;
+                            }
                         }
                         const int missing_limit = std::min<int>(
                             cache->dynamic_batch_limit(l),
-                            static_cast<int>(window - selected));
+                            static_cast<int>(window - vram_selected));
                         for (int e : order) {
-                            if (selected >= window ||
-                                resident_selected + missing_limit <= 0 ||
+                            if (vram_selected >= window ||
+                                cold_selected >= missing_limit ||
                                 !remaining[static_cast<std::size_t>(e)] ||
-                                cache->expert_vram_base(l, e))
+                                cache->expert_vram_base(l, e) ||
+                                (zc && cache->host_resident(l, e)))
                                 continue;
                             active_mask[static_cast<std::size_t>(e)] = 1;
                             ++selected;
-                            if (selected - static_cast<std::size_t>(resident_selected) >=
-                                static_cast<std::size_t>(missing_limit))
-                                break;
+                            ++vram_selected;
+                            ++cold_selected;
                         }
                         if (selected == 0) break;
                         ROCMINFER_HIP_CHECK(hipMemcpyAsync(
@@ -26192,7 +26376,7 @@ struct GenericRuntime::Impl {
                             pf_type_name, route_ids_dev.as<std::int32_t>(),
                             route_weights_dev.as<float>(), 1.0f, norm, gate_buf, down_buf,
                             ffn_out, "qwen35.moe_gate_up_silu", "qwen35.moe_down_scatter",
-                            nullptr, false, 0, false, nullptr, 0.0f, 0.0f, true,
+                            nullptr, false, 0, moe_use_i8_up, nullptr, 0.0f, 0.0f, true,
                             moe_active_mask_dev.as<std::uint8_t>(), device_prefill_used);
                         if (!moe_window_done_event_)
                             moe_window_done_event_ = std::make_unique<Event>(device);
@@ -26539,22 +26723,29 @@ struct GenericRuntime::Impl {
                         auto* off_p = reinterpret_cast<std::int32_t*>(ha + 448);
                         auto* wts_p = reinterpret_cast<float*>(ha + 512);
                         auto* tr_p = reinterpret_cast<std::int32_t*>(ha + 576);
+                        std::uint64_t off0 = 0, off1 = 0, off2 = 0;
+                        cache->expert_plane_offsets(l, off0, off1, off2);
                         std::uint64_t gw_bytes = 0, down_bytes = 0;
                         bool all_ok = true;
+                        int n_pinned = 0;
                         for (int i = 0; i < n_e; ++i) {
                             const int e = sort_e[i];
                             const std::uint64_t eoff = std::uint64_t(e);
                             const std::int32_t expert_key = (l << 10) | e;
-                            // Resolve the expert base once (acquire does VRAM/host lookup + stamp).
-                            // gate/up/down slices are contiguous in the same expert slot:
-                            // gate@0, up@gate_slice, down@gate_slice+up_slice.
+                            // Resolve the expert base once and pin immediately so a
+                            // subsequent miss in the same token cannot evict this slot.
+                            // Planes are 256-byte aligned inside each slot (c.off[0..2]).
                             const void* wg = cache->acquire(
                                 *w.ffn_gate_exps, eoff * gate_slice,
                                 static_cast<std::uint32_t>(gate_slice), false, expert_key);
                             if (!wg) { all_ok = false; break; }
+                            cache->pin_expert(expert_key);
+                            ++n_pinned;
+                            cache->note_expert(expert_key, 1.0f);
+                            record_route_count(l, e, 1u);
                             const auto* base = static_cast<const std::uint8_t*>(wg);
-                            const void* wu = base + gate_slice;
-                            const void* wd = base + gate_slice + up_slice;
+                            const void* wu = base + (off1 - off0);
+                            const void* wd = base + (off2 - off0);
                             wg_p[i] = static_cast<std::uint64_t>(
                                 reinterpret_cast<std::uintptr_t>(wg));
                             wu_p[i] = static_cast<std::uint64_t>(
@@ -26567,13 +26758,6 @@ struct GenericRuntime::Impl {
                             tr_p[i] = i;
                             gw_bytes += gate_slice + up_slice;
                             down_bytes += down_slice;
-                        }
-                        // Bookkeeping after pointer resolution (host-side, off critical GPU-feed path).
-                        for (int i = 0; i < n_e; ++i) {
-                            const std::int32_t expert_key = (l << 10) | sort_e[i];
-                            cache->note_expert(expert_key, 1.0f);
-                            record_route_count(l, sort_e[i], 1u);
-                            cache->pin_expert(expert_key);
                         }
                         if (all_ok) {
                             auto* da = static_cast<std::uint8_t*>(moe_meta_dev.data()) +
@@ -26684,11 +26868,11 @@ struct GenericRuntime::Impl {
                                 t1_done.record(stream_h);
                                 if (!t1_done.ready()) t1_done.synchronize();
                             }
-                            for (int i = 0; i < n_e; ++i)
+                            for (int i = 0; i < n_pinned; ++i)
                                 cache->unpin_expert((l << 10) | sort_e[i]);
                             grouped_used = true;
                         } else {
-                            for (int i = 0; i < n_e; ++i)
+                            for (int i = 0; i < n_pinned; ++i)
                                 cache->unpin_expert((l << 10) | sort_e[i]);
                         }
                     }
@@ -30362,6 +30546,8 @@ struct GenericRuntime::Impl {
            << " host_cache_hits=" << cache->host_hits()
            << " host_cache_read_bytes=" << cache->host_read_bytes()
            << " host_cache_filled_slots=" << cache->host_filled_slots()
+           << " warm_start_vram_experts=" << cache->warm_start_vram_experts()
+           << " warm_start_vram_bytes=" << cache->warm_start_vram_bytes()
            << " warm_start_host_experts=" << cache->warm_start_host_experts()
            << " warm_start_host_bytes=" << cache->warm_start_host_bytes()
            << " host_slab_bytes=" << cache->host_slab_bytes_allocated()

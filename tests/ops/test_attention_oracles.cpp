@@ -70,6 +70,7 @@ void set_env_var(const char* name, const char* value) {
         (void)unsetenv(name);
     }
 #endif
+    rocminfer::ops::ggml::refresh_dispatch_env();
 }
 
 // MLA attention oracle: compares the original per-(token, head) kernel, the head-shared

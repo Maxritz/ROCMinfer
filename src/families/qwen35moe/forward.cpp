@@ -100,7 +100,7 @@ void GenericRuntime::Impl::init_qwen35moe() {
             upload_vector_f32(inv, inv_freq_dev, "inv_freq");
         }
 
-        chunk_capacity = std::max(1, std::min(chunk_capacity, 1024));
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 4096));
         const std::size_t T =
             std::max<std::size_t>(static_cast<std::size_t>(chunk_capacity), 8u);
         const std::size_t H = static_cast<std::size_t>(c.hidden);

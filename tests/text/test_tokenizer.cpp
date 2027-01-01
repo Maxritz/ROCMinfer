@@ -4,11 +4,32 @@
 #include "text/gguf_tokenizer.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
+namespace {
+
+bool file_exists(const char* path) {
+    struct stat st {};
+    return path && path[0] != '\0' && stat(path, &st) == 0;
+}
+
+std::string resolve_test_model() {
+    if (const char* env = std::getenv("ROCMINFER_TEST_MODEL")) {
+        if (env[0] != '\0') return env;
+    }
+    if (file_exists("E:/Llama-3.2-1B-Instruct-Q8_0.gguf"))
+        return "E:/Llama-3.2-1B-Instruct-Q8_0.gguf";
+    return "D:/Llama-3.2-1B-Instruct-Q8_0.gguf";
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
-    const char* model = argc > 1 ? argv[1] : "D:/Llama-3.2-1B-Instruct-Q8_0.gguf";
+    const std::string model_buf = argc > 1 ? std::string(argv[1]) : resolve_test_model();
+    const char* model = model_buf.c_str();
     try {
         rocminfer::artifact::GgufFile gguf = rocminfer::artifact::parse_gguf_file(model);
         rocminfer::text::GgufTokenizer tok(gguf);

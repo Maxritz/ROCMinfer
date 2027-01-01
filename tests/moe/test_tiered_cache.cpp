@@ -364,6 +364,33 @@ static int run_tests() {
         CHECK(cache.prefetch_host(0, 2));
     }
 
+    // ---- 8. VRAM hit must not block/drain an unrelated async host prefetch ---------------
+    {
+        moe::TieredWeightCache::Config cfg;
+        cfg.vram_bytes = std::size_t(kLayers) * 2u * kSlotBytes;
+        cfg.host_bytes = std::size_t(kLayers) * 2u * kSlotBytes;
+        moe::TieredWeightCache cache(make_store(), device, *stream, cfg);
+        cache.configure({2, 2}, {2, 2});
+        // Put expert 0 in VRAM, then evict host so 2 & 3 are cold disk reads.
+        const void* p0 = cache.acquire(0, 0);
+        CHECK(p0 != nullptr);
+        CHECK(verify_slot(*stream, p0, 0, 0));
+        const int want_async[] = {2, 3};
+        const int admitted = cache.prefetch_host_batch_async(0, want_async, 2);
+        CHECK(admitted >= 1);
+        // VRAM hit on expert 0 while {2,3} prefetch is in flight must succeed and preserve data.
+        const void* p0_hit = cache.acquire(0, 0);
+        CHECK(p0_hit != nullptr);
+        CHECK(verify_slot(*stream, p0_hit, 0, 0));
+        // Now acquire the async-prefetched experts and verify byte-exact contents.
+        const void* p2 = cache.acquire(0, 2);
+        CHECK(p2 != nullptr);
+        CHECK(verify_slot(*stream, p2, 0, 2));
+        const void* p3 = cache.acquire(0, 3);
+        CHECK(p3 != nullptr);
+        CHECK(verify_slot(*stream, p3, 0, 3));
+    }
+
     std::filesystem::remove(std::filesystem::path(gguf_path));
     if (g_failures != 0) {
         std::fprintf(stderr, "tiered_cache: %d check(s) failed\n", g_failures);

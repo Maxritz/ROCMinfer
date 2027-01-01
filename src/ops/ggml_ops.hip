@@ -26,6 +26,142 @@ using namespace dev;
 // set_device_compute_units(device.facts().compute_units) after opening the device.
 int g_device_compute_units = 40;
 
+enum class PrefillTileMode : std::uint8_t {
+    None = 0,
+    Decode,
+    Tile4s,
+    Tile64x128,
+    Mxfp4,
+    Tile2,
+    Tile8_128,
+    Tile32x128,
+    Other,
+};
+
+struct OpsDispatchEnv {
+    int f16_toks = 0;
+    int f16_tpt = 0;
+    int f16_rg = 0;
+    bool exagemm = false;
+    bool cascade_lut = false;
+    bool no_multirow_nt = false;
+    PrefillTileMode prefill_tile = PrefillTileMode::None;
+    int mxfp4_prefill = -1; // -1 unset, 0 off, 1 on
+    bool no_f16_dot2 = false;
+    bool muse_gemm_128x64 = false;
+    bool no_tile2_prefill = false;
+    bool sparse_attn = false;
+    bool dispatch_log = false;
+    bool moe_nt_set = false;
+    int moe_nt = 0;
+    bool moe_split_gate_up = false;
+    bool q8_mmq = false;
+    bool q8_tiled_off = false;
+    bool no_tile64 = false;
+    bool tile32 = false;
+    bool no_tiled_moe = false;
+    bool no_tile_attn = false;
+    bool no_flash_attn = false;
+    char tile_attn_mode = 0;
+    bool attn_dot2 = false;
+    bool attn_doublebuf = false;
+    bool mla_absorb_nt_set = false;
+    int mla_absorb_nt = 4;
+    bool mla_share_set = false;
+    bool mla_share_off = false;
+    bool mla_share_decode = false;
+    bool mla_heads_set = false;
+    int mla_heads = 8;
+    bool mla_decode_share_set = false;
+    bool mla_decode_share_on = true;
+    bool mla_decode_heads_set = false;
+    int mla_decode_heads = 4;
+    bool mla_decode_split_set = false;
+    int mla_decode_split = 0;
+};
+
+OpsDispatchEnv load_ops_dispatch_env() {
+    OpsDispatchEnv e;
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_F16_TOKS")) e.f16_toks = std::atoi(v);
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_F16_TPT")) e.f16_tpt = std::atoi(v);
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_F16_RG")) e.f16_rg = std::atoi(v);
+    e.exagemm = std::getenv("ROCMINFER_RDNA2_EXAGEMM") != nullptr;
+    e.cascade_lut = std::getenv("ROCMINFER_RDNA2_CASCADE_LUT") != nullptr;
+    e.no_multirow_nt = std::getenv("ROCMINFER_RDNA2_NO_MULTIROW_NT") != nullptr;
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_PREFILL_TILE")) {
+        if (std::strcmp(v, "decode") == 0) e.prefill_tile = PrefillTileMode::Decode;
+        else if (std::strcmp(v, "tile4s") == 0) e.prefill_tile = PrefillTileMode::Tile4s;
+        else if (std::strcmp(v, "64x128") == 0) e.prefill_tile = PrefillTileMode::Tile64x128;
+        else if (std::strcmp(v, "mxfp4") == 0) e.prefill_tile = PrefillTileMode::Mxfp4;
+        else if (std::strcmp(v, "tile2") == 0) e.prefill_tile = PrefillTileMode::Tile2;
+        else if (std::strcmp(v, "8_128") == 0) e.prefill_tile = PrefillTileMode::Tile8_128;
+        else if (std::strcmp(v, "32x128") == 0) e.prefill_tile = PrefillTileMode::Tile32x128;
+        else e.prefill_tile = PrefillTileMode::Other;
+    }
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_MXFP4_PREFILL")) {
+        if (std::strcmp(v, "0") == 0) e.mxfp4_prefill = 0;
+        else if (std::strcmp(v, "1") == 0) e.mxfp4_prefill = 1;
+    }
+    e.no_f16_dot2 = std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") != nullptr;
+    e.muse_gemm_128x64 = std::getenv("ROCMINFER_RDNA2_MUSE_GEMM_128X64") != nullptr;
+    e.no_tile2_prefill = std::getenv("ROCMINFER_RDNA2_NO_TILE2_PREFILL") != nullptr;
+    e.sparse_attn = std::getenv("ROCMINFER_RDNA2_SPARSE_ATTN") != nullptr;
+    e.dispatch_log = std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr;
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_MOE_NT")) {
+        e.moe_nt_set = true;
+        e.moe_nt = std::atoi(v);
+    }
+    e.moe_split_gate_up = std::getenv("ROCMINFER_RDNA2_MOE_SPLIT_GATE_UP") != nullptr;
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_Q8_MMQ"))
+        e.q8_mmq = std::strcmp(v, "1") == 0;
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_Q8_TILED"))
+        e.q8_tiled_off = std::strcmp(v, "0") == 0;
+    e.no_tile64 = std::getenv("ROCMINFER_RDNA2_NO_TILE64") != nullptr;
+    e.tile32 = std::getenv("ROCMINFER_RDNA2_TILE32") != nullptr;
+    e.no_tiled_moe = std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") != nullptr;
+    e.no_tile_attn = std::getenv("ROCMINFER_RDNA2_NO_TILE_ATTN") != nullptr;
+    e.no_flash_attn = std::getenv("ROCMINFER_RDNA2_NO_FLASH_ATTN") != nullptr;
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_TILE_ATTN_MODE"))
+        e.tile_attn_mode = v[0];
+    e.attn_dot2 = std::getenv("ROCMINFER_RDNA2_ATTN_DOT2") != nullptr;
+    e.attn_doublebuf = std::getenv("ROCMINFER_RDNA2_ATTN_DOUBLEBUF") != nullptr;
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_MLA_ABSORB_NT")) {
+        e.mla_absorb_nt_set = true;
+        e.mla_absorb_nt = std::atoi(v);
+    }
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_MLA_SHARE")) {
+        e.mla_share_set = true;
+        e.mla_share_off = std::strcmp(v, "0") == 0;
+        e.mla_share_decode = std::strcmp(v, "decode") == 0;
+    }
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_MLA_HEADS")) {
+        e.mla_heads_set = true;
+        e.mla_heads = std::atoi(v);
+    }
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_MLA_DECODE_SHARE")) {
+        e.mla_decode_share_set = true;
+        e.mla_decode_share_on = std::strcmp(v, "0") != 0;
+    }
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_MLA_DECODE_HEADS")) {
+        e.mla_decode_heads_set = true;
+        e.mla_decode_heads = std::atoi(v);
+    }
+    if (const char* v = std::getenv("ROCMINFER_RDNA2_MLA_DECODE_SPLIT")) {
+        e.mla_decode_split_set = true;
+        e.mla_decode_split = std::atoi(v);
+    }
+    return e;
+}
+
+OpsDispatchEnv& mutable_ops_dispatch_env() {
+    static OpsDispatchEnv env = load_ops_dispatch_env();
+    return env;
+}
+
+inline const OpsDispatchEnv& ops_dispatch_env() {
+    return mutable_ops_dispatch_env();
+}
+
 struct IntRows32 {
     int p[32];
 };
@@ -2760,12 +2896,10 @@ void launch_matmul_tile64x128_f16(const std::uint8_t* wb, int rows, int k, const
             wb, rows, k, x, tokens, out_stride, out, x_row_ids, ts.slot, ts.block_end);
         ::rocminfer::detail::trace_end_kernel();
     };
-    const char* toks_env = std::getenv("ROCMINFER_RDNA2_F16_TOKS");
-    const char* tpt_env = std::getenv("ROCMINFER_RDNA2_F16_TPT");
-    const int want_toks = toks_env ? std::atoi(toks_env) : 0;
-    const int want_tpt = tpt_env ? std::atoi(tpt_env) : 0;
-    const char* rg_env = std::getenv("ROCMINFER_RDNA2_F16_RG");
-    const int want_rg = rg_env ? std::atoi(rg_env) : 0;
+    const auto& denv = ops_dispatch_env();
+    const int want_toks = denv.f16_toks;
+    const int want_tpt = denv.f16_tpt;
+    const int want_rg = denv.f16_rg;
     // RG32 was tested as a Muse/IQ latency-hiding hypothesis, but the controlled gfx1031
     // A/B regressed Muse short prefill (34.7 -> 41.4 tok/s when forced back to RG16) without
     // improving decode. Keep the lower-register RG16 mapping as the production default and
@@ -3480,7 +3614,8 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
     // This requires weights in 2-bit packed format (16 weights per uint32).
     // The weight format is selected by the FORGE/DropByDrop/BITCOS policies.
     // Type code 200 = 2-bit packed (custom type for ExaGEMM).
-    if (std::getenv("ROCMINFER_RDNA2_EXAGEMM") != nullptr && tokens <= 8 &&
+    const auto& denv = ops_dispatch_env();
+    if (denv.exagemm && tokens <= 8 &&
         rows >= 16 && (rows % 16) == 0 && (k % 16) == 0 && x_row_ids == nullptr &&
         Type == 200 /* kBitpacked2 */) {
         launch_bitpacked_gemv_2bit(reinterpret_cast<const std::uint32_t*>(wb),
@@ -3491,7 +3626,7 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
     // When ROCMINFER_RDNA2_CASCADE_LUT=1 and weights are ternary-packed,
     // route to the LUT-based GEMV kernel.
     // Type code 201 = ternary packed (custom type for CascadeLUT/BITCOS).
-    if (std::getenv("ROCMINFER_RDNA2_CASCADE_LUT") != nullptr && tokens <= 8 &&
+    if (denv.cascade_lut && tokens <= 8 &&
         (k % 4) == 0 && x_row_ids == nullptr &&
         Type == 201 /* kTernary */) {
         launch_ternary_lut_gemv(wb, x, rows, k, tokens, out, stream);
@@ -3514,7 +3649,7 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
     const std::uint64_t out_bytes = std::uint64_t(tokens) * std::uint64_t(rows) * 4ull;
     if constexpr (IsBlock256<Type>::value && MultirowNTType<Type>::value) {
         if (tokens >= 1 && tokens <= 8 && x_row_ids == nullptr && (k & 255) == 0 &&
-            rows >= 16 && std::getenv("ROCMINFER_RDNA2_NO_MULTIROW_NT") == nullptr) {
+            rows >= 16 && !denv.no_multirow_nt) {
             int t0 = 0;
             while (t0 < tokens) {
                 const int rem = tokens - t0;
@@ -3606,14 +3741,14 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
     // types keep their own route. PREFILL_TILE and MXFP4_PREFILL=1 remain explicit
     // overrides for controlled experiments.
     if constexpr (Tile2Supported<Type>::value && !IsDense<Type>::value) {
-        const char* shape_mode = std::getenv("ROCMINFER_RDNA2_PREFILL_TILE");
+        const bool has_shape_mode = denv.prefill_tile != PrefillTileMode::None;
         bool forced_f16 = false;
         if constexpr (Type == kMXFP4) {
-            const char* e = std::getenv("ROCMINFER_RDNA2_MXFP4_PREFILL");
-            forced_f16 = e != nullptr && std::strcmp(e, "1") == 0;
+            forced_f16 = denv.mxfp4_prefill == 1;
         }
-        if (shape_mode == nullptr && !forced_f16 &&
-            (tokens <= 16 || (tokens <= 32 && rows <= 1024))) {
+        if (!has_shape_mode && !forced_f16 &&
+            (tokens <= 16 || (tokens <= 32 && rows <= 1024) ||
+             (tokens <= 64 && rows <= 512))) {
             launch_decode_range(0, tokens);
             return;
         }
@@ -3641,8 +3776,7 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
         }
         // Dense F32/F16/BF16 prefill: use the 128-wide FP16-operand V_DOT2_F32_F16 tile
         // (same kernel as block-256 prefill). k must be a multiple of 128.
-        if (tokens > 8 && (k & 127) == 0 &&
-            std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr) {
+        if (tokens > 8 && (k & 127) == 0 && !denv.no_f16_dot2) {
             launch_matmul_tile64x128_f16<Type>(wb, rows, k, x, tokens, out_stride, out,
                                                 stream, x_row_ids, wbytes, out_bytes);
             return;
@@ -3656,21 +3790,16 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
             if (tokens <= 8 || x_row_ids != nullptr || (k & 63) != 0) {
                 launch_decode_range(0, tokens);
             } else {
-                const char* tile_mode = std::getenv("ROCMINFER_RDNA2_PREFILL_TILE");
-                const bool force_decode =
-                    tile_mode != nullptr && std::strcmp(tile_mode, "decode") == 0;
-                const bool force_tile4s =
-                    tile_mode != nullptr && std::strcmp(tile_mode, "tile4s") == 0;
-                const bool force_f16_tile =
-                    tile_mode != nullptr &&
-                    (std::strcmp(tile_mode, "64x128") == 0 ||
-                     std::strcmp(tile_mode, "mxfp4") == 0);
+                const PrefillTileMode tile_mode = denv.prefill_tile;
+                const bool force_decode = tile_mode == PrefillTileMode::Decode;
+                const bool force_tile4s = tile_mode == PrefillTileMode::Tile4s;
+                const bool force_f16_tile = tile_mode == PrefillTileMode::Tile64x128 ||
+                                            tile_mode == PrefillTileMode::Mxfp4;
                 if (force_decode) {
                     launch_decode_range(0, tokens);
                 } else {
                     bool use_f16_tile = false;
-                    if ((k & 127) == 0 &&
-                        std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr) {
+                    if ((k & 127) == 0 && !denv.no_f16_dot2) {
                         if (force_f16_tile) {
                             use_f16_tile = true;
                         } else {
@@ -3678,19 +3807,14 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
                             // tile wins once M >= 17 (small-M decode is handled by the shared
                             // guard above), and on small-N prompts at larger M. MXFP4_PREFILL=0
                             // disables this tile; PREFILL_TILE forces a specific route.
-                            const char* mxfp4_env =
-                                std::getenv("ROCMINFER_RDNA2_MXFP4_PREFILL");
                             bool default_select = true;
                             if constexpr (Type == kMXFP4) {
-                                if (mxfp4_env != nullptr &&
-                                    std::strcmp(mxfp4_env, "0") == 0) {
+                                if (denv.mxfp4_prefill == 0) {
                                     default_select = false;
-                                } else if (mxfp4_env != nullptr &&
-                                           std::strcmp(mxfp4_env, "1") == 0) {
+                                } else if (denv.mxfp4_prefill == 1) {
                                     default_select = true;
                                 }
                             }
-                            (void)mxfp4_env;
                             use_f16_tile = !force_tile4s && default_select;
                         }
                     }
@@ -3722,7 +3846,7 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
             if constexpr (Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ3_XXS ||
                           Type == kIQ1_S || Type == kIQ3_S || Type == kIQ2_S ||
                           Type == kIQ4_XS || Type == kIQ1_M) {
-                if (tokens >= 64 && std::getenv("ROCMINFER_RDNA2_MUSE_GEMM_128X64") != nullptr) {
+                if (tokens >= 64 && denv.muse_gemm_128x64) {
                     launch_matmul_muse_128x64<Type>(wb, rows, k, x, tokens, out_stride, out,
                                                     stream, x_row_ids, wbytes, out_bytes);
                     return;
@@ -3730,24 +3854,24 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
             }
             // Diagnostic/per-family tuning override for block-256 prefill kernel selection.
             // Only affects prefill batches (tokens >= 9); output must remain identical.
-            const char* tile_mode = std::getenv("ROCMINFER_RDNA2_PREFILL_TILE");
-            if (tile_mode != nullptr && tokens >= 9) {
-                if (std::strcmp(tile_mode, "decode") == 0) {
+            const PrefillTileMode tile_mode = denv.prefill_tile;
+            if (tile_mode != PrefillTileMode::None && tokens >= 9) {
+                if (tile_mode == PrefillTileMode::Decode) {
                     launch_decode_range(0, tokens);
                     return;
                 }
-                if (std::strcmp(tile_mode, "32x128") == 0) {
+                if (tile_mode == PrefillTileMode::Tile32x128) {
                     launch_matmul_tile32x128<Type>(wb, rows, k, x, tokens, out_stride, out,
                                                     stream, x_row_ids, wbytes, out_bytes);
                     return;
                 }
-                if (std::strcmp(tile_mode, "8_128") == 0) {
+                if (tile_mode == PrefillTileMode::Tile8_128) {
                     launch_matmul_tile8_128<Type>(wb, rows, k, x, tokens, out_stride, out,
                                                    stream, x_row_ids, wbytes, out_bytes);
                     return;
                 }
-                if (std::strcmp(tile_mode, "64x128") == 0) {
-                    if (std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr)
+                if (tile_mode == PrefillTileMode::Tile64x128) {
+                    if (!denv.no_f16_dot2)
                         launch_matmul_tile64x128_f16<Type>(wb, rows, k, x, tokens, out_stride,
                                                             out, stream, x_row_ids, wbytes,
                                                             out_bytes);
@@ -3756,12 +3880,12 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
                                                         stream, x_row_ids, wbytes, out_bytes);
                     return;
                 }
-                if (std::strcmp(tile_mode, "tile2") == 0) {
+                if (tile_mode == PrefillTileMode::Tile2) {
                     launch_matmul_tile2<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
                                                x_row_ids, wbytes, out_bytes);
                     return;
                 }
-                if (std::strcmp(tile_mode, "tile4s") == 0) {
+                if (tile_mode == PrefillTileMode::Tile4s) {
                     launch_matmul_tile4s<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
                                                 x_row_ids, wbytes, out_bytes, splitk_scratch,
                                                 splitk_floats);
@@ -3771,8 +3895,7 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
         }
         if (tokens <= 8 || (k & (kAlign - 1)) != 0) {
             launch_decode_range(0, tokens);
-        } else if (IsBlock256<Type>::value &&
-                   std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr) {
+        } else if (IsBlock256<Type>::value && !denv.no_f16_dot2) {
             // FP16-operand V_DOT2_F32_F16 tile for every block-256 prefill shape; TOKS is
             // chosen from the prompt length (16/32/64/128 tokens).
             if constexpr (IsBlock256<Type>::value)
@@ -3784,7 +3907,7 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
                     static_cast<unsigned>((rows + 63) / 64) *
                     static_cast<unsigned>((tokens + 127) / 128);
                 if (blocks64 >= static_cast<unsigned>(g_device_compute_units)) {
-                    if (std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr)
+                    if (!denv.no_f16_dot2)
                         launch_matmul_tile64x128_f16<Type>(wb, rows, k, x, tokens, out_stride,
                                                             out, stream, x_row_ids, wbytes,
                                                             out_bytes);
@@ -3804,7 +3927,7 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
             launch_matmul_tile8_128<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
                                           x_row_ids, wbytes, out_bytes);
         } else if (IsBlock256<Type>::value && tokens >= 9 && tokens <= 32 &&
-                   std::getenv("ROCMINFER_RDNA2_NO_TILE2_PREFILL") == nullptr) {
+                   !denv.no_tile2_prefill) {
             // Short-prompt (9..32 token) block-256 prefill: tile2 passed the CPU oracle for
             // Q4_K/Q5_K/Q6_K (tests/ops/test_matmul_oracles.cpp) and measured 116.4 ->
             // 141.2 tok/s on Qwen3.5-9B p28 with identical greedy IDs.
@@ -6023,7 +6146,7 @@ void launch_attention_gqa_bf16_dot2(const float* q, const std::uint16_t* k_cache
         q, k_cache, v_cache, tokens, pos0, max_context,
         q_heads, kv_heads, D, out, score_scale, window, cache_rows,
         nullptr, nullptr, nullptr, non_causal,
-        std::getenv("ROCMINFER_RDNA2_SPARSE_ATTN") != nullptr);
+        ops_dispatch_env().sparse_attn);
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
 // Head-grouped dense GQA attention: one block per (token, kv_head), one warp per query head
@@ -10036,6 +10159,10 @@ void set_device_compute_units(int compute_units) {
 
 int device_compute_units() { return g_device_compute_units; }
 
+void refresh_dispatch_env() {
+    mutable_ops_dispatch_env() = load_ops_dispatch_env();
+}
+
 void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const float* x,
                 int tokens, int out_stride, float* out, hipStream_t stream,
                 const int* x_row_ids, float* splitk_scratch, std::uint64_t splitk_floats) {
@@ -10044,7 +10171,7 @@ void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const fl
     // off by default, stderr-only. Records the quant type, dimensions and gather
     // mode so the selected kernel path (visible in the trace) can be attributed
     // to a specific (type, M, K, N) workload. ROCMINFER_RDNA2_DISPATCH_LOG=1.
-    if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
+    if (ops_dispatch_env().dispatch_log)
         std::fprintf(stderr, "[dispatch] matmul type=%u rows=%d k=%d tokens=%d gather=%d\n",
                      type, rows, k, tokens, x_row_ids ? 1 : 0);
     // ── WIRED: ExaGEMM bitpacked 2-bit GEMV (type 200) ──────────────────
@@ -10319,6 +10446,12 @@ __device__ __forceinline__ std::uint32_t mxfp4_code2_lookup4(std::uint32_t nibs)
     return pos ^ ((pos ^ neg) & mask);
 }
 
+// Convert four 4-bit Q4_0 nibbles (in [0..15], one per byte) to signed int8 (nib - 8).
+__device__ __forceinline__ std::uint32_t q4_0_signed_bytes4(std::uint32_t nibs) {
+    const std::uint32_t b = nibs ^ 0x08080808u;
+    return b | ((b & 0x08080808u) * 0x1Eu);
+}
+
 // Expand a 4-bit sign mask to four 0xFF/0x00 bytes (bit j -> byte j).
 __device__ __forceinline__ std::uint32_t iq_sign_mask4(unsigned nib) {
     return (((nib & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
@@ -10443,6 +10576,56 @@ __device__ __forceinline__ void dot4_rows_partial(
                     if constexpr (X2) {
                         int dp2 = i8_sdot4(cwlo[r], xlob, 0);
                         dp2 = i8_sdot4(cwhi[r], xhib, dp2);
+                        c += dw[r] * xscale1 * float(dp2);
+                    }
+                    out[r][t] += c;
+                }
+            }
+        }
+    } else if constexpr (Type == kQ4_0) {
+        const int blocks = k >> 5;
+        const int ngroups = (blocks + 7) >> 3;
+        const int block_local = lane >> 2;
+        const int sub = lane & 3;
+        for (int g = 0; g < ngroups; ++g) {
+            const int b = g * 8 + block_local;
+            if (b >= blocks) continue;
+            std::uint32_t wc0[NROW], wc1[NROW];
+            float dw[NROW];
+#pragma unroll
+            for (int r = 0; r < NROW; ++r) {
+                const std::uint8_t* blk = wrow[r] + std::uint64_t(b) * 18ull;
+                dw[r] = detail::half_at(blk);
+                const std::uint32_t qw = detail::load_bytes<std::uint32_t>(blk + 2 + sub * 4);
+                wc0[r] = q4_0_signed_bytes4(qw & 0x0F0F0F0Fu);
+                wc1[r] = q4_0_signed_bytes4((qw >> 4) & 0x0F0F0F0Fu);
+            }
+            const int kbase = b * 32 + sub * 4;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (xq[t] == nullptr) continue;
+                const std::uint8_t* xp =
+                    reinterpret_cast<const std::uint8_t*>(xq[t]) + kbase;
+                const std::uint32_t xlo = detail::load_bytes<std::uint32_t>(xp);
+                const std::uint32_t xhi = detail::load_bytes<std::uint32_t>(xp + 16);
+                const float xscale0 = sx[t][b];
+                std::uint32_t xlob = 0, xhib = 0;
+                float xscale1 = 0.0f;
+                if constexpr (X2) {
+                    const std::uint8_t* xp2 =
+                        reinterpret_cast<const std::uint8_t*>(xq2[t]) + kbase;
+                    xlob = detail::load_bytes<std::uint32_t>(xp2);
+                    xhib = detail::load_bytes<std::uint32_t>(xp2 + 16);
+                    xscale1 = sx2[t][b];
+                }
+#pragma unroll
+                for (int r = 0; r < NROW; ++r) {
+                    int dp = i8_sdot4(wc0[r], xlo, 0);
+                    dp = i8_sdot4(wc1[r], xhi, dp);
+                    float c = dw[r] * xscale0 * float(dp);
+                    if constexpr (X2) {
+                        int dp2 = i8_sdot4(wc0[r], xlob, 0);
+                        dp2 = i8_sdot4(wc1[r], xhib, dp2);
                         c += dw[r] * xscale1 * float(dp2);
                     }
                     out[r][t] += c;
@@ -11340,10 +11523,12 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
     const std::uint8_t* const* __restrict__ wu_ptrs,
     const int* __restrict__ counts, const int* __restrict__ slot_offsets, int n_experts,
     int rows, int k, const std::int8_t* __restrict__ xq, const float* __restrict__ sx,
+    const std::int32_t* __restrict__ sumq,
     int x_tokens, const int* __restrict__ x_row_ids, int out_stride, float* __restrict__ out,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
-    static_assert(Type == kIQ2_XS || Type == kIQ3_XXS || Type == kMXFP4,
-                  "grouped gate/up tiled kernel: IQ2_XS, IQ3_XXS or MXFP4");
+    static_assert(Type == kIQ2_XS || Type == kIQ3_XXS || Type == kMXFP4 ||
+                      Type == kQ4_0 || Type == kQ4_K,
+                  "grouped gate/up tiled kernel: IQ2_XS, IQ3_XXS, MXFP4, Q4_0 or Q4_K");
     static_assert(NT == 16 || NT == 32 || NT == 48 || NT == 64,
                   "grouped gate/up tiled kernel: NT 16, 32, 48 or 64");
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
@@ -11367,8 +11552,10 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
     const int warp_route0 = warp * RPW;
     __shared__ __align__(16) std::int8_t sw[2 * RT * kRowStride];
     __shared__ __align__(16) float sws[2 * RT * kScaleStride];
+    __shared__ __align__(16) float swm[Type == kQ4_K ? 2 * RT * kScaleStride : 1];
     __shared__ __align__(16) std::int8_t sxq[NT * kRowStride];
     __shared__ __align__(16) float sxs[NT * 9];
+    __shared__ __align__(16) std::int32_t ssum[Type == kQ4_K ? NT * 9 : 1];
     __shared__ __align__(16) std::uint64_t s_grid[Type == kIQ2_XS ? 512 : 1];
     __shared__ __align__(16) std::uint32_t s_grid3[Type == kIQ3_XXS ? 256 : 1];
     __shared__ __align__(16) std::uint8_t s_signs[Type == kIQ3_XXS ? 128 : 1];
@@ -11386,7 +11573,9 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
     const int nblocks = k >> 8;
     const std::uint64_t row_bytes =
         std::uint64_t(nblocks) *
-        (Type == kIQ3_XXS ? 98ull : (Type == kMXFP4 ? 136ull : 74ull));
+        (Type == kIQ3_XXS ? 98ull
+                          : (Type == kMXFP4 ? 136ull
+                                            : ((Type == kQ4_0 || Type == kQ4_K) ? 144ull : 74ull)));
     const int rp = row_base + pair;
     const bool rp_ok = rp < rows;
     int route_tile = int(blockIdx.z) * NT;
@@ -11441,21 +11630,31 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
         constexpr int kScales = NT * 8;
         constexpr int kScaleIters = (kScales + 255) / 256;
         float scv[kScaleIters];
+        std::int32_t sqv_stage[kScaleIters];
 #pragma unroll
         for (int it = 0; it < kScaleIters; ++it) {
             const int idx = tid + it * 256;
             float sc = 0.0f;
+            std::int32_t sq = 0;
             if (idx < kScales) {
                 const int sr = idx >> 3;
-                if (route_tile + sr < count)
-                    sc = sx[std::uint64_t(s_xtok[sr]) * nblocks * 8 + kb * 8 + (idx & 7)];
+                if (route_tile + sr < count) {
+                    const std::size_t off_s =
+                        std::uint64_t(s_xtok[sr]) * nblocks * 8 + kb * 8 + (idx & 7);
+                    sc = sx[off_s];
+                    if constexpr (Type == kQ4_K) sq = sumq[off_s];
+                }
             }
             scv[it] = sc;
+            sqv_stage[it] = sq;
         }
 #pragma unroll
         for (int it = 0; it < kScaleIters; ++it) {
             const int idx = tid + it * 256;
-            if (idx < kScales) sxs[(idx >> 3) * 9 + (idx & 7)] = scv[it];
+            if (idx < kScales) {
+                sxs[(idx >> 3) * 9 + (idx & 7)] = scv[it];
+                if constexpr (Type == kQ4_K) ssum[(idx >> 3) * 9 + (idx & 7)] = sqv_stage[it];
+            }
         }
         if constexpr (Type == kIQ2_XS) {
             std::uint16_t q2v[4];
@@ -11531,6 +11730,72 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
                         d0 * (0.5f + float(aux >> 28)) * 0.5f;
                 }
             }
+        } else if constexpr (Type == kQ4_K) {
+            const int il = lane >> 3;
+            const int ir = lane & 7;
+            uint4 head[4];
+            std::uint32_t q4v[4];
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                const int row_local = warp * 4 + ri;
+                const bool is_up = row_local >= RT;
+                const int rpair = is_up ? row_local - RT : row_local;
+                int gr = row_base + rpair;
+                if (gr >= rows) gr = rows - 1;
+                const std::uint8_t* blk =
+                    (is_up ? wu : wg) + std::uint64_t(gr) * row_bytes +
+                    std::uint64_t(kb) * 144ull;
+                head[ri] = *reinterpret_cast<const uint4*>(blk);
+                q4v[ri] = detail::load_bytes<std::uint32_t>(blk + 16 + 32 * il + 4 * ir);
+            }
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                const int row_local = warp * 4 + ri;
+                std::int8_t* dst = sw + row_local * kRowStride + 64 * il + 4 * ir;
+                *reinterpret_cast<std::uint32_t*>(dst) = q4v[ri] & 0x0F0F0F0Fu;
+                *reinterpret_cast<std::uint32_t*>(dst + 32) = (q4v[ri] >> 4) & 0x0F0F0F0Fu;
+                if (ir == 0) {
+                    const float dall =
+                        dev::fp16_to_f32(static_cast<std::uint16_t>(head[ri].x));
+                    const float dmin =
+                        dev::fp16_to_f32(static_cast<std::uint16_t>(head[ri].x >> 16));
+                    int sc0, mn0, sc1, mn1;
+                    detail::k_scale_min6(head[ri].y, head[ri].z, head[ri].w, il, sc0, mn0,
+                                         sc1, mn1);
+                    sws[row_local * kScaleStride + 2 * il] = dall * float(sc0);
+                    swm[row_local * kScaleStride + 2 * il] = dmin * float(mn0);
+                    sws[row_local * kScaleStride + 2 * il + 1] = dall * float(sc1);
+                    swm[row_local * kScaleStride + 2 * il + 1] = dmin * float(mn1);
+                }
+            }
+        } else if constexpr (Type == kQ4_0) {
+            const int row_local = tid >> 3;
+            const int blk32 = tid & 7;
+            const bool is_up = row_local >= RT;
+            const int rpair = is_up ? row_local - RT : row_local;
+            int gr = row_base + rpair;
+            if (gr >= rows) gr = rows - 1;
+            const std::uint8_t* blk =
+                (is_up ? wu : wg) + std::uint64_t(gr) * row_bytes +
+                std::uint64_t(kb) * 144ull + std::uint64_t(blk32) * 18ull;
+            const std::uint32_t q0 = detail::load_bytes<std::uint32_t>(blk + 2);
+            const std::uint32_t q1 = detail::load_bytes<std::uint32_t>(blk + 6);
+            const std::uint32_t q2 = detail::load_bytes<std::uint32_t>(blk + 10);
+            const std::uint32_t q3 = detail::load_bytes<std::uint32_t>(blk + 14);
+            const uint4 lo4 =
+                make_uint4(q4_0_signed_bytes4(q0 & 0x0F0F0F0Fu),
+                           q4_0_signed_bytes4(q1 & 0x0F0F0F0Fu),
+                           q4_0_signed_bytes4(q2 & 0x0F0F0F0Fu),
+                           q4_0_signed_bytes4(q3 & 0x0F0F0F0Fu));
+            const uint4 hi4 =
+                make_uint4(q4_0_signed_bytes4((q0 >> 4) & 0x0F0F0F0Fu),
+                           q4_0_signed_bytes4((q1 >> 4) & 0x0F0F0F0Fu),
+                           q4_0_signed_bytes4((q2 >> 4) & 0x0F0F0F0Fu),
+                           q4_0_signed_bytes4((q3 >> 4) & 0x0F0F0F0Fu));
+            std::int8_t* dst = sw + row_local * kRowStride + blk32 * 32;
+            *reinterpret_cast<uint4*>(dst) = lo4;
+            *reinterpret_cast<uint4*>(dst + 16) = hi4;
+            sws[row_local * kScaleStride + blk32] = detail::half_at(blk);
         } else {
             // MXFP4: 32 weight rows x 8 blocks of 32 values = 256 blocks; one thread
             // decodes one block into the staged int8 tile. Low nibbles of bytes 0..15
@@ -11612,7 +11877,8 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
                     }
                 }
             } else {
-                constexpr int kScaleStep = (Type == kMXFP4) ? 1 : 2;
+                constexpr int kScaleStep =
+                    (Type == kMXFP4 || Type == kQ4_0 || Type == kQ4_K) ? 1 : 2;
                 for (int s = 0; s < 8; ++s) {
                     int ig[NJ];
                     int iu[NJ];
@@ -11649,12 +11915,25 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
                     }
                     const float wsg = sws[pair * kScaleStride + kScaleStep * s];
                     const float wsu = sws[(RT + pair) * kScaleStride + kScaleStep * s];
+                    if constexpr (Type == kQ4_K) {
+                        const float wmg = swm[pair * kScaleStride + s];
+                        const float wmu = swm[(RT + pair) * kScaleStride + s];
 #pragma unroll
-                    for (int j = 0; j < NJ; ++j) {
-                        const int rloc = warp_route0 + 2 * j + half;
-                        const float xs = sxs[rloc * 9 + s];
-                        ag[j] = fmaf(wsg * xs, float(ig[j]), ag[j]);
-                        au[j] = fmaf(wsu * xs, float(iu[j]), au[j]);
+                        for (int j = 0; j < NJ; ++j) {
+                            const int rloc = warp_route0 + 2 * j + half;
+                            const float xs = sxs[rloc * 9 + s];
+                            const float sqf = float(ssum[rloc * 9 + s]);
+                            ag[j] = fmaf(xs, fmaf(wsg, float(ig[j]), -(wmg * sqf)), ag[j]);
+                            au[j] = fmaf(xs, fmaf(wsu, float(iu[j]), -(wmu * sqf)), au[j]);
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < NJ; ++j) {
+                            const int rloc = warp_route0 + 2 * j + half;
+                            const float xs = sxs[rloc * 9 + s];
+                            ag[j] = fmaf(wsg * xs, float(ig[j]), ag[j]);
+                            au[j] = fmaf(wsu * xs, float(iu[j]), au[j]);
+                        }
                     }
                 }
             }
@@ -11688,15 +11967,17 @@ __global__ void grouped_gate_up_geglu_i8_tiled_kernel(
 }
 
 template <std::uint32_t Type, int NT, bool LoopTiles>
-__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 8)))
+__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 __global__ void grouped_down_i8_tiled_kernel(
     const std::uint8_t* const* __restrict__ w_ptrs, const int* __restrict__ counts,
     const int* __restrict__ slot_offsets, int n_experts, int rows, int k,
     const std::int8_t* __restrict__ xq, const float* __restrict__ sx,
+    const std::int32_t* __restrict__ sumq,
     int max_count, float* __restrict__ out, int out_stride,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end) {
-    static_assert(Type == kIQ4_NL || Type == kMXFP4 || Type == kQ6_K,
-                  "grouped down tiled kernel: IQ4_NL, MXFP4 or Q6_K only");
+    static_assert(Type == kIQ4_NL || Type == kMXFP4 || Type == kQ6_K ||
+                      Type == kQ4_0 || Type == kQ4_K,
+                  "grouped down tiled kernel: IQ4_NL, MXFP4, Q6_K, Q4_0 or Q4_K only");
     static_assert(NT == 16 || NT == 32 || NT == 48 || NT == 64,
                   "grouped down tiled kernel: NT 16, 32, 48 or 64");
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
@@ -11722,15 +12003,18 @@ __global__ void grouped_down_i8_tiled_kernel(
     const int warp_route0 = warp * RPW;
     __shared__ __align__(16) std::int8_t sw[RT * kRowStride];
     __shared__ __align__(16) float sws[RT * kScaleStride];
+    __shared__ __align__(16) float swm[Type == kQ4_K ? RT * kScaleStride : 1];
     __shared__ __align__(16) std::int8_t sxq[NT * kRowStride];
     __shared__ __align__(16) float sxs[NT * 9];
+    __shared__ __align__(16) std::int32_t ssum[Type == kQ4_K ? NT * 9 : 1];
 
 
     const std::uint8_t* w = w_ptrs[expert];
     const int sb_per_row = k >> 5;
     const std::uint64_t row_bytes =
         Type == kQ6_K ? std::uint64_t(k >> 8) * 210ull
-                       : std::uint64_t(sb_per_row) * (Type == kMXFP4 ? 17ull : 18ull);
+        : Type == kQ4_K ? std::uint64_t(k >> 8) * 144ull
+                        : std::uint64_t(sb_per_row) * (Type == kMXFP4 ? 17ull : 18ull);
     const int nkblocks = (k + 255) >> 8;
     int route_tile = int(blockIdx.z) * NT;
     for (;;) {
@@ -11774,23 +12058,33 @@ __global__ void grouped_down_i8_tiled_kernel(
         constexpr int kScales = NT * 8;
         constexpr int kScaleIters = (kScales + 255) / 256;
         float scv[kScaleIters];
+        std::int32_t sqv_stage[kScaleIters];
 #pragma unroll
         for (int it = 0; it < kScaleIters; ++it) {
             const int idx = tid + it * 256;
             float sc = 0.0f;
+            std::int32_t sq = 0;
             if (idx < kScales) {
                 const int sr = idx >> 3;
                 const int ss = idx & 7;
-                if (route_tile + sr < count && ss < blocks32)
-                    sc = sx[std::uint64_t(route_base + route_tile + sr) * sb_per_row +
-                            kb * 8 + ss];
+                if (route_tile + sr < count && ss < blocks32) {
+                    const std::size_t off_s =
+                        std::uint64_t(route_base + route_tile + sr) * sb_per_row +
+                        kb * 8 + ss;
+                    sc = sx[off_s];
+                    if constexpr (Type == kQ4_K) sq = sumq[off_s];
+                }
             }
             scv[it] = sc;
+            sqv_stage[it] = sq;
         }
 #pragma unroll
         for (int it = 0; it < kScaleIters; ++it) {
             const int idx = tid + it * 256;
-            if (idx < kScales) sxs[(idx >> 3) * 9 + (idx & 7)] = scv[it];
+            if (idx < kScales) {
+                sxs[(idx >> 3) * 9 + (idx & 7)] = scv[it];
+                if constexpr (Type == kQ4_K) ssum[(idx >> 3) * 9 + (idx & 7)] = sqv_stage[it];
+            }
         }
         if constexpr (Type == kQ6_K) {
 #pragma unroll
@@ -11830,6 +12124,41 @@ __global__ void grouped_down_i8_tiled_kernel(
                     }
                 }
             }
+        } else if constexpr (Type == kQ4_K) {
+            const int il = lane >> 3;
+            const int ir = lane & 7;
+            uint4 head[8];
+            std::uint32_t q4v[8];
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                const int row_local = warp * 8 + ri;
+                int gr = row_base + row_local;
+                if (gr >= rows) gr = rows - 1;
+                const std::uint8_t* blk =
+                    w + std::uint64_t(gr) * row_bytes + std::uint64_t(kb) * 144ull;
+                head[ri] = *reinterpret_cast<const uint4*>(blk);
+                q4v[ri] = detail::load_bytes<std::uint32_t>(blk + 16 + 32 * il + 4 * ir);
+            }
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                const int row_local = warp * 8 + ri;
+                std::int8_t* dst = sw + row_local * kRowStride + 64 * il + 4 * ir;
+                *reinterpret_cast<std::uint32_t*>(dst) = q4v[ri] & 0x0F0F0F0Fu;
+                *reinterpret_cast<std::uint32_t*>(dst + 32) = (q4v[ri] >> 4) & 0x0F0F0F0Fu;
+                if (ir == 0) {
+                    const float dall =
+                        dev::fp16_to_f32(static_cast<std::uint16_t>(head[ri].x));
+                    const float dmin =
+                        dev::fp16_to_f32(static_cast<std::uint16_t>(head[ri].x >> 16));
+                    int sc0, mn0, sc1, mn1;
+                    detail::k_scale_min6(head[ri].y, head[ri].z, head[ri].w, il, sc0, mn0,
+                                         sc1, mn1);
+                    sws[row_local * kScaleStride + 2 * il] = dall * float(sc0);
+                    swm[row_local * kScaleStride + 2 * il] = dmin * float(mn0);
+                    sws[row_local * kScaleStride + 2 * il + 1] = dall * float(sc1);
+                    swm[row_local * kScaleStride + 2 * il + 1] = dmin * float(mn1);
+                }
+            }
         } else {
             const int b = lane >> 2;
             const int sub = lane & 3;
@@ -11849,6 +12178,9 @@ __global__ void grouped_down_i8_tiled_kernel(
                     if constexpr (Type == kMXFP4) {
                         q4v[ri] = detail::load_bytes<std::uint32_t>(blk + 1 + sub * 4);
                         if (sub == 0) d0v[ri] = mxfp4_e8m0(blk[0]) * 0.5f;
+                    } else if constexpr (Type == kQ4_0) {
+                        q4v[ri] = detail::load_bytes<std::uint32_t>(blk + 2 + sub * 4);
+                        if (sub == 0) d0v[ri] = detail::half_at(blk);
                     } else {
                         const std::uint32_t qlo =
                             detail::load_bytes<std::uint16_t>(blk + 2 + sub * 4);
@@ -11867,9 +12199,11 @@ __global__ void grouped_down_i8_tiled_kernel(
                 const std::uint32_t q4 = q4v[ri];
                 const std::uint32_t lo =
                     Type == kMXFP4 ? mxfp4_code2_lookup4(q4 & 0x0F0F0F0Fu)
+                    : Type == kQ4_0 ? q4_0_signed_bytes4(q4 & 0x0F0F0F0Fu)
                                     : iq4nl_lookup4(q4 & 0x0F0F0F0Fu);
                 const std::uint32_t hi =
                     Type == kMXFP4 ? mxfp4_code2_lookup4((q4 >> 4) & 0x0F0F0F0Fu)
+                    : Type == kQ4_0 ? q4_0_signed_bytes4((q4 >> 4) & 0x0F0F0F0Fu)
                                     : iq4nl_lookup4((q4 >> 4) & 0x0F0F0F0Fu);
                 const int dst_off = row_local * kRowStride + b * 32 + sub * 4;
                 *reinterpret_cast<std::uint32_t*>(sw + dst_off) = lo;
@@ -11913,12 +12247,15 @@ __global__ void grouped_down_i8_tiled_kernel(
                 uint4 x0[NJ];
                 uint4 x1[NJ];
                 float xs[NJ];
+                float sq[NJ];
 #pragma unroll
                 for (int j = 0; j < NJ; ++j) {
                     const int rloc = warp_route0 + 2 * j + half;
                     x0[j] = *reinterpret_cast<const uint4*>(sxq + rloc * kRowStride + off);
                     x1[j] = *reinterpret_cast<const uint4*>(sxq + rloc * kRowStride + off + 16);
                     xs[j] = sxs[rloc * 9 + s];
+                    if constexpr (Type == kQ4_K) sq[j] = float(ssum[rloc * 9 + s]);
+                    else sq[j] = 0.0f;
                 }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -11928,6 +12265,7 @@ __global__ void grouped_down_i8_tiled_kernel(
                     const uint4 w1 =
                         *reinterpret_cast<const uint4*>(sw + rloc * kRowStride + off + 16);
                     const float ws = sws[rloc * kScaleStride + s];
+                    const float wm = (Type == kQ4_K) ? swm[rloc * kScaleStride + s] : 0.0f;
 #pragma unroll
                     for (int j = 0; j < NJ; ++j) {
                         int d = 0;
@@ -11939,7 +12277,12 @@ __global__ void grouped_down_i8_tiled_kernel(
                         d = i8_sdot4(w1.y, x1[j].y, d);
                         d = i8_sdot4(w1.z, x1[j].z, d);
                         d = i8_sdot4(w1.w, x1[j].w, d);
-                        acc[i][j] = fmaf(ws * xs[j], float(d), acc[i][j]);
+                        if constexpr (Type == kQ4_K) {
+                            acc[i][j] = fmaf(xs[j], fmaf(ws, float(d), -(wm * sq[j])),
+                                             acc[i][j]);
+                        } else {
+                            acc[i][j] = fmaf(ws * xs[j], float(d), acc[i][j]);
+                        }
                     }
                 }
             }
@@ -13381,8 +13724,7 @@ void launch_grouped_gate_up_impl(const std::uint8_t* const* wg, const std::uint8
             out, swiglu_limit, pair_scale, gate_cap, up_cap, ts.slot, ts.block_end);
         ::rocminfer::detail::trace_end_kernel();
     };
-    const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
-    const int force_nt = nt_env ? std::atoi(nt_env) : 0;
+    const int force_nt = ops_dispatch_env().moe_nt_set ? ops_dispatch_env().moe_nt : 0;
     if (max_count <= 1)
         launch(std::integral_constant<int, 1>{});
     else if (max_count <= 2)
@@ -13452,8 +13794,7 @@ void launch_grouped_down(const std::uint8_t* const* w, const int* counts, const 
             ts.block_end);
         ::rocminfer::detail::trace_end_kernel();
     };
-    const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
-    const int force_nt = nt_env ? std::atoi(nt_env) : 0;
+    const int force_nt = ops_dispatch_env().moe_nt_set ? ops_dispatch_env().moe_nt : 0;
     if (max_count <= 1)
         launch(std::integral_constant<int, 1>{});
     else if (max_count <= 2)
@@ -13540,7 +13881,7 @@ bool grouped_moe_gate_up_silu_f32(std::uint32_t type, const void* const* gate_pt
     // space (slot_offsets[e] + counts[e], i.e. up to T*topk), NOT over x_tokens. Sizing the
     // scratch by x_tokens * out_stride under-allocates by the top-k factor in decode and writes
     // out of bounds.
-    if (std::getenv("ROCMINFER_RDNA2_MOE_SPLIT_GATE_UP") != nullptr) {
+    if (ops_dispatch_env().moe_split_gate_up) {
         // `counts` and `slot_offsets` are DEVICE pointers (this is the fused-launch API); the
         // first version of this path dereferenced counts[] on the host, which crashed. Only the
         // host-known bound is available here: routes <= x_tokens * max_count? No - be exact:
@@ -14404,20 +14745,18 @@ void matmul_q8_0_i8_f32(const void* w_dev, int rows, int k, const std::int8_t* x
     const std::uint64_t wbytes = std::uint64_t(rows) * std::uint64_t(k >> 5) * 34ull;
     // MMQ kernel (experimental, opt-in). Slower than simple kernel on measured prefill (21.7ms vs 13.2ms).
     // Kept for correctness/parity experiments; do NOT make default.
-    if (const char* mmq = std::getenv("ROCMINFER_RDNA2_Q8_MMQ")) {
-        if (std::strcmp(mmq, "1") == 0) {
-            const unsigned tx = static_cast<unsigned>((tokens + 31) / 32);
-            const unsigned ry = static_cast<unsigned>((rows + 31) / 32);
-            auto ts = ::rocminfer::detail::trace_begin_kernel(
-                "matmul_q8_0_i8_mmq_kernel", tx, ry, 1, 256, 1, 1, 0,
-                wbytes * std::uint64_t(tx),
-                std::uint64_t(tokens) * std::uint64_t(rows) * 4ull);
-            matmul_q8_0_i8_mmq_kernel<<<dim3(tx, ry, 1), 256, 0, stream>>>(
-                w, rows, k, xq, sx, tokens, out_stride, out, ts.slot, ts.block_end);
-            ::rocminfer::detail::trace_end_kernel();
-            ROCMINFER_HIP_CHECK(hipGetLastError());
-            return;
-        }
+    if (ops_dispatch_env().q8_mmq) {
+        const unsigned tx = static_cast<unsigned>((tokens + 31) / 32);
+        const unsigned ry = static_cast<unsigned>((rows + 31) / 32);
+        auto ts = ::rocminfer::detail::trace_begin_kernel(
+            "matmul_q8_0_i8_mmq_kernel", tx, ry, 1, 256, 1, 1, 0,
+            wbytes * std::uint64_t(tx),
+            std::uint64_t(tokens) * std::uint64_t(rows) * 4ull);
+        matmul_q8_0_i8_mmq_kernel<<<dim3(tx, ry, 1), 256, 0, stream>>>(
+            w, rows, k, xq, sx, tokens, out_stride, out, ts.slot, ts.block_end);
+        ::rocminfer::detail::trace_end_kernel();
+        ROCMINFER_HIP_CHECK(hipGetLastError());
+        return;
     }
 
     // Prefill: prefer larger NT to read weights once. NT=32 keeps acc[2][32]=64 regs.
@@ -16307,6 +16646,7 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
     // kernel instead of the 64/128-token tiled A8 kernel.
     if (tokens <= 8) return false;
     const auto* w = static_cast<const std::uint8_t*>(w_dev);
+    const auto& denv = ops_dispatch_env();
     const bool prefer_tile32 = (type == kQ8_0 && tokens > 0 && tokens <= 32);
     // Every stored quant type supported by matmul_i8_tiled64_kernel uses the 128- or 64-token
     // A8 tile when K is a multiple of 256 (K-block staging is 256 wide). Q8_0 keeps its
@@ -16330,11 +16670,10 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
     // Q8_0 tiled32/tiled64 are parity-verified against the NT4 dense-i8 route
     // (tests/ops/test_q8_tiled.cpp, tails and non-256 K included).
     // Set ROCMINFER_RDNA2_Q8_TILED=0 to force the dense-i8 fallback.
-    const char* q8_tiled = std::getenv("ROCMINFER_RDNA2_Q8_TILED");
-    if (type == kQ8_0 && q8_tiled != nullptr && std::strcmp(q8_tiled, "0") == 0) {
+    if (type == kQ8_0 && denv.q8_tiled_off) {
         return false;
     }
-    if (tile64_type && std::getenv("ROCMINFER_RDNA2_NO_TILE64") == nullptr) {
+    if (tile64_type && !denv.no_tile64) {
         auto launch64 = [&](auto type_tag) {
             constexpr std::uint32_t Type = decltype(type_tag)::value;
             const int g64 = (tokens + 63) / 64;
@@ -16409,7 +16748,7 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
             return launch64(std::integral_constant<std::uint32_t, kQ2_0_ROCMFPX>{});
         return false;
     }
-    const bool use_tile32 = prefer_tile32 || std::getenv("ROCMINFER_RDNA2_TILE32") != nullptr;
+    const bool use_tile32 = prefer_tile32 || denv.tile32;
     const unsigned gx = static_cast<unsigned>((tokens + 31) / 32);
     const unsigned gy = static_cast<unsigned>((rows + (use_tile32 ? 31 : 63)) /
                                               (use_tile32 ? 32 : 64));
@@ -16493,12 +16832,9 @@ bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
     if (rows <= 0 || k <= 0 || tokens <= 0 || (k & 31) != 0) return false;
 
     // Explicit Q8_0 MMQ override: route to the MMQ kernel implementation.
-    if (type == kQ8_0 && xq1 == nullptr) {
-        const char* mmq = std::getenv("ROCMINFER_RDNA2_Q8_MMQ");
-        if (mmq != nullptr && std::strcmp(mmq, "1") == 0) {
-            matmul_q8_0_i8_f32(w_dev, rows, k, xq0, sx0, tokens, out_stride, out, stream);
-            return true;
-        }
+    if (type == kQ8_0 && xq1 == nullptr && ops_dispatch_env().q8_mmq) {
+        matmul_q8_0_i8_f32(w_dev, rows, k, xq0, sx0, tokens, out_stride, out, stream);
+        return true;
     }
 
     if (xq1 == nullptr &&
@@ -16538,9 +16874,9 @@ bool matmul_i8_dense_f32(std::uint32_t type, const void* w_dev, int rows, int k,
  * @param type GGML tensor type id.
  */
 bool ggml_i8_grouped_type_supported(std::uint32_t type) {
-    return type == kQ8_0 || type == kQ4_K || type == kQ4_K_NATIVE || type == kQ5_K ||
-           type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS ||
-           type == kIQ4_NL || type == kMXFP4;
+    return type == kQ8_0 || type == kQ4_0 || type == kQ4_K || type == kQ4_K_NATIVE ||
+           type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
+           type == kIQ3_XXS || type == kIQ4_NL || type == kMXFP4;
 }
 
 /**
@@ -16663,22 +16999,26 @@ template <std::uint32_t Type, int NT, bool GeGLU, bool LoopTiles = false>
 void launch_grouped_gate_up_tiled_i8(
     const std::uint8_t* const* wg, const std::uint8_t* const* wu, const int* counts,
     const int* slot_offsets, int n_experts, int rows, int k, const std::int8_t* xq,
-    const float* sx, int x_tokens, int max_count, const int* x_row_ids, int out_stride,
-    float* out, hipStream_t stream) {
+    const float* sx, const std::int32_t* sumq, int x_tokens, int max_count,
+    const int* x_row_ids, int out_stride, float* out, hipStream_t stream) {
     const unsigned gx = static_cast<unsigned>((rows + 15) / 16);
     const unsigned gy = static_cast<unsigned>(std::max(1, n_experts));
     const unsigned gz = static_cast<unsigned>((max_count + NT - 1) / NT);
     const std::uint64_t wbytes =
         std::uint64_t(2) * std::uint64_t(n_experts) * std::uint64_t(rows) *
         std::uint64_t(k / 256) *
-        (Type == kIQ3_XXS ? 98ull : (Type == kMXFP4 ? 136ull : 74ull)) *
+        (Type == kIQ3_XXS ? 98ull
+                          : (Type == kMXFP4 ? 136ull
+                                            : ((Type == kQ4_0 || Type == kQ4_K) ? 144ull : 74ull))) *
         std::uint64_t(gz);
     const std::uint64_t out_bytes = std::uint64_t(max_count) * std::uint64_t(rows) * 4ull;
     const char* kname = GeGLU ? "grouped_moe_gate_up_geglu_i8_tiled_kernel"
                               : "grouped_moe_gate_up_silu_i8_tiled_kernel";
     constexpr std::size_t kStaticSmem =
         std::size_t(2 * 16 * 272) + std::size_t(2 * 16 * 17) * sizeof(float) +
+        std::size_t(Type == kQ4_K ? 2 * 16 * 17 : 1) * sizeof(float) +
         std::size_t(NT * 272) + std::size_t(NT * 9) * sizeof(float) +
+        std::size_t(Type == kQ4_K ? NT * 9 : 1) * sizeof(std::int32_t) +
         std::size_t(Type == kIQ2_XS ? 512 : 1) * sizeof(std::uint64_t) +
         std::size_t(Type == kIQ3_XXS ? 256 : 1) * sizeof(std::uint32_t) +
         std::size_t(Type == kIQ3_XXS ? 128 : 1) * sizeof(std::uint8_t) +
@@ -16687,8 +17027,8 @@ void launch_grouped_gate_up_tiled_i8(
         kname, gx, gy, gz, 256, 1, 1, static_cast<unsigned>(kStaticSmem), wbytes, out_bytes);
     grouped_gate_up_geglu_i8_tiled_kernel<Type, NT, LoopTiles, GeGLU>
         <<<dim3(gx, gy, gz), 256, 0, stream>>>(
-            wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, x_tokens, x_row_ids,
-            out_stride, out, ts.slot, ts.block_end);
+            wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens,
+            x_row_ids, out_stride, out, ts.slot, ts.block_end);
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
@@ -16697,18 +17037,19 @@ template <std::uint32_t Type, int NT, bool LoopTiles = false>
 void launch_grouped_gate_up_geglu_tiled_i8(
     const std::uint8_t* const* wg, const std::uint8_t* const* wu, const int* counts,
     const int* slot_offsets, int n_experts, int rows, int k, const std::int8_t* xq,
-    const float* sx, int x_tokens, int max_count, const int* x_row_ids, int out_stride,
-    float* out, hipStream_t stream) {
+    const float* sx, const std::int32_t* sumq, int x_tokens, int max_count,
+    const int* x_row_ids, int out_stride, float* out, hipStream_t stream) {
     launch_grouped_gate_up_tiled_i8<Type, NT, true, LoopTiles>(
-        wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, x_tokens, max_count,
+        wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count,
         x_row_ids, out_stride, out, stream);
 }
 
 template <std::uint32_t Type, int NT, bool LoopTiles = false>
 void launch_grouped_down_tiled_i8(const std::uint8_t* const* w, const int* counts,
                                   const int* slot_offsets, int n_experts, int rows, int k,
-                                  const std::int8_t* xq, const float* sx, int max_count,
-                                  float* out, int out_stride, hipStream_t stream) {
+                                  const std::int8_t* xq, const float* sx,
+                                  const std::int32_t* sumq, int max_count, float* out,
+                                  int out_stride, hipStream_t stream) {
     const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
     const unsigned gy = static_cast<unsigned>(std::max(1, n_experts));
     const unsigned gz = static_cast<unsigned>((max_count + NT - 1) / NT);
@@ -16720,13 +17061,15 @@ void launch_grouped_down_tiled_i8(const std::uint8_t* const* w, const int* count
     constexpr std::size_t kStaticSmem =
         std::size_t(64 * 272) + std::size_t(NT * 272) +
         std::size_t(64 * (Type == kQ6_K ? 16 : 9)) * sizeof(float) +
-        std::size_t(NT * 9) * sizeof(float);
+        std::size_t(Type == kQ4_K ? 64 * 9 : 1) * sizeof(float) +
+        std::size_t(NT * 9) * sizeof(float) +
+        std::size_t(Type == kQ4_K ? NT * 9 : 1) * sizeof(std::int32_t);
     auto ts = ::rocminfer::detail::trace_begin_kernel(
         "grouped_moe_down_i8_tiled_kernel", gx, gy, gz, 256, 1, 1,
         static_cast<unsigned>(kStaticSmem), wbytes, out_bytes);
     grouped_down_i8_tiled_kernel<Type, NT, LoopTiles><<<dim3(gx, gy, gz), 256, 0, stream>>>(
-        w, counts, slot_offsets, n_experts, rows, k, xq, sx, max_count, out, out_stride,
-        ts.slot, ts.block_end);
+        w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out,
+        out_stride, ts.slot, ts.block_end);
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
 }
@@ -16743,23 +17086,22 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
         return false;
     const auto* wg = reinterpret_cast<const std::uint8_t* const*>(gate_ptrs);
     const auto* wu = reinterpret_cast<const std::uint8_t* const*>(up_ptrs);
-    if ((type == kIQ2_XS || type == kIQ3_XXS || type == kMXFP4) && (k & 255) == 0 &&
-        max_count > 8 && std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr) {
-        const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
-        const int nt = nt_env ? std::atoi(nt_env)
-                              : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : 48));
+    const auto& denv = ops_dispatch_env();
+    if ((type == kIQ2_XS || type == kIQ3_XXS || type == kMXFP4 || type == kQ4_0 ||
+         type == kQ4_K) &&
+        (k & 255) == 0 && max_count > 8 && !denv.no_tiled_moe) {
+        const int nt = denv.moe_nt_set
+                           ? denv.moe_nt
+                           : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : (max_count <= 48 ? 48 : 64)));
         auto go = [&](auto type_tag) {
             constexpr std::uint32_t Type = decltype(type_tag)::value;
             auto dispatch_nt = [&](auto nt_tag) {
                 constexpr int N = decltype(nt_tag)::value;
-                // LoopTiles=true: a fixed grid (gz from max_count=48) must still cover every
-                // route tile when an expert receives more than NT routes. With LoopTiles=false
-                // the kernel stopped after its first tile and silently dropped routes > 48
-                // (FULL_CODE_REVIEW C3 / O-05). Template order is
-                // <Type, NT, GeGLU, LoopTiles>.
+                // LoopTiles=true: a fixed grid (gz from max_count=48/64) must still cover every
+                // route tile when an expert receives more than NT routes.
                 launch_grouped_gate_up_tiled_i8<Type, N, false, true>(
-                    wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, x_tokens,
-                    max_count, x_row_ids, out_stride, out, stream);
+                    wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq,
+                    x_tokens, max_count, x_row_ids, out_stride, out, stream);
             };
             if (nt <= 16) dispatch_nt(std::integral_constant<int, 16>{});
             else if (nt <= 32) dispatch_nt(std::integral_constant<int, 32>{});
@@ -16770,12 +17112,17 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
             go(std::integral_constant<std::uint32_t, kIQ3_XXS>{});
         else if (type == kMXFP4)
             go(std::integral_constant<std::uint32_t, kMXFP4>{});
+        else if (type == kQ4_0)
+            go(std::integral_constant<std::uint32_t, kQ4_0>{});
+        else if (type == kQ4_K)
+            go(std::integral_constant<std::uint32_t, kQ4_K>{});
         else
             go(std::integral_constant<std::uint32_t, kIQ2_XS>{});
         return true;
     }
     switch (type) {
     case kQ8_0: launch_grouped_gate_up_i8<kQ8_0>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kQ4_0: launch_grouped_gate_up_i8<kQ4_0>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ4_K: launch_grouped_gate_up_i8<kQ4_K>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ4_K_NATIVE: launch_grouped_gate_up_i8<kQ4_K_NATIVE>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ5_K: launch_grouped_gate_up_i8<kQ5_K>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
@@ -16801,23 +17148,24 @@ bool grouped_moe_gate_up_geglu_i8_f32(std::uint32_t type, const void* const* gat
         return false;
     const auto* wg = reinterpret_cast<const std::uint8_t* const*>(gate_ptrs);
     const auto* wu = reinterpret_cast<const std::uint8_t* const*>(up_ptrs);
-    if ((type == kIQ2_XS || type == kIQ3_XXS) && (k & 255) == 0 && max_count > 8 &&
-        std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr) {
-        const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
-        const int nt = nt_env ? std::atoi(nt_env)
-                              : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : 48));
+    const auto& denv = ops_dispatch_env();
+    if ((type == kIQ2_XS || type == kIQ3_XXS || type == kQ4_0 || type == kQ4_K) &&
+        (k & 255) == 0 && max_count > 8 && !denv.no_tiled_moe) {
+        const int nt = denv.moe_nt_set
+                           ? denv.moe_nt
+                           : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : (max_count <= 48 ? 48 : 64)));
         auto dispatch = [&](auto type_tag) {
             constexpr std::uint32_t Type = decltype(type_tag)::value;
             auto go = [&](auto nt_tag) {
                 constexpr int NT = decltype(nt_tag)::value;
                 if (loop_tiles)
                     launch_grouped_gate_up_geglu_tiled_i8<Type, NT, true>(
-                        wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, x_tokens,
-                        max_count, x_row_ids, out_stride, out, stream);
+                        wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq,
+                        x_tokens, max_count, x_row_ids, out_stride, out, stream);
                 else
                     launch_grouped_gate_up_geglu_tiled_i8<Type, NT, false>(
-                        wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, x_tokens,
-                        max_count, x_row_ids, out_stride, out, stream);
+                        wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq,
+                        x_tokens, max_count, x_row_ids, out_stride, out, stream);
             };
             if (nt <= 16) go(std::integral_constant<int, 16>{});
             else if (nt <= 32) go(std::integral_constant<int, 32>{});
@@ -16826,12 +17174,17 @@ bool grouped_moe_gate_up_geglu_i8_f32(std::uint32_t type, const void* const* gat
         };
         if (type == kIQ3_XXS)
             dispatch(std::integral_constant<std::uint32_t, kIQ3_XXS>{});
+        else if (type == kQ4_0)
+            dispatch(std::integral_constant<std::uint32_t, kQ4_0>{});
+        else if (type == kQ4_K)
+            dispatch(std::integral_constant<std::uint32_t, kQ4_K>{});
         else
             dispatch(std::integral_constant<std::uint32_t, kIQ2_XS>{});
         return true;
     }
     switch (type) {
     case kQ8_0: launch_grouped_gate_up_i8<kQ8_0, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kQ4_0: launch_grouped_gate_up_i8<kQ4_0, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ4_K: launch_grouped_gate_up_i8<kQ4_K, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ5_K: launch_grouped_gate_up_i8<kQ5_K, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kQ6_K: launch_grouped_gate_up_i8<kQ6_K, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
@@ -16852,26 +17205,27 @@ bool grouped_moe_down_i8_f32(std::uint32_t type, const void* const* w_ptrs, cons
     if (n_experts <= 0 || rows <= 0 || k <= 0 || max_count <= 0 || (k & 31) != 0)
         return false;
     const auto* w = reinterpret_cast<const std::uint8_t* const*>(w_ptrs);
+    const auto& denv = ops_dispatch_env();
     const bool tiled_ok =
-        std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") == nullptr && max_count > 8 &&
-        (type == kIQ4_NL || type == kMXFP4 ||
-         (type == kQ6_K && (k & 255) == 0));
+        !denv.no_tiled_moe && max_count > 8 &&
+        (type == kIQ4_NL || type == kMXFP4 || type == kQ4_0 ||
+         ((type == kQ6_K || type == kQ4_K) && (k & 255) == 0));
     if (tiled_ok) {
-        const char* nt_env = std::getenv("ROCMINFER_RDNA2_MOE_NT");
-        const int nt = nt_env ? std::atoi(nt_env)
-                              : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : 48));
+        const int nt = denv.moe_nt_set
+                           ? denv.moe_nt
+                           : (max_count <= 16 ? 16 : (max_count <= 32 ? 32 : (max_count <= 48 ? 48 : 64)));
         auto go_type = [&](auto type_tag) {
             constexpr std::uint32_t Type = decltype(type_tag)::value;
             auto go = [&](auto nt_tag) {
                 constexpr int NT = decltype(nt_tag)::value;
                 if (loop_tiles)
                     launch_grouped_down_tiled_i8<Type, NT, true>(
-                        w, counts, slot_offsets, n_experts, rows, k, xq, sx, max_count,
-                        out, out_stride, stream);
+                        w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq,
+                        max_count, out, out_stride, stream);
                 else
                     launch_grouped_down_tiled_i8<Type, NT, false>(
-                        w, counts, slot_offsets, n_experts, rows, k, xq, sx, max_count,
-                        out, out_stride, stream);
+                        w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq,
+                        max_count, out, out_stride, stream);
             };
             if (nt <= 16) go(std::integral_constant<int, 16>{});
             else if (nt <= 32) go(std::integral_constant<int, 32>{});
@@ -16882,12 +17236,17 @@ bool grouped_moe_down_i8_f32(std::uint32_t type, const void* const* w_ptrs, cons
             go_type(std::integral_constant<std::uint32_t, kMXFP4>{});
         else if (type == kQ6_K)
             go_type(std::integral_constant<std::uint32_t, kQ6_K>{});
+        else if (type == kQ4_0)
+            go_type(std::integral_constant<std::uint32_t, kQ4_0>{});
+        else if (type == kQ4_K)
+            go_type(std::integral_constant<std::uint32_t, kQ4_K>{});
         else
             go_type(std::integral_constant<std::uint32_t, kIQ4_NL>{});
         return true;
     }
     switch (type) {
     case kQ8_0: launch_grouped_down_i8<kQ8_0>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
+    case kQ4_0: launch_grouped_down_i8<kQ4_0>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kQ4_K: launch_grouped_down_i8<kQ4_K>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kQ4_K_NATIVE: launch_grouped_down_i8<kQ4_K_NATIVE>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kQ5_K: launch_grouped_down_i8<kQ5_K>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
@@ -16914,6 +17273,7 @@ bool grouped_moe_gate_up_silu_i8_x2_f32(
     const auto* wu = reinterpret_cast<const std::uint8_t* const*>(up_ptrs);
     switch (type) {
     case kQ8_0: launch_grouped_gate_up_i8<kQ8_0>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kQ4_0: launch_grouped_gate_up_i8<kQ4_0>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kQ4_K: launch_grouped_gate_up_i8<kQ4_K>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kQ5_K: launch_grouped_gate_up_i8<kQ5_K>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kQ6_K: launch_grouped_gate_up_i8<kQ6_K>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
@@ -16939,6 +17299,7 @@ bool grouped_moe_gate_up_geglu_i8_x2_f32(
     const auto* wu = reinterpret_cast<const std::uint8_t* const*>(up_ptrs);
     switch (type) {
     case kQ8_0: launch_grouped_gate_up_i8<kQ8_0, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kQ4_0: launch_grouped_gate_up_i8<kQ4_0, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kQ4_K: launch_grouped_gate_up_i8<kQ4_K, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kQ5_K: launch_grouped_gate_up_i8<kQ5_K, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kQ6_K: launch_grouped_gate_up_i8<kQ6_K, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
@@ -16962,6 +17323,7 @@ bool grouped_moe_down_i8_x2_f32(
     const auto* w = reinterpret_cast<const std::uint8_t* const*>(w_ptrs);
     switch (type) {
     case kQ8_0: launch_grouped_down_i8<kQ8_0>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
+    case kQ4_0: launch_grouped_down_i8<kQ4_0>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     case kQ4_K: launch_grouped_down_i8<kQ4_K>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     case kQ5_K: launch_grouped_down_i8<kQ5_K>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     case kQ6_K: launch_grouped_down_i8<kQ6_K>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
@@ -17873,7 +18235,8 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
     if (score_scale <= 0.0f) score_scale = 1.0f / sqrtf(float(head_dim));
     // Adaptive Phase 0 / deep-review Phase 5: dispatch observability for attention.
     // ROCMINFER_RDNA2_DISPATCH_LOG=1.
-    if (std::getenv("ROCMINFER_RDNA2_DISPATCH_LOG") != nullptr)
+    const auto& denv = ops_dispatch_env();
+    if (denv.dispatch_log)
         std::fprintf(stderr,
                      "[dispatch] attn tokens=%d pos0=%d q_heads=%d kv_heads=%d hd=%d non_causal=%d split=%d\n",
                      tokens, pos0, q_heads, kv_heads, head_dim, int(non_causal),
@@ -17932,8 +18295,8 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
     }
     if (tokens >= 8 && (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) &&
         kv_heads > 0 && q_heads % kv_heads == 0 &&
-        std::getenv("ROCMINFER_RDNA2_NO_TILE_ATTN") == nullptr &&
-        std::getenv("ROCMINFER_RDNA2_NO_FLASH_ATTN") == nullptr) {
+        !denv.no_tile_attn &&
+        !denv.no_flash_attn) {
         const int q_per_kv = q_heads / kv_heads;
         // The kernel has 8 warps x NQ query vectors (NQ = 4 for D <= 256, 2 for D = 512),
         // so it can serve any q_per_kv that leaves bq = (8 * NQ) / q_per_kv >= 1.
@@ -17967,12 +18330,12 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
         }
     }
     if (tokens >= 8 && head_dim <= 512 && (head_dim & 3) == 0 && kv_heads > 0 &&
-        q_heads % kv_heads == 0 && std::getenv("ROCMINFER_RDNA2_NO_TILE_ATTN") == nullptr) {
+        q_heads % kv_heads == 0 && !denv.no_tile_attn) {
         const int q_per_kv = q_heads / kv_heads;
-        const char* tmode = std::getenv("ROCMINFER_RDNA2_TILE_ATTN_MODE");
-        const bool mode_ok = tmode == nullptr || !*tmode ||
-                             (tmode[0] == 's' && head_dim <= 256) ||
-                             (tmode[0] == 'f' && head_dim > 256);
+        const char tm = denv.tile_attn_mode;
+        const bool mode_ok = tm == 0 ||
+                             (tm == 's' && head_dim <= 256) ||
+                             (tm == 'f' && head_dim > 256);
         if (q_per_kv >= 1 && q_per_kv <= 8 && mode_ok) {
             const int bq = 1;
             const int warps = bq * q_per_kv;
@@ -18000,7 +18363,7 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
     // ── WIRED: ROCMINFER_RDNA2_ATTN_DOT2=1 ──────────────────────────────
     // V_DOT2_F32_F16 (__builtin_amdgcn_fdot2) attention path. 2× QK throughput
     // vs FP32 FMA. Routes to attention_gqa_bf16_dot2_kernel before the default.
-    if (std::getenv("ROCMINFER_RDNA2_ATTN_DOT2") != nullptr &&
+    if (denv.attn_dot2 &&
         (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
         tokens <= 8) {
         if (head_dim == 128)
@@ -18020,7 +18383,7 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
     // ── WIRED: ROCMINFER_RDNA2_ATTN_DOUBLEBUF=1 ────────────────────────
     // Async double-buffered attention: compute chunk N while loading chunk N+1.
     // Hides global memory latency for long contexts.
-    if (std::getenv("ROCMINFER_RDNA2_ATTN_DOUBLEBUF") != nullptr &&
+    if (denv.attn_doublebuf &&
         head_dim == 128 && tokens <= 8 && pos0 > 1024) {
         launch_attention_gqa_async_doublebuf(q, k_cache, v_cache, tokens, pos0,
             max_context, q_heads, kv_heads, out, score_scale, window,
@@ -18051,7 +18414,7 @@ void attention_gqa_f32(const float* q, const std::uint16_t* k_cache,
         attention_gqa_kernel<<<grid, 128, smem, stream>>>(
             q, k_cache, v_cache, tokens, pos0, max_context, q_heads, kv_heads, head_dim, out,
             score_scale, window, cache_rows, ts.slot, ts.block_end, nullptr, non_causal,
-            std::getenv("ROCMINFER_RDNA2_SPARSE_ATTN") != nullptr);
+            denv.sparse_attn);
     }
     ::rocminfer::detail::trace_end_kernel();
     ROCMINFER_HIP_CHECK(hipGetLastError());
@@ -20341,8 +20704,8 @@ void mla_absorb_q4k(const void* kv_b_dev, int tokens, int heads, int nope_dim, i
                     int rope_dim, const float* q_proj, int q_row_stride, int head_dim_q,
                     float* q_cat, hipStream_t stream) {
     if (tokens <= 0) return;
-    const char* nt_env = std::getenv("ROCMINFER_RDNA2_MLA_ABSORB_NT");
-    int nt = nt_env ? std::atoi(nt_env) : 4;
+    const auto& denv = ops_dispatch_env();
+    int nt = denv.mla_absorb_nt_set ? denv.mla_absorb_nt : 4;
     if (nt != 1 && nt != 4 && nt != 8) nt = 4;
     if (nt == 8 && tokens < 8) nt = tokens >= 4 ? 4 : 1;
     if (nt == 4 && tokens < 4) nt = 1;
@@ -20425,16 +20788,14 @@ void mla_attention_f32(const float* q_cat, const std::uint16_t* k_cache, int tok
     // Head-shared MLA removes the per-head re-read of the same latent KV rows. It is enabled
     // for prefill by default; decode keeps the 4-warp position-split kernel for parallelism
     // unless ROCMINFER_RDNA2_MLA_SHARE=1 forces the shared variant.
-    const char* share_env = std::getenv("ROCMINFER_RDNA2_MLA_SHARE");
-    const bool force_off = share_env != nullptr && std::strcmp(share_env, "0") == 0;
-    const bool force_decode_shared =
-        share_env != nullptr && std::strcmp(share_env, "decode") == 0;
+    const auto& denv = ops_dispatch_env();
+    const bool force_off = denv.mla_share_set && denv.mla_share_off;
+    const bool force_decode_shared = denv.mla_share_set && denv.mla_share_decode;
     const bool use_shared =
-        !force_off && !force_decode_shared && (share_env != nullptr || tokens >= 8);
+        !force_off && !force_decode_shared && (denv.mla_share_set || tokens >= 8);
     if (use_shared && heads > 0 && qk_dim > 0 && v_dim > 0 && qk_dim <= 576 &&
         v_dim <= 512) {
-        const char* heads_env = std::getenv("ROCMINFER_RDNA2_MLA_HEADS");
-        const int want_heads = heads_env ? std::atoi(heads_env) : 8;
+        const int want_heads = denv.mla_heads_set ? denv.mla_heads : 8;
         const int hpb = want_heads <= 4 ? 4 : 8;
         const int groups = (heads + hpb - 1) / hpb;
         const int blocks = tokens * groups;
@@ -20467,24 +20828,21 @@ void mla_attention_f32(const float* q_cat, const std::uint16_t* k_cache, int tok
         ROCMINFER_HIP_CHECK(hipGetLastError());
         return;
     }
-    const char* decode_env = std::getenv("ROCMINFER_RDNA2_MLA_DECODE_SHARE");
     const bool decode_shared_allowed =
-        !force_off && (decode_env != nullptr ? std::strcmp(decode_env, "0") != 0 : true);
+        !force_off && (denv.mla_decode_share_set ? denv.mla_decode_share_on : true);
     if (!use_shared &&
         (force_decode_shared || (tokens < 8 && decode_shared_allowed)) && heads > 0 &&
         qk_dim > 0 && v_dim > 0 && qk_dim <= 576 && v_dim <= 512) {
-        const char* dh_env = std::getenv("ROCMINFER_RDNA2_MLA_DECODE_HEADS");
-        const int want_dh = dh_env ? std::atoi(dh_env) : 4;
+        const int want_dh = denv.mla_decode_heads_set ? denv.mla_decode_heads : 4;
         const int hpb = want_dh <= 2 ? 2 : 4;
         const int groups = (heads + hpb - 1) / hpb;
         // Split-KV: decode has only tokens * groups blocks (4 for DeepSeek-V2-Lite), far
         // below the 40-CU grid. Split the 4-position iterations across `chunks` blocks and
         // merge deterministically. Keep at least two iterations per block so the extra
         // launches do not cost more than the parallelism they add.
-        const char* split_env = std::getenv("ROCMINFER_RDNA2_MLA_DECODE_SPLIT");
         int chunks = 1;
         if (split_state != nullptr && split_chunks > 1) {
-            const int env_want = split_env ? std::atoi(split_env) : split_chunks;
+            const int env_want = denv.mla_decode_split_set ? denv.mla_decode_split : split_chunks;
             const int want = std::min(env_want, split_chunks);
             const int max_iters = ((pos0 + tokens - 1) + 4) / 4;
             if (want > 1 && max_iters >= 4)

@@ -15,13 +15,21 @@
 #if defined(_WIN32)
 static void set_env(const char* n, const char* v) {
     if (_putenv_s(n, v) != 0) throw std::runtime_error("_putenv_s failed");
+    rocminfer::ops::ggml::refresh_dispatch_env();
 }
 static void clear_env(const char* n) {
     if (_putenv_s(n, "") != 0) throw std::runtime_error("_putenv_s failed");
+    rocminfer::ops::ggml::refresh_dispatch_env();
 }
 #else
-static void set_env(const char* n, const char* v) { setenv(n, v, 1); }
-static void clear_env(const char* n) { unsetenv(n); }
+static void set_env(const char* n, const char* v) {
+    setenv(n, v, 1);
+    rocminfer::ops::ggml::refresh_dispatch_env();
+}
+static void clear_env(const char* n) {
+    unsetenv(n);
+    rocminfer::ops::ggml::refresh_dispatch_env();
+}
 #endif
 
 static bool run_shape(int rows, int k, int tokens) {

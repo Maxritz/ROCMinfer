@@ -23,7 +23,10 @@ namespace rocminfer {
 /// chunk 1024 median 108.9 tok/s prefill / 22.68 decode; chunk 2048 median 137.8 /
 /// 21.26; chunk 4096 median 129.1 / 21.08; all produced the same greedy IDs.
 inline int default_prefill_chunk(families::FamilyKind family) {
-    return family == families::FamilyKind::qwen4exp ? 2048 : 1024;
+    return (family == families::FamilyKind::qwen4exp ||
+            family == families::FamilyKind::qwen35moe)
+               ? 2048
+               : 1024;
 }
 
 /// Inputs used to select kernels once per runtime instance.
@@ -73,14 +76,15 @@ struct KernelPolicy {
     //    53.9->35.7 ms down with LDS-tiled MXFP4 A8. Opt out with
     //    ROCMINFER_RDNA2_NO_DENSE_A8 or ROCMINFER_RDNA2_NO_MOE_I8.
     // Other families and MoE A8 remain opt-in until their own parity evidence exists.
-    const bool dense_q8_default =
-        in.family == families::FamilyKind::dense && in.dense_q8_only;
+    const bool dense_family_default = in.family == families::FamilyKind::dense;
     const bool dense_q35_default = in.family == families::FamilyKind::qwen35;
     const bool dense_q35moe_default = in.family == families::FamilyKind::qwen35moe;
     const bool dense_ds2_default = in.family == families::FamilyKind::deepseek2;
+    const bool dense_gemma4_default = in.family == families::FamilyKind::gemma4;
     p.dense_a8_dot4 = !in.env_no_dense_a8 &&
-                       (dot4_opt_in || dense_q8_default || dense_q35_default ||
-                        dense_q35moe_default || dense_ds2_default);
+                       (dot4_opt_in || dense_family_default || dense_q35_default ||
+                        dense_q35moe_default || dense_ds2_default ||
+                        dense_gemma4_default);
 
     const bool moe_i8_family =
         !in.env_no_moe_i8 &&
@@ -88,11 +92,12 @@ struct KernelPolicy {
          in.env_moe_a8);
     p.moe_a8_dot4 = (p.dense_a8_dot4 || in.env_moe_a8) && !in.env_no_dense_a8 &&
                      moe_i8_family;
-    // Only qwen35moe/other MoE families are affected by the MoE flag; for qwen35 dense it
-    // is unused. Keep MoE A8 opt-in when the dense default (not the user) enabled A8,
-    // except qwen35moe where the family default enables both.
+    // Keep MoE A8 opt-in when the dense default (not the user) enabled A8, except
+    // families with parity-verified tiled INT8 grouped MoE kernels (qwen35moe, deepseek2).
+    // gemma4 keeps FP32 MoE by default so greedy IDs match baseline (a8_x2 has no tiled path).
+    const bool moe_i8_default = dense_q35moe_default || dense_ds2_default;
     if (!dot4_opt_in && !in.env_moe_a8 && in.family != families::FamilyKind::dense &&
-        !dense_q35moe_default)
+        !moe_i8_default)
         p.moe_a8_dot4 = false;
 
     p.a8_x2 = in.env_a8_x2 ||
@@ -102,10 +107,12 @@ struct KernelPolicy {
     p.q8_tiled = true; // Q8_0 tiled dispatch gate is enforced in matmul_i8_tiled_dense_f32
 
     const char* default_route =
-        dense_q8_default ? "a8-dot4-q8-family"
+        (dense_family_default && in.dense_q8_only) ? "a8-dot4-q8-family"
+         : dense_family_default ? "a8-dot4-dense-family"
          : dense_q35_default ? "a8-dot4-q35-family"
          : dense_q35moe_default ? "a8-dot4-q35moe-family"
          : dense_ds2_default ? "a8-dot4-ds2-family"
+         : dense_gemma4_default ? "a8-dot4-gemma4-family"
          : "a8-dot4";
     p.dense_route = p.dense_a8_dot4 ? (dot4_opt_in ? "a8-dot4" : default_route)
                                       : "a16-fp32";

@@ -195,6 +195,7 @@ endif()
 # Optional ROCm math backends, linked only when the option is on so the default
 # build stays self-contained and every dependency is explicit.
 if(ROCMINFER_USE_ROCBLAS)
+  target_link_directories(rocminfer_core PUBLIC "${ROCM_PATH}/lib")
   target_link_libraries(rocminfer_core PUBLIC rocblas)
   target_compile_definitions(rocminfer_core PUBLIC ROCMINFER_HAS_ROCBLAS=1)
 endif()

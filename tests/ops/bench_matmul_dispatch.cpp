@@ -15,6 +15,7 @@
 // the diagnostic exit nonzero. This is not a CTest target.
 #include "core/device.h"
 #include "core/hip_check.h"
+#include "ops/ggml_host.h"
 #include "ops/ggml_kernels.h"
 #include "ops/types.h"
 
@@ -60,6 +61,7 @@ void set_env(const char* name, const char* value) {
     if (value) setenv(name, value, 1);
     else unsetenv(name);
 #endif
+    rocminfer::ops::ggml::refresh_dispatch_env();
 }
 
 std::vector<std::uint8_t> make_weights(std::uint32_t type, int rows, int k) {
@@ -77,33 +79,35 @@ std::vector<std::uint8_t> make_weights(std::uint32_t type, int rows, int k) {
         for (std::size_t i = 0; i < std::size_t(rows) * std::size_t(k); ++i) f[i] = fdist(rng);
         return w;
     }
-    const std::uint16_t one = 0x3c00u;
-    const std::uint16_t small = 0x3400u;
+    // Use realistic LLM-magnitude block scales so FP16-operand tiles are tested in
+    // their actual operating range (d=1.0 with uniform 0..255 bytes creates weights ~945).
+    const std::uint16_t d_scale = 0x2c00u;   // 1/16 = 0.0625
+    const std::uint16_t d_small = 0x2400u;   // 1/64 = 0.015625
     for (int r = 0; r < rows; ++r) {
         for (std::size_t b = 0; b < blocks_per_row; ++b) {
             std::uint8_t* blk = w.data() + (std::size_t(r) * blocks_per_row + b) * info->block_bytes;
             if (type == kQ4_0 || type == kQ5_0 || type == kQ8_0 || type == kIQ4_NL) {
-                std::memcpy(blk, &one, 2);
+                std::memcpy(blk, &d_scale, 2);
             } else if (type == kQ4_1 || type == kQ5_1) {
-                std::memcpy(blk, &one, 2);
-                std::memcpy(blk + 2, &small, 2);
+                std::memcpy(blk, &d_scale, 2);
+                std::memcpy(blk + 2, &d_small, 2);
             } else if (type == kMXFP4) {
                 blk[0] = static_cast<std::uint8_t>(120 + int((r + int(b)) % 5));
             } else if (type == kQ4_K || type == kQ5_K) {
-                std::memcpy(blk, &one, 2);
-                std::memcpy(blk + 2, &small, 2);
+                std::memcpy(blk, &d_scale, 2);
+                std::memcpy(blk + 2, &d_small, 2);
             } else if (type == kQ6_K) {
-                std::memcpy(blk + 208, &one, 2);
+                std::memcpy(blk + 208, &d_scale, 2);
             } else if (type == kQ2_K) {
-                std::memcpy(blk + 80, &one, 2);
-                std::memcpy(blk + 82, &small, 2);
+                std::memcpy(blk + 80, &d_scale, 2);
+                std::memcpy(blk + 82, &d_small, 2);
             } else if (type == kQ3_K) {
-                std::memcpy(blk + 108, &one, 2);
+                std::memcpy(blk + 108, &d_scale, 2);
             } else if (type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS ||
                        type == kIQ4_XS) {
-                std::memcpy(blk, &one, 2);
+                std::memcpy(blk, &d_scale, 2);
             } else if (type == kQ2_0) {
-                std::memcpy(blk, &one, 2);
+                std::memcpy(blk, &d_scale, 2);
             }
         }
     }
@@ -173,6 +177,45 @@ double peak_abs(const std::vector<float>& values) {
     return peak;
 }
 
+// Independent O1/O0 CPU reference matmul using stored-format dequantization + float64 accumulation.
+std::vector<float> cpu_ref_matmul_sample(std::uint32_t type,
+                                         const std::vector<std::uint8_t>& w,
+                                         int rows, int k,
+                                         const std::vector<float>& x, int tokens,
+                                         int row_step, int tok_step) {
+    const auto* info = ops::type_info(type);
+    const std::size_t row_bytes = std::size_t(k) / info->block_elems * info->block_bytes;
+    std::vector<float> out(std::size_t(tokens) * rows, 0.0f);
+    std::vector<float> wrow(static_cast<std::size_t>(k));
+    for (int r = 0; r < rows; r += row_step) {
+        const std::uint8_t* rp = w.data() + std::size_t(r) * row_bytes;
+        if (!ops::host::dequant_row_host(type, rp, k, wrow.data()))
+            throw std::runtime_error("dequant_row_host unsupported for type");
+        for (int t = 0; t < tokens; t += tok_step) {
+            const float* xp = x.data() + std::size_t(t) * k;
+            double acc = 0.0;
+            for (int i = 0; i < k; ++i)
+                acc += static_cast<double>(wrow[static_cast<std::size_t>(i)]) *
+                       static_cast<double>(xp[i]);
+            out[std::size_t(t) * rows + r] = static_cast<float>(acc);
+        }
+    }
+    return out;
+}
+
+double max_abs_diff_sampled(const std::vector<float>& ref, const std::vector<float>& cand,
+                            int rows, int tokens, int row_step, int tok_step) {
+    double d = 0.0;
+    for (int r = 0; r < rows; r += row_step) {
+        for (int t = 0; t < tokens; t += tok_step) {
+            const std::size_t idx = std::size_t(t) * rows + r;
+            if (!std::isfinite(ref[idx]) || !std::isfinite(cand[idx])) return INFINITY;
+            d = std::max(d, std::abs(double(ref[idx]) - double(cand[idx])));
+        }
+    }
+    return d;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -204,9 +247,10 @@ int main(int argc, char** argv) {
         {"32x128", "32x128", true},
     };
 
+    constexpr double kCeilingGBps = 384.0;
     Device device;
     auto stream = device.create_stream();
-    std::printf("type,rows,k,M,mode,ms,effective_GBps,max_abs_vs_default,status\n");
+    std::printf("type,rows,k,M,mode,ms,effective_GBps,efficiency_pct,max_abs_vs_cpu_o0,flags,status\n");
     int failures = 0;
     for (const auto& ty : types) {
         if (quick && ty.id != kMXFP4 && ty.id != kQ4_K && ty.id != kQ8_0) continue;
@@ -227,8 +271,15 @@ int main(int argc, char** argv) {
                 std::vector<float> x(std::size_t(m) * sh.k);
                 for (auto& v : x) v = fdist(rng);
 
-                std::vector<float> ref;
-                double ref_peak = 0.0;
+                // Sample O0 float64 reference across rows and tokens so verification is
+                // fast across large matrices while checking every route independently.
+                const int row_step = std::max(1, sh.rows / 32);
+                const int tok_step = std::max(1, m / 8);
+                std::vector<float> ref = cpu_ref_matmul_sample(
+                    ty.id, w, sh.rows, sh.k, x, m, row_step, tok_step);
+                const double ref_peak = peak_abs(ref);
+
+                double decode_ms = 0.0;
                 for (const auto& mode : modes) {
                     const bool is_block256 =
                         info->block_elems == 256;
@@ -244,30 +295,41 @@ int main(int argc, char** argv) {
                     std::vector<float> out;
                     const double ms_time = run_mode(ty.id, w, sh.rows, sh.k, x, m, mode, out,
                                                      device, *stream);
-                    double diff = 0.0;
-                    if (ref.empty()) {
-                        ref = out;
-                        ref_peak = peak_abs(ref);
-                    } else {
-                        diff = max_abs_diff(ref, out);
+                    if (std::strcmp(mode.name, "decode") == 0) decode_ms = ms_time;
+                    const double diff = max_abs_diff_sampled(ref, out, sh.rows, m, row_step, tok_step);
+                    // FP16-operand dot2 routes round activations/weights to FP16 (~5e-4 rel).
+                    // Use the same absolute+relative floor bound as test_matmul_oracles.
+                    const bool is_fp16_tile =
+                        std::strcmp(mode.name, "64x128") == 0 ||
+                        std::strcmp(mode.name, "default") == 0;
+                    const double rel_tol = is_fp16_tile ? 5e-3 : 1e-3;
+                    const double abs_tol = is_fp16_tile ? 5e-3 : 5e-4;
+                    const double tolerance = abs_tol + rel_tol * ref_peak;
+                    bool all_finite = true;
+                    for (float v : out) {
+                        if (!std::isfinite(v)) { all_finite = false; break; }
                     }
-                    const double tolerance = 1e-5 + 1e-5 * ref_peak;
-                    const bool within_tolerance = std::isfinite(diff) &&
+                    const bool within_tolerance = all_finite && std::isfinite(diff) &&
                         std::isfinite(ref_peak) && diff <= tolerance;
                     if (!within_tolerance) ++failures;
                     const std::uint64_t bytes =
                         weight_bytes + std::uint64_t(m) * sh.k * 4ull +
                         std::uint64_t(m) * sh.rows * 4ull;
                     const double gbps = ms_time > 0.0 ? double(bytes) / (ms_time * 1e6) : 0.0;
-                    const bool finite = std::isfinite(diff) && std::isfinite(ref_peak);
-                    std::printf("%-6s,%5d,%5d,%4d,%-7s,%.4f,%.2f,%.4g,%s\n", ty.name,
-                                sh.rows, sh.k, m, mode.name, ms_time, gbps, diff,
+                    const double eff_pct = 100.0 * gbps / kCeilingGBps;
+                    std::string flags;
+                    if (eff_pct < 40.0) flags += "LOW_EFFICIENCY";
+                    if (std::strcmp(mode.name, "decode") != 0 && decode_ms > 0.0 &&
+                        ms_time > decode_ms * 1.05) {
+                        if (!flags.empty()) flags += "|";
+                        flags += "SLOWER_THAN_DECODE";
+                    }
+                    if (flags.empty()) flags = "ok";
+                    std::printf("%-6s,%5d,%5d,%4d,%-7s,%.4f,%.2f,%.1f,%.4g,%s,%s\n", ty.name,
+                                sh.rows, sh.k, m, mode.name, ms_time, gbps, eff_pct, diff,
+                                flags.c_str(),
                                 within_tolerance ? "match" :
-                                    (finite ? "NUMERIC_MISMATCH" : "NONFINITE"));
-                }
-                if (!ref.empty()) {
-                    for (float v : ref)
-                        if (!std::isfinite(v)) ++failures;
+                                    (all_finite ? "NUMERIC_MISMATCH" : "NONFINITE"));
                 }
                 std::fflush(stdout);
             }

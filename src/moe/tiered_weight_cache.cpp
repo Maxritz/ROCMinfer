@@ -482,23 +482,35 @@ const void* TieredWeightCache::acquire(int layer, int expert) {
         !layer_active_[static_cast<std::size_t>(layer)] || expert < 0 ||
         expert >= store_.experts(layer))
         throw std::out_of_range("TieredWeightCache: expert out of range");
-    finish_pending_host_batch(layer);
-    const bool was_resident = residency_.is_resident(layer, expert);
-    const int slot = residency_.acquire(layer, expert);
-    if (slot < 0) return nullptr;
-    residency_.note_use(layer, expert, 1.0);
     const std::size_t li = static_cast<std::size_t>(layer);
+    const bool was_resident = residency_.is_resident(layer, expert);
     if (was_resident) {
+        const int slot = residency_.acquire(layer, expert);
+        if (slot < 0) return nullptr;
+        residency_.note_use(layer, expert, 1.0);
         ++stats_.vram_hits;
         const int hs = host_find(layer, expert);
         if (hs >= 0) host_stamp_[li][static_cast<std::size_t>(hs)] = ++clock_;
         debug_verify_vram_slot(layer, expert, slot);
         return vram_slot_ptr(layer, slot);
     }
+    const int slot = residency_.acquire(layer, expert);
+    if (slot < 0) return nullptr;
+    residency_.note_use(layer, expert, 1.0);
     ++stats_.vram_misses;
     ++layer_vram_version_[li];
 
-    const int hs = host_find(layer, expert);
+    int hs = host_find(layer, expert);
+    if (hs < 0 && li < pending_host_batches_.size() && pending_host_batches_[li]) {
+        const auto& pending_experts = pending_host_batches_[li]->experts;
+        for (int pe : pending_experts) {
+            if (pe == expert) {
+                finish_pending_host_batch(layer);
+                hs = host_find(layer, expert);
+                break;
+            }
+        }
+    }
     if (hs >= 0) {
         ++stats_.host_hits;
         const std::size_t si = static_cast<std::size_t>(hs);

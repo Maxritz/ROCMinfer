@@ -63,10 +63,27 @@ int main() {
         KernelPolicyInputs in;
         in.family = FamilyKind::deepseek2;
         const KernelPolicy p = select_kernel_policy(in);
-        expect(p.dense_a8_dot4 && !p.moe_a8_dot4,
-               "deepseek2 dense defaults to A8 while MoE stays A16");
+        expect(p.dense_a8_dot4 && p.moe_a8_dot4,
+               "deepseek2 defaults to dense A8 and tiled MoE A8");
         expect(std::string(p.dense_route) == "a8-dot4-ds2-family",
                "deepseek2 route label");
+        in.env_no_moe_i8 = true;
+        const KernelPolicy p_nomoe = select_kernel_policy(in);
+        expect(p_nomoe.dense_a8_dot4 && !p_nomoe.moe_a8_dot4,
+               "deepseek2 NO_MOE_I8 disables MoE A8 while keeping dense A8");
+    }
+    {
+        KernelPolicyInputs in;
+        in.family = FamilyKind::gemma4;
+        const KernelPolicy p = select_kernel_policy(in);
+        expect(p.dense_a8_dot4 && !p.moe_a8_dot4,
+               "gemma4 defaults to dense A8 with FP32 MoE");
+        expect(std::string(p.dense_route) == "a8-dot4-gemma4-family",
+               "gemma4 route label");
+        in.env_no_dense_a8 = true;
+        const KernelPolicy p_no = select_kernel_policy(in);
+        expect(!p_no.dense_a8_dot4 && !p_no.moe_a8_dot4,
+               "gemma4 NO_DENSE_A8 disables dense and MoE A8");
     }
     {
         KernelPolicyInputs in;

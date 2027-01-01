@@ -72,6 +72,7 @@ void set_env(const char* n, const char* v) {
     if (v == nullptr) unsetenv(n);
     else setenv(n, v, 1);
 #endif
+    rocminfer::ops::ggml::refresh_dispatch_env();
 }
 void clear_env(const char* n) {
 #if defined(_WIN32)
@@ -79,6 +80,7 @@ void clear_env(const char* n) {
 #else
     unsetenv(n);
 #endif
+    rocminfer::ops::ggml::refresh_dispatch_env();
 }
 
 float bits_to_f32(std::uint32_t u) {
@@ -907,7 +909,8 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens,
     // Mirrors launch_matmul_type's shared small-M guard for block-32/block-256 types.
     const bool small_m_decode =
         !is_dense_type && tile_mode == nullptr && !forced_mxfp4_f16 &&
-        (tokens <= 16 || (tokens <= 32 && rows <= 1024));
+        (tokens <= 16 || (tokens <= 32 && rows <= 1024) ||
+         (tokens <= 64 && rows <= 512));
     bool block32_f16 = false;
     if (be == 32 && tokens >= 9 && (k & 127) == 0 && !no_f16_dot2 && !small_m_decode) {
         if (force_f16_tile) {
@@ -1078,7 +1081,8 @@ bool run_native_q4k_case(int rows, int k, int tokens) {
 
     std::vector<float> ref(std::size_t(tokens) * rows, 0.0f);
     std::vector<float> wblock(256);
-    const bool small_m_decode = tokens <= 16 || (tokens <= 32 && rows <= 1024);
+    const bool small_m_decode =
+        tokens <= 16 || (tokens <= 32 && rows <= 1024) || (tokens <= 64 && rows <= 512);
     const bool f16_operands = tokens >= 9 && !small_m_decode &&
                                std::getenv("ROCMINFER_RDNA2_NO_F16_DOT2") == nullptr;
     for (int r = 0; r < rows; ++r) {

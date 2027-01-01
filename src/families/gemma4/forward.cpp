@@ -3,7 +3,7 @@
 namespace rocminfer {
 
 void GenericRuntime::Impl::init_gemma4() {
-        chunk_capacity = std::max(1, std::min(chunk_capacity, 1024));
+        chunk_capacity = std::max(1, std::min(chunk_capacity, 2048));
         gemma4_kv_quant = generic_kv_rot4
                               ? 2
                               : (std::getenv("ROCMINFER_RDNA2_KV_INT8") != nullptr ? 1 : 0);
