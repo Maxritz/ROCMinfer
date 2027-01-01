@@ -11363,7 +11363,7 @@ struct GenericRuntime::Impl {
                 return kv_pair_bytes(rows, kh, hd, generic_kv_rot4, generic_rot_k_bits,
                                      generic_rot_v_bits);
             };
-            if (a == "llama" || a == "qwen2" || a == "bitnet") {
+            if (a == "llama" || a == "qwen2" || a == "bitnet" || a == "qwen3") {
                 const std::uint64_t layers = get_meta_u64(a + ".block_count");
                 const std::uint64_t kh = get_meta_u64(a + ".attention.head_count_kv", 1);
                 std::uint64_t hd = get_meta_u64(a + ".attention.key_length", 0);
@@ -17330,7 +17330,7 @@ struct GenericRuntime::Impl {
                     add_bias(v + std::size_t(t) * KV, vb.data(), KV);
             }
             // Muse per-head QK norm (before RoPE)
-            if (c.muse && w.attn_q_norm && w.attn_k_norm) {
+            if (c.qk_norm && w.attn_q_norm && w.attn_k_norm) {
                 auto qn = dequant_weight(w.attn_q_norm, c.head_dim);
                 auto kn = dequant_weight(w.attn_k_norm, c.head_dim);
                 rmsnorm_heads_host(q, qn.data(), c.eps, T, c.heads, c.head_dim);
@@ -17338,7 +17338,7 @@ struct GenericRuntime::Impl {
             }
 
             // RoPE
-            const bool rope_interleaved = !(c.qwen2 || c.bitnet);
+            const bool rope_interleaved = !(c.qwen2 || c.bitnet || c.qwen3);
             const bool muse_rope = !c.muse || w.swa;
             if (muse_rope) {
                 for (int t = 0; t < T; ++t) {
@@ -17704,7 +17704,7 @@ struct GenericRuntime::Impl {
             if (c.has_v_bias && w.v_bias_dev.data())
                 ROCMINFER_TRACE_CALL(ops::ggml::add_bias_rows_f32(v, w.v_bias_dev.as<float>(), T, KV, stream.handle()),
                                   "ggml.add_bias_rows", T, KV, 0);
-            if (c.muse) {
+            if (c.qk_norm) {
                 // Per-head QK RMSNorm (weight `[head_dim]`), applied before RoPE.
                 ROCMINFER_TRACE_CALL(ops::ggml::rmsnorm_heads_f32(
                                          q, w.q_norm_dev.as<float>(), c.eps, T, c.heads,
@@ -17717,7 +17717,7 @@ struct GenericRuntime::Impl {
             }
             // GGUF Qwen2 and BitNet keep HF's split-half (NEOX) rotation; the llama
             // converter permutes Q/K rows into consecutive-pair layout.
-            const bool rope_interleaved = !(c.qwen2 || c.bitnet);
+            const bool rope_interleaved = !(c.qwen2 || c.bitnet || c.qwen3);
             // Only the device decode chain provides a device-side position. Eager
             // prefill/decode know pos0 on the host, so using decode_pos_dev here would
             // add a 4-byte H2D copy and reuse a pinned staging buffer without waiting.

@@ -8,6 +8,8 @@ void GenericRuntime::Impl::init_dense() {
         c.bitnet = (a == "bitnet");
         c.qwen2 = (a == "qwen2");
         c.muse = (a == "muse-glimmer");
+        c.qwen3 = (a == "qwen3");
+        c.qk_norm = c.muse || c.qwen3;
         c.layers = static_cast<int>(gguf.value(a + ".block_count").require_u64((a + ".block_count").c_str()));
         c.hidden = static_cast<int>(gguf.value(a + ".embedding_length").require_u64((a + ".embedding_length").c_str()));
         c.heads = static_cast<int>(gguf.value(a + ".attention.head_count").require_u64((a + ".attention.head_count").c_str()));
@@ -90,6 +92,12 @@ void GenericRuntime::Impl::init_dense() {
                 copy_tensor_f32_to_device(*w.ffn_norm, w.ffn_norm_dev);
             } else {
                 fill_ones_to_device(c.hidden, w.ffn_norm_dev);
+            }
+            if (c.qwen3) {
+                w.attn_q_norm = &tensor(p + "attn_q_norm.weight");
+                w.attn_k_norm = &tensor(p + "attn_k_norm.weight");
+                copy_tensor_f32_to_device(*w.attn_q_norm, w.q_norm_dev);
+                copy_tensor_f32_to_device(*w.attn_k_norm, w.k_norm_dev);
             }
             if (c.muse) {
                 // Muse-Glimmer per-layer pieces: QK RMSNorm weights, post-attention and
