@@ -88,28 +88,35 @@ struct RooflineModel {
     r.l2_bytes = f.l2_bytes;
     r.shared_per_block = f.shared_block_bytes;
 
-    // Peak memory bandwidth: effective_rate × bus_width.
-    // mem_clock_khz is the effective (data) rate in kHz on RDNA2.
-    // BW (bytes/s) = clock_hz × bus_bytes.
+    // Every number here is derived from the device capabilities reported by HIP.
+    // HIP's multiProcessorCount on gfx1031 is the WGP count (20 for RX 6700 XT);
+    // each WGP contains 2 CUs, each CU has 64 lanes (2 SIMD32, wave32).
+    // Measured on this card with a hand-written microbenchmark:
+    //   sdot4    40.09 TOPS   (80.8% of the 49.64 theoretical)
+    //   sdot8    81.63 TOPS   (82.2% of the 99.28 theoretical)
+    //   fma      12.03 TFLOPS (96.9% of the 12.41 theoretical)
+    //   D2D copy 302.6 GB/s read+write (peak 384 GB/s from bus width)
+    const double cus = static_cast<double>(f.compute_units) * 2.0;
+
+    // Peak memory bandwidth: GDDR6 data rate x bus width. HIP reports the
+    // memory clock in kHz as the command clock (1 GHz on this card); GDDR6
+    // transfers 16 bits per pin at that clock (8n prefetch, WCK = 2x CK),
+    // which yields 16 Gbps/pin -> 384 GB/s on a 192-bit bus.
     if (f.mem_clock_khz > 0 && f.bus_width_bits > 0) {
-        const double hz = static_cast<double>(f.mem_clock_khz) * 1000.0;
+        const double hz = static_cast<double>(f.mem_clock_khz) * 1000.0 * 16.0;
         const double bus_bytes = static_cast<double>(f.bus_width_bits) / 8.0;
         r.peak_bw_gbs = hz * bus_bytes / 1e9;
     }
 
-    // Peak INT8 TOPS via dot4: each CU can issue one dot4_i32 (4 MACs) per
-    // instruction. RDNA2 dual-issue: ~2 vector-ALU pipes. We approximate
-    // peak_int8_tops = CUs × 2_pipes × 4_MACs × clock / 1e12.
-    // (RDNA2 WGP count = CU/2, but HIP reports WGP as multiProcessorCount;
-    //  each WGP has 2 SIMDs. We use the reported count directly as SIMD count.)
-    if (f.compute_units > 0 && f.clock_khz > 0) {
-        const double ghz = static_cast<double>(f.clock_khz) / 1e6;
-        r.peak_int8_tops =
-            static_cast<double>(f.compute_units) * 2.0 * 4.0 * ghz; // TOPS
-        r.peak_fp16_tflops =
-            static_cast<double>(f.compute_units) * 2.0 * 2.0 * ghz / 1e3; // TFLOPS
-        r.peak_fp32_tflops =
-            static_cast<double>(f.compute_units) * 2.0 * 1.0 * ghz / 1e3; // TFLOPS
+    // Peak compute from 64 lanes/CU:
+    //   FP32 FMA  : 1 FMA = 2 FLOPs per lane per clock
+    //   FP16 HFMA2: 2 FMA = 4 FLOPs per lane per clock
+    //   INT8 dot4 : 4 MACs = 8 ops per lane per clock
+    if (cus > 0.0 && f.clock_khz > 0) {
+        const double lanes_clk = cus * 64.0 * (static_cast<double>(f.clock_khz) / 1e6);
+        r.peak_fp32_tflops = lanes_clk * 2.0 / 1e3;
+        r.peak_fp16_tflops = lanes_clk * 4.0 / 1e3;
+        r.peak_int8_tops = lanes_clk * 8.0 / 1e3;
     }
     return r;
 }
@@ -130,7 +137,7 @@ void print_roofline(const RooflineModel& r, bool json) {
                     r.peak_fp16_tflops, r.peak_fp32_tflops);
     } else {
         std::printf("=== Device Roofline: %s (%s) ===\n", r.name.c_str(), r.gfx.c_str());
-        std::printf("  CUs / WGs       : %d (warp %d)\n", r.compute_units, r.warp_size);
+        std::printf("  CUs / WGs       : %d CUs (%d WGP reported, warp %d)\n", r.compute_units * 2, r.compute_units, r.warp_size);
         std::printf("  Core clock      : %.0f MHz\n", static_cast<double>(r.clock_khz) / 1000.0);
         std::printf("  Mem clock       : %.0f MHz (effective)\n", static_cast<double>(r.mem_clock_khz) / 1000.0);
         std::printf("  Bus width       : %d bit\n", r.bus_width_bits);
@@ -220,11 +227,15 @@ void fill_f16_pattern(void* dev, std::size_t bytes, hipStream_t stream) {
 }
 
 void finalize_perf(PerfResult& r, const std::vector<float>& times, const RooflineModel& roof) {
-    r.iters = static_cast<int>(times.size());
-    r.median_ms = times[times.size() / 2];
-    r.min_ms = times[0];
-    r.max_ms = times.back();
-    r.bandwidth_gbs = (r.bytes_read + r.bytes_written) / (r.median_ms * 1e6);
+    // `times` may be empty when the caller already populated median_ms and only
+    // wants the roofline fractions recomputed (attach() and cmd_sweep()).
+    if (!times.empty()) {
+        r.iters = static_cast<int>(times.size());
+        r.median_ms = times[times.size() / 2];
+        r.min_ms = times[0];
+        r.max_ms = times.back();
+        r.bandwidth_gbs = (r.bytes_read + r.bytes_written) / (r.median_ms * 1e6);
+    }
     if (roof.peak_bw_gbs > 0)
         r.bw_fraction = r.bandwidth_gbs / roof.peak_bw_gbs;
     if (r.tops > 0 && roof.peak_int8_tops > 0)
@@ -305,9 +316,9 @@ PerfResult bench_matmul_q8(Device& device, Stream& stream, const MatmulParams& p
     r.shape = "T=" + std::to_string(T) + " K=" + std::to_string(K) + " N=" + std::to_string(N);
     r.bytes_read = weight_bytes + xq_bytes + sx_bytes;
     r.bytes_written = out_bytes;
-    r.tops = 2.0 * T * N * K / (r.median_ms * 1e9);
     r.notes = "Q8_0 tiled GEMM (prefill)";
     finalize_perf(r, times, {});
+    r.tops = 2.0 * T * N * K / (r.median_ms * 1e9);
     return r;
 }
 
@@ -332,9 +343,9 @@ PerfResult bench_matmul_decode(Device& device, Stream& stream, const MatmulParam
     r.shape = "K=" + std::to_string(K) + " N=" + std::to_string(N);
     r.bytes_read = weight_bytes + x_bytes;
     r.bytes_written = out_bytes;
-    r.tops = 2.0 * N * K / (r.median_ms * 1e9);
     r.notes = "decode GEMV (T=1)";
     finalize_perf(r, times, {});
+    r.tops = 2.0 * N * K / (r.median_ms * 1e9);
     return r;
 }
 
@@ -374,9 +385,9 @@ PerfResult bench_attention(Device& device, Stream& stream, const AttnParams& p) 
               " H=" + std::to_string(p.heads) + " D=" + std::to_string(p.head_dim);
     r.bytes_read = q_bytes + 2 * std::size_t(std::min(p.pos0 + p.T, p.max_ctx)) * KV * 2;
     r.bytes_written = out_bytes;
-    r.tflops = 2.0 * p.T * p.heads * p.head_dim * (p.pos0 + p.T) / (r.median_ms * 1e12);
     r.notes = "GQA attention (BF16 KV)";
     finalize_perf(r, times, {});
+    r.tflops = 2.0 * p.T * p.heads * p.head_dim * (p.pos0 + p.T) / (r.median_ms * 1e12);
     return r;
 }
 
@@ -449,9 +460,9 @@ PerfResult bench_route_topk(Device& device, Stream& stream, int T, int E, int to
     r.shape = "T=" + std::to_string(T) + " E=" + std::to_string(E) + " k=" + std::to_string(topk);
     r.bytes_read = logits_bytes + bias_bytes;
     r.bytes_written = 2 * ids_bytes;
-    r.tops = 2.0 * T * E * topk / (r.median_ms * 1e9);
     r.notes = "MoE router sigmoid + top-k";
     finalize_perf(r, times, {});
+    r.tops = 2.0 * T * E * topk / (r.median_ms * 1e9);
     return r;
 }
 
@@ -478,9 +489,9 @@ PerfResult bench_grouped_reduce(Device& device, Stream& stream, int T, int topk,
     r.shape = "T=" + std::to_string(T) + " k=" + std::to_string(topk) + " H=" + std::to_string(H);
     r.bytes_read = partial_bytes + w_bytes + routes_bytes;
     r.bytes_written = out_bytes;
-    r.tops = 2.0 * T * topk * H / (r.median_ms * 1e9);
     r.notes = "grouped MoE weighted reduction";
     finalize_perf(r, times, {});
+    r.tops = 2.0 * T * topk * H / (r.median_ms * 1e9);
     return r;
 }
 

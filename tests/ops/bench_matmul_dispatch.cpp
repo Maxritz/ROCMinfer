@@ -52,6 +52,7 @@ constexpr std::uint32_t kIQ4_NL = 20;
 constexpr std::uint32_t kIQ4_XS = 23;
 constexpr std::uint32_t kMXFP4 = 39;
 constexpr std::uint32_t kQ2_0 = 42;
+constexpr std::uint32_t kPTQ1_0 = 143;
 
 void set_env(const char* name, const char* value) {
 #if defined(_WIN32)
@@ -108,6 +109,8 @@ std::vector<std::uint8_t> make_weights(std::uint32_t type, int rows, int k) {
                 std::memcpy(blk, &d_scale, 2);
             } else if (type == kQ2_0) {
                 std::memcpy(blk, &d_scale, 2);
+            } else if (type == kPTQ1_0) {
+                std::memcpy(blk + 26, &d_scale, 2);
             }
         }
     }
@@ -220,6 +223,9 @@ double max_abs_diff_sampled(const std::vector<float>& ref, const std::vector<flo
 
 int main(int argc, char** argv) {
     const bool quick = argc > 1 && std::string(argv[1]) == "--quick";
+    // Optional type-name filter (e.g. `rocminfer_bench_matmul_dispatch PTQ1_0`).
+    const std::string only_type =
+        argc > 1 && argv[1][0] != '-' ? std::string(argv[1]) : std::string();
     struct TypeSpec {
         std::uint32_t id;
         const char* name;
@@ -229,6 +235,7 @@ int main(int argc, char** argv) {
         {kIQ4_NL, "IQ4_NL"}, {kMXFP4, "MXFP4"}, {kQ2_0, "Q2_0"},
         {kQ2_K, "Q2_K"},   {kQ4_K, "Q4_K"},    {kQ5_K, "Q5_K"},
         {kQ6_K, "Q6_K"},   {kIQ2_XS, "IQ2_XS"},
+        {kPTQ1_0, "PTQ1_0"},
     };
     struct Shape {
         int rows;
@@ -253,6 +260,7 @@ int main(int argc, char** argv) {
     std::printf("type,rows,k,M,mode,ms,effective_GBps,efficiency_pct,max_abs_vs_cpu_o0,flags,status\n");
     int failures = 0;
     for (const auto& ty : types) {
+        if (!only_type.empty() && only_type != ty.name) continue;
         if (quick && ty.id != kMXFP4 && ty.id != kQ4_K && ty.id != kQ8_0) continue;
         const auto* info = ops::type_info(ty.id);
         if (!info) continue;

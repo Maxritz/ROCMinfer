@@ -14,6 +14,17 @@ int device_compute_units();
 // env var changes (e.g. in tests or A/B harnesses). Production hot paths never call getenv.
 void refresh_dispatch_env();
 
+// Drop the cached PTQ1_0 trit sidecar (pre-decoded 28 B blocks -> 32 B packed trits).
+// Call after replacing weight content at an address that was already used, so the
+// next prefill re-decodes the sidecar for the new matrix.
+void reset_ptq1_sidecar_cache();
+// Model-level VRAM budget for the PTQ1_0 trit sidecar in bytes; the loader sets
+// the total sidecar size for the model so allocation is all-or-nothing.
+void set_ptq1_sidecar_budget(std::uint64_t bytes);
+// Drop the cached sidecar(s) for one weight address (call when a weight slot is
+// overwritten with different content).
+void invalidate_ptq1_sidecar(const void* wb);
+
 // Generic GGUF/GGML block-format GPU ops used by the streaming model runtime. All activation
 // matrices are FP32 token-major [tokens][width]; weights are the stored ggml blocks.
 
@@ -24,7 +35,8 @@ void refresh_dispatch_env();
 void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const float* x,
                 int tokens, int out_stride, float* out, hipStream_t stream,
                 const int* x_row_ids = nullptr, float* splitk_scratch = nullptr,
-                std::uint64_t splitk_floats = 0);
+                std::uint64_t splitk_floats = 0,
+                const std::uint8_t* sidecar = nullptr);
 
 // Decode `rows` contiguous rows of `row_elems` elements from `src_dev` to FP32.
 void dequant_rows_f32(std::uint32_t type, const void* src_dev, int rows, int row_elems,

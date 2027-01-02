@@ -1,0 +1,62 @@
+{
+  "affinity": "",
+  "baseline_name": "dev_ref_a16",
+  "build_commit": "working-tree",
+  "calibration_file": "harness_runs/calibration.json",
+  "case_id": "C.matmul.ptq1_0.m64n32k256.warm.t1",
+  "env_file": "harness_runs/env.json",
+  "impl": "a16",
+  "impl_version": "rocminfer-harness-0.2",
+  "jtag_file": "jtag.jsonl",
+  "machine_id": "m-891262f4a3b4d02d",
+  "next_actions": [],
+  "perf": {
+    "bytes": 44544,
+    "bytes_in": 36352,
+    "bytes_out": 8192,
+    "cache_mode": "warm",
+    "calls": 5,
+    "ci95_ns": [
+      17100.000753998756,
+      31199.999153614044
+    ],
+    "cv_pct": 24.2841718309692,
+    "mad_ns": 2599.9993085861206,
+    "mean_ns": 22060.000151395798,
+    "median_ns": 19700.000062584877,
+    "min_ns": 17100.000753998756,
+    "p95_ns": 29939.999431371685,
+    "runs": 5,
+    "samples_ns": [
+      31199.999153614044,
+      19700.000062584877,
+      24900.000542402267,
+      17100.000753998756,
+      17400.000244379044
+    ],
+    "stddev_ns": 5357.0883426770215,
+    "threads": 1,
+    "throughput": {
+      "gbps": 2.2611167440857,
+      "tops": 0.05322720795273003
+    },
+    "warmup": 1
+  },
+  "schema_version": "0.2",
+  "threads": 1,
+  "timestamp": "2027-01-02T01:03:35Z",
+  "verdict": "PASS",
+  "verify": {
+    "checksum": "sha256:13d51024dcbd1f120d632155ad5aa45e4e469c152ec750d55241f6a4e272045c",
+    "max_diff": 1.1682510375976563e-05,
+    "pass": true,
+    "peak": 28.641780018806458,
+    "reference": "cpu_host_dequant_f64",
+    "tolerance": {
+      "atol": 1e-05,
+      "max": 0.0002964178001880646,
+      "mode": "abs_rel",
+      "rtol": 1e-05
+    }
+  }
+}

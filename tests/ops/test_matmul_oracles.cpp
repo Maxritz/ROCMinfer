@@ -877,6 +877,9 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens,
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(xd.data(), x.data(), xbytes, hipMemcpyHostToDevice,
                                         stream->handle()));
     stream->synchronize();
+    // Device buffers are reused across cases (different weight content at the same
+    // address), so drop any cached PTQ1_0 trit sidecar before the call.
+    ops::ggml::reset_ptq1_sidecar_cache();
     ops::ggml::matmul_f32(type, wd.data(), rows, k, xd.as<float>(), tokens, rows,
                            od.as<float>(), stream->handle());
     stream->synchronize();
@@ -885,7 +888,9 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens,
                                         stream->handle()));
     stream->synchronize();
 
-    std::vector<float> ref(std::size_t(tokens) * rows, 0.0f);
+    // O0 reference: float64 accumulation so the reference is more accurate than the
+    // device path (HARNESS_SPEC Rev 0.3, O0 reference).
+    std::vector<double> ref(std::size_t(tokens) * rows, 0.0);
     std::vector<float> wblock(256);
     // Block-256 prefill shapes (tokens >= 9) run the FP16-operand V_DOT2_F32_F16 tile unless
     // ROCMINFER_RDNA2_NO_F16_DOT2 is set, so the reference rounds the operands the same way.
@@ -937,9 +942,9 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens,
                 const int d = int(b * std::size_t(be)) + j;
                 const float wv = f16_operands ? f32_to_f16_to_f32(wblock[j]) : wblock[j];
                 for (int t = 0; t < tokens; ++t) {
-                    const float xv = x[std::size_t(t) * k + d];
+                    const double xv = x[std::size_t(t) * k + d];
                     ref[std::size_t(t) * rows + r] +=
-                        wv * (f16_operands ? f32_to_f16_to_f32(xv) : xv);
+                        double(wv) * double(f16_operands ? f32_to_f16_to_f32(float(xv)) : float(xv));
                 }
             }
         }
@@ -1002,7 +1007,7 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens,
     ROCMINFER_HIP_CHECK(hipMemcpyAsync(got_i8.data(), od_i8.data(), obytes,
                                         hipMemcpyDeviceToHost, stream->handle()));
     stream->synchronize();
-    std::vector<float> ref_i8(std::size_t(tokens) * rows, 0.0f);
+    std::vector<double> ref_i8(std::size_t(tokens) * rows, 0.0);
     for (int r = 0; r < rows; ++r) {
         for (std::size_t b = 0; b < blocks_per_row; ++b) {
             const std::uint8_t* blk = w.data() + (std::size_t(r) * blocks_per_row + b) * bb;
@@ -1015,7 +1020,7 @@ bool run_case(const char* name, std::uint32_t type, int rows, int k, int tokens,
                     acc += double(wblock[j]) * double(xq[std::size_t(t) * k + d]) *
                            double(sx[std::size_t(t) * blocks32 + b32]);
                 }
-                ref_i8[std::size_t(t) * rows + r] += float(acc);
+                ref_i8[std::size_t(t) * rows + r] += acc;
             }
         }
     }
@@ -1079,7 +1084,7 @@ bool run_native_q4k_case(int rows, int k, int tokens) {
                                         stream->handle()));
     stream->synchronize();
 
-    std::vector<float> ref(std::size_t(tokens) * rows, 0.0f);
+    std::vector<double> ref(std::size_t(tokens) * rows, 0.0);
     std::vector<float> wblock(256);
     const bool small_m_decode =
         tokens <= 16 || (tokens <= 32 && rows <= 1024) || (tokens <= 64 && rows <= 512);
@@ -1093,9 +1098,9 @@ bool run_native_q4k_case(int rows, int k, int tokens) {
                 const int d = int(b * std::size_t(be)) + j;
                 const float wv = f16_operands ? f32_to_f16_to_f32(wblock[j]) : wblock[j];
                 for (int t = 0; t < tokens; ++t) {
-                    const float xv = x[std::size_t(t) * k + d];
+                    const double xv = x[std::size_t(t) * k + d];
                     ref[std::size_t(t) * rows + r] +=
-                        wv * (f16_operands ? f32_to_f16_to_f32(xv) : xv);
+                        double(wv) * double(f16_operands ? f32_to_f16_to_f32(float(xv)) : float(xv));
                 }
             }
         }

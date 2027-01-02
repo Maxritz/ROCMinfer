@@ -1,5 +1,6 @@
 // Dense matmul, dequant, norm, elementwise ops, and dispatch env state.
 #include "ops/ggml_ops_internal.cuh"
+#include <unordered_map>
 
 namespace rocminfer::ops::ggml {
 
@@ -42,6 +43,7 @@ OpsDispatchEnv load_ops_dispatch_env() {
     if (const char* v = std::getenv("ROCMINFER_RDNA2_Q8_TILED"))
         e.q8_tiled_off = std::strcmp(v, "0") == 0;
     e.no_tile64 = std::getenv("ROCMINFER_RDNA2_NO_TILE64") != nullptr;
+    e.no_sidecar = std::getenv("ROCMINFER_RDNA2_NO_SIDECAR") != nullptr;
     e.tile32 = std::getenv("ROCMINFER_RDNA2_TILE32") != nullptr;
     e.no_tiled_moe = std::getenv("ROCMINFER_RDNA2_NO_TILED_MOE") != nullptr;
     e.no_tile_attn = std::getenv("ROCMINFER_RDNA2_NO_TILE_ATTN") != nullptr;
@@ -90,6 +92,166 @@ const OpsDispatchEnv& ops_dispatch_env() {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// PTQ1_0 sidecar decode: convert each 28-byte PTQ1_0 block into 32 bytes of
+// packed 2-bit trit indices (4 trits per byte). Used by the tiled prefill path
+// to eliminate per-value trit extraction from the hot loop.
+// ---------------------------------------------------------------------------
+__global__ void ptq1_sidecar_decode_kernel(const std::uint8_t* __restrict__ src,
+                                           std::uint8_t* __restrict__ dst,
+                                           int num_blocks) {
+    const int bid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bid >= num_blocks) return;
+    const std::uint8_t* blk = src + bid * 28;
+    std::uint8_t* out = dst + bid * 32;
+    const float d = 0.0f; // scale not needed for index
+    static constexpr int kPow3[5] = {1, 3, 9, 27, 81};
+    for (int byte_idx = 0; byte_idx < 32; ++byte_idx) {
+        std::uint8_t packed = 0;
+        for (int t = 0; t < 4; ++t) {
+            const int jj = byte_idx * 4 + t;
+            unsigned q = 0;
+            int ti = 0;
+            if (jj < 80) {
+                ti = jj >> 4;
+                q = blk[jj - (ti << 4)];
+            } else if (jj < 120) {
+                const int jj2 = jj - 80;
+                ti = jj2 >> 3;
+                q = blk[16 + jj2 - (ti << 3)];
+            } else {
+                const int jj2 = jj - 120;
+                ti = jj2 >> 1;
+                q = blk[24 + (jj2 - (ti << 1))];
+            }
+            const unsigned rem = (q * unsigned(kPow3[ti])) & 0xFFu;
+            const int digit = int((rem * 3u) >> 8); // 0,1,2
+            packed |= static_cast<std::uint8_t>(digit) << (t * 2);
+        }
+        out[byte_idx] = packed;
+    }
+}
+
+void launch_ptq1_sidecar_decode(const std::uint8_t* src, std::uint8_t* dst, int num_blocks,
+                               hipStream_t stream) {
+    if (num_blocks <= 0) return;
+    const int threads = 256;
+    const int blocks = (num_blocks + threads - 1) / threads;
+    ptq1_sidecar_decode_kernel<<<blocks, threads, 0, stream>>>(src, dst, num_blocks);
+    ROCMINFER_HIP_CHECK(hipGetLastError());
+}
+
+namespace {
+// PTQ1_0 pre-decoded trit sidecar cache. Keyed by (weight pointer, rows, k). A
+// caller that reuses the same device address for new weight content (the oracle,
+// or a weight-cache slot) must call reset_ptq1_sidecar_cache() or the cached
+// sidecar will describe the previous matrix. Tests and the runtime call
+// reset_ptq1_sidecar_cache() after loading weights.
+struct Ptq1SidecarKey {
+    const void* w;
+    int rows;
+    int k;
+    bool operator==(const Ptq1SidecarKey& o) const {
+        return w == o.w && rows == o.rows && k == o.k;
+    }
+};
+struct Ptq1SidecarEntry {
+    std::uint8_t* ptr = nullptr;
+    std::size_t bytes = 0;
+};
+struct Ptq1SidecarKeyHash {
+    std::size_t operator()(const Ptq1SidecarKey& key) const {
+        std::size_t h = std::hash<const void*>{}(key.w);
+        h ^= std::size_t(key.rows) * 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h ^= std::size_t(key.k) * 0xBF58476D1CE4E5B9ull + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+std::unordered_map<Ptq1SidecarKey, Ptq1SidecarEntry, Ptq1SidecarKeyHash>& ptq1_sidecar_cache() {
+    static std::unordered_map<Ptq1SidecarKey, Ptq1SidecarEntry, Ptq1SidecarKeyHash> cache;
+    return cache;
+}
+}  // namespace
+
+std::uint64_t g_ptq1_sidecar_budget = ~std::uint64_t(0);
+std::uint64_t g_ptq1_sidecar_used = 0;
+bool g_ptq1_sidecar_checked = false;
+
+void set_ptq1_sidecar_budget(std::uint64_t bytes) {
+    g_ptq1_sidecar_budget = bytes;
+    g_ptq1_sidecar_used = 0;
+    g_ptq1_sidecar_checked = false;
+}
+
+void reset_ptq1_sidecar_cache() {
+    for (auto& kv : ptq1_sidecar_cache()) {
+        if (kv.second.ptr) (void)hipFree(kv.second.ptr);
+    }
+    ptq1_sidecar_cache().clear();
+    g_ptq1_sidecar_used = 0;
+    g_ptq1_sidecar_checked = false;
+}
+
+void invalidate_ptq1_sidecar(const void* wb) {
+    auto& cache = ptq1_sidecar_cache();
+    for (auto it = cache.begin(); it != cache.end();) {
+        if (it->first.w == wb) {
+            if (it->second.ptr) {
+                (void)hipFree(it->second.ptr);
+                g_ptq1_sidecar_used = g_ptq1_sidecar_used >= it->second.bytes
+                                           ? g_ptq1_sidecar_used - it->second.bytes
+                                           : 0;
+            }
+            it = cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::uint8_t* get_or_build_ptq1_sidecar(const void* wb, int rows, int k, hipStream_t stream) {
+    auto& cache = ptq1_sidecar_cache();
+    const Ptq1SidecarKey key{wb, rows, k};
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second.ptr;
+    const std::size_t need = std::size_t(rows) * std::size_t(k) / 128u * 32u;
+    // Only build the sidecar when VRAM has room for it plus a safety reserve.
+    // The sidecar is 32/28 of the PTQ1_0 weight bytes, so a 5.9 GB model needs
+    // 6.7 GB of sidecar and cannot hold it alongside its pinned weights on a
+    // 12 GB card. When a model-level budget was set by the loader
+    // (set_ptq1_sidecar_budget), decide once for the whole model: allocate the
+    // entire sidecar or none, never a partial sidecar that eats the free VRAM.
+    std::size_t free_b = 0, total_b = 0;
+    const bool have_info = hipMemGetInfo(&free_b, &total_b) == hipSuccess;
+    constexpr std::size_t kReserve = 512ull << 20;
+    if (!g_ptq1_sidecar_checked) {
+        g_ptq1_sidecar_checked = true;
+        if (have_info && g_ptq1_sidecar_budget != ~std::uint64_t(0) &&
+            g_ptq1_sidecar_budget + kReserve > free_b) {
+            g_ptq1_sidecar_budget = 0;
+        }
+        if (ops_dispatch_env().dispatch_log) {
+            std::fprintf(stderr,
+                         "[sidecar] model budget=%llu free=%llu need=%llu -> %s\n",
+                         (unsigned long long)g_ptq1_sidecar_budget,
+                         (unsigned long long)free_b, (unsigned long long)need,
+                         g_ptq1_sidecar_budget == 0 ? "disabled" : "enabled");
+        }
+    }
+    if (g_ptq1_sidecar_used + need > g_ptq1_sidecar_budget) return nullptr;
+    if (have_info && need + kReserve > free_b) return nullptr;
+    std::uint8_t* buf = nullptr;
+    if (hipMalloc(&buf, need) != hipSuccess) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
+    const int num_blocks = int(std::size_t(rows) * std::size_t(k) / 128u);
+    launch_ptq1_sidecar_decode(static_cast<const std::uint8_t*>(wb), buf, num_blocks, stream);
+    cache[key] = Ptq1SidecarEntry{buf, need};
+    g_ptq1_sidecar_used += need;
+    return buf;
+}
 
 // ---------------------------------------------------------------------------
 // Quantized/dense matmul, split into two native RDNA2 schedules:
@@ -2590,12 +2752,31 @@ __launch_bounds__(128) __global__ void matmul_tile4s_kernel(
     const std::uint8_t* __restrict__ w, int rows, int k, const float* __restrict__ x,
     int tokens, int out_stride, float* __restrict__ out, const int* __restrict__ x_row_ids,
     TraceSlot* __restrict__ trace_slot, unsigned int* __restrict__ trace_block_end,
-    int split_ksteps, float* __restrict__ partials) {
+    int split_ksteps, float* __restrict__ partials,
+    const std::uint8_t* __restrict__ sidecar) {
+    // sidecar is passed through; used in PTQ1_0 branch below
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     constexpr bool kBlk256 = IsBlock256<Type>::value;
+    constexpr bool kBlk128 = IsBlock128<Type>::value;
     constexpr int kBM = 64, kBN = 32;
-    constexpr int kBK = kBlk256 ? 128 : 64;
+    // Block-128 formats (PTQ1_0, PQ2_0, IQ2_XXS_128, IQ2_XS_128, ...) get one
+    // 128-value block per K-tile, matching block-256's half-block granularity.
+    constexpr int kBK = (kBlk256 || kBlk128) ? 128 : 64;
     constexpr int kStride = kBK + 4;
+    // PTQ1_0 trit lookup table: built once per block before the K loop (the table
+    // is 5 x 256 bytes and is shared by every row). Declared for all types but
+    // sized 1 unless PTQ1_0 to avoid LDS cost elsewhere.
+    __shared__ std::int8_t s_trit[(Type == kPTQ1_0) ? 5 * 256 : 1];
+    if constexpr (Type == kPTQ1_0) {
+        static constexpr int kPow3[5] = {1, 3, 9, 27, 81};
+        for (int idx = int(threadIdx.x); idx < 5 * 256; idx += 128) {
+            const int ti = idx >> 8;
+            const int q = idx & 255;
+            const unsigned rem = (unsigned(q) * unsigned(kPow3[ti])) & 0xFFu;
+            s_trit[idx] = static_cast<std::int8_t>(int((rem * 3u) >> 8) - 1);
+        }
+        __syncthreads();
+    }
     extern __shared__ __align__(16) unsigned char t4s_smem[];
     float* sw = reinterpret_cast<float*>(t4s_smem);
     float* sx = sw + kBM * kStride;
@@ -2676,6 +2857,73 @@ __launch_bounds__(128) __global__ void matmul_tile4s_kernel(
                                 lane, v, idx);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) dst[idx[j]] = v[j];
+            } else if constexpr (Type == kPTQ1_0) {
+                constexpr int kBlockBytes = 28;
+                const int blocks = k >> 7;
+                const std::uint8_t* wrow =
+                    w + std::uint64_t(grow) * std::uint64_t(blocks) * kBlockBytes;
+                const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 7) * kBlockBytes;
+                const float d = detail::half_at(blk + 26);
+                if (sidecar != nullptr) {
+                    // Sidecar path: read packed 2-bit trits, 4 per byte.
+                    const std::uint8_t* sc =
+                        sidecar + (std::uint64_t(grow) * std::uint64_t(blocks) +
+                                    std::uint64_t(k0 >> 7)) * 32;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int jj = lane * 4 + j;
+                        if (jj >= kBK) break;
+                        const std::uint8_t packed = sc[jj >> 2];
+                        const int trit = (packed >> ((jj & 3) * 2)) & 3;
+                        dst[jj] = float(trit - 1) * d;
+                    }
+                } else {
+                    // Fallback: shared-memory trit lookup (s_trit built once above).
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int jj = lane * 4 + j;
+                        if (jj >= kBK) break;
+                        unsigned q = 0;
+                        int ti = 0;
+                        if (jj < 80) {
+                            ti = jj >> 4;
+                            q = blk[jj - (ti << 4)];
+                        } else if (jj < 120) {
+                            const int jj2 = jj - 80;
+                            ti = jj2 >> 3;
+                            q = blk[16 + jj2 - (ti << 3)];
+                        } else {
+                            const int jj2 = jj - 120;
+                            ti = jj2 >> 1;
+                            q = blk[24 + (jj2 - (ti << 1))];
+                        }
+                        dst[jj] = float(s_trit[(ti << 8) + q]) * d;
+                    }
+                }
+            } else if constexpr (IsBlock64<Type>::value) {
+                // Block-64 formats (Q2_0): kBK=64 so each of the 32 lanes decodes
+                // two values from the one 64-value block at k0>>6.
+                constexpr int kBlockBytes = BlockBytes<Type>::value;
+                const int blocks = k >> 6;
+                const std::uint8_t* wrow =
+                    w + std::uint64_t(grow) * std::uint64_t(blocks) * kBlockBytes;
+                const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 6) * kBlockBytes;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int jj = lane * 2 + j;
+                    dst[jj] = decode_value_small<Type>(blk, jj);
+                }
+            } else if constexpr (IsBlock128<Type>::value) {
+                constexpr int kBlockBytes = BlockBytes<Type>::value;
+                const int blocks = k >> 7;
+                const std::uint8_t* wrow =
+                    w + std::uint64_t(grow) * std::uint64_t(blocks) * kBlockBytes;
+                const std::uint8_t* blk = wrow + std::uint64_t(k0 >> 7) * kBlockBytes;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int jj = lane * 4 + j;
+                    if (jj < kBK) dst[jj] = decode_value_small<Type>(blk, jj);
+                }
             } else if constexpr (Type == kF32) {
                 const float* wr =
                     reinterpret_cast<const float*>(w + std::uint64_t(grow) * k * 4ull) + k0;
@@ -2820,12 +3068,15 @@ void launch_matmul_tile4s(const std::uint8_t* wb, int rows, int k, const float* 
                           int out_stride, float* out, hipStream_t stream,
                           const int* x_row_ids, std::uint64_t wbytes, std::uint64_t out_bytes,
                           float* splitk_scratch = nullptr,
-                          std::uint64_t splitk_floats = 0) {
+                          std::uint64_t splitk_floats = 0,
+                          const std::uint8_t* sidecar = nullptr) {
     const unsigned gx = static_cast<unsigned>((rows + 63) / 64);
     const unsigned gy = static_cast<unsigned>((tokens + 31) / 32);
-    constexpr std::size_t stride = (IsBlock256<Type>::value ? 128 : 64) + 4;
+    constexpr bool kBlk256 = IsBlock256<Type>::value;
+    constexpr bool kBlk128 = IsBlock128<Type>::value;
+    constexpr std::size_t stride = ((kBlk256 || kBlk128) ? 128 : 64) + 4;
     constexpr std::size_t t4s_smem = std::size_t(64 + 32) * stride * sizeof(float);
-    constexpr int kBK = IsBlock256<Type>::value ? 128 : 64;
+    constexpr int kBK = (kBlk256 || kBlk128) ? 128 : 64;
     // Split-K fills the card when the row/token grid alone leaves most CUs idle
     // (skinny weight matrices at short token counts). The reduction order is fixed.
     unsigned split = 1;
@@ -2847,7 +3098,7 @@ void launch_matmul_tile4s(const std::uint8_t* wb, int rows, int k, const float* 
         wbytes * gy + std::uint64_t(k) * 4ull, out_bytes);
     matmul_tile4s_kernel<Type><<<dim3(gx, gy, split), 128, t4s_smem, stream>>>(
         wb, rows, k, x, tokens, out_stride, out, x_row_ids, ts.slot, ts.block_end,
-        split_ksteps, split > 1 ? splitk_scratch : nullptr);
+        split_ksteps, split > 1 ? splitk_scratch : nullptr, sidecar);
     ::rocminfer::detail::trace_end_kernel();
     if (split > 1) {
         auto ts2 = ::rocminfer::detail::trace_begin_kernel(
@@ -3009,7 +3260,8 @@ template <std::uint32_t Type>
 void launch_matmul_type(const void* w, int rows, int k, const float* x, int tokens,
                         int out_stride, float* out, hipStream_t stream,
                         const int* x_row_ids, float* splitk_scratch = nullptr,
-                        std::uint64_t splitk_floats = 0) {
+                        std::uint64_t splitk_floats = 0,
+                        const std::uint8_t* sidecar = nullptr) {
     const auto* wb = static_cast<const std::uint8_t*>(w);
     // ── WIRED: ExaGEMM bitpacked register GEMV (arXiv:2607.14622) ────────
     // When ROCMINFER_RDNA2_EXAGEMM=1 and the weight matrix fits in registers,
@@ -3361,7 +3613,18 @@ void launch_matmul_type(const void* w, int rows, int k, const float* x, int toke
         }
         }  // !IsBlock32 (block-256 / dense chain)
     } else if constexpr (IsBlock64<Type>::value || IsBlock128<Type>::value) {
-        launch_decode_range(0, tokens);
+        if (tokens >= 9 && x_row_ids == nullptr && (k & 127) == 0) {
+            if constexpr (Type == kPTQ1_0) {
+                if (sidecar == nullptr && !ops_dispatch_env().no_sidecar) {
+                    sidecar = get_or_build_ptq1_sidecar(wb, rows, k, stream);
+                }
+            }
+            launch_matmul_tile4s<Type>(wb, rows, k, x, tokens, out_stride, out, stream,
+                                       x_row_ids, wbytes, out_bytes, splitk_scratch,
+                                       splitk_floats, sidecar);
+        } else {
+            launch_decode_range(0, tokens);
+        }
     } else if (tokens <= 8) {
         launch_decode_range(0, tokens);
     } else if (x_row_ids == nullptr) {
@@ -4930,7 +5193,8 @@ void refresh_dispatch_env() {
 
 void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const float* x,
                 int tokens, int out_stride, float* out, hipStream_t stream,
-                const int* x_row_ids, float* splitk_scratch, std::uint64_t splitk_floats) {
+                const int* x_row_ids, float* splitk_scratch, std::uint64_t splitk_floats,
+                const std::uint8_t* sidecar) {
     if (rows <= 0 || tokens <= 0) return;
     // Adaptive Phase 0 / deep-review Phase 5: dispatch observability. Env-gated,
     // off by default, stderr-only. Records the quant type, dimensions and gather
@@ -4990,7 +5254,7 @@ void matmul_f32(std::uint32_t type, const void* w_dev, int rows, int k, const fl
     case kTQ2_0: launch_matmul_type<kTQ2_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kQ2_0: launch_matmul_type<kQ2_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kPQ2_0: launch_matmul_type<kPQ2_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
-    case kPTQ1_0: launch_matmul_type<kPTQ1_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
+    case kPTQ1_0: launch_matmul_type<kPTQ1_0>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats, sidecar); break;
     case kIQ2_XXS_128: launch_matmul_type<kIQ2_XXS_128>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kIQ2_XS_128: launch_matmul_type<kIQ2_XS_128>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
     case kQ4_0_ROCMFP4: launch_matmul_type<kQ4_0_ROCMFP4>(w_dev, rows, k, x, tokens, out_stride, out, stream, x_row_ids, splitk_scratch, splitk_floats); break;
@@ -6583,11 +6847,11 @@ __device__ __forceinline__ int a8_e2m1_code2(unsigned nib) {
  * @param swm         Shared min tile ([8 or 16] x 64) or nullptr-equivalent when unused.
  * @param tab         IQ lookup tables (shared copies where mirrored).
  */
-template <std::uint32_t Type>
+template <std::uint32_t Type, bool UseSidecar = false>
 __device__ __forceinline__ void stage_i8_tiled64_extra(
     const std::uint8_t* __restrict__ w, std::uint64_t w_row_bytes, int rows, int row_base,
     int warp, int lane, int kRowsPerWarp, int k0, std::int8_t* sw, float* sws, float* swm,
-    const IqTables& tab) {
+    const IqTables& tab, const std::uint8_t* __restrict__ sidecar) {
     constexpr int kRows = 64;
     constexpr int kRowStride = 272;
     static_assert(A8Tiled64Type<Type>::value && Type != kQ4_K && Type != kQ5_K &&
@@ -7065,30 +7329,43 @@ __device__ __forceinline__ void stage_i8_tiled64_extra(
             }
         } else if constexpr (Type == kPTQ1_0) {
             const int b = lane >> 4;
+            const int lb = lane & 15;
             const std::uint8_t* blk =
                 wrow + std::uint64_t((k0 >> 7) + b) * 28;
-            static constexpr int kPow3[5] = {1, 3, 9, 27, 81};
             std::uint64_t codes = 0;
+            if constexpr (UseSidecar && Type == kPTQ1_0) {
+                // Pre-decoded trit sidecar: 32 bytes per 128-value block, 4 trits per
+                // byte. This lane owns values [8*lb, 8*lb+8) = bytes [2*lb, 2*lb+2).
+                const std::uint64_t blocks = std::uint64_t(w_row_bytes / 28u);
+                const std::uint8_t* sc =
+                    sidecar + (std::uint64_t(grow) * blocks +
+                                std::uint64_t((k0 >> 7) + b)) * 32u + std::size_t(2 * lb);
+                const std::uint16_t packed = detail::load_bytes<std::uint16_t>(sc);
 #pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                const int jv = 8 * (lane & 15) + t;
-                unsigned qv = 0;
-                int n = 0;
-                if (jv < 80) {
-                    n = jv / 16;
-                    qv = blk[jv - n * 16];
-                } else if (jv < 120) {
-                    const int jj = jv - 80;
-                    n = jj / 8;
-                    qv = blk[16 + jj - n * 8];
-                } else {
-                    const int jj = jv - 120;
-                    n = jj / 2;
-                    qv = blk[24 + (jj & 1)];
+                for (int t = 0; t < 8; ++t) {
+                    const int digit = int((packed >> (2 * t)) & 3u);
+                    codes = a8_pack_code(codes, t, digit - 1);
                 }
-                const unsigned rem = (qv * unsigned(kPow3[n])) & 0xFFu;
-                const int digit = int((rem * 3u) >> 8);
-                codes = a8_pack_code(codes, t, digit - 1);
+            } else {
+                static constexpr int kPow3[5] = {1, 3, 9, 27, 81};
+                // Each lane owns the 8 consecutive values [8*lb, 8*lb+8) inside the 128-value
+                // block (lb = lane & 15). The 5-trit byte layout (16/8/2 values per byte for
+                // j<80 / j<120 / j>=120) makes both the byte source and the trit group
+                // constant per lane: lb<10 reads blk[t] with group lb>>1, 10<=lb<15 reads
+                // blk[16+t] with group lb-10, and lb==15 reads blk[24+(t&1)] with group t>>1.
+                // Hoisting that selection out of the unrolled loop removes 8 divisions and
+                // 8 three-way branches per row per K-block.
+                const std::uint8_t* p = blk + (lb < 10 ? 8 * (lb & 1) : (lb < 15 ? 16 : 24));
+                const unsigned pow_lane = lb < 10 ? unsigned(kPow3[lb >> 1])
+                                                  : unsigned(kPow3[lb < 15 ? lb - 10 : 0]);
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const unsigned qv = (lb == 15) ? p[t & 1] : p[t];
+                    const unsigned pw = (lb == 15) ? unsigned(kPow3[t >> 1]) : pow_lane;
+                    const unsigned rem = (qv * pw) & 0xFFu;
+                    const int digit = int((rem * 3u) >> 8);
+                    codes = a8_pack_code(codes, t, digit - 1);
+                }
             }
             *reinterpret_cast<std::uint64_t*>(dst + 8 * lane) = codes;
             if ((lane & 15) == 0) {
@@ -7184,14 +7461,15 @@ template <std::uint32_t Type> struct A8Tiled64Waves {
 };
 
 
-template <std::uint32_t Type, int TOKS>
+template <std::uint32_t Type, int TOKS, bool UseSidecar = false>
 __launch_bounds__(16 * (TOKS / 4))
 __attribute__((amdgpu_waves_per_eu(A8Tiled64Waves<Type>::value, 8)))
 __global__ void matmul_i8_tiled64_kernel(
     const std::uint8_t* __restrict__ w, int rows, int k, const std::int8_t* __restrict__ xq,
     const float* __restrict__ sx, const std::int32_t* __restrict__ sumq, int tokens,
     int out_stride, float* __restrict__ out, TraceSlot* __restrict__ trace_slot,
-    unsigned int* __restrict__ trace_block_end) {
+    unsigned int* __restrict__ trace_block_end,
+    const std::uint8_t* __restrict__ sidecar) {
     TraceBlockGuard trace_guard(trace_slot, trace_block_end);
     static_assert(A8Tiled64Type<Type>::value, "matmul_i8_tiled64_kernel type");
     constexpr int kRowStride = 272;
@@ -7448,8 +7726,9 @@ __global__ void matmul_i8_tiled64_kernel(
                 }
             }
         } else {
-            stage_i8_tiled64_extra<Type>(w, w_row_bytes, rows, row_base, warp, lane,
-                                          kRowsPerWarp, k0, sw, sws, swm, iq_tab);
+            stage_i8_tiled64_extra<Type, UseSidecar>(w, w_row_bytes, rows, row_base, warp,
+                                                      lane, kRowsPerWarp, k0, sw, sws, swm,
+                                                      iq_tab, sidecar);
         }
         // Activation staging: 64 tokens x 16 chunks of 16 bytes, 4 chunks per thread.
         {
@@ -7725,14 +8004,39 @@ bool matmul_i8_tiled_dense_f32(std::uint32_t type, const void* w_dev, int rows, 
             const std::uint64_t out_bytes =
                 std::uint64_t(tokens) * std::uint64_t(rows) * 4ull;
             const unsigned threads = use128 ? 512u : 256u;
+            const std::uint8_t* sidecar = nullptr;
+            if constexpr (Type == kPTQ1_0) {
+                if (!denv.no_sidecar) sidecar = get_or_build_ptq1_sidecar(w, rows, k, stream);
+            }
             auto ts = ::rocminfer::detail::trace_begin_kernel(
                 "matmul_i8_tiled64_kernel", gx, gy, 1, threads, 1, 1, 0, wbytes, out_bytes);
-            if (use128) {
+            if constexpr (Type == kPTQ1_0) {
+                if (sidecar != nullptr) {
+                    if (use128)
+                        matmul_i8_tiled64_kernel<Type, 128, true><<<dim3(gx, gy, 1), 512, 0, stream>>>(
+                            w, rows, k, xq, sx, sumq, tokens, out_stride, out, ts.slot,
+                            ts.block_end, sidecar);
+                    else
+                        matmul_i8_tiled64_kernel<Type, 64, true><<<dim3(gx, gy, 1), 256, 0, stream>>>(
+                            w, rows, k, xq, sx, sumq, tokens, out_stride, out, ts.slot,
+                            ts.block_end, sidecar);
+                } else if (use128) {
+                    matmul_i8_tiled64_kernel<Type, 128><<<dim3(gx, gy, 1), 512, 0, stream>>>(
+                        w, rows, k, xq, sx, sumq, tokens, out_stride, out, ts.slot,
+                        ts.block_end, nullptr);
+                } else {
+                    matmul_i8_tiled64_kernel<Type, 64><<<dim3(gx, gy, 1), 256, 0, stream>>>(
+                        w, rows, k, xq, sx, sumq, tokens, out_stride, out, ts.slot,
+                        ts.block_end, nullptr);
+                }
+            } else if (use128) {
                 matmul_i8_tiled64_kernel<Type, 128><<<dim3(gx, gy, 1), 512, 0, stream>>>(
-                    w, rows, k, xq, sx, sumq, tokens, out_stride, out, ts.slot, ts.block_end);
+                    w, rows, k, xq, sx, sumq, tokens, out_stride, out, ts.slot, ts.block_end,
+                    nullptr);
             } else {
                 matmul_i8_tiled64_kernel<Type, 64><<<dim3(gx, gy, 1), 256, 0, stream>>>(
-                    w, rows, k, xq, sx, sumq, tokens, out_stride, out, ts.slot, ts.block_end);
+                    w, rows, k, xq, sx, sumq, tokens, out_stride, out, ts.slot, ts.block_end,
+                    nullptr);
             }
             ::rocminfer::detail::trace_end_kernel();
             ROCMINFER_HIP_CHECK(hipGetLastError());

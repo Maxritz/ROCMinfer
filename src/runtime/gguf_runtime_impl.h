@@ -503,6 +503,18 @@ public:
           budget_bytes_(std::max<std::uint64_t>(16ull << 20, (budget_bytes >> 12) << 12)),
           host_budget_bytes_((host_budget_bytes >> 12) << 12) {
         pool_ = DeviceBuffer::allocate(budget_bytes_, "stream_weight_cache");
+        // Model-level PTQ1_0 sidecar budget (all-or-nothing): the sidecar is 32/28
+        // of every PTQ1_0 tensor's stored bytes. The ops layer allocates it only when
+        // the whole model's sidecar fits in free VRAM, so large models (27B on a 12 GB
+        // card) fall back to on-the-fly trit decode instead of filling VRAM partially.
+        {
+            std::uint64_t sidecar_bytes = 0;
+            for (const auto& t : gguf_.tensors) {
+                if (t.type == 143u && (t.nbytes % 28u) == 0)
+                    sidecar_bytes += (t.nbytes / 28u) * 32u;
+            }
+            ops::ggml::set_ptq1_sidecar_budget(sidecar_bytes);
+        }
         for (int i = 0; i < kStagingSlots; ++i) staging_event_[i] = std::make_unique<Event>(device);
         const std::uint64_t reserve = std::min<std::uint64_t>(64ull << 20, budget_bytes_ / 8);
         pinned_limit_ = budget_bytes_ > reserve ? budget_bytes_ - reserve : budget_bytes_;
@@ -3862,6 +3874,9 @@ private:
         }
         int s = -1;
         const auto* src = dense_source(t, offset, key, bytes, s);
+        // The slot is about to hold different weight content; a cached PTQ1_0
+        // trit sidecar for its address would be stale.
+        ops::ggml::invalidate_ptq1_sidecar(dense_slot_ptr(slot));
         Stream& transfer = dense_copy_ ? *dense_copy_ : stream_;
         if (dense_copy_ && dense_used_[slot]) transfer.wait_event(*dense_used_[slot]);
         ROCMINFER_HIP_CHECK(hipMemcpyAsync(dense_slot_ptr(slot), src, bytes,
@@ -5233,6 +5248,11 @@ struct GenericRuntime::Impl {
     // adaptive engine records an AIRS Numerical error.
     std::function<double(int /*layer*/, const float* /*host*/, const float* /*dev*/,
                          std::size_t /*count*/)> adaptive_ivac_hook;
+
+    // Decode checkpoint capture state (HARNESS_SPEC R15 first-divergence).
+    bool ck_forward_single_ = false;
+    int ck_position_ = -1;
+    int ck_logits_position_ = -1;
 
     int chunk_capacity = 1;
     int max_context = 1;
@@ -16809,6 +16829,40 @@ struct GenericRuntime::Impl {
 
     void init_qwen35d();
 
+    void emit_checkpoint_f32(const char* name, int layer, int position, const float* dev_ptr,
+                               int width) {
+        if (!options.on_checkpoint || dev_ptr == nullptr || width <= 0) return;
+        std::vector<float> host(static_cast<std::size_t>(width));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(host.data(), dev_ptr, host.size() * sizeof(float),
+                                            hipMemcpyDeviceToHost, stream.handle()));
+        stream.synchronize();
+        CheckpointSample s;
+        s.name = name;
+        s.layer = layer;
+        s.position = position;
+        s.width = width;
+        s.values = std::move(host);
+        options.on_checkpoint(s);
+    }
+
+    void emit_checkpoint_bf16(const char* name, int layer, int position,
+                                const std::uint16_t* dev_ptr, int width) {
+        if (!options.on_checkpoint || dev_ptr == nullptr || width <= 0) return;
+        std::vector<std::uint16_t> raw(static_cast<std::size_t>(width));
+        ROCMINFER_HIP_CHECK(hipMemcpyAsync(raw.data(), dev_ptr, raw.size() * sizeof(std::uint16_t),
+                                            hipMemcpyDeviceToHost, stream.handle()));
+        stream.synchronize();
+        std::vector<float> host(raw.size());
+        for (std::size_t i = 0; i < raw.size(); ++i) host[i] = host_bf16_to_float(raw[i]);
+        CheckpointSample s;
+        s.name = name;
+        s.layer = layer;
+        s.position = position;
+        s.width = width;
+        s.values = std::move(host);
+        options.on_checkpoint(s);
+    }
+
     void qwen35d_forward_chunk(const std::vector<int>& ids, int pos0,
                                const int* token_dev_override = nullptr,
                                const int* pos_dev_override = nullptr) {
@@ -16816,6 +16870,13 @@ struct GenericRuntime::Impl {
         const int T = token_dev_override ? 1 : static_cast<int>(ids.size());
         if (T <= 0 || pos0 < 0 || pos0 + T > max_context)
             throw std::runtime_error("qwen35: chunk exceeds max_context");
+        ck_forward_single_ = (T == 1);
+        ck_position_ = pos0;
+        ck_logits_position_ = pos0 + T - 1;
+        const bool ck = static_cast<bool>(options.on_checkpoint);
+        const int ck_row = T - 1;
+        const int ck_pos = pos0 + ck_row;
+        const std::size_t ck_off = static_cast<std::size_t>(ck_row);
         const int H = c.hidden;
         const int Q = c.heads * c.head_dim;
         const int KV = c.kv_heads * c.head_dim;
@@ -16868,10 +16929,12 @@ struct GenericRuntime::Impl {
         }
         if (rotated)
             ops::qwen4::hadamard_f32(x, signs_hidden, x, T, H, /*inverse=*/true, stream_h);
+        if (ck) emit_checkpoint_f32("embedding", -1, ck_pos, x + ck_off * H, H);
         for (int l = 0; l < c.layers; ++l) {
             const Qwen35DenseLayer& w = q35d_layers[static_cast<std::size_t>(l)];
             ops::ggml::rmsnorm_f32(x, w.attn_norm_dev.as<float>(), c.eps, T, H, norm,
                                    stream_h);
+            if (ck) emit_checkpoint_f32("rmsnorm", l, ck_pos, norm + ck_off * H, H);
             if (w.recurrent) {
                 const bool pq_norm = prequantize_a8_for(norm, T, H);
                 linear(*w.ssm_beta, 0, c.gdn_v_heads, H, norm, T, 2 * c.gdn_v_heads, ba,
@@ -16884,6 +16947,7 @@ struct GenericRuntime::Impl {
                 const bool pq_rot = rotated ? prequantize_a8_for(rot_in, T, H) : pq_norm;
                 linear(*w.attn_qkv, 0, GDN_QKV, H, rot_in, T, QKVZ, qkvz, nullptr, true, -1, pq_rot);
                 linear(*w.attn_gate, 0, GDN_V, H, rot_in, T, QKVZ, qkvz + GDN_QKV, nullptr, true, -1, pq_rot);
+                if (ck) emit_checkpoint_f32("gdn_qkv", l, ck_pos, qkvz + ck_off * QKVZ, QKVZ);
                 ops::qwen4::gdn_prep_f32(qkvz, w.ssm_conv_dev.as<float>(),
                                          w.conv_state.as<float>(), T, c.gdn_v_heads,
                                          c.gdn_k_heads, c.gdn_head_dim, QKVZ, c.eps, stream_h);
@@ -16892,6 +16956,7 @@ struct GenericRuntime::Impl {
                     c.gdn_k_heads, c.gdn_head_dim, 0, GDN_K, 2 * GDN_K, GDN_QKV, QKVZ, ba,
                     w.ssm_dt_dev.as<float>(), w.ssm_a_dev.as<float>(),
                     w.ssm_norm_dev.as<float>(), c.eps, stream_h, /*gate_silu=*/true);
+                if (ck) emit_checkpoint_f32("gdn", l, ck_pos, gated + ck_off * GDN_V, GDN_V);
                 float* act = gated;
                 if (rotated && c.gdn_v_grouped) {
                     ops::qwen4::gdn_reorder_v_heads_f32(gated, gated_grouped, T, c.gdn_k_heads,
@@ -16901,6 +16966,7 @@ struct GenericRuntime::Impl {
                 if (rotated)
                     ops::qwen4::hadamard_f32(act, signs_gdn, act, T, GDN_V, false, stream_h);
                 linear(*w.ssm_out, 0, H, GDN_V, act, T, H, proj, nullptr, true);
+                if (ck) emit_checkpoint_f32("o_proj", l, ck_pos, proj + ck_off * H, H);
             } else {
                 if (rotated)
                     ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
@@ -16910,6 +16976,11 @@ struct GenericRuntime::Impl {
                 ops::qwen4::qsa_extract_qg_f32(qg, q, gate, T, c.heads, c.head_dim, stream_h);
                 linear(*w.attn_k, 0, KV, H, rot_in, T, KV, k, nullptr, true, -1, pq_rot);
                 linear(*w.attn_v, 0, KV, H, rot_in, T, KV, v, nullptr, true, -1, pq_rot);
+                if (ck) {
+                    emit_checkpoint_f32("q", l, ck_pos, q + ck_off * Q, Q);
+                    emit_checkpoint_f32("k", l, ck_pos, k + ck_off * KV, KV);
+                    emit_checkpoint_f32("v", l, ck_pos, v + ck_off * KV, KV);
+                }
                 ops::ggml::rmsnorm_heads_f32(q, w.q_norm_dev.as<float>(), c.eps, T, c.heads,
                                              c.head_dim, stream_h);
                 ops::ggml::rmsnorm_heads_f32(k, w.k_norm_dev.as<float>(), c.eps, T, c.kv_heads,
@@ -16927,6 +16998,10 @@ struct GenericRuntime::Impl {
                     ops::ggml::rope_pos_f32(k, pos0, T, c.kv_heads, c.head_dim, 0, c.rope_dim,
                                             inv_freq_dev.as<float>(), false, stream_h);
                 }
+                if (ck) {
+                    emit_checkpoint_f32("rope_q", l, ck_pos, q + ck_off * Q, Q);
+                    emit_checkpoint_f32("rope_k", l, ck_pos, k + ck_off * KV, KV);
+                }
                 if (generic_kv_rot4) {
                     ops::ggml::kv_store_rot(generic_rot_k_bits, generic_rot_v_bits,
                                             w.k_cache.as<std::uint8_t>(),
@@ -16942,6 +17017,14 @@ struct GenericRuntime::Impl {
                                              w.v_cache.as<std::uint16_t>(), k, v, T, pos0,
                                              c.kv_heads, c.head_dim, max_context, stream_h,
                                              0, pos_dev_override);
+                    if (ck && pos_dev_override == nullptr) {
+                        const std::size_t kv_off =
+                            static_cast<std::size_t>(ck_pos) * static_cast<std::size_t>(KV);
+                        emit_checkpoint_bf16("kv_store_k", l, ck_pos,
+                                              w.k_cache.as<std::uint16_t>() + kv_off, KV);
+                        emit_checkpoint_bf16("kv_store_v", l, ck_pos,
+                                              w.v_cache.as<std::uint16_t>() + kv_off, KV);
+                    }
                     int split_chunks = 0;
                     float* split_ptr = pos_dev_override
                                            ? nullptr
@@ -16956,12 +17039,15 @@ struct GenericRuntime::Impl {
                 ops::qwen4::gate_mul_f32(attn_out, gate, std::int64_t(T) * Q, stream_h);
                 if (rotated)
                     ops::qwen4::hadamard_f32(attn_out, signs_gdn, attn_out, T, Q, false, stream_h);
+                if (ck) emit_checkpoint_f32("attention", l, ck_pos, attn_out + ck_off * Q, Q);
                 linear(*w.attn_output, 0, H, Q, attn_out, T, H, proj, nullptr, true);
+                if (ck) emit_checkpoint_f32("o_proj", l, ck_pos, proj + ck_off * H, H);
             }
             ops::ggml::add_inplace_f32(x, proj, T * H, stream_h);
 
             ops::ggml::rmsnorm_f32(x, w.post_norm_dev.as<float>(), c.eps, T, H, norm,
                                    stream_h);
+            if (ck) emit_checkpoint_f32("ffn_norm", l, ck_pos, norm + ck_off * H, H);
             if (rotated)
                 ops::qwen4::hadamard_f32(norm, signs_hidden, rot, T, H, false, stream_h);
             const float* rot_in = rotated ? rot : norm;
@@ -16974,6 +17060,7 @@ struct GenericRuntime::Impl {
                                          stream_h);
             linear(*w.ffn_down, 0, H, I, ffn_gate_buf, T, H, proj, nullptr, true);
             ops::ggml::add_inplace_f32(x, proj, T * H, stream_h);
+            if (ck) emit_checkpoint_f32("ffn", l, ck_pos, x + ck_off * H, H);
         }
     }
 
@@ -16991,6 +17078,9 @@ struct GenericRuntime::Impl {
         }
         linear(*q35d_output, 0, q35d.vocab, q35d.hidden, head_in, rows, q35d.vocab,
                logits_buf.as<float>(), nullptr, true);
+        if (rows == 1)
+            emit_checkpoint_f32("logits", -1, ck_logits_position_, logits_buf.as<float>(),
+                                  q35d.vocab);
     }
 
     void init_k2();
@@ -18379,6 +18469,9 @@ struct GenericRuntime::Impl {
     }
 
     bool graph_capture_disabled_by_env() const {
+        // Checkpoint capture copies and synchronizes host-visible intermediates, which
+        // is forbidden while a HIP graph is being captured or replayed.
+        if (options.on_checkpoint) return true;
         const char* no_env = std::getenv("ROCMINFER_RDNA2_NO_GRAPH_CAPTURE");
         if (no_env && no_env[0] != '\0' && no_env[0] != '0') return true;
         const char* legacy_env = std::getenv("ROCMINFER_RDNA2_GRAPH_CAPTURE");

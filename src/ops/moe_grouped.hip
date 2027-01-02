@@ -968,7 +968,9 @@ __launch_bounds__(256) __global__ void grouped_gate_up_silu_i8_kernel(
     // tables into shared memory once per workgroup instead of issuing divergent constant-cache
     // reads in every row/token superblock (UnhobbleX-style per-worker shadow of read-only state).
     constexpr int kGridN =
-        Type == kIQ2_XS ? 512 : ((Type == kIQ2_XXS || Type == kIQ3_XXS) ? 256 : 1);
+        Type == kIQ2_S ? 1024
+        : (Type == kIQ2_XS ? 512
+                           : ((Type == kIQ2_XXS || Type == kIQ3_XXS || Type == kIQ3_S) ? 256 : 1));
     constexpr int kSignN =
         (Type == kIQ2_XS || Type == kIQ2_XXS || Type == kIQ3_XXS) ? 128 : 1;
     __shared__ std::uint64_t s_iq2_grid[kGridN];
@@ -991,9 +993,14 @@ __launch_bounds__(256) __global__ void grouped_gate_up_silu_i8_kernel(
         if (tid < 256)
             reinterpret_cast<std::uint32_t*>(s_iq2_grid)[tid] = kIq3xxsGrid[tid];
         if (tid < 128) s_iq2_signs[tid] = kSignsIq2xs[tid];
+    } else if constexpr (Type == kIQ3_S) {
+        for (int i = tid; i < 512; i += 256)
+            reinterpret_cast<std::uint32_t*>(s_iq2_grid)[i] = kIq3sGrid[i];
+    } else if constexpr (Type == kIQ2_S) {
+        for (int i = tid; i < 1024; i += 256) s_iq2_grid[i] = kIq2sGrid[i];
     }
     if constexpr (Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ3_XXS ||
-                  Type == kIQ4_NL)
+                  Type == kIQ3_S || Type == kIQ2_S || Type == kIQ4_NL || Type == kIQ4_XS)
         __syncthreads();
     const int sb_per_row = k >> 5;
     for (int t0 = 0; t0 < count; t0 += NT) {
@@ -1090,7 +1097,9 @@ __launch_bounds__(256) __global__ void grouped_down_i8_kernel(
         wrows[r] = w + std::uint64_t(rr) * row_bytes;
     }
     constexpr int kGridN =
-        Type == kIQ2_XS ? 512 : ((Type == kIQ2_XXS || Type == kIQ3_XXS) ? 256 : 1);
+        Type == kIQ2_S ? 1024
+        : (Type == kIQ2_XS ? 512
+                           : ((Type == kIQ2_XXS || Type == kIQ3_XXS || Type == kIQ3_S) ? 256 : 1));
     constexpr int kSignN =
         (Type == kIQ2_XS || Type == kIQ2_XXS || Type == kIQ3_XXS) ? 128 : 1;
     __shared__ std::uint64_t s_iq2_grid[kGridN];
@@ -1113,9 +1122,14 @@ __launch_bounds__(256) __global__ void grouped_down_i8_kernel(
         if (tid < 256)
             reinterpret_cast<std::uint32_t*>(s_iq2_grid)[tid] = kIq3xxsGrid[tid];
         if (tid < 128) s_iq2_signs[tid] = kSignsIq2xs[tid];
+    } else if constexpr (Type == kIQ3_S) {
+        for (int i = tid; i < 512; i += 256)
+            reinterpret_cast<std::uint32_t*>(s_iq2_grid)[i] = kIq3sGrid[i];
+    } else if constexpr (Type == kIQ2_S) {
+        for (int i = tid; i < 1024; i += 256) s_iq2_grid[i] = kIq2sGrid[i];
     }
     if constexpr (Type == kIQ2_XXS || Type == kIQ2_XS || Type == kIQ3_XXS ||
-                  Type == kIQ4_NL)
+                  Type == kIQ3_S || Type == kIQ2_S || Type == kIQ4_NL || Type == kIQ4_XS)
         __syncthreads();
     const int sb_per_row = k >> 5;
     for (int t0 = 0; t0 < count; t0 += NT) {
@@ -3723,7 +3737,8 @@ void grouped_moe_reduce_add_window_f32(const float* partial, const float* weight
 bool ggml_i8_grouped_type_supported(std::uint32_t type) {
     return type == kQ8_0 || type == kQ4_0 || type == kQ4_K || type == kQ4_K_NATIVE ||
            type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
-           type == kIQ3_XXS || type == kIQ4_NL || type == kMXFP4;
+           type == kIQ3_XXS || type == kIQ3_S || type == kIQ2_S ||
+           type == kIQ4_NL || type == kIQ4_XS || type == kMXFP4;
 }
 
 
@@ -3949,7 +3964,10 @@ bool grouped_moe_gate_up_silu_i8_f32(std::uint32_t type, const void* const* gate
     case kIQ2_XXS: launch_grouped_gate_up_i8<kIQ2_XXS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ2_XS: launch_grouped_gate_up_i8<kIQ2_XS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ3_XXS: launch_grouped_gate_up_i8<kIQ3_XXS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kIQ3_S: launch_grouped_gate_up_i8<kIQ3_S>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kIQ2_S: launch_grouped_gate_up_i8<kIQ2_S>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ4_NL: launch_grouped_gate_up_i8<kIQ4_NL>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kIQ4_XS: launch_grouped_gate_up_i8<kIQ4_XS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kMXFP4: launch_grouped_gate_up_i8<kMXFP4>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     default: return false;
     }
@@ -4011,7 +4029,10 @@ bool grouped_moe_gate_up_geglu_i8_f32(std::uint32_t type, const void* const* gat
     case kIQ2_XXS: launch_grouped_gate_up_i8<kIQ2_XXS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ2_XS: launch_grouped_gate_up_i8<kIQ2_XS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ3_XXS: launch_grouped_gate_up_i8<kIQ3_XXS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kIQ3_S: launch_grouped_gate_up_i8<kIQ3_S, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kIQ2_S: launch_grouped_gate_up_i8<kIQ2_S, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kIQ4_NL: launch_grouped_gate_up_i8<kIQ4_NL, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
+    case kIQ4_XS: launch_grouped_gate_up_i8<kIQ4_XS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     case kMXFP4: launch_grouped_gate_up_i8<kMXFP4, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, x_tokens, max_count, x_row_ids, out_stride, out, stream); return true;
     default: return false;
     }
@@ -4075,7 +4096,10 @@ bool grouped_moe_down_i8_f32(std::uint32_t type, const void* const* w_ptrs, cons
     case kIQ2_XXS: launch_grouped_down_i8<kIQ2_XXS>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kIQ2_XS: launch_grouped_down_i8<kIQ2_XS>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kIQ3_XXS: launch_grouped_down_i8<kIQ3_XXS>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
+    case kIQ3_S: launch_grouped_down_i8<kIQ3_S>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
+    case kIQ2_S: launch_grouped_down_i8<kIQ2_S>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kIQ4_NL: launch_grouped_down_i8<kIQ4_NL>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
+    case kIQ4_XS: launch_grouped_down_i8<kIQ4_XS>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     case kMXFP4: launch_grouped_down_i8<kMXFP4>(w, counts, slot_offsets, n_experts, rows, k, xq, sx, sumq, max_count, out, out_stride, stream); return true;
     default: return false;
     }
@@ -4108,7 +4132,10 @@ bool grouped_moe_gate_up_silu_i8_x2_f32(
     case kIQ2_XXS: launch_grouped_gate_up_i8<kIQ2_XXS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ2_XS: launch_grouped_gate_up_i8<kIQ2_XS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ3_XXS: launch_grouped_gate_up_i8<kIQ3_XXS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kIQ3_S: launch_grouped_gate_up_i8<kIQ3_S>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kIQ2_S: launch_grouped_gate_up_i8<kIQ2_S>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ4_NL: launch_grouped_gate_up_i8<kIQ4_NL>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kIQ4_XS: launch_grouped_gate_up_i8<kIQ4_XS>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kMXFP4: launch_grouped_gate_up_i8<kMXFP4>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     default: return false;
     }
@@ -4141,7 +4168,10 @@ bool grouped_moe_gate_up_geglu_i8_x2_f32(
     case kIQ2_XXS: launch_grouped_gate_up_i8<kIQ2_XXS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ2_XS: launch_grouped_gate_up_i8<kIQ2_XS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ3_XXS: launch_grouped_gate_up_i8<kIQ3_XXS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kIQ3_S: launch_grouped_gate_up_i8<kIQ3_S, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kIQ2_S: launch_grouped_gate_up_i8<kIQ2_S, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kIQ4_NL: launch_grouped_gate_up_i8<kIQ4_NL, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
+    case kIQ4_XS: launch_grouped_gate_up_i8<kIQ4_XS, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     case kMXFP4: launch_grouped_gate_up_i8<kMXFP4, true>(wg, wu, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, x_tokens, max_count, x_row_ids, out_stride, out, stream, xq1, sx1, sumq1); return true;
     default: return false;
     }
@@ -4171,7 +4201,10 @@ bool grouped_moe_down_i8_x2_f32(
     case kIQ2_XXS: launch_grouped_down_i8<kIQ2_XXS>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     case kIQ2_XS: launch_grouped_down_i8<kIQ2_XS>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     case kIQ3_XXS: launch_grouped_down_i8<kIQ3_XXS>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
+    case kIQ3_S: launch_grouped_down_i8<kIQ3_S>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
+    case kIQ2_S: launch_grouped_down_i8<kIQ2_S>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     case kIQ4_NL: launch_grouped_down_i8<kIQ4_NL>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
+    case kIQ4_XS: launch_grouped_down_i8<kIQ4_XS>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     case kMXFP4: launch_grouped_down_i8<kMXFP4>(w, counts, slot_offsets, n_experts, rows, k, xq0, sx0, sumq0, max_count, out, out_stride, stream, xq1, sx1, sumq1); return true;
     default: return false;
     }

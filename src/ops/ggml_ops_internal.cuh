@@ -57,6 +57,7 @@ struct OpsDispatchEnv {
     bool q8_mmq = false;
     bool q8_tiled_off = false;
     bool no_tile64 = false;
+    bool no_sidecar = false;
     bool tile32 = false;
     bool no_tiled_moe = false;
     bool no_tile_attn = false;
@@ -1021,12 +1022,27 @@ __device__ __forceinline__ void dot4_rows_partial(
                     reinterpret_cast<const std::uint8_t*>(xq[t]) + xpos;
                 const std::uint32_t x0 = detail::load_bytes<std::uint32_t>(xp);
                 const std::uint32_t x1 = detail::load_bytes<std::uint32_t>(xp + 4);
-                const float xscale = sx[t][xb];
+                const float xscale0 = sx[t][xb];
+                std::uint32_t x0b = 0, x1b = 0;
+                float xscale1 = 0.0f;
+                if constexpr (X2) {
+                    const auto* xp2 =
+                        reinterpret_cast<const std::uint8_t*>(xq2[t]) + xpos;
+                    x0b = detail::load_bytes<std::uint32_t>(xp2);
+                    x1b = detail::load_bytes<std::uint32_t>(xp2 + 4);
+                    xscale1 = sx2[t][xb];
+                }
 #pragma unroll
                 for (int r = 0; r < NROW; ++r) {
                     int dp = i8_sdot4(code_lo[r], x0, 0);
                     dp = i8_sdot4(code_hi[r], x1, dp);
-                    out[r][t] += dw[r] * xscale * float(dp);
+                    float c = dw[r] * xscale0 * float(dp);
+                    if constexpr (X2) {
+                        int dp2 = i8_sdot4(code_lo[r], x0b, 0);
+                        dp2 = i8_sdot4(code_hi[r], x1b, dp2);
+                        c += dw[r] * xscale1 * float(dp2);
+                    }
+                    out[r][t] += c;
                 }
             }
         }
@@ -1062,12 +1078,27 @@ __device__ __forceinline__ void dot4_rows_partial(
                     reinterpret_cast<const std::uint8_t*>(xq[t]) + xpos;
                 const std::uint32_t x0 = detail::load_bytes<std::uint32_t>(xp);
                 const std::uint32_t x1 = detail::load_bytes<std::uint32_t>(xp + 4);
-                const float xscale = sx[t][xb];
+                const float xscale0 = sx[t][xb];
+                std::uint32_t x0b = 0, x1b = 0;
+                float xscale1 = 0.0f;
+                if constexpr (X2) {
+                    const auto* xp2 =
+                        reinterpret_cast<const std::uint8_t*>(xq2[t]) + xpos;
+                    x0b = detail::load_bytes<std::uint32_t>(xp2);
+                    x1b = detail::load_bytes<std::uint32_t>(xp2 + 4);
+                    xscale1 = sx2[t][xb];
+                }
 #pragma unroll
                 for (int r = 0; r < NROW; ++r) {
                     int dp = i8_sdot4(code_lo[r], x0, 0);
                     dp = i8_sdot4(code_hi[r], x1, dp);
-                    out[r][t] += dw[r] * xscale * float(dp);
+                    float c = dw[r] * xscale0 * float(dp);
+                    if constexpr (X2) {
+                        int dp2 = i8_sdot4(code_lo[r], x0b, 0);
+                        dp2 = i8_sdot4(code_hi[r], x1b, dp2);
+                        c += dw[r] * xscale1 * float(dp2);
+                    }
+                    out[r][t] += c;
                 }
             }
         }
@@ -1109,12 +1140,27 @@ __device__ __forceinline__ void dot4_rows_partial(
                     reinterpret_cast<const std::uint8_t*>(xq[t]) + xpos;
                 const std::uint32_t x0 = detail::load_bytes<std::uint32_t>(xp);
                 const std::uint32_t x1 = detail::load_bytes<std::uint32_t>(xp + 4);
-                const float xscale = sx[t][xb];
+                const float xscale0 = sx[t][xb];
+                std::uint32_t x0b = 0, x1b = 0;
+                float xscale1 = 0.0f;
+                if constexpr (X2) {
+                    const auto* xp2 =
+                        reinterpret_cast<const std::uint8_t*>(xq2[t]) + xpos;
+                    x0b = detail::load_bytes<std::uint32_t>(xp2);
+                    x1b = detail::load_bytes<std::uint32_t>(xp2 + 4);
+                    xscale1 = sx2[t][xb];
+                }
 #pragma unroll
                 for (int r = 0; r < NROW; ++r) {
                     int dp = i8_sdot4(code_lo[r], x0, 0);
                     dp = i8_sdot4(code_hi[r], x1, dp);
-                    out[r][t] += dw[r] * xscale * float(dp);
+                    float c = dw[r] * xscale0 * float(dp);
+                    if constexpr (X2) {
+                        int dp2 = i8_sdot4(code_lo[r], x0b, 0);
+                        dp2 = i8_sdot4(code_hi[r], x1b, dp2);
+                        c += dw[r] * xscale1 * float(dp2);
+                    }
+                    out[r][t] += c;
                 }
             }
         }

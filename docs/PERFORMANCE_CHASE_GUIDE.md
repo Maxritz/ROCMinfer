@@ -215,15 +215,18 @@ All outputs are timestamped JSONL files in `artifacts/perf_chase/`.
 
 ## Roofline model notes
 
-The peak numbers are **estimates** derived from hardware constants:
+The peak numbers are derived from the device capabilities reported by HIP:
 
-- **Peak bandwidth** = effective_mem_clock × bus_width_bytes. This is the
-  theoretical VRAM bandwidth. Real sustained bandwidth is typically 70-85% of this.
-- **Peak INT8 TOPS** = CUs × 2_pipes × 4_MACs_per_dot4 × core_clock. Assumes
-  dual-issue vector ALU and one dot4_i32 per CU per clock. Real throughput depends
-  on register pressure and occupancy.
-- **Peak FP16 TFLOPS** = CUs × 2_pipes × 2_FMA_per_clock × core_clock. Assumes
-  FP16 FMA dual-issue.
+- **Peak bandwidth** = GDDR6 data rate x bus width. HIP reports the memory
+  command clock (1 GHz on RX 6700 XT); GDDR6 transfers 16 bits per pin at that
+  clock (8n prefetch, WCK = 2x CK), i.e. 16 Gbps/pin x 192 bit / 8 = 384 GB/s.
+  Measured sustained read is ~372 GB/s; a D2D copy kernel measures ~303 GB/s.
+- **Peak FP32 TFLOPS** = CUs x 64 lanes x 2 FLOPs (1 FMA) x clock.
+  RX 6700 XT: 40 CUs x 64 x 2 x 2.424 GHz = 12.41 TFLOPS (measured 12.03).
+- **Peak FP16 TFLOPS** = CUs x 64 lanes x 4 FLOPs (HFMA2) x clock = 24.82 TFLOPS.
+- **Peak INT8 TOPS** = CUs x 64 lanes x 8 ops (V_DOT4_I32_I8 = 4 MACs) x clock
+  = 49.64 TOPS. Measured with a dedicated microbenchmark: 40.09 TOPS for
+  sdot4 (32 chains), 81.63 TOPS for sdot8 (INT4).
 
 A kernel at 80%+ of peak bandwidth is well-optimized (memory-bound, near the
 roofline). A kernel at <50% has significant headroom. For compute-bound kernels,

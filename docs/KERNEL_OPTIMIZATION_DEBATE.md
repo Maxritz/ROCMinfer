@@ -319,13 +319,22 @@ A8 route. Add the concrete support matrix to the worklog:
 
 | Type | A16 prefill | A8 tiled64 64/128 |
 | --- | --- | --- |
-| Q2_K / Q3_K | block-256 tiles (`tile64x128` for long prompts) | not implemented |
+| Q2_K / Q3_K | block-256 tiles (`tile64x128` for long prompts) | yes, TOKS=64/128 (`stage_i8_tiled64_extra`, oracle PASS) |
 | Q4_K / Q5_K / Q6_K | block-256 tiles | yes, TOKS=64/128 |
 | Q8_0 | block-32 A16 tiles | yes, TOKS=64/128 |
-| IQ2_XXS / IQ2_XS / IQ4_NL | block-256/32 A16 | A8 4-token kernel only |
-| IQ1_*/IQ3_*/IQ2_S/IQ4_XS/TQ1/TQ2 | block-256 A16 | not implemented |
-| Q4_0/Q4_1/Q5_0/Q5_1/MXFP4 | block-32 A16 | not implemented |
-| F32/F16/BF16 | dense float A16 | impossible losslessly |
+| IQ2_XXS / IQ2_XS / IQ4_NL | block-256/32 A16 | yes, TOKS=64/128 (`stage_i8_tiled64_extra`, oracle PASS) |
+| IQ1_*/IQ3_*/IQ2_S/IQ4_XS/TQ1/TQ2 | block-256 A16 | yes, TOKS=64/128 (`stage_i8_tiled64_extra`, oracle PASS) |
+| Q4_0/Q4_1/Q5_0/Q5_1/MXFP4 | block-32 A16 | yes, TOKS=64/128 (`stage_i8_tiled64_extra`, oracle PASS) |
+| NZFP4 / IQ2_XXS_128 / IQ2_XS_128 / ROCmFP4/FPX types | per-type A16 | yes, TOKS=64/128 (`stage_i8_tiled64_extra`, oracle PASS) |
+| F32/F16/BF16 | dense float A16 | impossible losslessly (A16 tile64x128_f16) |
+
+All 35 types in `a8_tiled64_type_id` are staged by `matmul_i8_tiled64_kernel`
+(inline staging for Q4_K/Q5_K/Q6_K/Q8_0, `stage_i8_tiled64_extra` for the rest)
+and dispatched by `matmul_i8_tiled_dense_f32`.
+Oracle evidence:
+`rocminfer_test_matmul_oracles.exe` -> 35 i8 types, 343 PASS, 0 FAIL
+(`k` not a multiple of 256 and `tokens <= 8` for tiled-only types are
+unsupported by design and fall back to the A16 decode range).
 
 ---
 

@@ -6,3 +6,5 @@ out/
 *.pdb
 *.obj
 __pycache__/
+artifacts/
+harness_runs/

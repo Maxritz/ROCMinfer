@@ -7,6 +7,7 @@
 #include "families/qwen35/forward.h"
 #include "runtime/gguf_runtime.h"
 #include "ops/kernels.h"
+#include "ops/ggml_kernels.h"
 #include "adaptive/adaptive.h"
 
 #include <algorithm>
@@ -47,6 +48,41 @@ constexpr int kConvStateElements = kGdnChannels * 3;
 constexpr int kRecurrentStateFloats = kGdnHeads * kGdnHeadDim * kGdnHeadDim;
 
 constexpr const char* kRouteA16 = "a16-exact";
+
+inline float bf16_bits_to_f32(std::uint16_t h) {
+    const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float fp16_bits_to_f32(std::uint16_t h) {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    int exp = static_cast<int>((h >> 10) & 0x1Fu);
+    std::uint32_t mant = static_cast<std::uint32_t>(h & 0x3FFu);
+    std::uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x3FFu;
+            bits = sign | (static_cast<std::uint32_t>(exp + 127 - 15) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | (static_cast<std::uint32_t>(exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+enum class CheckpointDtype { F32, BF16, FP16 };
 
 } // namespace
 
@@ -569,6 +605,49 @@ struct Rdna2Engine::Impl {
         if (trace.enabled()) trace.flush();
     }
 
+    void emit_checkpoint(const char* name, int layer, int position, const void* dev_ptr,
+                           int width, CheckpointDtype dtype) {
+        if (!options.on_checkpoint || dev_ptr == nullptr || width <= 0) return;
+        std::vector<float> host(static_cast<std::size_t>(width));
+        const hipStream_t sh = stream->handle();
+        if (dtype == CheckpointDtype::F32) {
+            const std::size_t bytes = host.size() * sizeof(float);
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(host.data(), dev_ptr, bytes,
+                                                hipMemcpyDeviceToHost, sh));
+            trace.note_transfer("D2H", bytes);
+        } else {
+            std::vector<std::uint16_t> raw(host.size());
+            const std::size_t bytes = raw.size() * sizeof(std::uint16_t);
+            ROCMINFER_HIP_CHECK(hipMemcpyAsync(raw.data(), dev_ptr, bytes,
+                                                hipMemcpyDeviceToHost, sh));
+            trace.note_transfer("D2H", bytes);
+            for (std::size_t i = 0; i < raw.size(); ++i)
+                host[i] = dtype == CheckpointDtype::BF16 ? bf16_bits_to_f32(raw[i])
+                                                          : fp16_bits_to_f32(raw[i]);
+        }
+        stream->synchronize();
+        trace.note_sync();
+        CheckpointSample s;
+        s.name = name;
+        s.layer = layer;
+        s.position = position;
+        s.width = width;
+        s.values = std::move(host);
+        options.on_checkpoint(s);
+    }
+
+    void emit_checkpoint_host(const char* name, int layer, int position,
+                               std::vector<float> host) {
+        if (!options.on_checkpoint) return;
+        CheckpointSample s;
+        s.name = name;
+        s.layer = layer;
+        s.position = position;
+        s.width = static_cast<int>(host.size());
+        s.values = std::move(host);
+        options.on_checkpoint(s);
+    }
+
     void launch_linear(const char* op, const TensorView& w, int n, int k, const float* x,
                        int tokens, float* out_f32, std::uint16_t* out_bf16,
                        std::uint16_t* residual_buf, int mode) {
@@ -659,6 +738,17 @@ struct Rdna2Engine::Impl {
                    ops::embedding_gather_ptq(model->token_embedding().dev, ids_d, T, signs2048,
                                              residual_d, stream->handle());
                });
+        // Capture the last row of each forward: for decode (T == 1) that is the
+        // token being generated; for prefill it is the token whose logits predict
+        // the first generated token. This keeps R15 layer-order comparison available
+        // at the prefill boundary without copying every prompt row.
+        const bool ck = static_cast<bool>(options.on_checkpoint);
+        const int ck_row = T - 1;
+        const int ck_pos = start_position + ck_row;
+        const std::size_t ck_off = static_cast<std::size_t>(ck_row);
+        if (ck)
+            emit_checkpoint("embedding", -1, ck_pos, residual_d + ck_off * kHidden, kHidden,
+                             CheckpointDtype::BF16);
 
         for (int layer = 0; layer < ModelConfig::kLayers; ++layer) {
             const LayerWeights& lw = model->layer(layer);
@@ -686,6 +776,9 @@ struct Rdna2Engine::Impl {
                                residual_d, static_cast<const float*>(lw.input_norm.dev),
                                ModelConfig::kRmsEps, T);
                        });
+                if (ck)
+                    emit_checkpoint("rmsnorm", layer, ck_pos, rotated + ck_off * kHidden, kHidden,
+                                     CheckpointDtype::F32);
                 if (T == 1 && can_fuse_decode()) {
                     const int n_qg = 2 * kHeads * kHeadDim;
                     const int n_kv = kKvHeads * kHeadDim;
@@ -716,6 +809,14 @@ struct Rdna2Engine::Impl {
                     launch_linear("linear.attn_v", lw.attn_v, kKvHeads * kHeadDim, kHidden, rotated,
                                   T, nullptr, value, nullptr, 1);
                 }
+                if (ck) {
+                    emit_checkpoint("q", layer, ck_pos, qg + ck_off * (2 * kHeads * kHeadDim),
+                                     2 * kHeads * kHeadDim, CheckpointDtype::BF16);
+                    emit_checkpoint("k", layer, ck_pos, key + ck_off * (kKvHeads * kHeadDim),
+                                     kKvHeads * kHeadDim, CheckpointDtype::BF16);
+                    emit_checkpoint("v", layer, ck_pos, value + ck_off * (kKvHeads * kHeadDim),
+                                     kKvHeads * kHeadDim, CheckpointDtype::BF16);
+                }
                 traced("attention.norm_rope", "qk-rmsnorm-partial-rope-d64", T, 0,
                        kHeads * kHeadDim, 1, 0,
                        static_cast<std::uint64_t>(T) *
@@ -729,6 +830,12 @@ struct Rdna2Engine::Impl {
                                ModelConfig::kRmsEps, T, start_position, q_rope, k_rope,
                                stream->handle());
                        });
+                if (ck) {
+                    emit_checkpoint("rope_q", layer, ck_pos, q_rope + ck_off * (kHeads * kHeadDim),
+                                     kHeads * kHeadDim, CheckpointDtype::BF16);
+                    emit_checkpoint("rope_k", layer, ck_pos, k_rope + ck_off * (kKvHeads * kHeadDim),
+                                     kKvHeads * kHeadDim, CheckpointDtype::BF16);
+                }
                 const std::uint64_t attn_cache_bytes =
                     static_cast<std::uint64_t>(kHeads) * 1024ull *
                     static_cast<std::uint64_t>(T) *
@@ -781,6 +888,35 @@ struct Rdna2Engine::Impl {
                                    const_cast<std::uint16_t*>(k_cache_layer),
                                    const_cast<std::uint16_t*>(v_cache_layer), stream->handle());
                            });
+                    if (ck) {
+                        std::vector<float> kvals(static_cast<std::size_t>(kKvHeads) * kHeadDim);
+                        std::vector<float> vvals(static_cast<std::size_t>(kKvHeads) * kHeadDim);
+                        std::vector<std::uint16_t> raw(static_cast<std::size_t>(kKvHeads) * kHeadDim);
+                        for (int h = 0; h < kKvHeads; ++h) {
+                            const std::size_t off =
+                                (static_cast<std::size_t>(h) * options.max_context +
+                                 static_cast<std::size_t>(ck_pos)) *
+                                kHeadDim;
+                            ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+                                raw.data() + static_cast<std::size_t>(h) * kHeadDim,
+                                k_cache_layer + off, kHeadDim * sizeof(std::uint16_t),
+                                hipMemcpyDeviceToHost, stream->handle()));
+                            stream->synchronize();
+                            for (int d = 0; d < kHeadDim; ++d)
+                                kvals[static_cast<std::size_t>(h) * kHeadDim + d] =
+                                    bf16_bits_to_f32(raw[static_cast<std::size_t>(h) * kHeadDim + d]);
+                            ROCMINFER_HIP_CHECK(hipMemcpyAsync(
+                                raw.data() + static_cast<std::size_t>(h) * kHeadDim,
+                                v_cache_layer + off, kHeadDim * sizeof(std::uint16_t),
+                                hipMemcpyDeviceToHost, stream->handle()));
+                            stream->synchronize();
+                            for (int d = 0; d < kHeadDim; ++d)
+                                vvals[static_cast<std::size_t>(h) * kHeadDim + d] =
+                                    fp16_bits_to_f32(raw[static_cast<std::size_t>(h) * kHeadDim + d]);
+                        }
+                        emit_checkpoint_host("kv_store_k", layer, ck_pos, std::move(kvals));
+                        emit_checkpoint_host("kv_store_v", layer, ck_pos, std::move(vvals));
+                    }
                     traced("attention.causal_gqa", "default-bf16-k-fp16-v-fp32-fma", T,
                            kHeads, kHeadDim, 1, 0,
                            static_cast<std::uint64_t>(T) * kHeads * kHeadDim * 2ull +
@@ -792,6 +928,9 @@ struct Rdna2Engine::Impl {
                                    options.max_context, attn, stream->handle());
                            });
                 }
+                if (ck)
+                    emit_checkpoint("attention", layer, ck_pos, attn + ck_off * (kHeads * kHeadDim),
+                                     kHeads * kHeadDim, CheckpointDtype::BF16);
                 traced("fused.sigmoid_gate_rotate.attn_output", "fused-producer-h512", T, 0,
                        kHidden, 1, 0,
                        static_cast<std::uint64_t>(T) * (2ull * kHeads * kHeadDim + kHidden) * 2ull,
@@ -800,6 +939,9 @@ struct Rdna2Engine::Impl {
                        });
                 launch_linear("linear.attn_output", lw.attn_output, kHidden, kHidden, rotated,
                               T, nullptr, nullptr, residual_d, 2);
+                if (ck)
+                    emit_checkpoint("o_proj", layer, ck_pos, residual_d + ck_off * kHidden, kHidden,
+                                     CheckpointDtype::BF16);
             } else {
                 const int gdn_idx = lw.gdn_index;
                 auto* gdn_conv_state = conv_state.as<std::uint16_t>() +
@@ -822,6 +964,9 @@ struct Rdna2Engine::Impl {
                                static_cast<const float*>(lw.ssm_dt_bias.dev), T, hidden, g_f32,
                                beta_f32, stream->handle());
                        });
+                if (ck)
+                    emit_checkpoint("rmsnorm", layer, ck_pos, hidden + ck_off * kHidden, kHidden,
+                                     CheckpointDtype::BF16);
                 traced("rotate.gdn_input", "h512-d-fused-producer", T, 0, kHidden, 1, 0,
                        static_cast<std::uint64_t>(T) * kHidden * 2ull + kHidden * 4ull,
                        static_cast<std::uint64_t>(T) * kHidden * 8ull, 9.0 * kHidden * T, [&] {
@@ -853,6 +998,9 @@ struct Rdna2Engine::Impl {
                     launch_linear("linear.gdn_z", lw.attn_gate, kHidden, kHidden, rotated, T,
                                   nullptr, z_bf, nullptr, 1);
                 }
+                if (ck)
+                    emit_checkpoint("gdn_qkv", layer, ck_pos, qkv_raw + ck_off * kGdnChannels,
+                                     kGdnChannels, CheckpointDtype::F32);
                 traced("gdn.conv_silu_split", "conv4-silu-state-bf16", T, 0, kGdnChannels, 1,
                        static_cast<std::uint64_t>(kGdnChannels) * 4ull * 4ull,
                        static_cast<std::uint64_t>(T) * kGdnChannels * 4ull +
@@ -885,6 +1033,9 @@ struct Rdna2Engine::Impl {
                                    qn_f32, kn_f32, v_bf, g_f32, beta_f32, gdn_recurrent, T,
                                    o_bf, stream->handle());
                        });
+                if (ck)
+                    emit_checkpoint("gdn", layer, ck_pos, o_bf + ck_off * kHidden, kHidden,
+                                     CheckpointDtype::BF16);
                 traced("fused.gated_norm_rotate.gdn_output", "fused-producer-h512", T, 0,
                        kHidden, 1, 0,
                        static_cast<std::uint64_t>(T) * 2ull * kHidden * 2ull + 128ull * 4ull,
@@ -895,6 +1046,9 @@ struct Rdna2Engine::Impl {
                        });
                 launch_linear("linear.gdn_output", lw.ssm_out, kHidden, kHidden, rotated, T,
                               nullptr, nullptr, residual_d, 2);
+                if (ck)
+                    emit_checkpoint("o_proj", layer, ck_pos, residual_d + ck_off * kHidden, kHidden,
+                                     CheckpointDtype::BF16);
             }
 
             traced("fused.rmsnorm_rotate.ffn_input", "fused-producer-h512", T, 0, kHidden, 1, 0,
@@ -904,6 +1058,9 @@ struct Rdna2Engine::Impl {
                            residual_d, static_cast<const float*>(lw.post_attention_norm.dev),
                            ModelConfig::kRmsEps, T);
                    });
+            if (ck)
+                emit_checkpoint("ffn_norm", layer, ck_pos, rotated + ck_off * kHidden, kHidden,
+                                 CheckpointDtype::F32);
             if (T == 1 && can_fuse_decode()) {
                 trace_fused_linear("linear.ffn_gate_up", 2 * kIntermediate, lw.ffn_gate,
                                    lw.ffn_up, nullptr, "ffn", 2 * kIntermediate, [&] {
@@ -939,6 +1096,9 @@ struct Rdna2Engine::Impl {
                    });
             launch_linear("linear.ffn_down", lw.ffn_down, kHidden, kIntermediate, rotated, T,
                           nullptr, nullptr, residual_d, 2);
+            if (ck)
+                emit_checkpoint("ffn", layer, ck_pos, residual_d + ck_off * kHidden, kHidden,
+                                 CheckpointDtype::BF16);
         }
 
         traced("fused.rmsnorm_rotate.head_input", "fused-producer-h512", T, 0, kHidden, 1, 0,
@@ -948,6 +1108,9 @@ struct Rdna2Engine::Impl {
                        residual_d, static_cast<const float*>(model->final_norm().dev),
                        ModelConfig::kRmsEps, T);
                });
+        if (ck)
+            emit_checkpoint("final_norm", -1, ck_pos, rotated + ck_off * kHidden, kHidden,
+                             CheckpointDtype::F32);
 
         if (head_row >= 0) {
             if (head_row >= T) throw std::invalid_argument("head_row outside chunk");
@@ -979,6 +1142,9 @@ struct Rdna2Engine::Impl {
                                logits_dev.as<float>(), lanes_per_row, stream->handle());
                        }
                    });
+            if (options.on_checkpoint)
+                emit_checkpoint("logits", -1, start_position + head_row,
+                                 logits_dev.as<float>(), kVocab, CheckpointDtype::F32);
             traced("argmax.logits", "public-token-domain-multiblock", 1, kVocab, 0, 2, 0,
                    static_cast<std::uint64_t>(kVocab) * 4ull, 2048ull, 0.0, [&] {
                        auto* argmax_out = argmax_result_dev.as<unsigned char>();

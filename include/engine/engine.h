@@ -12,6 +12,18 @@
 
 namespace rocminfer {
 
+// One activation checkpoint emitted by a single-token (decode) forward, used by
+// the harness for HARNESS_SPEC R15 first-divergence detection. Values are copied
+// to host memory and converted to float before the callback is invoked.
+struct CheckpointSample {
+    std::string name;          // rmsnorm, q, k, v, rope_q, rope_k, kv_store_k, kv_store_v,
+                                 // attention, o_proj, ffn_norm, ffn, logits, ...
+    int layer = -1;            // transformer layer index; -1 for model-level tensors
+    int position = -1;         // token position in the context
+    int width = 0;             // number of float values
+    std::vector<float> values;
+};
+
 struct EngineOptions {
     std::filesystem::path model_path; // direct GGUF path (no .ninfer conversion prerequisite)
     LinearPolicy linear_policy = LinearPolicy::A16Only;
@@ -89,6 +101,10 @@ struct EngineOptions {
     // with compute. Trades state-transfer traffic for much lower device KV/state memory while
     // preserving bit-exact state values and token IDs. Default false.
     bool offload_multi_sequence_state = false;
+    // Optional decode checkpoint hook (HARNESS_SPEC R15 first-divergence).
+    // Invoked in execution order for single-token forwards only, so it stays off
+    // the prefill path. Empty disables capture.
+    std::function<void(const CheckpointSample&)> on_checkpoint;
     TraceOptions trace;
 };
 

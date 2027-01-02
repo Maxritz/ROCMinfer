@@ -334,6 +334,18 @@ if(ROCMINFER_CLANG_RT)
   target_link_libraries(rocminfer_engine INTERFACE ${ROCMINFER_CLANG_RT})
 endif()
 
+# Unified verification / benchmark harness (docs/HARNESS_GAP_MAP.md, HARNESS_SPEC Rev 0.3).
+# Compiled as HIP because it contains the calibration kernels.
+add_executable(rocminfer_harness tools/harness.cpp)
+target_link_libraries(rocminfer_harness PRIVATE rocminfer_engine)
+target_include_directories(rocminfer_harness PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+set_source_files_properties(tools/harness.cpp PROPERTIES
+  LANGUAGE CXX
+  COMPILE_OPTIONS "${ROCMINFER_HIP_FLAGS}")
+rocminfer_stage_runtime(rocminfer_harness)
+
 if(ROCMINFER_BUILD_TESTS)
   enable_testing()
   add_executable(rocminfer_test_device tests/core/test_device.cpp)
@@ -499,6 +511,13 @@ if(ROCMINFER_BUILD_TESTS)
   target_link_libraries(rocminfer_test_grouped_moe_oracles PRIVATE rocminfer_ops)
   rocminfer_stage_runtime(rocminfer_test_grouped_moe_oracles)
   add_test(NAME ops_grouped_moe_oracles COMMAND rocminfer_test_grouped_moe_oracles)
+
+  add_executable(rocminfer_test_adapter tests/harness/test_adapter.cpp)
+  target_link_libraries(rocminfer_test_adapter PRIVATE rocminfer_ops)
+  target_include_directories(rocminfer_test_adapter PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+  rocminfer_stage_runtime(rocminfer_test_adapter)
 
   add_executable(rocminfer_test_matmul_oracles tests/ops/test_matmul_oracles.cpp)
   target_link_libraries(rocminfer_test_matmul_oracles PRIVATE rocminfer_ops)
